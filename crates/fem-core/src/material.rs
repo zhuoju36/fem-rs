@@ -118,3 +118,176 @@ mod tests {
         assert!((s[3] - g * 1e-4).abs() / (g * 1e-4) < 1e-12);
     }
 }
+
+
+// ===========================================================================
+// 一维材料（P5）：用于桁架/杆系单元
+// ===========================================================================
+
+/// 一维材料接口（应力-应变关系 + 一致切线）。
+///
+/// 状态协议：
+/// * `trial(eps)` —— 计算试探应力与一致切线，**不**修改已提交状态；
+/// * `commit()` —— 接受试探状态；
+/// * `revert()` —— 丢弃试探状态（载荷步不收敛时）。
+pub trait Material1D: std::fmt::Debug {
+    /// 试探：返回 `(应力, 一致切线模量)`。
+    fn trial(&mut self, strain: f64) -> (f64, f64);
+    /// 提交试探状态。
+    fn commit(&mut self);
+    /// 回退试探状态。
+    fn revert(&mut self);
+}
+
+/// 一维线弹性。
+#[derive(Debug, Clone)]
+pub struct Elastic1D {
+    pub e: f64,
+}
+
+impl Elastic1D {
+    pub fn new(e: f64) -> Self {
+        Self { e }
+    }
+}
+
+impl Material1D for Elastic1D {
+    fn trial(&mut self, strain: f64) -> (f64, f64) {
+        (self.e * strain, self.e)
+    }
+    fn commit(&mut self) {}
+    fn revert(&mut self) {}
+}
+
+/// 一维弹塑性（**各向同性硬化**，关联流动，隐式返回映射）。
+///
+/// 屈服函数：`f = |σ| − (σ_y + H·|ε_p|)`；
+/// 返回映射：`Δγ = f_trial / (E + H)`，`ε_p ← ε_p + Δγ·sign(σ)`，`σ = E(ε − ε_p)`；
+/// **一致切线**：`E_t = E·H/(E + H)`（塑性段）。
+#[derive(Debug, Clone)]
+pub struct Plastic1D {
+    pub e: f64,
+    /// 初始屈服应力
+    pub fy: f64,
+    /// 硬化模量 H
+    pub h: f64,
+    committed_p: f64,
+    trial_p: f64,
+    trial_sigma: f64,
+}
+
+impl Plastic1D {
+    pub fn new(e: f64, fy: f64, h: f64) -> Self {
+        Self {
+            e,
+            fy,
+            h,
+            committed_p: 0.0,
+            trial_p: 0.0,
+            trial_sigma: 0.0,
+        }
+    }
+
+    /// 已提交的等效塑性应变。
+    pub fn plastic_strain(&self) -> f64 {
+        self.committed_p
+    }
+
+    /// 当前（试探）应力。
+    pub fn stress(&self) -> f64 {
+        self.trial_sigma
+    }
+}
+
+impl Material1D for Plastic1D {
+    fn trial(&mut self, strain: f64) -> (f64, f64) {
+        // 弹性预测
+        let eps_e = strain - self.committed_p;
+        let sigma_trial = self.e * eps_e;
+        let yield_stress = self.fy + self.h * self.committed_p.abs();
+        let f_trial = sigma_trial.abs() - yield_stress;
+        if f_trial <= 0.0 {
+            // 弹性
+            self.trial_p = self.committed_p;
+            self.trial_sigma = sigma_trial;
+            (sigma_trial, self.e)
+        } else {
+            // 塑性修正（1D 返回映射）
+            let dgamma = f_trial / (self.e + self.h);
+            let sign = if sigma_trial >= 0.0 { 1.0 } else { -1.0 };
+            let eps_p = self.committed_p + dgamma * sign;
+            let sigma = self.e * (strain - eps_p);
+            self.trial_p = eps_p;
+            self.trial_sigma = sigma;
+            // 一致切线
+            (sigma, self.e * self.h / (self.e + self.h))
+        }
+    }
+
+    fn commit(&mut self) {
+        self.committed_p = self.trial_p;
+    }
+
+    fn revert(&mut self) {
+        self.trial_p = self.committed_p;
+        self.trial_sigma = 0.0;
+    }
+}
+
+#[cfg(test)]
+mod material_1d_tests {
+    use super::*;
+
+    /// 弹性段：σ = E·ε，切线 = E
+    #[test]
+    fn elastic_branch() {
+        let mut m = Plastic1D::new(200e9, 235e6, 2e9);
+        let (s, et) = m.trial(1e-3); // ε = 0.001 → σ = 200 MPa < 235 MPa
+        assert!((s - 200e6).abs() / 200e6 < 1e-12);
+        assert!((et - 200e9).abs() / 200e9 < 1e-12);
+    }
+
+    /// 塑性段：σ = σy + H·ε_p，且一致切线 = E·H/(E+H)
+    #[test]
+    fn plastic_branch_consistent_tangent() {
+        let (e, fy, h) = (200e9, 235e6, 2e9);
+        let mut m = Plastic1D::new(e, fy, h);
+        let eps = 2e-3; // 远超屈服应变 1.175e-3
+        let (sigma, et) = m.trial(eps);
+        // 由 σ = fy + H·ε_p 且 ε_p = ε − σ/E 解出 σ
+        let expect = (fy + h * eps) / (1.0 + h / e);
+        assert!(
+            (sigma - expect).abs() / expect < 1e-10,
+            "应力 {sigma:.6e}，期望 {expect:.6e}"
+        );
+        let et_expect = e * h / (e + h);
+        assert!((et - et_expect).abs() / et_expect < 1e-10);
+        // 数值切线与解析一致切线比对
+        let d = 1e-9;
+        let mut m2 = m.clone();
+        let (s_plus, _) = m2.trial(eps + d);
+        let mut m3 = m.clone();
+        let (s_minus, _) = m3.trial(eps - d);
+        let num = (s_plus - s_minus) / (2.0 * d);
+        assert!(
+            (num - et).abs() / et < 1e-5,
+            "数值切线 {num:.6e} vs 一致切线 {et:.6e}"
+        );
+    }
+
+    /// 卸载：斜率回到 E，且保留塑性应变
+    #[test]
+    fn unloading_keeps_plastic_strain() {
+        let (e, fy, h) = (200e9, 235e6, 2e9);
+        let mut m = Plastic1D::new(e, fy, h);
+        let (sigma_max, _) = m.trial(2e-3);
+        m.commit();
+        let eps_p = m.plastic_strain();
+        assert!(eps_p > 0.0, "应产生塑性应变");
+        // 卸载到 eps_p（应力应为 0）
+        let (s, et) = m.trial(eps_p);
+        assert!(s.abs() < 1e-3, "卸载到 ε_p 时应力应为 0，实际 {s:.3e}");
+        assert!((et - e).abs() / e < 1e-9, "卸载切线应为 E");
+        let _ = sigma_max;
+    }
+}

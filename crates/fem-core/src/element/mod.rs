@@ -5,6 +5,7 @@
 
 pub mod condense;
 pub mod continuum;
+pub mod truss_plastic;
 pub mod frame2d;
 pub mod frame3d;
 pub mod truss;
@@ -93,6 +94,22 @@ pub trait Element: std::fmt::Debug {
     fn lumped_mass(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
         Ok(vec![0.0; ctx.dof_index.len()])
     }
+
+    /// **设置试探状态**（非线性单元用；线性单元为空实现）。
+    ///
+    /// 非线性单元应在此处根据当前位移更新内部状态（应变、塑性内变量等），
+    /// 后续 `tangent` 返回该试探状态的一致切线刚度与内力。
+    ///
+    /// 采用 `&self` + 内部可变性（`RefCell`）以保持现有装配路径不变。
+    fn set_trial(&self, _ctx: &ElemCtx) -> Result<()> {
+        Ok(())
+    }
+
+    /// **提交**试探状态（载荷步收敛后调用）。
+    fn commit(&self) {}
+
+    /// **回退**到上次提交的状态（该步不收敛时调用）。
+    fn revert(&self) {}
 
     /// 该单元**被释放**的自由度标记（长度 = 单元自由度，`true` = 释放）。
     ///
