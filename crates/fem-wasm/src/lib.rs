@@ -12,6 +12,7 @@ use fem_core::element::frame2d::{Frame2D, Releases2D};
 use fem_core::element::frame3d::Frame3D;
 use fem_core::element::truss::Truss;
 use fem_core::modal::{solve_modal, ModalOptions};
+use fem_core::transient::{solve_transient, LoadPattern, TimeSeries, TransientOptions};
 use fem_core::model::Model;
 use js_sys::Float64Array;
 use wasm_bindgen::prelude::*;
@@ -85,6 +86,7 @@ pub fn bench_ex(
 pub struct FemModel {
     inner: Model,
     loads: Loads,
+    patterns: Vec<LoadPattern>,
 }
 
 #[wasm_bindgen]
@@ -97,6 +99,7 @@ impl FemModel {
         FemModel {
             inner: Model::new(ndf as usize),
             loads: Loads::new(),
+            patterns: Vec::new(),
         }
     }
 
@@ -311,6 +314,74 @@ impl FemModel {
         self.inner.n_dofs() as u32
     }
 
+    /// 添加**时程荷载模式**（瞬态分析用）。
+    ///
+    /// `kind`：`"const"`（a=值）｜`"linear"`（a=初值, b=斜率）｜`"trig"`（a=幅值, b=周期, c=相位）
+    #[wasm_bindgen(js_name = addPattern)]
+    pub fn add_pattern(
+        &mut self,
+        node: u32,
+        comp: u32,
+        kind: &str,
+        a: f64,
+        b: f64,
+        c: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        let series = match kind {
+            "const" => TimeSeries::Constant(a),
+            "linear" => TimeSeries::Linear { f0: a, slope: b },
+            "trig" => TimeSeries::Trig {
+                amp: a,
+                period: b,
+                phase: c,
+            },
+            other => {
+                return Err(wasm_bindgen::JsError::new(&format!(
+                    "[INVALID_MODEL] 未知时间序列类型: {other}"
+                )))
+            }
+        };
+        self.patterns.push(LoadPattern {
+            node,
+            comp: comp as usize,
+            series,
+        });
+        Ok(())
+    }
+
+    /// **瞬态动力分析**（Newmark-β 平均加速度法 + Rayleigh 阻尼）。
+    #[wasm_bindgen(js_name = solveTransient)]
+    pub fn solve_transient_js(
+        &self,
+        dt: f64,
+        steps: u32,
+        rayleigh_mass: f64,
+        rayleigh_stiffness: f64,
+    ) -> Result<TransientResultJs, wasm_bindgen::JsError> {
+        let opts = TransientOptions {
+            dt,
+            steps: steps as usize,
+            rayleigh_mass,
+            rayleigh_stiffness,
+            ..Default::default()
+        };
+        let r = solve_transient(&self.inner, &self.patterns, &opts).map_err(to_js_error)?;
+        let to_arr = |h: &Vec<Vec<f64>>| {
+            let arr = js_sys::Array::new();
+            for v in h {
+                arr.push(&Float64Array::from(&v[..]));
+            }
+            arr
+        };
+        Ok(TransientResultJs {
+            time: Float64Array::from(&r.time[..]),
+            displacements: to_arr(&r.displacements),
+            velocities: to_arr(&r.velocities),
+            accelerations: to_arr(&r.accelerations),
+            energy: Float64Array::from(&r.energy[..]),
+        })
+    }
+
     /// **模态分析**：返回前 `num_modes` 阶自振频率与振型。
     ///
     /// 质量来自材料密度（自重）与 `addNodalMass` 指定的节点集中质量。
@@ -516,5 +587,44 @@ impl ModalResultJs {
     #[wasm_bindgen(getter)]
     pub fn converged(&self) -> bool {
         self.converged
+    }
+}
+
+/// 瞬态分析结果（JS 侧）。
+#[wasm_bindgen]
+pub struct TransientResultJs {
+    time: Float64Array,
+    displacements: js_sys::Array,
+    velocities: js_sys::Array,
+    accelerations: js_sys::Array,
+    energy: Float64Array,
+}
+
+#[wasm_bindgen]
+impl TransientResultJs {
+    /// 时间点
+    #[wasm_bindgen(getter)]
+    pub fn time(&self) -> Float64Array {
+        self.time.clone()
+    }
+    /// 位移历程：`Array<Float64Array>`
+    #[wasm_bindgen(getter)]
+    pub fn displacements(&self) -> js_sys::Array {
+        self.displacements.clone()
+    }
+    /// 速度历程
+    #[wasm_bindgen(getter)]
+    pub fn velocities(&self) -> js_sys::Array {
+        self.velocities.clone()
+    }
+    /// 加速度历程
+    #[wasm_bindgen(getter)]
+    pub fn accelerations(&self) -> js_sys::Array {
+        self.accelerations.clone()
+    }
+    /// 总能量（无阻尼时用于守恒检查）
+    #[wasm_bindgen(getter)]
+    pub fn energy(&self) -> Float64Array {
+        self.energy.clone()
     }
 }

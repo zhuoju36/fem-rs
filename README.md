@@ -3,7 +3,8 @@
 **Rust 结构有限元内核 → WASM → TypeScript**
 
 已支持：**桁架 / 2D 框架 / 3D 空间刚架 / 平面单元(Quad4,Tri3) / 实体单元(Hex8,Tet4)**，
-含端部释放、均布荷载、自重、指定位移，四种求解器，浏览器内可跑十万自由度静力线性分析。
+**静力线性 · 模态分析 · 瞬态动力（Newmark）**，
+含端部释放、均布荷载、自重、指定位移/集中质量，四种求解器，浏览器内可跑十万自由度静力分析。
 
 用 Rust 重写一个范围收敛的结构有限元内核，编译为 WebAssembly，供 JS/TS 直接调用。
 
@@ -71,8 +72,9 @@ wasm-pack build crates/fem-wasm --target web --release     # 产出 .wasm（当�
 
 | 阶段 | 状态 |
 |------|------|
-| P0 环境与骨架 | ✅ **完成并验证**：native 68/68 测试通过、wasm32 编译通过（416 KB）、Node 内 wasm 测试通过、JS 端到端调用平衡误差 **0** |
+| P0 环境与骨架 | ✅ **完成并验证**：native 71/71 测试通过、wasm32 编译通过（416 KB）、Node 内 wasm 测试通过、JS 端到端调用平衡误差 **0** |
 | P1 核心 + 线性求解器 | 🟡 **核心已可用**：`Model`、`Element` trait、`Truss`(1D/2D/3D)、COO→CSC 装配、稀疏 LU 静力线性。剩余：批量数据接口、材料体系、对称存储优化 |
+| **P6 瞬态动力** | ✅ **已实现并验证**：Newmark-β 平均加速度法 + Rayleigh 阻尼；荷载用时间序列（常量/线性/简谐）描述。SDOF 阶跃响应对解析解 ✅、能量守恒 < 1e-6 ✅、阻尼衰减对理论 ✅ |
 | **P3 模态分析** | ✅ **已实现并验证**：子空间迭代 + 无质量自由度隐式静力凝聚（框架转动 DOF 无质量）；自带 Jacobi 小型特征解。SDOF **精确 1e-10**、悬臂/简支/轴向杆 2–3% |
 | **P2 连续体单元** | ✅ **已实现并验证**：`Quad4`(2×2 Gauss, 平面应力/应变)、`Tri3`、`Hex8`(2×2×2)、`Tet4`；**patch test 通过**（畸变网格精确重现常应变）+ 单轴拉伸精确 + 收敛性检验 |
 | **指定位移** | ✅ 支持非零约束（支沉降/温度/patch test），耦合项自动移到右端项 |
@@ -83,7 +85,7 @@ wasm-pack build crates/fem-wasm --target web --release     # 产出 .wasm（当�
 | P3 模态 | ✅ 子空间迭代 + 隐式静力凝聚（wasm: `solveModal`） |
 | P4 非线性静力 | ⬜ Newton + 共旋 + 总 Lagrangian |
 | P5 材料非线性 | ⬜ 1D 弹塑性 + von Mises J2 |
-| P6 瞬态动力 | ⬜ Newmark-β |
+| P6 瞬态动力 | ✅ Newmark-β 平均加速度 + Rayleigh（wasm: `solveTransient`） |
 | P7 WASM 封装 | 🟡 绑定层可用（`FemModel`/`StaticResult`），批量接口与 TS 类型包装待补 |
 | P8 对拍与发布 | ⬜ OpenSees 对拍、10 万 DOF 基准、npm 发布 |
 

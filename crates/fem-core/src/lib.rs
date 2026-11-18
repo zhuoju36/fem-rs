@@ -15,6 +15,7 @@ pub mod error;
 pub mod linalg;
 pub mod material;
 pub mod modal;
+pub mod transient;
 pub mod model;
 
 pub use error::{FemError, Result};

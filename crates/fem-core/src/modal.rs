@@ -26,7 +26,6 @@
 
 use web_time::Instant;
 
-use crate::analysis::Loads;
 use crate::error::{FemError, Result};
 use crate::model::Model;
 
