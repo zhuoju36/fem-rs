@@ -264,3 +264,39 @@ fn inclined_frame_element_transform() {
     let expected = -(p * sin * sin * l / (E * A) + p * cos * cos * l.powi(3) / (3.0 * E * I2D));
     assert_close(r.displacements[4], expected, 1e-10, "斜梁端部竖向位移");
 }
+
+// ---------------------------------------------------------------------------
+// 8. 空间框架**多单元**固支梁：跨中集中力
+//    δ_mid = PL³/(192EIy)（z 向弯曲，用 Iy）
+//    这条专门守住 3D 单元 4×4 弯曲块的符号（曾因 2L² 项翻符号导致矩阵非正定）
+// ---------------------------------------------------------------------------
+#[test]
+fn spatial_fixed_fixed_beam_center_load() {
+    let (l, p) = (10.0, 10.0e3);
+    let (iy, iz, j) = (2.0e-3, 1.0e-3, 1.0e-4);
+    let g = E / (2.0 * 1.3);
+
+    let mut model = Model::new(6);
+    model.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    model.add_node(2, [l / 2.0, 0.0, 0.0]).unwrap();
+    model.add_node(3, [l, 0.0, 0.0]).unwrap();
+    model
+        .add_element(Box::new(Frame3D::new(1, [1, 2], E, A, iy, iz, j)))
+        .unwrap();
+    model
+        .add_element(Box::new(Frame3D::new(2, [2, 3], E, A, iy, iz, j)))
+        .unwrap();
+    for n in [1u32, 3] {
+        model.fix(n, &[0, 1, 2, 3, 4, 5]).unwrap();
+    }
+    let mut loads = Loads::new();
+    loads.insert((2, 2), -p); // z 向集中力
+
+    let r = solve_linear(&model, &loads).unwrap();
+    // 节点2 的自由度：6..11 → uz = index 6+2 = 8
+    let expected = -p * l.powi(3) / (192.0 * E * iy);
+    assert_close(r.displacements[8], expected, 1e-10, "空间固支梁跨中挠度");
+    // 固端弯矩 = PL/8（绕 y，对应 ry / 由 uz 平衡）
+    let m_y = r.reactions[4].abs().max(r.reactions[10].abs());
+    assert_close(m_y, p * l / 8.0, 1e-10, "空间固支梁固端弯矩");
+}

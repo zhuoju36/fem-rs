@@ -1,0 +1,167 @@
+//! **降填充排序**：节点图上的贪心最小度（minimum degree）。
+//!
+//! 稀疏直接法的填充量几乎完全由排序决定。`algebra_linear` 的 COLAMD 是私有模块
+//! （无法复用），因此本模块自研一个够用的排序：
+//!
+//! 1. 把刚度矩阵的稀疏模式压缩成**节点图**（每节点 `ndf` 个自由度 → 节点粒度）；
+//! 2. 在节点图上做贪心最小度消去：每次消去当前度最小的节点，
+//!    并把它的邻居两两连边（消去产生的填充）；
+//! 3. 输出 DOF 置换 = 消去序 × 每节点的 ndf 个分量。
+//!
+//! 在节点粒度上排序而不是自由度粒度，既更快（节点数少 `ndf` 倍），
+//! 也保持了"同一节点的 3/6 个自由度相邻"的块结构，对框架类矩阵填充更友好。
+
+/// 由 DOF 级稀疏模式构建节点邻接图（去重、升序）。
+pub fn node_graph(n: usize, ndf: usize, col_ptr: &[usize], row_idx: &[usize]) -> Vec<Vec<usize>> {
+    let n_nodes = n / ndf;
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
+    let mut mark = vec![usize::MAX; n_nodes];
+    for j in 0..n {
+        let nj = j / ndf;
+        for p in col_ptr[j]..col_ptr[j + 1] {
+            let ni = row_idx[p] / ndf;
+            if ni != nj && mark[ni] != nj {
+                mark[ni] = nj;
+                adj[nj].push(ni);
+            }
+        }
+    }
+    adj
+}
+
+/// 有序插入（返回是否新增）。
+fn insert_sorted(list: &mut Vec<usize>, v: usize) -> bool {
+    match list.binary_search(&v) {
+        Ok(_) => false,
+        Err(pos) => {
+            list.insert(pos, v);
+            true
+        }
+    }
+}
+
+/// 贪心最小度排序（节点粒度），返回节点消去序。
+///
+/// 实现要点（早期版本的教训）：
+/// * 邻接表必须**始终保持有序**，否则"是否已相邻"的二分查找会失效，
+///   填充边被反复重复插入，导致度无限膨胀、排序卡死；
+/// * 用二叉堆 + 惰性删除（弹出的度与当前度不符则跳过）。
+pub fn min_degree_order(n_nodes: usize, adj: &[Vec<usize>]) -> Vec<usize> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    let mut adj: Vec<Vec<usize>> = adj.to_vec();
+    for list in adj.iter_mut() {
+        list.sort_unstable();
+        list.dedup();
+    }
+    let mut removed = vec![false; n_nodes];
+    let mut degree: Vec<usize> = adj.iter().map(|l| l.len()).collect();
+    let mut heap: BinaryHeap<Reverse<(usize, usize)>> = BinaryHeap::with_capacity(n_nodes);
+    for i in 0..n_nodes {
+        heap.push(Reverse((degree[i], i)));
+    }
+    let mut order = Vec::with_capacity(n_nodes);
+
+    while let Some(Reverse((d, v))) = heap.pop() {
+        if removed[v] || degree[v] != d {
+            continue; // 惰性删除
+        }
+        removed[v] = true;
+        order.push(v);
+        let nbrs: Vec<usize> = adj[v].iter().copied().filter(|&u| !removed[u]).collect();
+        // v 被消去 → 邻居度各减 1
+        for &u in &nbrs {
+            degree[u] -= 1;
+        }
+        // 邻居两两连边（产生填充）
+        for a in 0..nbrs.len() {
+            let u = nbrs[a];
+            for b in (a + 1)..nbrs.len() {
+                let w = nbrs[b];
+                if insert_sorted(&mut adj[u], w) {
+                    insert_sorted(&mut adj[w], u);
+                    degree[u] += 1;
+                    degree[w] += 1;
+                }
+            }
+        }
+        for &u in &nbrs {
+            heap.push(Reverse((degree[u], u)));
+        }
+    }
+    // 兜底
+    if order.len() < n_nodes {
+        for i in 0..n_nodes {
+            if !removed[i] {
+                order.push(i);
+            }
+        }
+    }
+    order
+}
+
+/// 由节点消去序生成 DOF 置换（`perm[new] = old`）。
+pub fn node_order_to_dof(n_order: &[usize], ndf: usize) -> Vec<usize> {
+    let mut perm = Vec::with_capacity(n_order.len() * ndf);
+    for &node in n_order {
+        for c in 0..ndf {
+            perm.push(node * ndf + c);
+        }
+    }
+    perm
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 一维链：最小度排序应保持它（任何序填充都为 0）
+    #[test]
+    fn chain_graph_orders() {
+        let n = 20;
+        let mut adj = vec![Vec::new(); n];
+        for i in 0..n - 1 {
+            adj[i].push(i + 1);
+            adj[i + 1].push(i);
+        }
+        let order = min_degree_order(n, &adj);
+        assert_eq!(order.len(), n);
+        let mut seen = vec![false; n];
+        for &v in &order {
+            assert!(!seen[v], "节点 {v} 重复");
+            seen[v] = true;
+        }
+    }
+
+    /// 二维网格：排序必须是一个置换，且度小的节点先消去
+    #[test]
+    fn grid_graph_orders() {
+        let (nx, ny) = (5, 5);
+        let n = nx * ny;
+        let id = |i: usize, j: usize| j * nx + i;
+        let mut adj = vec![Vec::new(); n];
+        for j in 0..ny {
+            for i in 0..nx {
+                if i + 1 < nx {
+                    adj[id(i, j)].push(id(i + 1, j));
+                    adj[id(i + 1, j)].push(id(i, j));
+                }
+                if j + 1 < ny {
+                    adj[id(i, j)].push(id(i, j + 1));
+                    adj[id(i, j + 1)].push(id(i, j));
+                }
+            }
+        }
+        let order = min_degree_order(n, &adj);
+        assert_eq!(order.len(), n);
+        let mut seen = vec![false; n];
+        for &v in &order {
+            assert!(!seen[v], "重复");
+            seen[v] = true;
+        }
+        // 前几个消去的节点度应较小（角点度 2）
+        let deg = |v: usize| adj[v].len();
+        assert!(deg(order[0]) <= 2, "首个消去节点度 = {}", deg(order[0]));
+    }
+}

@@ -10,6 +10,11 @@ use fem_core::element::truss::Truss;
 use fem_core::model::Model;
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 2 && args[1] == "bench" {
+        bench_main(&args[2..]);
+        return;
+    }
     println!("femrs CLI — kernel {}", fem_core::KERNEL_VERSION);
 
     // ---- 例 1：单杆受拉（解析解对照）
@@ -64,5 +69,107 @@ fn main() {
             (r.displacements[n_seg] - analytic).abs() / analytic,
             dt.as_secs_f64() * 1e3
         );
+    }
+}
+
+
+/// 性能基准：`femrs bench <kind> <n> [<kind> <n> ...]` 或 `femrs bench --sweep`
+fn bench_main(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("用法: femrs bench <kind> <n> [kind n ...]");
+        eprintln!("kind: truss-chain | truss-grid | frame-grid | frame3d-grid");
+        return;
+    }
+    if args[0] == "--sweep" {
+        let iterative = args.iter().any(|a| a == "--iterative");
+        let coarsening = pick_coarsening(args);
+        println!(
+            "{:<14}{:>7}{:>9}{:>10}{:>11}{:>11}{:>11}{:>11}{:>9}{:>9}",
+            "kind", "n", "dofs", "nnz", "fill", "asm(ms)", "sym(ms)", "num(ms)", "tot(ms)", "iters"
+        );
+        let suites: &[(&str, &[usize])] = &[
+            ("truss-chain", &[1_000, 10_000, 100_000]),
+            ("truss-grid", &[20, 50, 100, 150]),
+            ("frame-grid", &[20, 50, 100, 150]),
+            ("frame3d-grid", &[10, 20, 30, 40]),
+        ];
+        let ldlt = use_ldlt(args);
+        for (kind, sizes) in suites {
+            for &n in *sizes {
+                let t0 = std::time::Instant::now();
+                let res = if ldlt {
+                    fem_core::bench::run_ldlt(kind, n)
+                } else {
+                    fem_core::bench::run_full(kind, n, iterative, coarsening)
+                };
+                match res {
+                    Ok(r) => {
+                        let t = r.timing;
+                        println!(
+                            "{:<14}{:>7}{:>9}{:>10}{:>11.3}{:>11.1}{:>11.1}{:>11.1}{:>9.1}{:>9}",
+                            r.kind,
+                            n,
+                            r.dofs,
+                            t.nnz,
+                            t.fill_ratio,
+                            t.assembly_ms,
+                            t.symbolic_ms,
+                            t.numeric_ms,
+                            t.total_ms,
+                            t.iterations
+                        );
+                    }
+                    Err(e) => println!("{kind:<14}{n:>7}  失败: {e}"),
+                }
+                let _ = t0;
+            }
+        }
+        if let Some(rss) = fem_core::bench::peak_rss_bytes() {
+            println!("\n峰值 RSS = {:.1} MB", rss as f64 / 1048576.0);
+        }
+        return;
+    }
+    // 手动指定 kind n（跳过 -- 开头的开关，但开关本身要生效）
+    let iterative = args.iter().any(|a| a == "--iterative");
+    let coarsening = pick_coarsening(args);
+    let filtered: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    let mut it = filtered.iter();
+    while let (Some(kind), Some(n)) = (it.next(), it.next()) {
+        let nn = n.parse().unwrap_or(100);
+        let res = if use_ldlt(args) {
+            fem_core::bench::run_ldlt(kind, nn)
+        } else {
+            fem_core::bench::run_full(kind, nn, iterative, coarsening)
+        };
+        match res {
+            Ok(r) => println!(
+                "{kind} n={n}: dofs={} nnz={} fill={:.3} total={:.1} ms",
+                r.dofs,
+                r.timing.nnz,
+                r.timing.fill_ratio,
+                r.timing.total_ms
+            ),
+            Err(e) => println!("{kind} n={n}: 失败 {e}"),
+        }
+    }
+}
+
+/// 解析求解器/粗化策略开关。
+fn use_ldlt(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--ldlt")
+}
+
+fn pick_coarsening(args: &[String]) -> fem_core::analysis::CoarseningKind {
+    use fem_core::analysis::CoarseningKind;
+    if args.iter().any(|a| a == "--block") {
+        CoarseningKind::NodalBlock
+    } else if args.iter().any(|a| a == "--noprec") {
+        CoarseningKind::None
+    } else if args.iter().any(|a| a == "--sa") {
+        CoarseningKind::SmoothedAggregation
+    } else if args.iter().any(|a| a == "--agg") {
+        CoarseningKind::Aggregation
+    } else {
+        CoarseningKind::RugeStuben
     }
 }

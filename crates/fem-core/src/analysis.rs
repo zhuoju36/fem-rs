@@ -5,6 +5,8 @@
 
 use std::collections::HashMap;
 
+use web_time::Instant;
+
 use crate::assembly::CooAssembler;
 use crate::element::ElemCtx;
 use crate::error::{FemError, Result};
@@ -12,6 +14,33 @@ use crate::model::{DofState, Model};
 
 /// 荷载集合：`(节点号, 自由度分量) -> 荷载值`。
 pub type Loads = HashMap<(u32, usize), f64>;
+
+/// 各阶段耗时（毫秒）。
+///
+/// 用于性能基线与瓶颈定位；wasm32 上使用 `web-time`（native 自动回退 std）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Timing {
+    /// 单元遍历与 COO 装配
+    pub assembly_ms: f64,
+    /// 约束处理 + COO→CSC
+    pub csc_ms: f64,
+    /// 稀疏 LU 符号分析（COLAMD 排序 + 结构指纹）
+    pub symbolic_ms: f64,
+    /// 稀疏 LU 数值分解
+    pub numeric_ms: f64,
+    /// 回代求解
+    pub solve_ms: f64,
+    /// 总耗时
+    pub total_ms: f64,
+    /// 系数矩阵非零元数（CSC）
+    pub nnz: usize,
+    /// 分解后的填充率（(nnz_L + nnz_U) / nnz_A）
+    pub fill_ratio: f64,
+    /// 迭代法：Krylov 迭代次数（直接法为 0）
+    pub iterations: usize,
+    /// 迭代法：达到的相对残差（直接法为 0）
+    pub relative_residual: f64,
+}
 
 /// 线性静力分析结果。
 #[derive(Debug, Clone)]
@@ -26,6 +55,8 @@ pub struct LinearResult {
     pub n_dofs: usize,
     /// 实际进入方程组的自由度个数（= 总自由度数 − 被端部释放/无人使用的自由度）
     pub n_system_dofs: usize,
+    /// 分阶段计时与矩阵规模信息
+    pub timing: Timing,
 }
 
 /// 静力线性分析（无自重）。
@@ -42,6 +73,106 @@ pub fn solve_linear(model: &Model, loads: &Loads) -> Result<LinearResult> {
 ///
 /// 符号分解只做一次；后续 Newton 迭代 / 载荷步只需重新数值分解。
 pub fn solve_linear_with(model: &Model, loads: &Loads, gravity: f64) -> Result<LinearResult> {
+    let asm = assemble(model, loads, gravity)?;
+    solve_with_assembly(model, &asm, SolverKind::Direct, None)
+}
+
+/// 求解器选择。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SolverKind {
+    /// 稀疏直接法（LU）：稳健、无收敛问题，但填充量随规模快速增长
+    Direct,
+    /// AMG 预条件共轭梯度：内存 O(nnz)、无填充，适合大模型
+    Iterative,
+    /// **对称稀疏 LDL^T**：利用刚度矩阵对称性，存储与运算量约为通用 LU 的一半
+    Ldlt,
+}
+
+/// 迭代法参数。
+#[derive(Debug, Clone, Copy)]
+pub struct IterativeOptions {
+    /// 相对残差目标
+    pub tolerance: f64,
+    /// 最大迭代次数
+    pub max_iterations: usize,
+    /// 每次预条件作用的 multigrid 循环数（1 = V-cycle）
+    pub preconditioner_cycles: usize,
+    /// AMG 粗化策略
+    pub coarsening: CoarseningKind,
+}
+
+/// AMG 粗化策略。
+///
+/// 结构力学中"平动 + 转动"混合自由度系统，经典 RS-AMG 与光滑聚合的表现差别很大。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoarseningKind {
+    /// 经典 Ruge–Stüben C/F 分裂
+    RugeStuben,
+    /// 光滑聚合（对含转动自由度的结构通常更稳）
+    SmoothedAggregation,
+    /// 聚合
+    Aggregation,
+    /// 无预条件（identity，仅用于诊断矩阵是否 SPD）
+    None,
+    /// **节点块聚合 AMG**（本仓库自研）：按节点聚合成块，保留每节点 ndf 个自由度的
+    /// 耦合结构 —— 对含转动自由度的框架结构，迭代数不随规模增长
+    NodalBlock,
+}
+
+impl Default for IterativeOptions {
+    fn default() -> Self {
+        Self {
+            tolerance: 1e-10,
+            max_iterations: 500,
+            preconditioner_cycles: 1,
+            coarsening: CoarseningKind::RugeStuben,
+        }
+    }
+}
+
+/// 静力线性分析（AMG 预条件共轭梯度）。
+///
+/// **与直接法的取舍**：直接法无收敛问题，但填充量随规模急剧增长
+/// （实测 2D 框架网填充率达 26×，3 万自由度即需 20 s 以上）；
+/// 迭代法内存 O(nnz)、无填充，大模型快 1–2 个数量级，
+/// 代价是对病态模型可能不收敛。
+/// 静力线性分析（对称稀疏 LDL^T + 节点最小度排序）。
+pub fn solve_linear_ldlt(model: &Model, loads: &Loads) -> Result<LinearResult> {
+    let asm = assemble(model, loads, 0.0)?;
+    solve_with_assembly(model, &asm, SolverKind::Ldlt, None)
+}
+
+pub fn solve_linear_iterative(
+    model: &Model,
+    loads: &Loads,
+    opts: &IterativeOptions,
+) -> Result<LinearResult> {
+    let asm = assemble(model, loads, 0.0)?;
+    solve_with_assembly(model, &asm, SolverKind::Iterative, Some(opts))
+}
+
+/// 装配结果（直接法与迭代法共用）。
+struct Assembly {
+    /// 系统自由度下的 COO（约束自由度已在装配时剔除）
+    asm: CooAssembler,
+    /// 系统自由度 → 全局自由度
+    sys_to_dof: Vec<usize>,
+    /// 被约束的全局自由度
+    fixed: Vec<bool>,
+    /// 全局自由度上的真实外荷载（集中 + 自重）
+    f_applied: Vec<f64>,
+    /// 全局自由度上的等效节点荷载（分布荷载的离散化，不参与反力平衡）
+    f_equiv: Vec<f64>,
+    /// 集中质量
+    mass: Vec<f64>,
+    n: usize,
+    ns: usize,
+    /// 装配耗时
+    assembly_ms: f64,
+}
+
+/// 装配：遍历单元，累加刚度、等效节点荷载、自重与集中质量。
+fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
     model.check_release_consistency()?;
     let n = model.n_dofs();
     let states = model.dof_states()?;
@@ -93,6 +224,7 @@ pub fn solve_linear_with(model: &Model, loads: &Loads, gravity: f64) -> Result<L
     }
 
     // ---- 2. 装配全局刚度、等效节点荷载、自重与集中质量
+    let t0 = Instant::now();
     let mut asm = CooAssembler::new(ns);
     let u_zero = vec![0.0f64; n];
     let mut mass = vec![0.0f64; n];
@@ -122,6 +254,13 @@ pub fn solve_linear_with(model: &Model, loads: &Loads, gravity: f64) -> Result<L
                 if sa == usize::MAX || sb == usize::MAX {
                     continue;
                 }
+                // ⚠️ 只装配**下三角**：刚度矩阵严格对称（对称存储），
+                // 既省一半内存与装配量，又能保证展开后的矩阵**逐位严格对称** ——
+                // 否则 TᵀKT 的浮点不对称会让共轭梯度的正定性前提失效
+                // （表现为 "CG preconditioned residual is not positive"）。
+                if sa < sb {
+                    continue;
+                }
                 asm.add(sa, sb, k_global[a * nl + b]);
             }
         }
@@ -143,6 +282,8 @@ pub fn solve_linear_with(model: &Model, loads: &Loads, gravity: f64) -> Result<L
             mass[dof_index[a]] += m[a];
         }
     }
+
+    let assembly_ms = t0.elapsed().as_secs_f64() * 1e3;
 
     // ---- 3. 约束自由度集合
     let mut fixed = vec![false; n];
@@ -173,9 +314,56 @@ pub fn solve_linear_with(model: &Model, loads: &Loads, gravity: f64) -> Result<L
         ));
     }
 
-    // ---- 4. 施加约束：剔除含约束自由度的行/列，约束自由度改为单位行
-    let mut constrained = CooAssembler::new(ns);
+    Ok(Assembly {
+        asm,
+        sys_to_dof,
+        fixed,
+        f_applied,
+        f_equiv,
+        mass,
+        n,
+        ns,
+        assembly_ms,
+    })
+}
+
+/// 把下三角对称扩展为完整矩阵（保证逐位严格对称）。
+fn expand_symmetric(asm: &CooAssembler) -> CooAssembler {
+    let mut out = CooAssembler::new(asm.n);
     for &(i, j, v) in asm.entries.iter() {
+        out.add(i, j, v);
+        if i != j {
+            out.add(j, i, v);
+        }
+    }
+    out
+}
+
+/// 对称稀疏 LDL^T 求解路径。
+///
+/// 与通用 LU 的差别：只处理下三角（对称存储），分解运算量约减半；
+/// 排序用自研的节点图最小度（`algebra_linear` 的 COLAMD 是私有模块，无法复用）。
+fn solve_with_ldlt(model: &Model, assembly: &Assembly) -> Result<LinearResult> {
+    let Assembly {
+        asm,
+        sys_to_dof,
+        fixed,
+        f_applied,
+        f_equiv,
+        mass,
+        n,
+        ns,
+        assembly_ms,
+    } = assembly;
+    let (n, ns) = (*n, *ns);
+    let t_total = Instant::now();
+    let ndf = model.ndf;
+
+    // 约束：剔除含约束自由度的耦合，固定自由度用单位行
+    let t1 = Instant::now();
+    let full = expand_symmetric(asm);
+    let mut constrained = CooAssembler::new(ns);
+    for &(i, j, v) in full.entries.iter() {
         let gi = sys_to_dof[i];
         let gj = sys_to_dof[j];
         if fixed[gi] || fixed[gj] {
@@ -188,27 +376,393 @@ pub fn solve_linear_with(model: &Model, loads: &Loads, gravity: f64) -> Result<L
             constrained.add(si, si, 1.0);
         }
     }
-
-    // ---- 5. 求解
     let (col_ptr, row_idx, values) = constrained.to_csc();
-    let mut solver = fem_linalg::SparseSolver::analyze(ns, &col_ptr, &row_idx)?;
-    solver.factorize(&col_ptr, &row_idx, &values)?;
+    let csc_ms = t1.elapsed().as_secs_f64() * 1e3;
+
     let mut rhs = vec![0.0f64; ns];
     for (si, &gi) in sys_to_dof.iter().enumerate() {
-        // ⚠️ 约束自由度的右端项必须清零：约束自由度在方程中已被替换为单位行，
-        // 若保留原荷载，该自由度会得到 u = F（而不是 0）。
-        // （自重或节点荷载直接落在固定节点上时会触发此错误。）
         rhs[si] = if fixed[gi] {
             0.0
         } else {
             f_applied[gi] + f_equiv[gi]
         };
     }
-    solver.solve(&mut rhs)?;
+
+    // 排序：节点图最小度
+    let t2 = Instant::now();
+    let perm = if ns % ndf == 0 {
+        let adj = fem_linalg::ordering::node_graph(ns, ndf, &col_ptr, &row_idx);
+        let node_order = fem_linalg::ordering::min_degree_order(ns / ndf, &adj);
+        fem_linalg::ordering::node_order_to_dof(&node_order, ndf)
+    } else {
+        (0..ns).collect::<Vec<_>>()
+    };
+    let symbolic_ms = t2.elapsed().as_secs_f64() * 1e3;
+
+    // 分解 + 求解
+    let t3 = Instant::now();
+    let factors = fem_linalg::ldlt::Ldlt::factorize(ns, &col_ptr, &row_idx, &values, Some(&perm))?;
+    let numeric_ms = t3.elapsed().as_secs_f64() * 1e3;
+    let t4 = Instant::now();
+    let mut sol = rhs.clone();
+    factors.solve(&mut sol)?;
+    let solve_ms = t4.elapsed().as_secs_f64() * 1e3;
 
     let mut solution = vec![0.0f64; n];
     for (si, &gi) in sys_to_dof.iter().enumerate() {
-        solution[gi] = rhs[si];
+        solution[gi] = sol[si];
+    }
+
+    // 反力
+    let mut f_internal = vec![0.0f64; n];
+    for element in &model.elements {
+        let coords = model.element_coords(element.as_ref())?;
+        let dof_index = model.element_dof_indices(element.as_ref())?;
+        let ctx = ElemCtx {
+            coords: &coords,
+            u: &solution,
+            dof_index: &dof_index,
+        };
+        let (_k, f_int) = element.tangent(&ctx)?;
+        for (a, &d) in dof_index.iter().enumerate() {
+            f_internal[d] += f_int[a];
+        }
+    }
+    let mut reactions = vec![0.0f64; n];
+    for d in 0..n {
+        if fixed[d] {
+            reactions[d] = f_internal[d] - f_applied[d];
+        }
+    }
+
+    Ok(LinearResult {
+        displacements: solution,
+        reactions,
+        mass: mass.clone(),
+        n_dofs: n,
+        n_system_dofs: ns,
+        timing: Timing {
+            assembly_ms: *assembly_ms,
+            csc_ms,
+            symbolic_ms,
+            numeric_ms,
+            solve_ms,
+            total_ms: t_total.elapsed().as_secs_f64() * 1e3,
+            nnz: factors.nnz_l() + ns,
+            fill_ratio: (factors.nnz_l() + ns) as f64 / (values.len().max(1)) as f64,
+            iterations: 0,
+            relative_residual: 0.0,
+        },
+    })
+}
+
+/// 节点块聚合 AMG 求解路径。
+///
+/// 与点式迭代法的关键差别：**不剔除固定自由度**，而是把它们投影成
+/// `λ·I`（`λ` = 自由对角元均值），从而完整保留"每节点 ndf 个自由度"的块结构。
+/// 由于该行右端为 0，固定自由度的解严格为 0，不引入任何近似。
+fn solve_with_block_amg(
+    model: &Model,
+    assembly: &Assembly,
+    opts: IterativeOptions,
+) -> Result<LinearResult> {
+    let ndf = model.ndf;
+    let Assembly {
+        asm,
+        sys_to_dof,
+        fixed,
+        f_applied,
+        f_equiv,
+        mass,
+        n,
+        ns,
+        assembly_ms,
+    } = assembly;
+    let (n, ns) = (*n, *ns);
+    let t_total = Instant::now();
+
+    // 固定自由度的替换刚度：取自由对角元均值量级
+    let mut diag_sum = 0.0;
+    let mut diag_cnt = 0usize;
+    for &(i, j, v) in asm.entries.iter() {
+        if i == j && !fixed[sys_to_dof[i]] {
+            diag_sum += v.abs();
+            diag_cnt += 1;
+        }
+    }
+    let lam = if diag_cnt > 0 {
+        diag_sum / diag_cnt as f64
+    } else {
+        1.0
+    };
+
+    let t1 = Instant::now();
+    let full = expand_symmetric(asm);
+    let mut constrained = CooAssembler::new(ns);
+    for &(i, j, v) in full.entries.iter() {
+        let gi = sys_to_dof[i];
+        let gj = sys_to_dof[j];
+        if fixed[gi] || fixed[gj] {
+            continue;
+        }
+        constrained.add(i, j, v);
+    }
+    for (si, &gi) in sys_to_dof.iter().enumerate() {
+        if fixed[gi] {
+            constrained.add(si, si, lam);
+        }
+    }
+    let (col_ptr, row_idx, values) = constrained.to_csc();
+    let csc_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+    let mut rhs = vec![0.0f64; ns];
+    for (si, &gi) in sys_to_dof.iter().enumerate() {
+        rhs[si] = if fixed[gi] {
+            0.0
+        } else {
+            f_applied[gi] + f_equiv[gi]
+        };
+    }
+
+    // ndf 必须与节点自由度结构一致：ns 是模型自由度总数（node-major × ndf）
+    if ns % ndf != 0 {
+        return Err(FemError::Invalid(format!(
+            "块 AMG 要求系统自由度数为 ndf={ndf} 的整数倍，实际 {ns}"
+        )));
+    }
+
+    let t2 = Instant::now();
+    let amg = fem_linalg::NodalBlockAmg::build(
+        ns,
+        &col_ptr,
+        &row_idx,
+        &values,
+        ndf,
+        fem_linalg::BlockAmgParams::default(),
+    )?;
+    let setup_ms = t2.elapsed().as_secs_f64() * 1e3;
+
+    let t3 = Instant::now();
+    let mut x = vec![0.0f64; ns];
+    let (iters, resid) = amg.solve_pcg(&rhs, &mut x, opts.tolerance, opts.max_iterations)?;
+    let solve_ms = t3.elapsed().as_secs_f64() * 1e3;
+    if resid > opts.tolerance {
+        return Err(FemError::Invalid(format!(
+            "块 AMG 未收敛：{iters} 次迭代后相对残差 {resid:.3e} > {:.1e}",
+            opts.tolerance
+        )));
+    }
+
+    let mut solution = vec![0.0f64; n];
+    for (si, &gi) in sys_to_dof.iter().enumerate() {
+        solution[gi] = x[si];
+    }
+
+    // 反力：与直接法一致
+    let mut f_internal = vec![0.0f64; n];
+    for element in &model.elements {
+        let coords = model.element_coords(element.as_ref())?;
+        let dof_index = model.element_dof_indices(element.as_ref())?;
+        let ctx = ElemCtx {
+            coords: &coords,
+            u: &solution,
+            dof_index: &dof_index,
+        };
+        let (_k, f_int) = element.tangent(&ctx)?;
+        for (a, &d) in dof_index.iter().enumerate() {
+            f_internal[d] += f_int[a];
+        }
+    }
+    let mut reactions = vec![0.0f64; n];
+    for d in 0..n {
+        if fixed[d] {
+            reactions[d] = f_internal[d] - f_applied[d];
+        }
+    }
+
+    Ok(LinearResult {
+        displacements: solution,
+        reactions,
+        mass: mass.clone(),
+        n_dofs: n,
+        n_system_dofs: ns,
+        timing: Timing {
+            assembly_ms: *assembly_ms,
+            csc_ms,
+            symbolic_ms: setup_ms,
+            numeric_ms: solve_ms,
+            solve_ms,
+            total_ms: t_total.elapsed().as_secs_f64() * 1e3,
+            nnz: amg.levels().first().map(|l| l.nnz).unwrap_or(0),
+            fill_ratio: 0.0,
+            iterations: iters,
+            relative_residual: resid,
+        },
+    })
+}
+
+/// 用已装配的结果求解（直接法或迭代法）。
+fn solve_with_assembly(
+    model: &Model,
+    assembly: &Assembly,
+    solver_kind: SolverKind,
+    opts: Option<&IterativeOptions>,
+) -> Result<LinearResult> {
+    let Assembly {
+        asm,
+        sys_to_dof,
+        fixed,
+        f_applied,
+        f_equiv,
+        mass,
+        n,
+        ns,
+        assembly_ms,
+    } = assembly;
+    let n = *n;
+    let ns = *ns;
+    let t1 = Instant::now();
+
+    // 右端项：约束自由度必须清零（约束行已被替换为单位行，保留荷载会得到 u = F）
+    let mut rhs = vec![0.0f64; ns];
+    for (si, &gi) in sys_to_dof.iter().enumerate() {
+        rhs[si] = if fixed[gi] {
+            0.0
+        } else {
+            f_applied[gi] + f_equiv[gi]
+        };
+    }
+
+    let t_total = Instant::now();
+    let mut csc_total = 0.0;
+    let mut solution = vec![0.0f64; n];
+    let mut symbolic_ms = 0.0;
+    let mut numeric_ms = 0.0;
+    let mut solve_ms = 0.0;
+    let mut fill_ratio = 0.0;
+    let mut nnz = 0usize;
+    let mut iterations = 0usize;
+    let mut relative_residual = 0.0;
+
+    match solver_kind {
+        SolverKind::Ldlt => {
+            return solve_with_ldlt(model, assembly);
+        }
+        SolverKind::Direct => {
+            // 施加约束：剔除含约束自由度的行/列，约束自由度改为单位行
+            let full = expand_symmetric(asm);
+            let mut constrained = CooAssembler::new(ns);
+            for &(i, j, v) in full.entries.iter() {
+                let gi = sys_to_dof[i];
+                let gj = sys_to_dof[j];
+                if fixed[gi] || fixed[gj] {
+                    continue;
+                }
+                constrained.add(i, j, v);
+            }
+            for (si, &gi) in sys_to_dof.iter().enumerate() {
+                if fixed[gi] {
+                    constrained.add(si, si, 1.0);
+                }
+            }
+            let (col_ptr, row_idx, values) = constrained.to_csc();
+            csc_total = t1.elapsed().as_secs_f64() * 1e3;
+            nnz = values.len();
+
+            // ---- 符号分析 + 数值分解 + 回代
+            let t2 = Instant::now();
+            let mut solver = fem_linalg::SparseSolver::analyze(ns, &col_ptr, &row_idx)?;
+            symbolic_ms = t2.elapsed().as_secs_f64() * 1e3;
+
+            let t3 = Instant::now();
+            solver.factorize(&col_ptr, &row_idx, &values)?;
+            numeric_ms = t3.elapsed().as_secs_f64() * 1e3;
+            fill_ratio = solver.fill_ratio().unwrap_or(0.0);
+
+            let t4 = Instant::now();
+            solver.solve(&mut rhs)?;
+            solve_ms = t4.elapsed().as_secs_f64() * 1e3;
+
+            for (si, &gi) in sys_to_dof.iter().enumerate() {
+                solution[gi] = rhs[si];
+            }
+        }
+        SolverKind::Iterative => {
+            let opts = opts.copied().unwrap_or_default();
+            if opts.coarsening == CoarseningKind::NodalBlock {
+                return solve_with_block_amg(model, assembly, opts);
+            }
+            // 自由自由度子矩阵（约束自由度整体剔除，保留纯 SPD 结构）
+            let mut red_of_sys = vec![usize::MAX; ns];
+            let mut sys_of_red: Vec<usize> = Vec::new();
+            for sys in 0..ns {
+                if !fixed[sys_to_dof[sys]] {
+                    red_of_sys[sys] = sys_of_red.len();
+                    sys_of_red.push(sys);
+                }
+            }
+            let n_free = sys_of_red.len();
+            let full = expand_symmetric(asm);
+            let mut reduced = CooAssembler::new(n_free);
+            for &(i, j, v) in full.entries.iter() {
+                let (ri, rj) = (red_of_sys[i], red_of_sys[j]);
+                if ri == usize::MAX || rj == usize::MAX {
+                    continue;
+                }
+                reduced.add(ri, rj, v);
+            }
+            // 对称矩阵：CSC 数组同时就是 CSR 数组（K = Kᵀ）
+            let (col_ptr, row_idx, values) = reduced.to_csc();
+            csc_total = t1.elapsed().as_secs_f64() * 1e3;
+            nnz = values.len();
+
+            let t2 = Instant::now();
+            let mut amg = fem_linalg::AmgSolver::setup(
+                n_free,
+                &col_ptr,
+                &row_idx,
+                &values,
+                opts.preconditioner_cycles,
+                match opts.coarsening {
+                    CoarseningKind::RugeStuben => fem_linalg::Coarsening::RugeStuben,
+                    CoarseningKind::SmoothedAggregation => {
+                        fem_linalg::Coarsening::SmoothedAggregation
+                    }
+                    CoarseningKind::Aggregation => fem_linalg::Coarsening::Aggregation,
+                    CoarseningKind::None => fem_linalg::Coarsening::None,
+                    // 块 AMG 走独立路径，不会到这里
+                    CoarseningKind::NodalBlock => unreachable!("NodalBlock 已在上游分派"),
+                },
+            )?;
+            symbolic_ms = t2.elapsed().as_secs_f64() * 1e3;
+
+            let mut rhs_free = vec![0.0f64; n_free];
+            for (r, &sys) in sys_of_red.iter().enumerate() {
+                rhs_free[r] = rhs[sys];
+            }
+            let t3 = Instant::now();
+            let mut x = vec![0.0f64; n_free];
+            let (iters, resid) = amg.solve(
+                fem_linalg::KrylovMethod::Cg,
+                &rhs_free,
+                &mut x,
+                opts.tolerance,
+                opts.max_iterations,
+            )?;
+            numeric_ms = t3.elapsed().as_secs_f64() * 1e3;
+            solve_ms = numeric_ms;
+            iterations = iters;
+            relative_residual = resid;
+            if resid > opts.tolerance {
+                return Err(FemError::Invalid(format!(
+                    "迭代法未收敛：{iters} 次迭代后相对残差 {resid:.3e} > {:.1e}",
+                    opts.tolerance
+                )));
+            }
+            for (r, &sys) in sys_of_red.iter().enumerate() {
+                solution[sys_to_dof[sys]] = x[r];
+            }
+        }
     }
 
     // ---- 6. 反力：R = Σ f_int − F_applied（支座对结构的作用力）
@@ -240,9 +794,21 @@ pub fn solve_linear_with(model: &Model, loads: &Loads, gravity: f64) -> Result<L
     Ok(LinearResult {
         displacements: solution,
         reactions,
-        mass,
+        mass: mass.clone(),
         n_dofs: n,
         n_system_dofs: ns,
+        timing: Timing {
+            assembly_ms: *assembly_ms,
+            csc_ms: csc_total,
+            symbolic_ms,
+            numeric_ms,
+            solve_ms,
+            total_ms: t_total.elapsed().as_secs_f64() * 1e3,
+            nnz,
+            fill_ratio,
+            iterations,
+            relative_residual,
+        },
     })
 }
 

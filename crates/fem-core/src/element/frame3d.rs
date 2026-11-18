@@ -226,12 +226,14 @@ impl Frame3D {
         let n = 12;
         let s = if flipped { -1.0 } else { 1.0 };
         let scale = self.e * inertia / (l * l * l);
-        // 局部 4×4（转角分量带符号 s）
+        // 局部 4×4。**只有耦合"平动–转动"的 6L 项随绕 y / 绕 z 改变符号**；
+        // 转动–转动的 2L² 项在两种弯曲中都是 **正号**（曾经误跟着翻符号，
+        // 导致刚度矩阵非正定：最小特征值 -6.9e8，迭代法直接 breakdown）。
         let bb = [
             [12.0, s * 6.0 * l, -12.0, s * 6.0 * l],
-            [s * 6.0 * l, (4.0 + phi) * l * l, -s * 6.0 * l, s * (2.0 - phi) * l * l],
+            [s * 6.0 * l, (4.0 + phi) * l * l, -s * 6.0 * l, (2.0 - phi) * l * l],
             [-12.0, -s * 6.0 * l, 12.0, -s * 6.0 * l],
-            [s * 6.0 * l, s * (2.0 - phi) * l * l, -s * 6.0 * l, (4.0 + phi) * l * l],
+            [s * 6.0 * l, (2.0 - phi) * l * l, -s * 6.0 * l, (4.0 + phi) * l * l],
         ];
         for (a, &ia) in idx.iter().enumerate() {
             for (b, &ib) in idx.iter().enumerate() {

@@ -9,6 +9,7 @@
 
 pub mod analysis;
 pub mod assembly;
+pub mod bench;
 pub mod element;
 pub mod error;
 pub mod linalg;

@@ -8,7 +8,16 @@
 //! `cfg(all(target_arch = "wasm32", target_os = "unknown"))` 依赖段，
 //! 其稀疏 LU 后端为纯 Rust 实现，**不需要 BLAS / MUMPS / UMFPACK**。
 
+pub mod blockamg;
+pub mod ldlt;
+pub mod ordering;
+
+pub use blockamg::{BlockAmgParams, LevelInfo as BlockLevelInfo, NodalBlockAmg};
+
 use algebra_linear::lapack::sym::dsyev;
+use algebra_linear::sparse::amgcl::{
+    amg_setup, krylov_solve, Amg, AmgParams, SolverParams,
+};
 use algebra_linear::sparse::{LuMethod, SparseLu};
 
 /// 线性代数错误。
@@ -35,6 +44,19 @@ impl std::fmt::Display for LinError {
 impl std::error::Error for LinError {}
 
 pub type Result<T> = std::result::Result<T, LinError>;
+
+/// Krylov 方法（由上游 `algebra_linear` 提供，此处再导出以免调用方直接依赖上游）。
+pub use algebra_linear::sparse::amgcl::KrylovMethod;
+
+/// AMG 粗化策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Coarsening {
+    RugeStuben,
+    SmoothedAggregation,
+    Aggregation,
+    /// 无预条件（identity，仅用于诊断矩阵是否 SPD）
+    None,
+}
 
 /// 稀疏直接求解器（稀疏 LU）。
 ///
@@ -106,6 +128,90 @@ impl SparseSolver {
     /// 上游统计（填充率、分解耗时等），用于性能诊断。
     pub fn stats(&self) -> Option<String> {
         self.lu.stats().map(|s| format!("{s:?}"))
+    }
+
+    /// 分解后的填充率 `(nnz_L + nnz_U) / nnz_A`；未分解时为 `None`。
+    pub fn fill_ratio(&self) -> Option<f64> {
+        self.lu.stats().map(|s| s.fill_ratio)
+    }
+}
+
+/// 迭代法（AMG 预条件 Krylov）。
+///
+/// 与稀疏直接法相比：**内存 O(nnz)、无填充**，因此可以处理大得多的模型；
+/// 代价是收敛速度依赖模型的条件数。
+///
+/// 典型用法：
+/// ```ignore
+/// let mut solver = AmgSolver::setup(n, &row_ptr, &col_idx, &values, 1)?;
+/// let (iters, residual) = solver.solve(KrylovMethod::Cg, &rhs, &mut x, 1e-8, 500)?;
+/// ```
+pub struct AmgSolver {
+    amg: Amg,
+    n: usize,
+}
+
+impl AmgSolver {
+    /// 建立 AMG 层次结构。
+    ///
+    /// `row_ptr` / `col_idx` / `values` 为 **CSR** 格式。
+    /// 对称矩阵而言，CSC 与 CSR 数组完全相同（K = Kᵀ），故刚度矩阵可直接复用装配结果。
+    ///
+    /// `cycles` 为每次预条件作用执行的 multigrid 循环次数（1 = V-cycle，2 = W-cycle）。
+    pub fn setup(
+        n: usize,
+        row_ptr: &[usize],
+        col_idx: &[usize],
+        values: &[f64],
+        cycles: usize,
+        coarsening: Coarsening,
+    ) -> Result<Self> {
+        let mut params = AmgParams::default();
+        params.preconditioner_cycles = cycles.max(1);
+        params.coarsening = match coarsening {
+            Coarsening::RugeStuben => {
+                algebra_linear::sparse::amgcl::Coarsening::RugeStuben(Default::default())
+            }
+            Coarsening::SmoothedAggregation => {
+                algebra_linear::sparse::amgcl::Coarsening::SmoothedAggregation(Default::default())
+            }
+            Coarsening::Aggregation => {
+                algebra_linear::sparse::amgcl::Coarsening::Aggregation(Default::default())
+            }
+            Coarsening::None => unreachable!("None 在上面已提前返回"),
+        };
+        let amg = amg_setup(row_ptr, col_idx, values, Some(params))
+            .map_err(|e| LinError::Dense(format!("{e:?}")))?;
+        Ok(Self { amg, n })
+    }
+
+    /// 求解 `A x = rhs`（`x` 原地被覆盖）。
+    ///
+    /// 返回 `(迭代次数, 达到的相对残差)`。
+    pub fn solve(
+        &mut self,
+        method: KrylovMethod,
+        rhs: &[f64],
+        x: &mut [f64],
+        tolerance: f64,
+        max_iterations: usize,
+    ) -> Result<(usize, f64)> {
+        if rhs.len() != self.n || x.len() != self.n {
+            return Err(LinError::Dimension(format!(
+                "AMG: rhs {} / x {} 与矩阵阶数 {} 不符",
+                rhs.len(),
+                x.len(),
+                self.n
+            )));
+        }
+        let params = SolverParams {
+            max_iterations,
+            tolerance,
+            ..Default::default()
+        };
+        let report = krylov_solve(method, &mut self.amg, rhs, x, params)
+            .map_err(|e| LinError::Dense(format!("{e:?}")))?;
+        Ok((report.iterations, report.relative_residual))
     }
 }
 

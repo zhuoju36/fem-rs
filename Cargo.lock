@@ -60,6 +60,7 @@ version = "0.1.0"
 dependencies = [
  "fem-linalg",
  "num-traits",
+ "web-time",
 ]
 
 [[package]]
