@@ -29,6 +29,8 @@ pub struct Hex8J2 {
     stress: RefCell<Vec<Stress6>>,
     /// 试探一致切线
     tangent_cache: RefCell<Vec<[f64; 36]>>,
+    /// 试探应变（诊断用）
+    strain_cache: RefCell<Vec<[f64; 6]>>,
 }
 
 impl Hex8J2 {
@@ -41,7 +43,18 @@ impl Hex8J2 {
             trial: RefCell::new(vec![J2State::default(); 8]),
             stress: RefCell::new(vec![[0.0; 6]; 8]),
             tangent_cache: RefCell::new(vec![[0.0; 36]; 8]),
+            strain_cache: RefCell::new(vec![[0.0; 6]; 8]),
         }
+    }
+
+    /// 当前各 Gauss 点的应变（诊断用）。
+    pub fn gauss_strains(&self) -> Vec<[f64; 6]> {
+        self.strain_cache.borrow().clone()
+    }
+
+    /// 当前各 Gauss 点的应力（诊断用）。
+    pub fn gauss_stresses(&self) -> Vec<[f64; 6]> {
+        self.stress.borrow().clone()
     }
 
     /// 当前各 Gauss 点的等效塑性应变（诊断用）。
@@ -157,6 +170,7 @@ impl Element for Hex8J2 {
         let mut trial = vec![J2State::default(); 8];
         let mut stress = vec![[0.0f64; 6]; 8];
         let mut tangent = vec![[0.0f64; 36]; 8];
+        let mut strains = vec![[0.0f64; 6]; 8];
         for (g, (_, _, b)) in data.iter().enumerate() {
             // 应变 = B·u
             let mut strain = [0.0f64; 6];
@@ -170,11 +184,13 @@ impl Element for Hex8J2 {
             let (sig, _d, eps_p) = self.material.return_map(&strain, &committed[g]);
             trial[g] = J2State { eps_p };
             stress[g] = sig;
+            strains[g] = strain;
             tangent[g] = self.material.consistent_tangent(&strain, &committed[g]);
         }
         *self.trial.borrow_mut() = trial;
         *self.stress.borrow_mut() = stress;
         *self.tangent_cache.borrow_mut() = tangent;
+        *self.strain_cache.borrow_mut() = strains;
         Ok(())
     }
 

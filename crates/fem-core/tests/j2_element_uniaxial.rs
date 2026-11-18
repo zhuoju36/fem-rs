@@ -21,9 +21,19 @@ fn j2_element_uniaxial_strain_field() {
     let eps_z = eps_el + eps_p;
     let lateral = -nu * eps_el - 0.5 * eps_p;
 
-    let coords: Vec<[f64; 3]> = (0..8)
-        .map(|i| [(i & 1) as f64, ((i / 2) & 1) as f64, ((i / 4) & 1) as f64])
-        .collect();
+    // ⚠️ 必须用六面体的标准节点顺序（底面逆时针 4 个 + 顶面 4 个），
+    // 用 (i&1, i/2&1, i/4&1) 之类的位运算会得到自交的畸变单元，
+    // 应变仍是线性的（看不出来），但内力会完全错误。
+    let coords: Vec<[f64; 3]> = vec![
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 1.0],
+        [1.0, 1.0, 1.0],
+        [0.0, 1.0, 1.0],
+    ];
     let dof_index: Vec<usize> = (0..24).collect();
     let mut u = vec![0.0f64; 24];
     for (i, p) in coords.iter().enumerate() {
@@ -43,6 +53,11 @@ fn j2_element_uniaxial_strain_field() {
     let ctx = ElemCtx { coords: &coords, u: &u, dof_index: &dof_index };
     el.set_trial(&ctx).unwrap();
     let (_, f) = el.tangent(&ctx).unwrap();
+    let strains = el.gauss_strains();
+    let stresses = el.gauss_stresses();
+    println!("解析应变 = [{:.6}, {:.6}, {:.6}, 0, 0, 0]", lateral, lateral, eps_z);
+    println!("Gauss0 应变 = {:?}", strains[0]);
+    println!("Gauss0 应力 = {:?}", stresses[0]);
     let top: f64 = [14usize, 17, 20, 23].iter().map(|&i| f[i]).sum();
     println!("eps_z={eps_z:.5} lateral={lateral:.5} -> top force {top:.6e}, expected {sigma:.6e}");
     assert!(
