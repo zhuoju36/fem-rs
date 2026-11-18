@@ -143,6 +143,13 @@ impl Element for TrussPlastic {
         *self.state.borrow_mut() = (0.0, 0.0);
     }
 
+    fn reset(&self) {
+        // 重建材料（清空已提交的塑性状态）
+        self.material.borrow_mut().revert();
+        *self.state.borrow_mut() = (0.0, 0.0);
+        *self.strain.borrow_mut() = 0.0;
+    }
+
     fn self_weight(&self, ctx: &ElemCtx, g: f64) -> Result<Vec<f64>> {
         // 弹塑性桁架不参与自重（质量由其他单元/节点质量提供）
         let _ = (ctx, g);

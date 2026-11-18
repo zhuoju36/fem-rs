@@ -220,6 +220,12 @@ impl Element for Hex8J2 {
         *self.stress.borrow_mut() = vec![[0.0; 6]; 8];
     }
 
+    fn reset(&self) {
+        *self.committed.borrow_mut() = vec![J2State::default(); 8];
+        *self.trial.borrow_mut() = vec![J2State::default(); 8];
+        *self.stress.borrow_mut() = vec![[0.0; 6]; 8];
+    }
+
     fn self_weight(&self, ctx: &ElemCtx, g: f64) -> Result<Vec<f64>> {
         let _ = (ctx, g);
         Ok(vec![0.0; 24])

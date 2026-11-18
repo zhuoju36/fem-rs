@@ -164,6 +164,16 @@ impl Model {
         Ok(())
     }
 
+    /// **重置所有单元的内变量**（塑性应变等）到初始状态。
+    ///
+    /// 有状态单元（弹塑性）会记忆内变量；在同一模型上连续求解多次时，
+    /// 第二次会从上一次的状态继续。要独立分析请先调用本方法。
+    pub fn reset_state(&self) {
+        for el in &self.elements {
+            el.reset();
+        }
+    }
+
     /// 节点集中质量。
     pub fn nodal_mass(&self, node_pos: usize, comp: usize) -> f64 {
         self.nodal_mass[node_pos][comp]
