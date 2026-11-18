@@ -397,6 +397,112 @@ impl Element for Shell4 {
         Ok((kg, f))
     }
 
+    fn geometric_stiffness(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        // 板壳几何刚度：由**膜内力**（Nx, Ny, Nxy，单位宽度）作用在横向位移 w 上
+        //
+        //   K_g = ∫ [∂w/∂x, ∂w/∂y]·[Nx Nxy; Nxy Ny]·[∂w/∂x; ∂w/∂y] dV
+        //
+        // 膜内力由当前位移的**面内应变**经 D_plane 求得（σ·t）。
+        let (lxy, r) = self.local_xy(ctx)?;
+        let dp = self.d_plane();
+        let t = self.thickness;
+        let u = ctx.local_u();
+        let n = 24usize;
+        let mut kg = vec![0.0f64; n * n];
+        for &gx in &[-GP, GP] {
+            for &gy in &[-GP, GP] {
+                let (dnx, dny, det) = Self::jac_at(&lxy, gx, gy)?;
+                // 面内应变（局部 u,v → 6i, 6i+1）
+                let mut bm = vec![0.0f64; 3 * n];
+                for i in 0..4 {
+                    let c = 6 * i;
+                    bm[0 * n + c] = dnx[i];
+                    bm[1 * n + c + 1] = dny[i];
+                    bm[2 * n + c] = dny[i];
+                    bm[2 * n + c + 1] = dnx[i];
+                }
+                let mut eps = [0.0f64; 3];
+                for rr in 0..3 {
+                    let mut acc = 0.0;
+                    for c in 0..n {
+                        acc += bm[rr * n + c] * u[c];
+                    }
+                    eps[rr] = acc;
+                }
+                // σ = D·ε（3 分量），膜内力 N = σ·t
+                let mut sig = [0.0f64; 3];
+                for rr in 0..3 {
+                    let mut acc = 0.0;
+                    for c in 0..3 {
+                        acc += dp[rr * 3 + c] * eps[c];
+                    }
+                    sig[rr] = acc;
+                }
+                let nx = sig[0] * t;
+                let ny = sig[1] * t;
+                let nxy = sig[2] * t;
+                // 横向位移梯度 B（2×24，只作用在 w = 6i+2）
+                let mut bw = vec![0.0f64; 2 * n];
+                for i in 0..4 {
+                    let c = 6 * i + 2;
+                    bw[0 * n + c] = dnx[i];
+                    bw[1 * n + c] = dny[i];
+                }
+                for a in 0..n {
+                    if bw[0 * n + a] == 0.0 && bw[1 * n + a] == 0.0 {
+                        continue;
+                    }
+                    for c in 0..n {
+                        let v = bw[0 * n + a] * nx * bw[0 * n + c]
+                            + bw[0 * n + a] * nxy * bw[1 * n + c]
+                            + bw[1 * n + a] * nxy * bw[0 * n + c]
+                            + bw[1 * n + a] * ny * bw[1 * n + c];
+                        kg[a * n + c] += v * det;
+                    }
+                }
+            }
+        }
+        // 对称化
+        for a in 0..n {
+            for b in (a + 1)..n {
+                let v = 0.5 * (kg[a * n + b] + kg[b * n + a]);
+                kg[a * n + b] = v;
+                kg[b * n + a] = v;
+            }
+        }
+        // 全局化：Tᵀ K_g_local T
+        let mut tmat = vec![0.0f64; n * n];
+        for i in 0..4 {
+            for a in 0..3 {
+                for b in 0..3 {
+                    tmat[(6 * i + a) * n + 6 * i + b] = r[a][b];
+                    tmat[(6 * i + 3 + a) * n + 6 * i + 3 + b] = r[a][b];
+                }
+            }
+        }
+        let mut tmp = vec![0.0f64; n * n];
+        for a in 0..n {
+            for b in 0..n {
+                let mut s = 0.0;
+                for c in 0..n {
+                    s += tmat[c * n + a] * kg[c * n + b];
+                }
+                tmp[a * n + b] = s;
+            }
+        }
+        let mut out = vec![0.0f64; n * n];
+        for a in 0..n {
+            for b in 0..n {
+                let mut s = 0.0;
+                for c in 0..n {
+                    s += tmp[a * n + c] * tmat[c * n + b];
+                }
+                out[a * n + b] = s;
+            }
+        }
+        Ok(out)
+    }
+
     fn self_weight(&self, ctx: &ElemCtx, g: f64) -> Result<Vec<f64>> {
         let mut f = vec![0.0f64; 24];
         if self.density <= 0.0 || g == 0.0 {

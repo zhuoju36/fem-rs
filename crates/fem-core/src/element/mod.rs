@@ -10,6 +10,7 @@ pub mod shell4;
 pub mod truss_corotational;
 pub mod hex8_j2;
 pub mod hex8_tl;
+pub mod frame2d_corotational;
 pub mod frame2d;
 pub mod frame3d;
 pub mod truss;

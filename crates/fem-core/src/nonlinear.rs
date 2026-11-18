@@ -258,6 +258,12 @@ pub fn solve_static_nonlinear(
             u = u_saved;
             dlam *= 0.5;
             cutbacks += 1;
+            // 死循环保护：dlam 下溢后 target 不再前进，会无限空转
+            if dlam < 1e-14 {
+                return Err(FemError::Invalid(format!(
+                    "非线性分析不收敛：载荷因子 {applied:.6} 处增量步长已下溢（{dlam:.2e}）"
+                )));
+            }
             if cutbacks > opts.max_cutbacks {
                 return Err(FemError::Invalid(format!(
                     "非线性分析不收敛：载荷因子 {applied:.4} 处连续折半 {} 次仍未收敛",

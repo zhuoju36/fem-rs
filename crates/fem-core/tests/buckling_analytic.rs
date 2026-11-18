@@ -209,3 +209,75 @@ fn frame3d_pinned_pinned_column_euler() {
     let expect = std::f64::consts::PI.powi(2) * E * i / (L * L);
     assert_rel(p_cr, expect, 0.02, "3D 铰接柱临界荷载");
 }
+
+// ---------------------------------------------------------------------------
+// 板壳几何刚度：简支方板单向受压屈曲
+// ---------------------------------------------------------------------------
+
+use fem_core::element::shell4::Shell4;
+
+/// 四边简支方板单向受压：N_cr = 4π²D/L²（m=n=1 模态）。
+#[test]
+fn simply_supported_plate_buckling() {
+    let (l, t, e, nu) = (10.0f64, 0.1f64, 200e9, 0.3);
+    let n = 10usize;
+    let sigma_ref = 1.0e7; // 参考压应力 10 MPa
+    let mut m = Model::new(6);
+    let id = |i: usize, j: usize| (j * (n + 1) + i + 1) as u32;
+    for j in 0..=n {
+        for i in 0..=n {
+            m.add_node(
+                id(i, j),
+                [i as f64 * l / n as f64, j as f64 * l / n as f64, 0.0],
+            )
+            .unwrap();
+        }
+    }
+    let mut eid = 0u32;
+    for j in 0..n {
+        for i in 0..n {
+            eid += 1;
+            m.add_element(Box::new(Shell4::new(
+                eid,
+                [id(i, j), id(i + 1, j), id(i + 1, j + 1), id(i, j + 1)],
+                e,
+                nu,
+                t,
+            )))
+            .unwrap();
+        }
+    }
+    // 四边简支：周界 w = 0（转动自由）
+    for j in 0..=n {
+        for i in 0..=n {
+            if i == 0 || j == 0 || i == n || j == n {
+                m.fix(id(i, j), &[2]).unwrap();
+            }
+        }
+    }
+    // 面内：x=0 边约束 ux；一个角点约束 uy 消除面内刚体位移
+    for j in 0..=n {
+        m.fix(id(0, j), &[0]).unwrap();
+    }
+    m.fix(id(0, 0), &[1]).unwrap();
+
+    // x=L 边施加均匀压应力 σ_ref（节点力 = σ·t· tributary 长度）
+    let mut loads = Loads::new();
+    let elem_len = l / n as f64;
+    for j in 0..=n {
+        let trib = if j == 0 || j == n {
+            elem_len * 0.5
+        } else {
+            elem_len
+        };
+        loads.insert((id(n, j), 0), -sigma_ref * t * trib);
+    }
+
+    let r = solve_buckling(&m, &loads, &BucklingOptions::default()).unwrap();
+    assert!(r.converged, "板屈曲子空间迭代未收敛");
+    let sigma_cr = r.factors[0] * sigma_ref;
+    // 解析：N_cr = 4π²D/L²，σ_cr = N_cr/t
+    let d = e * t * t * t / (12.0 * (1.0 - nu * nu));
+    let sigma_expect = 4.0 * std::f64::consts::PI.powi(2) * d / (l * l * t);
+    assert_rel(sigma_cr, sigma_expect, 0.05, "简支方板屈曲应力");
+}
