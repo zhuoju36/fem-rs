@@ -127,3 +127,85 @@ fn tension_case_reports_error() {
     let r = solve_buckling(&m, &loads, &BucklingOptions::default());
     assert!(r.is_err(), "纯拉工况不应返回屈曲因子");
 }
+
+// ---------------------------------------------------------------------------
+// 3D 框架几何刚度
+// ---------------------------------------------------------------------------
+
+use fem_core::element::frame3d::Frame3D;
+
+/// 3D 悬臂柱：P_cr = π²EI/(4L²)，I 取弱轴（弯曲先发生在 I 较小方向）。
+#[test]
+fn frame3d_cantilever_column_euler() {
+    let (iy, iz) = (1.0e-3, 1.0e-3); // 双轴对称
+    let n = 10usize;
+    let mut m = Model::new(6);
+    for k in 0..=n {
+        m.add_node(
+            k as u32 + 1,
+            [k as f64 * L / n as f64, 0.0, 0.0],
+        )
+        .unwrap();
+    }
+    for k in 0..n {
+        m.add_element(Box::new(Frame3D::new(
+            k as u32 + 1,
+            [k as u32 + 1, k as u32 + 2],
+            E,
+            A,
+            iy,
+            iz,
+            1.0e-4,
+        )))
+        .unwrap();
+    }
+    // 柱底固结（6 自由度）；柱顶自由
+    m.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+    let p_ref = 1.0e5;
+    let mut loads = Loads::new();
+    loads.insert((n as u32 + 1, 0), -p_ref);
+    // 给一个极小侧向扰动，让屈曲方向确定（不影响特征值）
+    loads.insert((n as u32 + 1, 1), 1.0);
+
+    let r = solve_buckling(&m, &loads, &BucklingOptions::default()).unwrap();
+    let p_cr = r.factors[0] * p_ref;
+    let expect = std::f64::consts::PI.powi(2) * E * iy / (4.0 * L * L);
+    assert_rel(p_cr, expect, 0.02, "3D 悬臂柱临界荷载");
+}
+
+/// 3D 铰接-铰接柱：P_cr = π²EI/L²。
+#[test]
+fn frame3d_pinned_pinned_column_euler() {
+    let i = 1.0e-3;
+    let n = 10usize;
+    let mut m = Model::new(6);
+    for k in 0..=n {
+        m.add_node(k as u32 + 1, [k as f64 * L / n as f64, 0.0, 0.0])
+            .unwrap();
+    }
+    for k in 0..n {
+        m.add_element(Box::new(Frame3D::new(
+            k as u32 + 1,
+            [k as u32 + 1, k as u32 + 2],
+            E,
+            A,
+            i,
+            i,
+            1.0e-4,
+        )))
+        .unwrap();
+    }
+    // 底端铰接：约束 x,y,z + 绕轴扭转 θx（否则存在扭转刚体模态，K 奇异）
+    // 顶端：约束 y,z（x 自由传轴力）
+    m.fix(1, &[0, 1, 2, 3]).unwrap();
+    m.fix(n as u32 + 1, &[1, 2]).unwrap();
+    let p_ref = 1.0e5;
+    let mut loads = Loads::new();
+    loads.insert((n as u32 + 1, 0), -p_ref);
+    loads.insert((n as u32 + 1, 1), 1.0);
+
+    let r = solve_buckling(&m, &loads, &BucklingOptions::default()).unwrap();
+    let p_cr = r.factors[0] * p_ref;
+    let expect = std::f64::consts::PI.powi(2) * E * i / (L * L);
+    assert_rel(p_cr, expect, 0.02, "3D 铰接柱临界荷载");
+}

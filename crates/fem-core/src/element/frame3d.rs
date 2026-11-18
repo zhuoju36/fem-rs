@@ -385,6 +385,73 @@ impl Element for Frame3D {
         Ok(mat_mul(&t_t, 12, 12, &f_full, 1))
     }
 
+    fn geometric_stiffness(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        // 标准 3D 梁柱几何刚度（P-Δ）：轴力 N 在两个弯曲平面内改变横向刚度。
+        // 局部自由度：u1,v1,w1,θx1,θy1,θz1, u2,v2,w2,θx2,θy2,θz2
+        const K1: [[f64; 4]; 4] = [
+            [36.0, 3.0, -36.0, 3.0],
+            [3.0, 4.0, -3.0, -1.0],
+            [-36.0, -3.0, 36.0, -3.0],
+            [3.0, -1.0, -3.0, 4.0],
+        ];
+        const K2: [[f64; 4]; 4] = [
+            [36.0, -3.0, -36.0, -3.0],
+            [-3.0, 4.0, 3.0, -1.0],
+            [-36.0, 3.0, 36.0, 3.0],
+            [-3.0, -1.0, 3.0, 4.0],
+        ];
+        let t = self.transform(ctx)?;
+        let u_global = ctx.local_u();
+        let mut ul = [0.0f64; 12];
+        for i in 0..12 {
+            let mut s = 0.0;
+            for j in 0..12 {
+                s += t[i][j] * u_global[j];
+            }
+            ul[i] = s;
+        }
+        let p1 = ctx.coords[0];
+        let p2 = ctx.coords[1];
+        let l = ((p2[0] - p1[0]).powi(2) + (p2[1] - p1[1]).powi(2) + (p2[2] - p1[2]).powi(2))
+            .sqrt();
+        if l < 1e-300 {
+            return Err(FemError::DegenerateElement(format!(
+                "frame3d {} 长度为零",
+                self.id
+            )));
+        }
+        let force = self.e * self.a * (ul[6] - ul[0]) / l;
+        let f = force / (30.0 * l);
+        let idx1 = [1usize, 5, 7, 11]; // xz 平面：v, θz
+        let idx2 = [2usize, 4, 8, 10]; // xy 平面：w, θy
+        let mut kl = [[0.0f64; 12]; 12];
+        for a in 0..4 {
+            for b in 0..4 {
+                let pow_a = if a % 2 == 1 { 1 } else { 0 };
+                let pow_b = if b % 2 == 1 { 1 } else { 0 };
+                let mut lp = 1.0f64;
+                for _ in 0..(pow_a + pow_b) {
+                    lp *= l;
+                }
+                kl[idx1[a]][idx1[b]] = f * K1[a][b] * lp;
+                kl[idx2[a]][idx2[b]] = f * K2[a][b] * lp;
+            }
+        }
+        let mut kg = vec![0.0f64; 144];
+        for a in 0..12 {
+            for b in 0..12 {
+                let mut s = 0.0;
+                for c in 0..12 {
+                    for d in 0..12 {
+                        s += t[c][a] * kl[c][d] * t[d][b];
+                    }
+                }
+                kg[a * 12 + b] = s;
+            }
+        }
+        Ok(kg)
+    }
+
     fn self_weight(&self, ctx: &ElemCtx, g: f64) -> Result<Vec<f64>> {
         let mut f = vec![0.0; ctx.dof_index.len()];
         if self.density <= 0.0 || g == 0.0 {
