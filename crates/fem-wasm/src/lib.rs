@@ -7,6 +7,7 @@
 
 use fem_core::analysis::{solve_linear_with, Loads};
 use fem_core::element::continuum::{Hex8, Quad4, Tet4, Tri3};
+use fem_core::element::shell4::Shell4;
 use fem_core::material::PlaneKind;
 use fem_core::element::frame2d::{Frame2D, Releases2D};
 use fem_core::element::frame3d::Frame3D;
@@ -212,6 +213,29 @@ impl FemModel {
         };
         self.inner
             .add_element(Box::new(Tri3::new(id, n, e, nu, thickness, plane)))
+            .map_err(to_js_error)
+    }
+
+    /// 添加**平壳单元**（4 节点，6 自由度/节点：u,v,w,θx,θy,θz）。
+    ///
+    /// 膜（Q4）+ 板弯曲（MITC4，无剪切锁死）+ 钻孔自由度。
+    #[wasm_bindgen(js_name = addShell4)]
+    pub fn add_shell4(
+        &mut self,
+        id: u32,
+        nodes: &[u32],
+        e: f64,
+        nu: f64,
+        thickness: f64,
+        density: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        let n: [u32; 4] = nodes
+            .try_into()
+            .map_err(|_| wasm_bindgen::JsError::new("[INVALID_MODEL] addShell4 需要 4 个节点"))?;
+        self.inner
+            .add_element(Box::new(
+                Shell4::new(id, n, e, nu, thickness).with_density(density),
+            ))
             .map_err(to_js_error)
     }
 

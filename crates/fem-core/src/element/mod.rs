@@ -6,6 +6,7 @@
 pub mod condense;
 pub mod continuum;
 pub mod truss_plastic;
+pub mod shell4;
 pub mod frame2d;
 pub mod frame3d;
 pub mod truss;

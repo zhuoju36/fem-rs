@@ -9,6 +9,7 @@
 use fem_core::analysis::Loads;
 use fem_core::bench;
 use fem_core::element::continuum::{Hex8, Quad4};
+use fem_core::element::shell4::Shell4;
 use fem_core::element::ElemCtx;
 use fem_core::material::PlaneKind;
 use fem_core::model::Model;
@@ -57,6 +58,34 @@ fn min_eigenvalue(a: &mut [f64], nf: usize) -> f64 {
 /// 各类模型（含多单元 2D / 3D 框架）约束后的刚度矩阵都必须正定。
 #[test]
 fn stiffness_is_positive_definite() {
+    // 板壳：约束刚体位移后刚度必须正定
+    {
+        let mut m = Model::new(6);
+        for (i, p) in [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ]
+        .iter()
+        .enumerate()
+        {
+            m.add_node(i as u32 + 1, *p).unwrap();
+        }
+        m.add_element(Box::new(Shell4::new(1, [1, 2, 3, 4], 200e9, 0.3, 0.1)))
+            .unwrap();
+        for n in 1..=4u32 {
+            m.fix(n, &[2]).unwrap();
+        }
+        m.fix(1, &[0, 1, 3, 4, 5]).unwrap();
+        m.fix(2, &[1]).unwrap();
+        m.fix(4, &[0]).unwrap();
+        let mut a = free_dense(&m);
+        let nf = (a.len() as f64).sqrt() as usize;
+        let lam_min = min_eigenvalue(&mut a, nf);
+        assert!(lam_min > 0.0, "壳单元刚度矩阵非正定，最小特征值 {lam_min:.3e}");
+    }
+
     // 连续体：四边形与六面体的约束后刚度也必须正定
     for is_hex in [false, true] {
         let mut m = if is_hex { Model::new(3) } else { Model::new(2) };
