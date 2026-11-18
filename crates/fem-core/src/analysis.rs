@@ -155,6 +155,8 @@ pub fn solve_linear_iterative(
 struct Assembly {
     /// 系统自由度下的 COO（约束自由度已在装配时剔除）
     asm: CooAssembler,
+    /// 全局自由度上的约束值（`Some(v)` = 约束为 v）
+    prescribed: Vec<Option<f64>>,
     /// 系统自由度 → 全局自由度
     sys_to_dof: Vec<usize>,
     /// 被约束的全局自由度
@@ -314,8 +316,19 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
         ));
     }
 
+    // 约束值
+    let mut prescribed = vec![None; n];
+    for pos in 0..model.n_nodes() {
+        for c in 0..model.ndf {
+            if let Some(v) = model.constraint_value(pos, c) {
+                prescribed[model.dof_index(pos, c)] = Some(v);
+            }
+        }
+    }
+
     Ok(Assembly {
         asm,
+        prescribed,
         sys_to_dof,
         fixed,
         f_applied,
@@ -354,6 +367,7 @@ fn solve_with_ldlt(model: &Model, assembly: &Assembly) -> Result<LinearResult> {
         n,
         ns,
         assembly_ms,
+        prescribed,
     } = assembly;
     let (n, ns) = (*n, *ns);
     let t_total = Instant::now();
@@ -381,12 +395,26 @@ fn solve_with_ldlt(model: &Model, assembly: &Assembly) -> Result<LinearResult> {
 
     let mut rhs = vec![0.0f64; ns];
     for (si, &gi) in sys_to_dof.iter().enumerate() {
-        rhs[si] = if fixed[gi] {
-            0.0
-        } else {
-            f_applied[gi] + f_equiv[gi]
+        // 约束自由度：RHS = 指定位移值（0 即普通固定）
+        rhs[si] = match prescribed[gi] {
+            Some(v) => v,
+            None => f_applied[gi] + f_equiv[gi],
         };
     }
+    // ⚠️ 指定位移（非零约束）必须把耦合项移到右端项：
+    // 对每个下三角项 (i,j)，若 j 被约束为 v 而 i 自由 → rhs_i -= K_ij·v；
+    // 反之若 i 被约束而 j 自由 → rhs_j -= K_ij·v。
+    // （仅删掉耦合而不做此修正，会使指定位移完全不传递到内部节点。）
+    for &(i, j, v) in asm.entries.iter() {
+        let gi = sys_to_dof[i];
+        let gj = sys_to_dof[j];
+        match (prescribed[gi], prescribed[gj]) {
+            (None, Some(vj)) => rhs[i] -= v * vj,
+            (Some(vi), None) => rhs[j] -= v * vi,
+            _ => {}
+        }
+    }
+
 
     // 排序：节点图最小度
     let t2 = Instant::now();
@@ -477,6 +505,7 @@ fn solve_with_block_amg(
         n,
         ns,
         assembly_ms,
+        prescribed,
     } = assembly;
     let (n, ns) = (*n, *ns);
     let t_total = Instant::now();
@@ -517,10 +546,16 @@ fn solve_with_block_amg(
 
     let mut rhs = vec![0.0f64; ns];
     for (si, &gi) in sys_to_dof.iter().enumerate() {
-        rhs[si] = if fixed[gi] {
-            0.0
-        } else {
-            f_applied[gi] + f_equiv[gi]
+        rhs[si] = match prescribed[gi] {
+            Some(v) => {
+                if v != 0.0 {
+                    return Err(FemError::Invalid(
+                        "迭代法/块 AMG 暂不支持非零指定位移".into(),
+                    ));
+                }
+                0.0
+            }
+            None => f_applied[gi] + f_equiv[gi],
         };
     }
 
@@ -618,6 +653,7 @@ fn solve_with_assembly(
         n,
         ns,
         assembly_ms,
+        prescribed,
     } = assembly;
     let n = *n;
     let ns = *ns;
@@ -626,12 +662,26 @@ fn solve_with_assembly(
     // 右端项：约束自由度必须清零（约束行已被替换为单位行，保留荷载会得到 u = F）
     let mut rhs = vec![0.0f64; ns];
     for (si, &gi) in sys_to_dof.iter().enumerate() {
-        rhs[si] = if fixed[gi] {
-            0.0
-        } else {
-            f_applied[gi] + f_equiv[gi]
+        // 约束自由度：RHS = 指定位移值（0 即普通固定）
+        rhs[si] = match prescribed[gi] {
+            Some(v) => v,
+            None => f_applied[gi] + f_equiv[gi],
         };
     }
+    // ⚠️ 指定位移（非零约束）必须把耦合项移到右端项：
+    // 对每个下三角项 (i,j)，若 j 被约束为 v 而 i 自由 → rhs_i -= K_ij·v；
+    // 反之若 i 被约束而 j 自由 → rhs_j -= K_ij·v。
+    // （仅删掉耦合而不做此修正，会使指定位移完全不传递到内部节点。）
+    for &(i, j, v) in asm.entries.iter() {
+        let gi = sys_to_dof[i];
+        let gj = sys_to_dof[j];
+        match (prescribed[gi], prescribed[gj]) {
+            (None, Some(vj)) => rhs[i] -= v * vj,
+            (Some(vi), None) => rhs[j] -= v * vi,
+            _ => {}
+        }
+    }
+
 
     let t_total = Instant::now();
     let mut csc_total = 0.0;

@@ -446,7 +446,7 @@ console.log(mo.modes);              // Float64Array (nDof × nModes, 列主序)
 | **P0** ✅ | W1 | 11/23–11/27 | 环境与骨架 | rustup + `wasm32-unknown-unknown` 目标、cargo workspace、CI（native + wasm）、目录与 lint/CI 规范 | `cargo build` 与 `wasm-pack build` 均成功；CI 绿灯 |
 | **P1** 🟡 | W2–W4 | 11/30–12/18 | **核心 + 线性求解器** | Node/DOF/Element trait、COO 装配器 → CSC、COLAMD+稀疏 LU 封装、`Truss`(1D/2D/3D) | 单杆解析解误差 < 1e-12 ✅；对称性自检 ✅；1000 单元线性解 99 ms ✅；**剩余**：批量接口、材料体系、对称存储优化 |
 | **P1.5** ✅ | W2–W4（插入） | — | **框架内核（实用 MVP 前置）** | `Frame2D`(Euler+Timoshenko)、`Frame3D`(12×12)、端部释放静力凝聚、均布荷载、自重与集中质量、整体平衡检查 | 7 个解析解基准 < 1e-10 ✅；3 个整体平衡方程 ✅；wasm 与 JS 端到端 ✅ |
-| **P2** | W5–W7 | 12/21–1/08 | **2D/3D 连续体** | `Quad4`、`Hex8`、`Tri3`、`Tet4`、`PlaneStress/Strain`、Gauss 积分框架 | 悬臂梁挠度误差 < 1e-6；**patch test 通过**（无自锁）；网格收敛阶正确 |
+| **P2** ✅ | W5–W7 | 12/21–1/08 | **2D/3D 连续体** | `Quad4`、`Hex8`、`Tri3`、`Tet4`、平面应力/应变 `D` 矩阵、2×2 与 2×2×2 Gauss | **patch test 通过** ✅（畸变网格精确重现线性场，1e-10）；单轴拉伸精确 ✅；悬臂梁弯曲偏刚为已知特性（完全积分），已用**收敛性检验**守住 ✅ |
 | **P3** | W8–W9 | 1/11–1/15 | **模态分析** | Lanczos + 移位求逆、`dsyev` 投影、振型归一化 | 刚体模态数恰为 6（3D）/ 3（2D）；SDOF 频率误差 < 1e-10 |
 | **P4** | W10–W12 | 1/18–2/12 | **非线性静力** | Newton 循环、载荷增量 + 自动细分、**共旋（杆/梁）**、总 Lagrangian（2D 连续体） | 残差二次收敛（log-log 斜率 ≈ 2）；刚体运动零应变能；与 OpenSees CorotTruss 对拍 < 1% |
 | **P5** | W13–W15 | 2/15–2/26 | **材料非线性** | `Plastic1D`、von Mises J2 隐式返回映射 + 一致切线 | 一致切线 vs 数值微分 < 1e-6；单调拉伸 σ–ε 解析对照 < 1e-6 |

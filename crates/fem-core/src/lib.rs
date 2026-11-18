@@ -13,6 +13,7 @@ pub mod bench;
 pub mod element;
 pub mod error;
 pub mod linalg;
+pub mod material;
 pub mod model;
 
 pub use error::{FemError, Result};

@@ -44,8 +44,9 @@ pub struct Model {
     nodes: Vec<Node>,
     index: HashMap<u32, usize>,
     pub elements: Vec<Box<dyn Element>>,
-    /// `fixed[node_position][comp]`
-    fixed: Vec<Vec<bool>>,
+    /// `constraint[node_position][comp]`：`Some(v)` 表示该自由度被约束为 `v`
+    /// （`v = 0` 即普通固定；非零即**指定位移**，用于沉降/温度/patch test）
+    constraint: Vec<Vec<Option<f64>>>,
 }
 
 impl Model {
@@ -56,7 +57,7 @@ impl Model {
             nodes: Vec::new(),
             index: HashMap::new(),
             elements: Vec::new(),
-            fixed: Vec::new(),
+            constraint: Vec::new(),
         }
     }
 
@@ -67,7 +68,7 @@ impl Model {
         }
         self.index.insert(id, self.nodes.len());
         self.nodes.push(Node { id, xyz });
-        self.fixed.push(vec![false; self.ndf]);
+        self.constraint.push(vec![None; self.ndf]);
         Ok(())
     }
 
@@ -108,7 +109,7 @@ impl Model {
         Ok(())
     }
 
-    /// 施加位移约束。`comps` 为该节点要约束的自由度分量。
+    /// 施加位移约束（约束值为 0）。`comps` 为该节点要约束的自由度分量。
     pub fn fix(&mut self, node: u32, comps: &[usize]) -> Result<()> {
         let pos = self.node_pos(node)?;
         for &c in comps {
@@ -118,14 +119,32 @@ impl Model {
                     self.ndf
                 )));
             }
-            self.fixed[pos][c] = true;
+            self.constraint[pos][c] = Some(0.0);
         }
+        Ok(())
+    }
+
+    /// 施加**指定位移**（非零约束值），用于支沉降、温度变形与 patch test。
+    pub fn prescribe(&mut self, node: u32, comp: usize, value: f64) -> Result<()> {
+        let pos = self.node_pos(node)?;
+        if comp >= self.ndf {
+            return Err(FemError::Dimension(format!(
+                "component {comp} exceeds ndf {}",
+                self.ndf
+            )));
+        }
+        self.constraint[pos][comp] = Some(value);
         Ok(())
     }
 
     /// 节点位置与分量的约束标记。
     pub fn is_fixed(&self, node_pos: usize, comp: usize) -> bool {
-        self.fixed[node_pos][comp]
+        self.constraint[node_pos][comp].is_some()
+    }
+
+    /// 约束值（`None` = 自由）。
+    pub fn constraint_value(&self, node_pos: usize, comp: usize) -> Option<f64> {
+        self.constraint[node_pos][comp]
     }
 
     /// 总自由度数。

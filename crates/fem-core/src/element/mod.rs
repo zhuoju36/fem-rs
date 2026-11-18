@@ -4,6 +4,7 @@
 //! 热路径装配阶段可进一步按类型分桶做静态分发（见 ROADMAP §5.1）。
 
 pub mod condense;
+pub mod continuum;
 pub mod frame2d;
 pub mod frame3d;
 pub mod truss;

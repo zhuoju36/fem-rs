@@ -6,6 +6,8 @@
 //! * 错误映射为带**稳定错误码**的 JS 异常，便于前端分支处理。
 
 use fem_core::analysis::{solve_linear_with, Loads};
+use fem_core::element::continuum::{Hex8, Quad4, Tet4, Tri3};
+use fem_core::material::PlaneKind;
 use fem_core::element::frame2d::{Frame2D, Releases2D};
 use fem_core::element::frame3d::Frame3D;
 use fem_core::element::truss::Truss;
@@ -158,6 +160,89 @@ impl FemModel {
             el = el.with_density(rho);
         }
         self.inner.add_element(Box::new(el)).map_err(to_js_error)
+    }
+
+    /// 添加**四边形平面单元**（平面应力/应变，2 自由度/节点）。
+    #[wasm_bindgen(js_name = addQuad4)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_quad4(
+        &mut self,
+        id: u32,
+        nodes: &[u32],
+        e: f64,
+        nu: f64,
+        thickness: f64,
+        plane_strain: bool,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        let n: [u32; 4] = nodes
+            .try_into()
+            .map_err(|_| wasm_bindgen::JsError::new("[INVALID_MODEL] addQuad4 需要 4 个节点"))?;
+        let plane = if plane_strain {
+            PlaneKind::Strain
+        } else {
+            PlaneKind::Stress
+        };
+        self.inner
+            .add_element(Box::new(Quad4::new(id, n, e, nu, thickness, plane)))
+            .map_err(to_js_error)
+    }
+
+    /// 添加**三角形平面单元**（常应变）。
+    #[wasm_bindgen(js_name = addTri3)]
+    pub fn add_tri3(
+        &mut self,
+        id: u32,
+        nodes: &[u32],
+        e: f64,
+        nu: f64,
+        thickness: f64,
+        plane_strain: bool,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        let n: [u32; 3] = nodes
+            .try_into()
+            .map_err(|_| wasm_bindgen::JsError::new("[INVALID_MODEL] addTri3 需要 3 个节点"))?;
+        let plane = if plane_strain {
+            PlaneKind::Strain
+        } else {
+            PlaneKind::Stress
+        };
+        self.inner
+            .add_element(Box::new(Tri3::new(id, n, e, nu, thickness, plane)))
+            .map_err(to_js_error)
+    }
+
+    /// 添加**六面体实体单元**（8 节点，3 自由度/节点）。
+    #[wasm_bindgen(js_name = addHex8)]
+    pub fn add_hex8(
+        &mut self,
+        id: u32,
+        nodes: &[u32],
+        e: f64,
+        nu: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        let n: [u32; 8] = nodes
+            .try_into()
+            .map_err(|_| wasm_bindgen::JsError::new("[INVALID_MODEL] addHex8 需要 8 个节点"))?;
+        self.inner
+            .add_element(Box::new(Hex8::new(id, n, e, nu)))
+            .map_err(to_js_error)
+    }
+
+    /// 添加**四面体实体单元**（4 节点，常应变）。
+    #[wasm_bindgen(js_name = addTet4)]
+    pub fn add_tet4(
+        &mut self,
+        id: u32,
+        nodes: &[u32],
+        e: f64,
+        nu: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        let n: [u32; 4] = nodes
+            .try_into()
+            .map_err(|_| wasm_bindgen::JsError::new("[INVALID_MODEL] addTet4 需要 4 个节点"))?;
+        self.inner
+            .add_element(Box::new(Tet4::new(id, n, e, nu)))
+            .map_err(to_js_error)
     }
 
     /// 添加**空间框架单元**（2 节点，每节点 6 自由度）。
