@@ -298,6 +298,52 @@ impl Element for Frame2D {
         Ok(f_global)
     }
 
+    fn geometric_stiffness(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        // 标准梁柱几何刚度（P-Δ）：轴力 N 引起横向刚度变化
+        let t = self.transform(ctx)?;
+        let u_global = ctx.local_u();
+        let mut ul = [0.0f64; 6];
+        for i in 0..6 {
+            let mut s = 0.0;
+            for j in 0..6 {
+                s += t[i][j] * u_global[j];
+            }
+            ul[i] = s;
+        }
+        let p1 = ctx.coords[0];
+        let p2 = ctx.coords[1];
+        let l = ((p2[0] - p1[0]).powi(2) + (p2[1] - p1[1]).powi(2)).sqrt();
+        let force = self.e * self.a * (ul[3] - ul[0]) / l; // 拉正
+        let f = force / (30.0 * l);
+        let l2 = l * l;
+        let idx = [1usize, 2, 4, 5];
+        let pat = [
+            [36.0, 3.0 * l, -36.0, 3.0 * l],
+            [3.0 * l, 4.0 * l2, -3.0 * l, -l2],
+            [-36.0, -3.0 * l, 36.0, -3.0 * l],
+            [3.0 * l, -l2, -3.0 * l, 4.0 * l2],
+        ];
+        let mut kl = [[0.0f64; 6]; 6];
+        for a in 0..4 {
+            for b in 0..4 {
+                kl[idx[a]][idx[b]] = f * pat[a][b];
+            }
+        }
+        let mut kg = vec![0.0f64; 36];
+        for a in 0..6 {
+            for b in 0..6 {
+                let mut s = 0.0;
+                for c in 0..6 {
+                    for d in 0..6 {
+                        s += t[c][a] * kl[c][d] * t[d][b];
+                    }
+                }
+                kg[a * 6 + b] = s;
+            }
+        }
+        Ok(kg)
+    }
+
     fn self_weight(&self, ctx: &ElemCtx, g: f64) -> Result<Vec<f64>> {
         let mut f = vec![0.0; ctx.dof_index.len()];
         if self.density <= 0.0 || g == 0.0 {

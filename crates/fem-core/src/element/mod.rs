@@ -13,7 +13,7 @@ pub mod frame2d;
 pub mod frame3d;
 pub mod truss;
 
-use crate::error::Result;
+use crate::error::{FemError, Result};
 use crate::model::DofRef;
 
 /// 单元组装上下文。
@@ -113,6 +113,20 @@ pub trait Element: std::fmt::Debug {
 
     /// **回退**到上次提交的状态（该步不收敛时调用）。
     fn revert(&self) {}
+
+    /// **几何（初应力）刚度** `K_g`：由当前位移算出的单元内力状态决定。
+    ///
+    /// 用于**线性特征值屈曲**：先在参考荷载工况下求出位移与内力，
+    /// 再由 `K_g` 组装整体几何刚度，解 `(K + λ·K_g)φ = 0`。
+    ///
+    /// 默认实现返回"不支持"，不支持的单元在屈曲分析中会被明确报错，
+    /// 避免静默地忽略其几何刚度。
+    fn geometric_stiffness(&self, _ctx: &ElemCtx) -> Result<Vec<f64>> {
+        let _ = self.id();
+        Err(FemError::NotImplemented(
+            "该单元未实现几何刚度（屈曲分析）",
+        ))
+    }
 
     /// 该单元**被释放**的自由度标记（长度 = 单元自由度，`true` = 释放）。
     ///

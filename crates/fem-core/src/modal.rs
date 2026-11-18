@@ -73,7 +73,7 @@ pub struct ModalResult {
 /// 对称矩阵 Jacobi 特征分解（小规模 `p×p`，确定性）。
 ///
 /// 返回 `(特征值升序, 特征向量按列)`。
-fn jacobi_eigen(a: &mut [f64], n: usize) -> (Vec<f64>, Vec<f64>) {
+pub(crate) fn jacobi_eigen(a: &mut [f64], n: usize) -> (Vec<f64>, Vec<f64>) {
     // v = 单位阵
     let mut v = vec![0.0f64; n * n];
     for i in 0..n {

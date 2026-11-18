@@ -103,6 +103,48 @@ impl Element for Truss {
         Ok((k, f))
     }
 
+    fn geometric_stiffness(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        // 轴力 N = E·A·ε（拉正）；K_g = (N/L)·(I − n⊗n) 作用在两个节点上
+        let nc = self.comps.len();
+        let p0 = ctx.coords[0];
+        let p1 = ctx.coords[1];
+        let u = ctx.local_u();
+        let mut d = vec![0.0f64; nc];
+        for i in 0..nc {
+            d[i] = (p1[i] - p0[i]) + (u[nc + i] - u[i]);
+        }
+        let l = d.iter().map(|v| v * v).sum::<f64>().sqrt();
+        if l < 1e-300 {
+            return Err(FemError::DegenerateElement(format!(
+                "truss {} 长度为零",
+                self.id
+            )));
+        }
+        let nvec: Vec<f64> = d.iter().map(|v| v / l).collect();
+        // 轴向应变（工程）
+        let mut d0 = vec![0.0f64; nc];
+        for i in 0..nc {
+            d0[i] = p1[i] - p0[i];
+        }
+        let l0 = d0.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let eps = (l - l0) / l0.max(1e-300);
+        let force = self.e * self.a * eps;
+        let a = force / l; // N/L
+        let n_dof = 2 * nc;
+        let mut kg = vec![0.0f64; n_dof * n_dof];
+        for i in 0..nc {
+            for j in 0..nc {
+                let ident = if i == j { 1.0 } else { 0.0 };
+                let v = a * (ident - nvec[i] * nvec[j]);
+                kg[i * n_dof + j] += v;
+                kg[i * n_dof + nc + j] -= v;
+                kg[(nc + i) * n_dof + j] -= v;
+                kg[(nc + i) * n_dof + nc + j] += v;
+            }
+        }
+        Ok(kg)
+    }
+
     fn self_weight(&self, ctx: &ElemCtx, g: f64) -> Result<Vec<f64>> {
         let nc = self.comps.len();
         let mut f = vec![0.0; ctx.dof_index.len()];

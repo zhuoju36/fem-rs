@@ -1,0 +1,339 @@
+//! **线性特征值屈曲分析**：`(K + λ·K_g)φ = 0`。
+//!
+//! ## 语义：接续前一工况
+//!
+//! 屈曲的几何刚度 `K_g` 由**参考荷载工况下的内力状态**决定。本实现的流程就是
+//! 工程常用做法：
+//!
+//! 1. 先用参考荷载 `loads` 做一次**静力线性分析**，得到位移 `u_ref`；
+//! 2. 由 `u_ref` 逐单元计算几何刚度 `K_g`（`Element::geometric_stiffness`）；
+//! 3. 解特征值问题 `(K + λ·K_g)φ = 0`，最小正特征值 `λ_cr` 即**屈曲因子**；
+//!    临界荷载 = `λ_cr × 参考荷载`。
+//!
+//! 因此可以直接把"恒载 + 风"或"恒载 + 地震"的工况当作参考荷载，
+//! 得到"在该工况内力状态下的屈曲安全系数"。
+//!
+//! ## 算法
+//!
+//! 令 `S = −K⁻¹ K_g`，则 `(K + λK_g)φ = 0 ⇔ S φ = (−1/λ) φ`。
+//! **K 内积下的子空间迭代**求 `S` 的主导特征对（|μ| 最大 ⇔ λ 最小）：
+//!
+//! ```text
+//!   W = S·Z  →  K-正交化  →  B = Zᵀ K_g Z（p×p 对称）→ 特征分解
+//!   λ = −1/μ（取最小正值）
+//! ```
+//!
+//! 小型 `p×p` 特征问题复用 `modal` 模块里自带的 Jacobi。
+
+use web_time::Instant;
+
+use crate::analysis::{solve_linear, Loads};
+use crate::assembly::CooAssembler;
+use crate::element::ElemCtx;
+use crate::error::{FemError, Result};
+use crate::modal::jacobi_eigen;
+use crate::model::Model;
+
+/// 屈曲分析选项。
+#[derive(Debug, Clone, Copy)]
+pub struct BucklingOptions {
+    /// 要提取的屈曲模态数
+    pub num_modes: usize,
+    /// 子空间额外维数
+    pub subspace_extra: usize,
+    /// 收敛容差（屈曲因子的相对变化）
+    pub tol: f64,
+    /// 最大迭代次数
+    pub max_iter: usize,
+}
+
+impl Default for BucklingOptions {
+    fn default() -> Self {
+        Self {
+            num_modes: 4,
+            subspace_extra: 4,
+            tol: 1e-10,
+            max_iter: 100,
+        }
+    }
+}
+
+/// 屈曲分析结果。
+#[derive(Debug, Clone)]
+pub struct BucklingResult {
+    /// 屈曲因子 λ（升序，只保留正值）
+    pub factors: Vec<f64>,
+    /// 屈曲模态（长度 = 总自由度；被约束自由度为 0，K-归一化）
+    pub modes: Vec<Vec<f64>>,
+    /// 参考工况的位移（可用于查看内力分布）
+    pub reference_displacements: Vec<f64>,
+    pub iterations: usize,
+    pub converged: bool,
+    pub total_ms: f64,
+}
+
+/// 线性特征值屈曲分析（在参考荷载工况的应力状态上进行）。
+pub fn solve_buckling(
+    model: &Model,
+    loads: &Loads,
+    opts: &BucklingOptions,
+) -> Result<BucklingResult> {
+    // 1) 参考工况静力分析
+    let stat = solve_linear(model, loads)?;
+    solve_buckling_with_displacements(model, &stat.displacements, opts)
+}
+
+/// **接续既有分析结果**做屈曲分析。
+///
+/// `reference_displacements` 可以来自任意前序分析：静力线性、组合工况、
+/// 甚至非线性分析（此时 `K_g` 反映的是该状态的**真实内力**）。
+/// 屈曲因子 λ 是在这组内力基础上的放大倍数。
+pub fn solve_buckling_with_displacements(
+    model: &Model,
+    reference_displacements: &[f64],
+    opts: &BucklingOptions,
+) -> Result<BucklingResult> {
+    let t0 = Instant::now();
+    if reference_displacements.len() != model.n_dofs() {
+        return Err(FemError::Dimension(
+            "参考位移向量的长度必须等于模型总自由度数".into(),
+        ));
+    }
+    // 2) 自由自由度上的 K 与 K_g
+    let asm = crate::analysis::assemble_for_modal(model)?;
+    let nf = asm.n_free;
+    let free_global = asm.free_global.clone();
+    let mut free_of = vec![usize::MAX; model.n_dofs()];
+    for (i, &g) in free_global.iter().enumerate() {
+        free_of[g] = i;
+    }
+
+    // K_g（自由自由度）
+    let u_ref = reference_displacements;
+    let mut kg = CooAssembler::new(nf);
+    for el in &model.elements {
+        let coords = model.element_coords(el.as_ref())?;
+        let dof_index = model.element_dof_indices(el.as_ref())?;
+        let ctx = ElemCtx {
+            coords: &coords,
+            u: u_ref,
+            dof_index: &dof_index,
+        };
+        let kgl = el.geometric_stiffness(&ctx)?;
+        let m = dof_index.len();
+        for a in 0..m {
+            let fa = free_of[dof_index[a]];
+            if fa == usize::MAX {
+                continue;
+            }
+            for b in 0..m {
+                let fb = free_of[dof_index[b]];
+                if fb != usize::MAX {
+                    kg.add(fa, fb, kgl[a * m + b]);
+                }
+            }
+        }
+    }
+    let (kgcp, kgri, kgval) = kg.to_csc();
+    let matvec_kg = |x: &[f64], y: &mut [f64]| {
+        y.fill(0.0);
+        for j in 0..nf {
+            let xj = x[j];
+            if xj == 0.0 {
+                continue;
+            }
+            for p in kgcp[j]..kgcp[j + 1] {
+                y[kgri[p]] += kgval[p] * xj;
+            }
+        }
+    };
+
+    // K 的 LDL^T（一次分解，反复回代）
+    let kfac = fem_linalg::ldlt::Ldlt::factorize(
+        nf,
+        &asm.col_ptr,
+        &asm.row_idx,
+        &asm.values,
+        Some(&asm.perm),
+    )?;
+
+    let q = opts.num_modes.min(nf).max(1);
+    let p = (q + opts.subspace_extra).min(nf).max(q);
+
+    // 初始子空间（确定性伪随机）
+    let mut seed: u64 = 0x9E3779B97F4A7C15;
+    let mut z: Vec<Vec<f64>> = Vec::with_capacity(p);
+    for _ in 0..p {
+        let mut col = vec![0.0f64; nf];
+        for v in col.iter_mut() {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *v = ((seed >> 33) as f64) / (u32::MAX as f64) - 0.5;
+        }
+        z.push(col);
+    }
+    // K-正交化初始基
+    k_orthonormalize(&mut z, &asm.col_ptr, &asm.row_idx, &asm.values, nf);
+
+    let mut mu = vec![0.0f64; q];
+    let mut converged = false;
+    let mut iterations = 0;
+    let mut kz: Vec<Vec<f64>> = vec![Vec::new(); p];
+
+    for iter in 0..opts.max_iter {
+        iterations = iter + 1;
+        // W = −K⁻¹ (K_g Z)
+        let mut w: Vec<Vec<f64>> = Vec::with_capacity(p);
+        for col in z.iter() {
+            let mut tmp = vec![0.0f64; nf];
+            matvec_kg(col, &mut tmp);
+            for v in tmp.iter_mut() {
+                *v = -*v;
+            }
+            kfac.solve(&mut tmp)?;
+            w.push(tmp);
+        }
+        // K-正交化
+        k_orthonormalize(&mut w, &asm.col_ptr, &asm.row_idx, &asm.values, nf);
+        z = w;
+        // B = Zᵀ K_g Z
+        let mut b = vec![0.0f64; p * p];
+        for (i, col) in z.iter().enumerate() {
+            let mut tmp = vec![0.0f64; nf];
+            matvec_kg(col, &mut tmp);
+            kz[i] = tmp;
+        }
+        for i in 0..p {
+            for j in i..p {
+                let mut s = 0.0;
+                for k in 0..nf {
+                    s += z[i][k] * kz[j][k];
+                }
+                b[i * p + j] = s;
+                b[j * p + i] = s;
+            }
+        }
+        let (eigvals, eigvecs) = jacobi_eigen(&mut b, p);
+        // 推导链（注意 B 是 K_g 在 Z 上的投影，不是 S 本身）：
+        //   (K+λK_g)φ=0 ⇒ Sφ = (1/λ)φ，S = −K⁻¹K_g
+        //   Z 已 K-正交化 ⇒ S 在 Z 上的 Ritz 矩阵 = ZᵀK·S·Z = −ZᵀK_gZ = −B
+        //   ⇒ B 的特征值 μ_B 与 S 的特征值差一个负号 ⇒ **λ = −1/μ_B**
+        //   受压时 K_g 为负 ⇒ μ_B<0 ⇒ λ>0 ✓
+        let mut pairs: Vec<(f64, usize)> = eigvals
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &m)| {
+                if m.abs() > 1e-300 {
+                    let lam = -1.0 / m;
+                    if lam > 0.0 {
+                        Some((lam, i))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            })
+            .collect();
+        pairs.sort_by(|a, b2| a.0.partial_cmp(&b2.0).unwrap_or(std::cmp::Ordering::Equal));
+        if pairs.len() < q {
+            return Err(FemError::Invalid(format!(
+                "屈曲分析：只找到 {} 个正特征值，少于请求的 {q} 个（工况内力可能全为拉力）",
+                pairs.len()
+            )));
+        }
+        let mut change = 0.0f64;
+        for k in 0..q {
+            let lam = pairs[k].0;
+            change = change.max((lam - mu[k]).abs() / lam.max(1e-30));
+            mu[k] = lam;
+        }
+        // 更新子空间：Z = Z·Y（对应前 q 个）
+        let mut znew: Vec<Vec<f64>> = vec![vec![0.0f64; nf]; p];
+        for a in 0..p {
+            for j in 0..p {
+                let coef = eigvecs[a * p + j];
+                if coef == 0.0 {
+                    continue;
+                }
+                for k in 0..nf {
+                    znew[j][k] += coef * z[a][k];
+                }
+            }
+        }
+        z = znew;
+        if iter > 0 && change < opts.tol {
+            converged = true;
+            break;
+        }
+    }
+
+    // 组装返回：模态（全局自由度）与因子
+    let nmodes = q.min(mu.len());
+    let mut factors = Vec::with_capacity(nmodes);
+    let mut modes = Vec::with_capacity(nmodes);
+    for k in 0..nmodes {
+        factors.push(mu[k]);
+        let mut full = vec![0.0f64; model.n_dofs()];
+        for (i, &g) in free_global.iter().enumerate() {
+            full[g] = z[k][i];
+        }
+        modes.push(full);
+    }
+
+    Ok(BucklingResult {
+        factors,
+        modes,
+        reference_displacements: reference_displacements.to_vec(),
+        iterations,
+        converged,
+        total_ms: t0.elapsed().as_secs_f64() * 1e3,
+    })
+}
+
+/// K-正交化（修改 Gram–Schmidt，**K 内积** `⟨a,b⟩_K = aᵀ(K b)`）。
+///
+/// ⚠️ 注意：内积必须用 `K·b`（矩阵乘），不是 `K⁻¹·b`（回代）。
+/// 早期版本误用 K⁻¹ 当内积，子空间迅速退化成正交随机基，特征值符号全乱。
+fn k_orthonormalize(
+    z: &mut [Vec<f64>],
+    col_ptr: &[usize],
+    row_idx: &[usize],
+    values: &[f64],
+    nf: usize,
+) {
+    let matvec = |x: &[f64]| -> Vec<f64> {
+        let mut y = vec![0.0f64; nf];
+        for j in 0..nf {
+            let xj = x[j];
+            if xj == 0.0 {
+                continue;
+            }
+            for p in col_ptr[j]..col_ptr[j + 1] {
+                y[row_idx[p]] += values[p] * xj;
+            }
+        }
+        y
+    };
+    let p = z.len();
+    for a in 0..p {
+        for b in 0..a {
+            let kb = matvec(&z[b]);
+            let mut c = 0.0;
+            for i in 0..nf {
+                c += z[a][i] * kb[i];
+            }
+            for i in 0..nf {
+                z[a][i] -= c * z[b][i];
+            }
+        }
+        let kz = matvec(&z[a]);
+        let mut nrm = 0.0;
+        for i in 0..nf {
+            nrm += z[a][i] * kz[i];
+        }
+        nrm = nrm.max(1e-300).sqrt();
+        for i in 0..nf {
+            z[a][i] /= nrm;
+        }
+    }
+}

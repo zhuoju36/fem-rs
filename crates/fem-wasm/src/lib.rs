@@ -12,6 +12,7 @@ use fem_core::material::PlaneKind;
 use fem_core::element::frame2d::{Frame2D, Releases2D};
 use fem_core::element::frame3d::Frame3D;
 use fem_core::element::truss::Truss;
+use fem_core::buckling::{solve_buckling, BucklingOptions};
 use fem_core::modal::{solve_modal, ModalOptions};
 use fem_core::transient::{solve_transient, LoadPattern, TimeSeries, TransientOptions};
 use fem_core::model::Model;
@@ -373,6 +374,30 @@ impl FemModel {
         Ok(())
     }
 
+    /// **线性特征值屈曲分析**：在当前 `loads`（参考工况）的应力状态上求解
+    /// `(K + λK_g)φ = 0`，返回屈曲因子（临界荷载 = 因子 × 参考荷载）。
+    #[wasm_bindgen(js_name = solveBuckling)]
+    pub fn solve_buckling_js(
+        &self,
+        num_modes: u32,
+    ) -> Result<BucklingResultJs, wasm_bindgen::JsError> {
+        let opts = BucklingOptions {
+            num_modes: num_modes as usize,
+            ..Default::default()
+        };
+        let r = solve_buckling(&self.inner, &self.loads, &opts).map_err(to_js_error)?;
+        let modes = js_sys::Array::new();
+        for m in &r.modes {
+            modes.push(&Float64Array::from(&m[..]));
+        }
+        Ok(BucklingResultJs {
+            factors: Float64Array::from(&r.factors[..]),
+            modes,
+            iterations: r.iterations as u32,
+            converged: r.converged,
+        })
+    }
+
     /// **瞬态动力分析**（Newmark-β 平均加速度法 + Rayleigh 阻尼）。
     #[wasm_bindgen(js_name = solveTransient)]
     pub fn solve_transient_js(
@@ -650,5 +675,36 @@ impl TransientResultJs {
     #[wasm_bindgen(getter)]
     pub fn energy(&self) -> Float64Array {
         self.energy.clone()
+    }
+}
+
+/// 屈曲分析结果（JS 侧）。
+#[wasm_bindgen]
+pub struct BucklingResultJs {
+    factors: Float64Array,
+    modes: js_sys::Array,
+    iterations: u32,
+    converged: bool,
+}
+
+#[wasm_bindgen]
+impl BucklingResultJs {
+    /// 屈曲因子（升序；临界荷载 = 因子 × 参考工况荷载）
+    #[wasm_bindgen(getter)]
+    pub fn factors(&self) -> Float64Array {
+        self.factors.clone()
+    }
+    /// 屈曲模态
+    #[wasm_bindgen(getter)]
+    pub fn modes(&self) -> js_sys::Array {
+        self.modes.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn iterations(&self) -> u32 {
+        self.iterations
+    }
+    #[wasm_bindgen(getter)]
+    pub fn converged(&self) -> bool {
+        self.converged
     }
 }

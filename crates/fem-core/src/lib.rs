@@ -14,6 +14,7 @@ pub mod element;
 pub mod error;
 pub mod linalg;
 pub mod material;
+pub mod buckling;
 pub mod modal;
 pub mod nonlinear;
 pub mod transient;
