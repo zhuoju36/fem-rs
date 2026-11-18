@@ -44,6 +44,8 @@ pub struct Model {
     nodes: Vec<Node>,
     index: HashMap<u32, usize>,
     pub elements: Vec<Box<dyn Element>>,
+    /// 用户指定的节点集中质量：`nodal_mass[node_position][comp]`
+    nodal_mass: Vec<Vec<f64>>,
     /// `constraint[node_position][comp]`：`Some(v)` 表示该自由度被约束为 `v`
     /// （`v = 0` 即普通固定；非零即**指定位移**，用于沉降/温度/patch test）
     constraint: Vec<Vec<Option<f64>>>,
@@ -57,6 +59,7 @@ impl Model {
             nodes: Vec::new(),
             index: HashMap::new(),
             elements: Vec::new(),
+            nodal_mass: Vec::new(),
             constraint: Vec::new(),
         }
     }
@@ -68,6 +71,7 @@ impl Model {
         }
         self.index.insert(id, self.nodes.len());
         self.nodes.push(Node { id, xyz });
+        self.nodal_mass.push(vec![0.0; self.ndf]);
         self.constraint.push(vec![None; self.ndf]);
         Ok(())
     }
@@ -145,6 +149,24 @@ impl Model {
     /// 约束值（`None` = 自由）。
     pub fn constraint_value(&self, node_pos: usize, comp: usize) -> Option<f64> {
         self.constraint[node_pos][comp]
+    }
+
+    /// 添加**节点集中质量**（与单元自重生成的质量叠加）。
+    pub fn add_nodal_mass(&mut self, node: u32, comp: usize, mass: f64) -> Result<()> {
+        let pos = self.node_pos(node)?;
+        if comp >= self.ndf {
+            return Err(FemError::Dimension(format!(
+                "component {comp} exceeds ndf {}",
+                self.ndf
+            )));
+        }
+        self.nodal_mass[pos][comp] += mass;
+        Ok(())
+    }
+
+    /// 节点集中质量。
+    pub fn nodal_mass(&self, node_pos: usize, comp: usize) -> f64 {
+        self.nodal_mass[node_pos][comp]
     }
 
     /// 总自由度数。

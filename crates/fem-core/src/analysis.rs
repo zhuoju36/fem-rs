@@ -316,6 +316,16 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
         ));
     }
 
+    // 用户指定的节点集中质量
+    for pos in 0..model.n_nodes() {
+        for c in 0..model.ndf {
+            let m = model.nodal_mass(pos, c);
+            if m != 0.0 {
+                mass[model.dof_index(pos, c)] += m;
+            }
+        }
+    }
+
     // 约束值
     let mut prescribed = vec![None; n];
     for pos in 0..model.n_nodes() {
@@ -633,6 +643,70 @@ fn solve_with_block_amg(
             iterations: iters,
             relative_residual: resid,
         },
+    })
+}
+
+/// 模态分析用的装配（自由自由度上的 K、M 对角与排序）。
+pub fn assemble_for_modal(model: &Model) -> Result<crate::modal::ModalAssembly> {
+    let asm = assemble(model, &Loads::new(), 0.0)?;
+    let Assembly {
+        asm: coo,
+        sys_to_dof,
+        fixed,
+        mass,
+        ns,
+        ..
+    } = &asm;
+    let (coo, sys_to_dof, fixed, mass, ns) = (coo, sys_to_dof, fixed, mass, *ns);
+
+    // 自由自由度映射
+    let mut free_global: Vec<usize> = Vec::new();
+    let mut sys_of_free = vec![usize::MAX; ns];
+    for si in 0..ns {
+        let gi = sys_to_dof[si];
+        if !fixed[gi] {
+            sys_of_free[si] = free_global.len();
+            free_global.push(gi);
+        }
+    }
+    let nf = free_global.len();
+    if nf == 0 {
+        return Err(FemError::Invalid("模态分析：没有自由自由度".into()));
+    }
+
+    // 自由自由度刚度矩阵（对称完整）
+    let mut kff = CooAssembler::new(nf);
+    for &(i, j, v) in coo.entries.iter() {
+        let (ri, rj) = (sys_of_free[i], sys_of_free[j]);
+        if ri == usize::MAX || rj == usize::MAX {
+            continue;
+        }
+        kff.add(ri, rj, v);
+        if ri != rj {
+            kff.add(rj, ri, v);
+        }
+    }
+    let (col_ptr, row_idx, values) = kff.to_csc();
+
+    // 排序（节点图最小度；非节点结构则退化为自然序）
+    let ndf = model.ndf;
+    let perm = if nf % ndf == 0 {
+        let adj = fem_linalg::ordering::node_graph(nf, ndf, &col_ptr, &row_idx);
+        let node_order = fem_linalg::ordering::min_degree_order(nf / ndf, &adj);
+        fem_linalg::ordering::node_order_to_dof(&node_order, ndf)
+    } else {
+        (0..nf).collect()
+    };
+
+    let mass_free: Vec<f64> = free_global.iter().map(|&gi| mass[gi]).collect();
+    Ok(crate::modal::ModalAssembly {
+        n_free: nf,
+        col_ptr,
+        row_idx,
+        values,
+        mass: mass_free,
+        free_global,
+        perm,
     })
 }
 

@@ -11,6 +11,7 @@ use fem_core::material::PlaneKind;
 use fem_core::element::frame2d::{Frame2D, Releases2D};
 use fem_core::element::frame3d::Frame3D;
 use fem_core::element::truss::Truss;
+use fem_core::modal::{solve_modal, ModalOptions};
 use fem_core::model::Model;
 use js_sys::Float64Array;
 use wasm_bindgen::prelude::*;
@@ -310,6 +311,40 @@ impl FemModel {
         self.inner.n_dofs() as u32
     }
 
+    /// **模态分析**：返回前 `num_modes` 阶自振频率与振型。
+    ///
+    /// 质量来自材料密度（自重）与 `addNodalMass` 指定的节点集中质量。
+    #[wasm_bindgen(js_name = solveModal)]
+    pub fn solve_modal_js(
+        &self,
+        num_modes: u32,
+    ) -> Result<ModalResultJs, wasm_bindgen::JsError> {
+        let opts = ModalOptions {
+            num_modes: num_modes as usize,
+            ..Default::default()
+        };
+        let r = solve_modal(&self.inner, &opts).map_err(to_js_error)?;
+        let modes = js_sys::Array::new();
+        for m in &r.modes {
+            modes.push(&Float64Array::from(&m[..]));
+        }
+        Ok(ModalResultJs {
+            frequencies: Float64Array::from(&r.frequencies[..]),
+            eigenvalues: Float64Array::from(&r.eigenvalues[..]),
+            modes,
+            iterations: r.iterations as u32,
+            converged: r.converged,
+        })
+    }
+
+    /// 添加**节点集中质量**（动力/模态分析用）。
+    #[wasm_bindgen(js_name = addNodalMass)]
+    pub fn add_nodal_mass(&mut self, node: u32, comp: u32, mass: f64) -> Result<(), wasm_bindgen::JsError> {
+        self.inner
+            .add_nodal_mass(node, comp as usize, mass)
+            .map_err(to_js_error)
+    }
+
     /// 静力线性分析（无自重）。
     #[wasm_bindgen(js_name = solveStatic)]
     pub fn solve_static(&self) -> Result<StaticResult, wasm_bindgen::JsError> {
@@ -438,5 +473,48 @@ mod tests {
             "θz = {}, expected {expected_t}",
             u[5]
         );
+    }
+}
+
+/// 模态分析结果（JS 侧）。
+#[wasm_bindgen]
+pub struct ModalResultJs {
+    frequencies: Float64Array,
+    eigenvalues: Float64Array,
+    modes: js_sys::Array,
+    iterations: u32,
+    converged: bool,
+}
+
+#[wasm_bindgen]
+impl ModalResultJs {
+    /// 固有频率（Hz，升序）
+    #[wasm_bindgen(getter)]
+    pub fn frequencies(&self) -> Float64Array {
+        self.frequencies.clone()
+    }
+
+    /// 特征值 λ = ω²
+    #[wasm_bindgen(getter)]
+    pub fn eigenvalues(&self) -> Float64Array {
+        self.eigenvalues.clone()
+    }
+
+    /// 振型：`Array<Float64Array>`，每个长度 = 总自由度数（质量归一化）
+    #[wasm_bindgen(getter)]
+    pub fn modes(&self) -> js_sys::Array {
+        self.modes.clone()
+    }
+
+    /// 子空间迭代次数
+    #[wasm_bindgen(getter)]
+    pub fn iterations(&self) -> u32 {
+        self.iterations
+    }
+
+    /// 是否收敛
+    #[wasm_bindgen(getter)]
+    pub fn converged(&self) -> bool {
+        self.converged
     }
 }
