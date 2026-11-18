@@ -1,0 +1,11 @@
+[package]
+name = "fem-core"
+description = "结构有限元内核：模型、单元、材料、装配、分析（与 wasm 解耦）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+fem-linalg.workspace = true
+num-traits.workspace = true

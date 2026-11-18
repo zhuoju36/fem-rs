@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/fem-core",
+    "crates/fem-linalg",
+    "crates/fem-wasm",
+    "crates/fem-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# 纯 Rust 线性代数（稀疏 LU / COLAMD / LAPACK），wasm32 无需任何外部 BLAS/MUMPS
+algebra_linear = "2.1"
+num-traits = "0.2"
+
+fem-core = { path = "crates/fem-core" }
+fem-linalg = { path = "crates/fem-linalg" }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+# 注意：**不要**在这里设置 `strip = true` —— 它会剥掉 wasm 的 `target_features`
+# 自定义段，导致 wasm-bindgen / wasm-opt 无法识别已启用的特性（如 simd128）。
+# 体积优化交给 wasm-opt（wasm-pack 默认流程）处理。
+
+# 性能基准用（不影响 wasm 产物体积）
+[profile.bench]
+opt-level = 3
+lto = "thin"

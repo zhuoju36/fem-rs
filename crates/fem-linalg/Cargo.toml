@@ -1,0 +1,11 @@
+[package]
+name = "fem-linalg"
+description = "algebra_linear 的隔离适配层：稀疏 LU、稠密特征分解"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+algebra_linear.workspace = true
+num-traits.workspace = true

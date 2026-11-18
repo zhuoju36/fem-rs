@@ -1,0 +1,102 @@
+//! 单元接口。
+//!
+//! `Element` 是**对象安全**的（无泛型方法），可以用 `Box<dyn Element>` 存放；
+//! 热路径装配阶段可进一步按类型分桶做静态分发（见 ROADMAP §5.1）。
+
+pub mod condense;
+pub mod frame2d;
+pub mod frame3d;
+pub mod truss;
+
+use crate::error::Result;
+use crate::model::DofRef;
+
+/// 单元组装上下文。
+pub struct ElemCtx<'a> {
+    /// 该单元各节点坐标（按单元节点顺序）
+    pub coords: &'a [[f64; 3]],
+    /// 全局位移向量
+    pub u: &'a [f64],
+    /// 该单元用到的全局自由度索引（按节点顺序、分量升序）
+    pub dof_index: &'a [usize],
+}
+
+impl<'a> ElemCtx<'a> {
+    /// 取该单元的自由度位移（按局部顺序）。
+    pub fn local_u(&self) -> Vec<f64> {
+        self.dof_index.iter().map(|&i| self.u[i]).collect()
+    }
+}
+
+/// 单元统一接口。
+///
+/// 要求 `Debug` 是为了让 `Model` 可以整体打印（`dyn Element` 不实现 `Debug` 时
+/// `Model` 无法 `#[derive(Debug)]`）；`Debug` 是对象安全的，不影响 `Box<dyn Element>` 使用。
+///
+/// **约定**：`tangent` 返回的刚度矩阵与内力向量都是**全局分量**、
+/// 且尺寸为该单元的完整自由度尺寸（被端部释放的自由度对应行/列或分量为 0）。
+pub trait Element: std::fmt::Debug {
+    /// 单元编号。
+    fn id(&self) -> u32;
+
+    /// 单元节点号（按顺序）。
+    fn node_ids(&self, out: &mut Vec<u32>);
+
+    /// 该单元**每个节点**使用的全局自由度分量。
+    ///
+    /// 例如：2D 框架 `[0, 1, 2]`（u, v, θz）；2D 斜杆 `[0, 1]`；3D 框架 `[0..5]`。
+    /// 允许不同单元在同一模型里使用不同的自由度集合（模型级 `ndf` 取最大值）。
+    fn comps(&self) -> &[usize];
+
+    /// 该单元的全局自由度引用（默认实现：节点顺序 × 分量顺序）。
+    fn dofs(&self) -> Vec<DofRef> {
+        let mut ids = Vec::new();
+        self.node_ids(&mut ids);
+        let mut out = Vec::with_capacity(ids.len() * self.comps().len());
+        for id in ids {
+            for &c in self.comps() {
+                out.push(DofRef { node: id, comp: c });
+            }
+        }
+        out
+    }
+
+    /// 局部自由度总数。
+    fn n_local(&self) -> usize {
+        self.dofs().len()
+    }
+
+    /// 返回 **一致切线刚度矩阵**（行主序，全局分量）与 **内力向量**（全局分量）。
+    ///
+    /// 线性单元返回常量刚度；非线性单元必须返回当前状态的一致切线
+    /// （否则 Newton 收敛退化，见 ROADMAP §6.1）。
+    fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)>;
+
+    /// 单元上分布荷载的**等效节点荷载**（全局分量，长度 = 单元自由度）。
+    ///
+    /// 装配时直接叠加到全局右端项；单元内力则按 `f_int = K·u − f_equiv` 计算。
+    fn equivalent_nodal_loads(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        Ok(vec![0.0; ctx.dof_index.len()])
+    }
+
+    /// 单元自重在重力加速度 `g` 下分配到各节点的力（全局分量）。
+    ///
+    /// 同时用于生成集中质量（后续动力分析用）。
+    fn self_weight(&self, ctx: &ElemCtx, _g: f64) -> Result<Vec<f64>> {
+        Ok(vec![0.0; ctx.dof_index.len()])
+    }
+
+    /// 集中质量（每节点的质量平均分配到其**平动**自由度上；分量号 0/1/2 为平动）。
+    ///
+    /// 用于后续的动力分析（`M u¨ + C u˙ + K u = F`）。
+    fn lumped_mass(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        Ok(vec![0.0; ctx.dof_index.len()])
+    }
+
+    /// 该单元**被释放**的自由度标记（长度 = 单元自由度，`true` = 释放）。
+    ///
+    /// 释放意味着该自由度的内力（力矩）恒为零。
+    fn released_dofs(&self) -> Vec<bool> {
+        vec![false; self.n_local()]
+    }
+}

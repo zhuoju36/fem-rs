@@ -1,0 +1,13 @@
+/target
+**/target
+Cargo.lock.bak
+
+# wasm-pack 产物
+crates/fem-wasm/pkg
+examples/ts-app/node_modules
+examples/ts-app/dist
+
+# 编辑器
+.DS_Store
+.idea/
+.vscode/

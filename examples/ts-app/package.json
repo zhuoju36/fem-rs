@@ -1,0 +1,17 @@
+{
+  "name": "femrs-ts-demo",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "wasm-pack build ../../crates/fem-wasm --target web --out-dir ../../crates/fem-wasm/pkg && node -e \"console.log('wasm built -> crates/fem-wasm/pkg')\"",
+    "demo": "node run.mjs"
+  },
+  "dependencies": {
+    "femrs": "file:../../crates/fem-wasm/pkg"
+  },
+  "devDependencies": {
+    "typescript": "^5.5.0",
+    "@types/node": "^22.0.0"
+  }
+}

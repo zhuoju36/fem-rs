@@ -1,0 +1,3 @@
+# wasm32 目标的测试运行器：wasm-bindgen-test-runner（通过 Node 执行 .wasm）
+[target.wasm32-unknown-unknown]
+runner = "wasm-bindgen-test-runner"

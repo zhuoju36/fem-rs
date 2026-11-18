@@ -1,0 +1,299 @@
+//! `fem-wasm` —— JS/TS 绑定层。
+//!
+//! 原则（见 `ROADMAP.md` §7）：
+//! * 内核不感知 JS，跨界只传 `Float64Array` / `Uint32Array` / `serde` 结构；
+//! * 结果以**拷贝**方式返回（wasm 内存增长会让 JS 侧视图失效，拷贝最安全）；
+//! * 错误映射为带**稳定错误码**的 JS 异常，便于前端分支处理。
+
+use fem_core::analysis::{solve_linear_with, Loads};
+use fem_core::element::frame2d::{Frame2D, Releases2D};
+use fem_core::element::frame3d::Frame3D;
+use fem_core::element::truss::Truss;
+use fem_core::model::Model;
+use js_sys::Float64Array;
+use wasm_bindgen::prelude::*;
+
+/// 内核版本。
+#[wasm_bindgen]
+pub fn version() -> String {
+    fem_core::KERNEL_VERSION.to_string()
+}
+
+/// 有限元模型（JS 侧对象）。
+#[wasm_bindgen]
+pub struct FemModel {
+    inner: Model,
+    loads: Loads,
+}
+
+#[wasm_bindgen]
+impl FemModel {
+    /// 新建模型。`ndf` = 每节点自由度个数（1D=1, 2D=2, 3D=3）。
+    ///
+    /// 注意：wasm ABI 不支持 `usize`，跨界一律用 `u32`。
+    #[wasm_bindgen(constructor)]
+    pub fn new(ndf: u32) -> FemModel {
+        FemModel {
+            inner: Model::new(ndf as usize),
+            loads: Loads::new(),
+        }
+    }
+
+    /// 添加节点。
+    #[wasm_bindgen(js_name = addNode)]
+    pub fn add_node(&mut self, id: u32, x: f64, y: f64, z: f64) -> Result<(), wasm_bindgen::JsError> {
+        self.inner.add_node(id, [x, y, z]).map_err(to_js_error)
+    }
+
+    /// 添加轴向杆单元（1D/2D/3D 通用，取模型的 ndf）。
+    #[wasm_bindgen(js_name = addTruss)]
+    pub fn add_truss(
+        &mut self,
+        id: u32,
+        n1: u32,
+        n2: u32,
+        e: f64,
+        a: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        let ncomp = self.inner.ndf;
+        self.inner
+            .add_element(Box::new(Truss::new(id, [n1, n2], e, a, ncomp)))
+            .map_err(to_js_error)
+    }
+
+    /// 添加**平面框架单元**（2 节点，每节点 3 自由度 u/v/θz）。
+    ///
+    /// * `hinge1` / `hinge2` —— 端部是否铰接（释放弯矩）
+    /// * `udl` —— 局部 y 方向均布荷载（力/长度，可选）
+    /// * `density` —— 材料密度（kg/m³，可选；>0 时参与自重与质量）
+    #[wasm_bindgen(js_name = addFrame2D)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_frame2d(
+        &mut self,
+        id: u32,
+        n1: u32,
+        n2: u32,
+        e: f64,
+        a: f64,
+        i: f64,
+        hinge1: bool,
+        hinge2: bool,
+        udl: Option<f64>,
+        density: Option<f64>,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        let mut el = Frame2D::new(id, [n1, n2], e, a, i).with_releases(
+            if hinge1 {
+                Releases2D::hinge()
+            } else {
+                Releases2D::fixed()
+            },
+            if hinge2 {
+                Releases2D::hinge()
+            } else {
+                Releases2D::fixed()
+            },
+        );
+        if let Some(w) = udl {
+            el = el.with_udl(w);
+        }
+        if let Some(rho) = density {
+            el = el.with_density(rho);
+        }
+        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+    }
+
+    /// 添加**空间框架单元**（2 节点，每节点 6 自由度）。
+    ///
+    /// 局部 x 轴沿杆轴，局部 y 轴取全局 x–y 平面内与杆轴垂直的方向。
+    #[wasm_bindgen(js_name = addFrame3D)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_frame3d(
+        &mut self,
+        id: u32,
+        n1: u32,
+        n2: u32,
+        e: f64,
+        a: f64,
+        iy: f64,
+        iz: f64,
+        j: f64,
+        hinge1: bool,
+        hinge2: bool,
+        udl_y: Option<f64>,
+        udl_z: Option<f64>,
+        density: Option<f64>,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        use fem_core::element::frame3d::Releases3D;
+        let mut el = Frame3D::new(id, [n1, n2], e, a, iy, iz, j).with_releases(
+            if hinge1 {
+                Releases3D::hinge()
+            } else {
+                Releases3D::fixed()
+            },
+            if hinge2 {
+                Releases3D::hinge()
+            } else {
+                Releases3D::fixed()
+            },
+        );
+        if let Some(w) = udl_y {
+            el = el.with_udl(w, udl_z.unwrap_or(0.0));
+        } else if let Some(w) = udl_z {
+            el = el.with_udl(0.0, w);
+        }
+        if let Some(rho) = density {
+            el = el.with_density(rho);
+        }
+        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+    }
+
+    /// 施加位移约束。
+    #[wasm_bindgen(js_name = fixNode)]
+    pub fn fix_node(&mut self, node: u32, comps: &[u32]) -> Result<(), wasm_bindgen::JsError> {
+        let comps: Vec<usize> = comps.iter().map(|&c| c as usize).collect();
+        self.inner.fix(node, &comps).map_err(to_js_error)
+    }
+
+    /// 添加集中荷载（节点 + 自由度分量）。
+    #[wasm_bindgen(js_name = addLoad)]
+    pub fn add_load(&mut self, node: u32, comp: u32, value: f64) -> Result<(), wasm_bindgen::JsError> {
+        self.loads.insert((node, comp as usize), value);
+        Ok(())
+    }
+
+    /// 总自由度数。
+    #[wasm_bindgen(getter, js_name = nDofs)]
+    pub fn n_dofs(&self) -> u32 {
+        self.inner.n_dofs() as u32
+    }
+
+    /// 静力线性分析（无自重）。
+    #[wasm_bindgen(js_name = solveStatic)]
+    pub fn solve_static(&self) -> Result<StaticResult, wasm_bindgen::JsError> {
+        self.solve_static_with_gravity(0.0)
+    }
+
+    /// 静力线性分析（计入自重，`gravity` 为重力加速度 m/s²）。
+    #[wasm_bindgen(js_name = solveStaticWithGravity)]
+    pub fn solve_static_with_gravity(
+        &self,
+        gravity: f64,
+    ) -> Result<StaticResult, wasm_bindgen::JsError> {
+        let r = solve_linear_with(&self.inner, &self.loads, gravity).map_err(to_js_error)?;
+        Ok(StaticResult {
+            displacements: Float64Array::from(&r.displacements[..]),
+            reactions: Float64Array::from(&r.reactions[..]),
+            mass: Float64Array::from(&r.mass[..]),
+            n_dofs: r.n_dofs as u32,
+            n_system_dofs: r.n_system_dofs as u32,
+        })
+    }
+}
+
+/// 静力线性分析结果。
+///
+/// 注意：`js_sys::Float64Array` 不是 `Copy`，所以字段必须私有、
+/// 通过 `#[wasm_bindgen(getter)]` 方法暴露（`Float64Array` 是 `Clone`，可以安全克隆）。
+#[wasm_bindgen]
+pub struct StaticResult {
+    displacements: Float64Array,
+    reactions: Float64Array,
+    mass: Float64Array,
+    n_dofs: u32,
+    n_system_dofs: u32,
+}
+
+#[wasm_bindgen]
+impl StaticResult {
+    /// 全局位移
+    #[wasm_bindgen(getter)]
+    pub fn displacements(&self) -> Float64Array {
+        self.displacements.clone()
+    }
+
+    /// 约束反力
+    #[wasm_bindgen(getter)]
+    pub fn reactions(&self) -> Float64Array {
+        self.reactions.clone()
+    }
+
+    /// 集中质量（后续动力分析用）
+    #[wasm_bindgen(getter)]
+    pub fn mass(&self) -> Float64Array {
+        self.mass.clone()
+    }
+
+    /// 总自由度数（模型级）
+    #[wasm_bindgen(getter, js_name = nDofs)]
+    pub fn n_dofs(&self) -> u32 {
+        self.n_dofs
+    }
+
+    /// 实际进入方程组的自由度个数（= 总自由度数 − 端部释放/无人使用的自由度）
+    #[wasm_bindgen(getter, js_name = nSystemDofs)]
+    pub fn n_system_dofs(&self) -> u32 {
+        self.n_system_dofs
+    }
+}
+
+/// 把内核错误映射为带稳定错误码的 JS 异常。
+fn to_js_error(e: fem_core::FemError) -> wasm_bindgen::JsError {
+    wasm_bindgen::JsError::new(&format!("[{}] {e}", e.code()))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(unused_imports)]
+    use super::*;
+
+    /// wasm 与 native 走同一套内核：单杆解析解在两端一致。
+    #[cfg(target_arch = "wasm32")]
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test]
+    fn single_bar_in_wasm() {
+        let mut m = FemModel::new(1);
+        m.add_node(1, 0.0, 0.0, 0.0).unwrap();
+        m.add_node(2, 5.0, 0.0, 0.0).unwrap();
+        m.add_truss(1, 1, 2, 200e9, 0.01).unwrap();
+        m.fix_node(1, &[0]).unwrap();
+        m.add_load(2, 0, 1000.0).unwrap();
+
+        let r = m.solve_static().unwrap();
+        let expected = 1000.0 * 5.0 / (200e9 * 0.01);
+        // js_sys 的 TypedArray 在 Rust 侧用 to_vec() 取回（JS 侧可直接索引）
+        let u = r.displacements().to_vec();
+        assert!((u[1] - expected).abs() / expected < 1e-10, "u = {}", u[1]);
+    }
+
+    /// wasm 侧验证**框架单元**：悬臂梁端部集中力（解析解 δ = PL³/3EI）
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test]
+    fn cantilever_frame_in_wasm() {
+        let (e, a, i, l, p) = (200e9, 0.01, 1.0e-3, 5.0, 1000.0);
+        let mut m = FemModel::new(3); // 2D 框架：u, v, θz
+        m.add_node(1, 0.0, 0.0, 0.0).unwrap();
+        m.add_node(2, l, 0.0, 0.0).unwrap();
+        m.add_frame2d(1, 1, 2, e, a, i, false, false, None, None)
+            .unwrap();
+        m.fix_node(1, &[0, 1, 2]).unwrap();
+        m.add_load(2, 1, -p).unwrap();
+
+        let r = m.solve_static().unwrap();
+        let u = r.displacements().to_vec();
+        // 节点2 → 全局自由度 3,4,5（ux, uy, θz）
+        let expected_v = -p * l * l * l / (3.0 * e * i);
+        let expected_t = -p * l * l / (2.0 * e * i);
+        assert!(
+            (u[4] - expected_v).abs() / expected_v.abs() < 1e-10,
+            "u_y = {}, expected {expected_v}",
+            u[4]
+        );
+        assert!(
+            (u[5] - expected_t).abs() / expected_t.abs() < 1e-10,
+            "θz = {}, expected {expected_t}",
+            u[5]
+        );
+    }
+}

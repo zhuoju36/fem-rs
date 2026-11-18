@@ -1,0 +1,14 @@
+[package]
+name = "fem-cli"
+description = "原生命令行驱动：演示、基准、与 OpenSees 对拍的数据生成"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "femrs"
+path = "src/main.rs"
+
+[dependencies]
+fem-core.workspace = true
