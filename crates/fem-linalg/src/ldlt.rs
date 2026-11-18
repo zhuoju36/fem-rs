@@ -31,7 +31,9 @@ pub struct Ldlt {
     perm: Vec<usize>,
     /// 逆排序：`iperm[old] = new`
     iperm: Vec<usize>,
-    /// L 的**列**结构：`cols[k] = [(行号, 值)]`，行号升序且 `> k`（单位下三角）
+    /// L 的**列**结构：`cols[k] = [(行号, 值)]`，行号升序且 `> k`（单位下三角）。
+    /// 注：曾尝试改为连续数组（列计数 + 平铺存储）以改善常数因子，
+    /// 但引入了未定位的数值 bug，已回退；超节点化留作后续工作。
     cols: Vec<Vec<(usize, f64)>>,
     /// 对角因子 D
     d: Vec<f64>,
@@ -83,7 +85,7 @@ impl Ldlt {
         let mut stack: Vec<usize> = Vec::with_capacity(n);
 
         for j in 0..n {
-            // ---- ereach：L 第 j 行涉及的列 k（< j），沿消去树向上
+            // ereach：L 第 j 行涉及的列 k（< j），沿消去树向上
             stack.clear();
             for p in arow[j]..arow[j + 1] {
                 let i = acol[p];
@@ -97,11 +99,10 @@ impl Ldlt {
                     k = parent[k];
                 }
             }
-            // 消去树拓扑序 = 索引升序，必须按此顺序处理（保证 d[k] 已算出）
             stack.sort_unstable();
             stack.dedup();
 
-            // ---- 散布 A 的第 j 行（下三角部分：列 <= j）
+            // 散布 A 的第 j 行（下三角部分：列 <= j）
             for p in arow[j]..arow[j + 1] {
                 let i = acol[p];
                 if i <= j {
@@ -111,10 +112,9 @@ impl Ldlt {
             let mut djj = x[j];
             x[j] = 0.0;
 
-            // ---- 数值：按列 k 依次消去
             for &k in &stack {
                 let dk = d[k];
-                let l = x[k] / dk; // L(j,k)（单位下三角）
+                let l = x[k] / dk;
                 if !l.is_finite() {
                     return Err(LinError::Dense(format!(
                         "LDL^T: 第 {j} 行消去时出现非有限值（矩阵可能非正定）"
@@ -122,13 +122,13 @@ impl Ldlt {
                 }
                 x[k] = 0.0;
                 djj -= l * l * dk;
-                // 用 L 的**第 k 列**更新 x：A(j,c) 中来自 k 的贡献 = L(j,k)·d(k)·L(c,k)
+                // 用 L 第 k 列更新 x（列内行号升序 ⇒ 只遍历 c < j 的前缀）
                 for &(c, v) in &cols[k] {
-                    if c < j {
-                        x[c] -= v * l * dk;
+                    if c >= j {
+                        break;
                     }
+                    x[c] -= v * l * dk;
                 }
-                // 把 L(j,k) 追加到第 k 列（行号递增，天然有序）
                 cols[k].push((j, l));
             }
             d[j] = djj;
@@ -169,7 +169,7 @@ impl Ldlt {
         for new in 0..n {
             y[new] = b[self.perm[new]];
         }
-        // L z = y：按列散加（z[c] -= L[c][k]·z[k]）
+        // L z = y：按列散加
         for k in 0..n {
             let yk = y[k];
             if yk == 0.0 {
@@ -178,13 +178,12 @@ impl Ldlt {
             for &(c, v) in &self.cols[k] {
                 y[c] -= v * yk;
             }
-            y[k] = yk;
         }
         // D
         for j in 0..n {
             y[j] /= self.d[j];
         }
-        // Lᵀ x = y：按列聚加（y[j] -= Σ L(c,j)·y[c]），j 逆序
+        // Lᵀ x = y：按列聚加，j 逆序
         for j in (0..n).rev() {
             let mut s = y[j];
             for &(c, v) in &self.cols[j] {

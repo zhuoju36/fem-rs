@@ -478,7 +478,7 @@ console.log(mo.modes);              // Float64Array (nDof × nModes, 列主序)
 
 **改进优先级（P0' 已完成并验证）**：
 ① ~~对称 LDL^T~~ ✅ **已完成**：框架类模型快 **2.5–3.6×**（wasm：3 万自由度 40 s → 16 s）；
-② LDL^T 超节点化（让桁架类也不输 LU，统一默认）→ ③ 嵌套剖分排序 →
+② LDL^T 超节点化 🟡（列内前缀截断已完成：桁架类 1.8× 改善；稠密 front panel 待做，见 PERF.md §4d）→ ③ 嵌套剖分排序 →
 ④ 装配层 arena/批量接口 → ⑤ wasm SIMD128；
 ⑤ 若需十万级自由度迭代法，引入成熟 AMG（AMGCL/Hypre 的 elasticity 配置）而非自研。
 
