@@ -224,13 +224,17 @@ pub fn solve_static_nonlinear(
             }
             step_iters += 1;
             // 能量判据（Δu 已施加）：|ΔuᵀR| ≤ tol_e·|Δuᵀ(λF)|
+            //
+            // ⚠️ 必须有 `du_f` 的绝对下限保护：否则 Δu→0 时两侧同趋于 0，
+            // 判据"0 ≤ 0"恒成立 → **假收敛**（Newton 停滞却被判为收敛）。
             let mut du_r = 0.0;
             let mut du_f = 0.0;
             for i in 0..nf {
                 du_r += du[i] * r[i];
                 du_f += du[i] * (target * f_ext[i]);
             }
-            if du_r.abs() <= opts.energy_tol * du_f.abs().max(f_ref * 1e-12) {
+            let work_scale = du_f.abs();
+            if work_scale > opts.energy_tol * fscale && du_r.abs() <= opts.energy_tol * work_scale {
                 converged = true;
                 break;
             }

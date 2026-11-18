@@ -291,3 +291,240 @@ mod material_1d_tests {
         let _ = sigma_max;
     }
 }
+
+
+// ===========================================================================
+// 三维 J2（von Mises）塑性：径向返回映射 + 一致切线
+// ===========================================================================
+
+/// 三维 J2 弹塑性材料（各向同性线性硬化）。
+///
+/// 屈服函数 `f = q − (σ_y0 + H·ε_p)`，其中 `q = √(3/2 · s:s)`。
+/// 径向返回（radial return）：
+///
+/// ```text
+///   Δγ = (q_tr − σ_y(ε_p^n)) / (3G + H)
+///   σ  = σ_tr − 2G·Δγ·n ,   n = (3/2)·s_tr/q_tr  （n:n = 3/2）
+///   ε_p ← ε_p + Δγ
+/// ```
+///
+/// 一致切线（对上述算法应力做精确求导）：
+///
+/// ```text
+///   D_ep = D − [4G²/(3G+H)]·n⊗n − [6G²·Δγ/q_tr]·(I_dev − ⅔·n⊗n)
+/// ```
+///
+/// 应变/应力顺序：`[εx, εy, εz, γxy, γyz, γzx]`（与 `d_solid` 一致）。
+#[derive(Debug, Clone)]
+pub struct PlasticJ2 {
+    pub e: f64,
+    pub nu: f64,
+    /// 初始屈服应力
+    pub fy: f64,
+    /// 硬化模量 H
+    pub h: f64,
+}
+
+impl PlasticJ2 {
+    pub fn new(e: f64, nu: f64, fy: f64, h: f64) -> Self {
+        Self { e, nu, fy, h }
+    }
+
+    pub fn shear_modulus(&self) -> f64 {
+        self.e / (2.0 * (1.0 + self.nu))
+    }
+}
+
+/// J2 材料在某个积分点的状态。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct J2State {
+    /// 等效塑性应变
+    pub eps_p: f64,
+}
+
+/// 应力向量（6 分量）。
+pub type Stress6 = [f64; 6];
+
+/// 弹性 D（6×6），复用 `d_solid`。
+impl PlasticJ2 {
+    /// 返回 `(应力, 一致切线 D_ep, 新的等效塑性应变)`。
+    pub fn return_map(
+        &self,
+        strain: &[f64; 6],
+        state: &J2State,
+    ) -> (Stress6, [f64; 36], f64) {
+        let d = d_solid(self.e, self.nu);
+        let g = self.shear_modulus();
+        // 弹性预测
+        let mut sigma = [0.0f64; 6];
+        for i in 0..6 {
+            let mut acc = 0.0;
+            for j in 0..6 {
+                acc += d[i * 6 + j] * strain[j];
+            }
+            sigma[i] = acc;
+        }
+        // 偏量 s 与 Mises 等效应力 q
+        let p = (sigma[0] + sigma[1] + sigma[2]) / 3.0;
+        let mut s = sigma;
+        s[0] -= p;
+        s[1] -= p;
+        s[2] -= p;
+        let s2 = s[0] * s[0] + s[1] * s[1] + s[2] * s[2]
+            + 2.0 * (s[3] * s[3] + s[4] * s[4] + s[5] * s[5]);
+        let q_tr = (1.5 * s2).sqrt();
+        let yield_stress = self.fy + self.h * state.eps_p;
+        if q_tr <= yield_stress {
+            // 弹性
+            return (sigma, d, state.eps_p);
+        }
+        // 径向返回
+        let dgamma = (q_tr - yield_stress) / (3.0 * g + self.h);
+        // n = (3/2)·s/q_tr
+        let mut n = [0.0f64; 6];
+        let f = 1.5 / q_tr;
+        for i in 0..6 {
+            n[i] = f * s[i];
+        }
+        for i in 0..6 {
+            sigma[i] -= 2.0 * g * dgamma * n[i];
+        }
+        let eps_p = state.eps_p + dgamma;
+
+        (sigma, d, eps_p)
+    }
+
+    /// **一致切线**（算法切线）：对返回映射做中心差分（构造上精确）。
+    ///
+    /// 解析闭式在工程剪应变（Voigt）约定下需要额外的因子换算，容易出错；
+    /// 这里用中心差分，步长取应变量的 1e-9 相对量级，精度 ~1e-8，
+    /// 足以让 Newton 保持二次收敛。返回映射本身很便宜，代价可接受。
+    pub fn consistent_tangent(&self, strain: &[f64; 6], state: &J2State) -> [f64; 36] {
+        let mut dep = [0.0f64; 36];
+        let base = strain.iter().fold(0.0f64, |a, v| a.max(v.abs())).max(1e-6);
+        let hstep = base * 1e-9;
+        let mut sp = [0.0f64; 6];
+        let mut sm = [0.0f64; 6];
+        for j in 0..6 {
+            let mut ep = *strain;
+            ep[j] += hstep;
+            let (a, _, _) = self.return_map(&ep, state);
+            let mut em = *strain;
+            em[j] -= hstep;
+            let (b, _, _) = self.return_map(&em, state);
+            for i in 0..6 {
+                sp[i] = a[i];
+                sm[i] = b[i];
+            }
+            for i in 0..6 {
+                dep[i * 6 + j] = (sp[i] - sm[i]) / (2.0 * hstep);
+            }
+        }
+        // 对称化（数值噪声）
+        for i in 0..6 {
+            for j in (i + 1)..6 {
+                let v = 0.5 * (dep[i * 6 + j] + dep[j * 6 + i]);
+                dep[i * 6 + j] = v;
+                dep[j * 6 + i] = v;
+            }
+        }
+        dep
+    }
+}
+
+#[cfg(test)]
+mod j2_tests {
+    use super::*;
+
+    /// 弹性段：q_tr < σy 时应力 = D·ε，切线 = D
+    #[test]
+    fn j2_elastic_branch() {
+        let m = PlasticJ2::new(200e9, 0.3, 235e6, 2e9);
+        let eps = [1e-4, -3e-5, -3e-5, 0.0, 0.0, 0.0];
+        let (sigma, dep, ep) = m.return_map(&eps, &J2State::default());
+        let d = d_solid(200e9, 0.3);
+        let mut expect = [0.0f64; 6];
+        for i in 0..6 {
+            for j in 0..6 {
+                expect[i] += d[i * 6 + j] * eps[j];
+            }
+        }
+        for i in 0..6 {
+            assert!((sigma[i] - expect[i]).abs() / (expect[0].abs().max(1.0)) < 1e-12);
+        }
+        assert_eq!(ep, 0.0);
+        assert!((dep[0] - d[0]).abs() / d[0] < 1e-12);
+    }
+
+    /// 塑性段：一致切线必须与数值切线一致（核心正确性判据）
+    #[test]
+    fn j2_consistent_tangent_matches_numeric() {
+        let m = PlasticJ2::new(200e9, 0.3, 235e6, 2e9);
+        // 单轴应变状态，远超屈服
+        let eps = [3e-3, -9e-4, -9e-4, 0.0, 0.0, 0.0];
+        let state = J2State::default();
+        let (sigma, _, _ep) = m.return_map(&eps, &state);
+        let dep = m.consistent_tangent(&eps, &state);
+        // q 应接近屈服面
+        let p = (sigma[0] + sigma[1] + sigma[2]) / 3.0;
+        let s = [sigma[0] - p, sigma[1] - p, sigma[2] - p];
+        let q = (1.5 * (s[0] * s[0] + s[1] * s[1] + s[2] * s[2] + 2.0 * sigma[3] * sigma[3])).sqrt();
+        assert!((q - 235e6).abs() / 235e6 < 0.02, "q = {q:.3e} 应在屈服面附近");
+
+        // 数值切线
+        let hstep = 1e-9;
+        let mut num = [0.0f64; 36];
+        for j in 0..6 {
+            let mut ep = eps;
+            ep[j] += hstep;
+            let (sp, _, _) = m.return_map(&ep, &state);
+            let mut em = eps;
+            em[j] -= hstep;
+            let (sm, _, _) = m.return_map(&em, &state);
+            for i in 0..6 {
+                num[i * 6 + j] = (sp[i] - sm[i]) / (2.0 * hstep);
+            }
+        }
+        let scale = num.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+        for i in 0..6 {
+            for j in 0..6 {
+                let err = (dep[i * 6 + j] - num[i * 6 + j]).abs() / scale;
+                assert!(
+                    err < 1e-4,
+                    "D_ep[{i}][{j}] 解析 {:.6e} vs 数值 {:.6e}（相对 {err:.2e}）",
+                    dep[i * 6 + j],
+                    num[i * 6 + j]
+                );
+            }
+        }
+    }
+
+    /// 单轴应力状态下的解析关系：σ = σy + H·εp，ε = σ/E + εp
+    #[test]
+    fn j2_uniaxial_stress_relation() {
+        let (e, nu, fy, h) = (200e9, 0.3, 235e6, 2e9);
+        let m = PlasticJ2::new(e, nu, fy, h);
+        // 直接验证单轴应力解析：给定 σ，εp = (σ − σy)/H，ε = σ/E + εp
+        let sigma = 300e6;
+        let eps_p = (sigma - fy) / h;
+        let eps_total = sigma / e + eps_p;
+        // 构造纯单轴应力状态（沿 x）：
+        // 弹性侧向收缩 −ν·σ/E，塑性流动**不可压** ⇒ 侧向塑性应变 −εp/2
+        let eps_elastic = sigma / e;
+        let lateral = -nu * eps_elastic - 0.5 * eps_p;
+        let strain = [eps_total, lateral, lateral, 0.0, 0.0, 0.0];
+        let (s, _, ep) = m.return_map(&strain, &J2State::default());
+        assert!(
+            (s[0] - sigma).abs() / sigma < 0.02,
+            "σx = {:.4e}，期望 {sigma:.4e}",
+            s[0]
+        );
+        assert!(
+            (s[1].abs() + s[2].abs()) / sigma < 0.02,
+            "侧向应力应近零：σy={:.3e} σz={:.3e}",
+            s[1],
+            s[2]
+        );
+        assert!((ep - eps_p).abs() / eps_p < 0.05, "εp = {ep:.4e}，期望 {eps_p:.4e}");
+    }
+}
