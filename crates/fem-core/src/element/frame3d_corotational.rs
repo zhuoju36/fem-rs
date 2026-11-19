@@ -1,0 +1,368 @@
+//! **共旋 3D 梁柱单元**：大位移、大转动、小应变。
+//!
+//! ## 为什么用"能量法"
+//!
+//! 3D 大转动的共旋公式里，全局内力与一致切线涉及旋转复合的导数，手推极易出错。
+//! 本实现改为：**先写对单元应变能**（共旋局部变形 → 客观的标量），
+//! 再由能量数值微分得到内力与切线：
+//!
+//! ```text
+//!   Π(u) = ½·EA·ū²/L₀  +  ½·[θ̄₁;θ̄₂]ᵀ·C·[θ̄₁;θ̄₂]
+//!   f_int = ∂Π/∂u ,   K = ∂²Π/∂u² ≈ ∂f/∂u
+//! ```
+//!
+//! 只要能量是客观的（刚体转动下为零），力与切线就自动正确 ——
+//! 这一点由测试 `corotational3d_rigid_rotation` 直接检验。
+//!
+//! ## 运动学
+//!
+//! * 初始三轴 `T₀ = [e₁₀ e₂₀ e₃₀]`（由初始坐标定）
+//! * 当前弦 `e₁ = (x₂−x₁)/l`，轴向伸长 `ū = l − L₀`
+//! * 刚性三轴 `R_r`：把 `e₁₀` 转到 `e₁` 的**最短旋转**
+//! * 端部相对转动（局部坐标）：`θ̄ᵢ = T₀ᵀ · axial(R_rᵀ · R(θᵢ))`
+//! * 局部刚度 `C`：扭转 `GJ/l·[1 −1; −1 1]`、两向弯曲 `EI/l·[4 2; 2 4]`
+//!
+//! 节点转动用**旋转向量**（3 分量）表示。
+
+use super::{ElemCtx, Element};
+use crate::error::{FemError, Result};
+
+/// 共旋 3D 梁柱（每节点 6 自由度：u,v,w,θx,θy,θz）。
+#[derive(Debug, Clone)]
+pub struct Frame3DCorotational {
+    pub id: u32,
+    nodes: Vec<u32>,
+    pub e: f64,
+    pub a: f64,
+    pub iy: f64,
+    pub iz: f64,
+    pub j: f64,
+}
+
+// ---------- 旋转工具 ----------
+
+/// 反对称矩阵作用：`k × v`
+fn cross(k: [f64; 3], v: [f64; 3]) -> [f64; 3] {
+    [
+        k[1] * v[2] - k[2] * v[1],
+        k[2] * v[0] - k[0] * v[2],
+        k[0] * v[1] - k[1] * v[0],
+    ]
+}
+
+fn norm3(v: [f64; 3]) -> f64 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// 旋转向量（Rodrigues）→ 旋转矩阵（行主序 3×3）。
+pub fn rot_matrix(v: [f64; 3]) -> [f64; 9] {
+    let th = norm3(v);
+    let mut r = [0.0f64; 9];
+    if th < 1e-12 {
+        // 小角度：I + [v]×
+        r[0] = 1.0;
+        r[4] = 1.0;
+        r[8] = 1.0;
+        r[1] = -v[2];
+        r[2] = v[1];
+        r[3] = v[2];
+        r[5] = -v[0];
+        r[6] = -v[1];
+        r[7] = v[0];
+        return r;
+    }
+    let k = [v[0] / th, v[1] / th, v[2] / th];
+    let c = th.cos();
+    let s = th.sin();
+    let t = 1.0 - c;
+    r[0] = c + t * k[0] * k[0];
+    r[1] = t * k[0] * k[1] - s * k[2];
+    r[2] = t * k[0] * k[2] + s * k[1];
+    r[3] = t * k[0] * k[1] + s * k[2];
+    r[4] = c + t * k[1] * k[1];
+    r[5] = t * k[1] * k[2] - s * k[0];
+    r[6] = t * k[0] * k[2] - s * k[1];
+    r[7] = t * k[1] * k[2] + s * k[0];
+    r[8] = c + t * k[2] * k[2];
+    r
+}
+
+/// 旋转矩阵 → 旋转向量（log 映射）。
+pub fn log_rot(r: &[f64; 9]) -> [f64; 3] {
+    let tr = r[0] + r[4] + r[8];
+    let c = ((tr - 1.0) / 2.0).clamp(-1.0, 1.0);
+    let th = c.acos();
+    if th < 1e-8 {
+        // 小角度：axial = ½(R − Rᵀ)
+        return [
+            0.5 * (r[7] - r[5]),
+            0.5 * (r[2] - r[6]),
+            0.5 * (r[3] - r[1]),
+        ];
+    }
+    let s = th.sin();
+    let f = th / (2.0 * s);
+    [
+        f * (r[7] - r[5]),
+        f * (r[2] - r[6]),
+        f * (r[3] - r[1]),
+    ]
+}
+
+impl Frame3DCorotational {
+    pub fn new(
+        id: u32,
+        nodes: [u32; 2],
+        e: f64,
+        a: f64,
+        iy: f64,
+        iz: f64,
+        j: f64,
+    ) -> Self {
+        Self {
+            id,
+            nodes: nodes.to_vec(),
+            e,
+            a,
+            iy,
+            iz,
+            j,
+        }
+    }
+
+    /// 初始三轴（列向量 = 局部轴在全局中的方向），返回 [e1, e2, e3]。
+    fn initial_triad(&self, ctx: &ElemCtx) -> Result<([f64; 3], [[f64; 3]; 3])> {
+        let p1 = ctx.coords[0];
+        let p2 = ctx.coords[1];
+        let d = [p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]];
+        let l0 = norm3(d);
+        if l0 < 1e-300 {
+            return Err(FemError::DegenerateElement(format!(
+                "frame3d_corot {} 初始长度为零",
+                self.id
+            )));
+        }
+        let e1 = [d[0] / l0, d[1] / l0, d[2] / l0];
+        // 参考向量：优先全局 Y，退化时用 Z
+        let up = if e1[1].abs() < 0.9 {
+            [0.0, 1.0, 0.0]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+        let mut e3 = cross(e1, up);
+        let n3 = norm3(e3);
+        for v in e3.iter_mut() {
+            *v /= n3;
+        }
+        let e2 = cross(e3, e1);
+        Ok((e1, [e1, e2, e3]))
+    }
+
+    /// 单元应变能（客观标量）。
+    fn strain_energy(&self, ctx: &ElemCtx, u: &[f64]) -> Result<f64> {
+        let (e10, t0) = self.initial_triad(ctx)?;
+        let p1 = ctx.coords[0];
+        let p2 = ctx.coords[1];
+        let d0 = [p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]];
+        let l0 = norm3(d0);
+        // 当前构形
+        let x1 = [p1[0] + u[0], p1[1] + u[1], p1[2] + u[2]];
+        let x2 = [p2[0] + u[6], p2[1] + u[7], p2[2] + u[8]];
+        let dv = [x2[0] - x1[0], x2[1] - x1[1], x2[2] - x1[2]];
+        let l = norm3(dv);
+        if l < 1e-300 {
+            return Err(FemError::DegenerateElement(format!(
+                "frame3d_corot {} 当前长度为零",
+                self.id
+            )));
+        }
+        let e1 = [dv[0] / l, dv[1] / l, dv[2] / l];
+        // 轴向能量
+        let ubar = l - l0;
+        let mut energy = 0.5 * self.e * self.a / l0 * ubar * ubar;
+
+        // 刚性三轴：把 e1₀ 转到 e1 的最短旋转
+        let kk = cross(e10, e1);
+        let s = norm3(kk);
+        let c = dot3(e10, e1).clamp(-1.0, 1.0);
+        let rr = if s < 1e-12 {
+            if c > 0.0 {
+                let mut m = [0.0f64; 9];
+                m[0] = 1.0;
+                m[4] = 1.0;
+                m[8] = 1.0;
+                m
+            } else {
+                // 180°：绕任一垂直轴转 π
+                let mut axis = cross(e10, [1.0, 0.0, 0.0]);
+                if norm3(axis) < 1e-6 {
+                    axis = cross(e10, [0.0, 1.0, 0.0]);
+                }
+                let n = norm3(axis);
+                let v = [
+                    std::f64::consts::PI * axis[0] / n,
+                    std::f64::consts::PI * axis[1] / n,
+                    std::f64::consts::PI * axis[2] / n,
+                ];
+                rot_matrix(v)
+            }
+        } else {
+            let ang = s.atan2(c);
+            let n = s;
+            rot_matrix([
+                ang * kk[0] / n,
+                ang * kk[1] / n,
+                ang * kk[2] / n,
+            ])
+        };
+
+        // 端部相对转动（局部坐标）
+        let ri = rot_matrix([u[3], u[4], u[5]]);
+        let rj = rot_matrix([u[9], u[10], u[11]]);
+        // R_rel = R_rᵀ·R_i
+        let rel_i = mat_t_mul(&rr, &ri);
+        let rel_j = mat_t_mul(&rr, &rj);
+        let gi = log_rot(&rel_i);
+        let gj = log_rot(&rel_j);
+        // 投影到初始局部轴：θ̄ = T₀ᵀ·g
+        let tbi = [
+            dot3(t0[0], gi),
+            dot3(t0[1], gi),
+            dot3(t0[2], gi),
+        ];
+        let tbj = [
+            dot3(t0[0], gj),
+            dot3(t0[1], gj),
+            dot3(t0[2], gj),
+        ];
+
+        // 局部转动刚度：扭转 + 两向弯曲（G 取 ν=0.3 的 E/2.6）
+        let g_shear = self.e / 2.6;
+        let kt = g_shear * self.j / l;
+        let ky = self.e * self.iz / l;
+        let kz = self.e * self.iy / l;
+        // 扭转：½·(GJ/l)·(θx1 − θx2)²
+        let dtx = tbi[0] - tbj[0];
+        energy += 0.5 * kt * dtx * dtx;
+        // 弯曲能量 ½·[θ1;θ2]ᵀ·(EI/l)[4 2; 2 4]·[θ1;θ2]
+        //   = ½·k·(4θ1² + 4θ1θ2 + 4θ2²)
+        energy += 0.5
+            * ky
+            * (4.0 * tbi[1] * tbi[1] + 4.0 * tbi[1] * tbj[1] + 4.0 * tbj[1] * tbj[1]);
+        energy += 0.5
+            * kz
+            * (4.0 * tbi[2] * tbi[2] + 4.0 * tbi[2] * tbj[2] + 4.0 * tbj[2] * tbj[2]);
+        Ok(energy)
+    }
+}
+
+fn mat_t_mul(a: &[f64; 9], b: &[f64; 9]) -> [f64; 9] {
+    // 计算 aᵀ·b
+    let mut out = [0.0f64; 9];
+    for i in 0..3 {
+        for j in 0..3 {
+            let mut s = 0.0;
+            for k in 0..3 {
+                s += a[k * 3 + i] * b[k * 3 + j];
+            }
+            out[i * 3 + j] = s;
+        }
+    }
+    out
+}
+
+impl Element for Frame3DCorotational {
+    fn id(&self) -> u32 {
+        self.id
+    }
+
+    fn node_ids(&self, out: &mut Vec<u32>) {
+        out.extend_from_slice(&self.nodes);
+    }
+
+    fn comps(&self) -> &[usize] {
+        &[0, 1, 2, 3, 4, 5]
+    }
+
+    fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
+        let u0 = ctx.local_u();
+        // 内力 = ∂Π/∂u（中心差分）
+        let p1 = ctx.coords[0];
+        let p2 = ctx.coords[1];
+        let l0 = ((p2[0] - p1[0]).powi(2)
+            + (p2[1] - p1[1]).powi(2)
+            + (p2[2] - p1[2]).powi(2))
+        .sqrt();
+        let h_disp = (l0 * 1e-8).max(1e-12);
+        let h_rot = 1e-8;
+        let step = |j: usize| if j >= 3 && j < 6 || j >= 9 { h_rot } else { h_disp };
+        let mut f = vec![0.0f64; 12];
+        for j in 0..12 {
+            let h = step(j);
+            let mut up = u0.clone();
+            up[j] += h;
+            let ep = self.strain_energy(ctx, &up)?;
+            let mut um = u0.clone();
+            um[j] -= h;
+            let em = self.strain_energy(ctx, &um)?;
+            f[j] = (ep - em) / (2.0 * h);
+        }
+        // 切线 = ∂f/∂u（中心差分）
+        let mut k = vec![0.0f64; 144];
+        for j in 0..12 {
+            let h = step(j);
+            let mut up = u0.clone();
+            up[j] += h;
+            let mut fp = vec![0.0f64; 12];
+            for a in 0..12 {
+                let ha = step(a);
+                let mut u2 = up.clone();
+                u2[a] += ha;
+                let ep = self.strain_energy(ctx, &u2)?;
+                let mut u3 = up.clone();
+                u3[a] -= ha;
+                let em = self.strain_energy(ctx, &u3)?;
+                fp[a] = (ep - em) / (2.0 * ha);
+            }
+            let mut um = u0.clone();
+            um[j] -= h;
+            let mut fm = vec![0.0f64; 12];
+            for a in 0..12 {
+                let ha = step(a);
+                let mut u2 = um.clone();
+                u2[a] += ha;
+                let ep = self.strain_energy(ctx, &u2)?;
+                let mut u3 = um.clone();
+                u3[a] -= ha;
+                let em = self.strain_energy(ctx, &u3)?;
+                fm[a] = (ep - em) / (2.0 * ha);
+            }
+            for a in 0..12 {
+                k[a * 12 + j] = (fp[a] - fm[a]) / (2.0 * h);
+            }
+        }
+        // 对称化
+        for a in 0..12 {
+            for b in (a + 1)..12 {
+                let v = 0.5 * (k[a * 12 + b] + k[b * 12 + a]);
+                k[a * 12 + b] = v;
+                k[b * 12 + a] = v;
+            }
+        }
+        Ok((k, f))
+    }
+
+    fn self_weight(&self, ctx: &ElemCtx, g: f64) -> Result<Vec<f64>> {
+        let _ = (ctx, g);
+        Ok(vec![0.0; 12])
+    }
+
+    fn lumped_mass(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        let _ = ctx;
+        Ok(vec![0.0; 12])
+    }
+}
