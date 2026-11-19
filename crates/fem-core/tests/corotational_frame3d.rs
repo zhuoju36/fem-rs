@@ -110,7 +110,6 @@ fn corotational3d_small_deflection_matches_linear() {
 /// 说明**能量表达式与共旋运动学是对的**，问题出在数值切线在初始构形上的秩缺陷
 /// （能量数值二阶微分在节点局部坐标下的噪声/秩亏）。
 /// 下一步方向：对转动自由度改用解析一致切线，或对能量微分做尺度归一化。
-#[ignore = "已知问题：初始构形数值切线秩亏（客观性测试已通过）"]
 #[test]
 fn corotational3d_tip_moment_forms_arc() {
     let n = 10usize;
@@ -149,10 +148,11 @@ fn corotational3d_tip_moment_forms_arc() {
     .unwrap();
     assert!(r.converged, "未收敛（载荷因子 {:.3}）", r.load_factor);
     let tip = n * 6;
-    let uz = r.displacements[tip + 2];
+    // 绕 z 的弯矩使梁在 **xy 平面** 内弯曲 ⇒ 端部位移在 y 方向
+    let uy = r.displacements[tip + 1];
     let th = r.displacements[tip + 5];
     assert_rel(th, theta_target, 0.05, "端部转角");
     let r_arc = L / theta_target;
-    let z_arc = r_arc * (1.0 - theta_target.cos());
-    assert_rel(uz.abs(), z_arc, 0.08, "端部竖向位移（圆弧）");
+    let y_arc = r_arc * (1.0 - theta_target.cos());
+    assert_rel(uy.abs(), y_arc, 0.08, "端部横向位移（圆弧）");
 }

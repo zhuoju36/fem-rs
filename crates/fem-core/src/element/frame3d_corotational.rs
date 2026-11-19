@@ -297,8 +297,12 @@ impl Element for Frame3DCorotational {
             + (p2[1] - p1[1]).powi(2)
             + (p2[2] - p1[2]).powi(2))
         .sqrt();
-        let h_disp = (l0 * 1e-8).max(1e-12);
-        let h_rot = 1e-8;
+        // 差分步长：能量法的二阶微分对步长敏感。
+        // 步长过小（1e-8）时，能量的一阶差分在变形后信噪比不足，
+        // 二阶微分出现秩亏（表现为零主元）；过大则有截断误差。
+        // 取 h_disp = L₀·1e-6、h_rot = 1e-6，截断误差 O(h²)≈1e-12 可接受。
+        let h_disp = (l0 * 1e-6).max(1e-9);
+        let h_rot = 1e-6;
         let step = |j: usize| if j >= 3 && j < 6 || j >= 9 { h_rot } else { h_disp };
         let mut f = vec![0.0f64; 12];
         for j in 0..12 {
