@@ -311,6 +311,14 @@ impl FemModel {
     ///   `as_y` 用于**绕 z** 弯曲（局部 y 向剪力），`as_z` 用于**绕 y** 弯曲。
     ///   传 JS `Number.POSITIVE_INFINITY`（Rust `f64::INFINITY`）即该方向退化为
     ///   Euler–Bernoulli，可作为与经典梁理论对拍的开关。
+    /// * `iyz` —— **惯性积** `Iyz = +∫_A y·z dA`（局部截面坐标，单位 m⁴）。
+    ///   `None` / `0` → 主惯性轴（两向弯曲解耦，与旧版**逐位一致**）。
+    ///   非零时弯曲刚度取 `E·[[Iy, Iyz],[Iyz, Iz]]`（Timoshenko `φ` 按精确解形式处理），
+    ///   `Iyz` 让两个弯曲平面耦合：单独施加 `M_y` 会产生 `κ_z`。
+    ///   ⚠️ **符号**：`+∫y·z dA`。截面绕杆轴转 β 时按
+    ///   `Iyz = s·c·(I_y0 − I_z0)`（`y = y0c + z0s`、`z = −y0s + z0c`）换算；
+    ///   喂错符号会得到**镜像的耦合方向**（结果看起来正常，但耦合反了）。
+    ///   要求 `Iy·Iz > Iyz²`，否则 `INVALID_MODEL`。
     #[wasm_bindgen(js_name = addFrame3D)]
     #[allow(clippy::too_many_arguments)]
     pub fn add_frame3d(
@@ -331,6 +339,7 @@ impl FemModel {
         nu: Option<f64>,
         as_y: Option<f64>,
         as_z: Option<f64>,
+        iyz: Option<f64>,
     ) -> Result<(), wasm_bindgen::JsError> {
         use fem_core::element::frame3d::{Releases3D, SHEAR_FACTOR_RECT};
         // 0.3 仅是 wasm 层的兼容缺省；内核不假定 ν
@@ -361,6 +370,10 @@ impl FemModel {
         }
         if let Some(rho) = density {
             el = el.with_density(rho);
+        }
+        // 惯性积 Iyz（尾部可选参数，缺省 0 ⇒ 与旧版逐位一致）
+        if let Some(v) = iyz {
+            el = el.with_iyz(v);
         }
         self.inner.add_element(Box::new(el)).map_err(to_js_error)
     }
@@ -395,7 +408,9 @@ impl FemModel {
     ///
     /// 参数表与 [`Self::add_frame3d`] **逐位一致**（尾部可选参数向后兼容），
     /// 便于 bio 侧两套单元共用同一个单元定义对象：
-    /// `(id, n1, n2, e, a, iy, iz, j, hinge1, hinge2, udl_y, udl_z, density, nu, as_y, as_z)`。
+    /// `(id, n1, n2, e, a, iy, iz, j, hinge1, hinge2, udl_y, udl_z, density, nu,
+    ///   as_y, as_z, iyz)`。
+    /// 尾部新增的 `iyz` 在共旋单元上**显式报 `NOT_IMPLEMENTED`**（非零时），绝不静默忽略。
     ///
     /// ## 与线性 `addFrame3D` 的**能力差异**（不支持的一律显式报错，不静默忽略）
     ///
@@ -406,6 +421,7 @@ impl FemModel {
     /// | `udl_y/udl_z` | ❌ 报 `NOT_IMPLEMENTED` | 随动/死荷载的分布力在共旋构形下要单独定义；改用 `addLoad` 施加等效节点力（端弯矩也要加）|
     /// | `density` | ❌ 报 `NOT_IMPLEMENTED` | 非线性求解目前没有重力项；自重改用 `addLoad` 等效节点力 |
     /// | `as_y/as_z` | ⚠️ 只接受 `Infinity`/省略 | 共旋单元局部刚度是 **Euler–Bernoulli**（无剪切变形）；传有限值会报错 |
+    /// | `iyz` | ❌ 报 `NOT_IMPLEMENTED` | 共旋应变能的弯曲项是**对角**的 `EIy/EIz`（见 `frame3d_corotational` 模块文档）；要耦合弯曲请用线性 `addFrame3D`，或先按主轴建单元 |
     ///
     /// ## 数值约定
     ///
@@ -450,6 +466,7 @@ impl FemModel {
         nu: Option<f64>,
         as_y: Option<f64>,
         as_z: Option<f64>,
+        iyz: Option<f64>,
     ) -> Result<(), wasm_bindgen::JsError> {
         use fem_core::element::frame3d_corotational::Frame3DCorotational;
         if hinge1 || hinge2 {
@@ -479,6 +496,12 @@ impl FemModel {
                     ));
                 }
             }
+        }
+        if iyz.map_or(false, |v| v != 0.0) {
+            return Err(unsupported(
+                "共旋单元不支持惯性积 Iyz（局部应变能只有对角弯曲刚度 EIy/EIz）",
+                "斜交截面的耦合弯曲只能用线性 addFrame3D（小位移）；                 或先用主轴方向建单元（Iyz = 0）再用 addFrame3DCorotational",
+            ));
         }
         let nu = nu.unwrap_or(0.3);
         let el = Frame3DCorotational::new(id, [n1, n2], e, nu, a, iy, iz, j);
@@ -1006,6 +1029,77 @@ mod tests {
         // js_sys 的 TypedArray 在 Rust 侧用 to_vec() 取回（JS 侧可直接索引）
         let u = r.displacements().to_vec();
         assert!((u[1] - expected).abs() / expected < 1e-10, "u = {}", u[1]);
+    }
+
+    /// **wasm 侧 Iyz 耦合冒烟**：施加 My ⇒ 出现 κz（与 2×2 解析系统对拍）。
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test]
+    fn frame3d_iyz_couples_bending_through_wasm_api() {
+        let (e, nu, by, hz, l) = (2.0e11, 0.3, 0.40, 0.20, 4.0);
+        let a = by * hz;
+        let i_y0 = by * hz * hz * hz / 12.0;
+        let i_z0 = hz * by * by * by / 12.0;
+        let beta = 30f64.to_radians();
+        let (si, co) = beta.sin_cos();
+        let iy = i_y0 * co * co + i_z0 * si * si;
+        let iz = i_z0 * co * co + i_y0 * si * si;
+        let iyz = si * co * (i_y0 - i_z0);
+
+        let mut m = FemModel::new(6);
+        m.add_node(1, 0.0, 0.0, 0.0).unwrap();
+        m.add_node(2, l, 0.0, 0.0).unwrap();
+        // 尾部可选参数：…, as_z = None, iyz, 六个偏移全 None
+        m.add_frame3d(
+            1, 1, 2, e, a, iy, iz, 1e-3, false, false, None, None, None, None, None, None,
+            Some(iyz), None, None, None, None, None, None,
+        )
+        .unwrap();
+        m.fix_node(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+        m.fix_node(2, &[0, 3]).unwrap();
+        m.add_load(2, 4, -2.0e4).unwrap(); // f_ry2 = −M_y，M_z = 0
+        let r = m.solve_static().unwrap();
+        let u = r.displacements().to_vec();
+        // κ_y = −ry2/L、κ_z = rz2/L；纯 M_y 下 κ_z = −Iyz·κ_y/Iz
+        let ky = -u[10] / l;
+        let kz = u[11] / l;
+        let expect = -iyz * ky / iz;
+        assert!(
+            (kz - expect).abs() / expect.abs() < 1e-10,
+            "wasm Iyz 耦合：κ_z 实际 {kz:.12e}，解析 {expect:.12e}"
+        );
+        // κ_z/κ_y = 0.4 —— 耦合确实存在（不是小量）
+        assert!(kz.abs() > 0.1 * ky.abs(), "wasm Iyz 耦合消失");
+    }
+
+    /// 共旋单元对 `iyz` / 偏移显式报 `NOT_IMPLEMENTED`（绝不静默忽略）。
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test]
+    fn corotational_rejects_iyz_and_offsets() {
+        let mut m = FemModel::new(6);
+        m.add_node(1, 0.0, 0.0, 0.0).unwrap();
+        m.add_node(2, 4.0, 0.0, 0.0).unwrap();
+        let err = m
+            .add_frame3d_corotational(
+                1, 1, 2, 2e11, 0.01, 1e-3, 2e-3, 1e-4, false, false, None, None, None, None,
+                None, None, Some(3e-4), None, None, None, None, None, None,
+            )
+            .unwrap_err();
+        let msg = format!("{err:?}");
+        assert!(msg.contains("NOT_IMPLEMENTED"), "iyz 应被显式拒绝：{msg}");
+        let err = m
+            .add_frame3d_corotational(
+                1, 1, 2, 2e11, 0.01, 1e-3, 2e-3, 1e-4, false, false, None, None, None, None,
+                None, None, None, Some(0.2), Some(0.0), Some(0.0), None, None, None,
+            )
+            .unwrap_err();
+        let msg = format!("{err:?}");
+        assert!(msg.contains("NOT_IMPLEMENTED"), "偏移应被显式拒绝：{msg}");
+        // 省略全部尾部参数仍然可用（向后兼容）
+        m.add_frame3d_corotational(
+            2, 1, 2, 2e11, 0.01, 1e-3, 2e-3, 1e-4, false, false, None, None, None, None, None,
+            None, None, None, None, None, None, None, None,
+        )
+        .unwrap();
     }
 
     /// wasm 侧验证**框架单元**：悬臂梁端部集中力（解析解 δ = PL³/3EI）
