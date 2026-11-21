@@ -198,6 +198,12 @@ fn propped_cantilever_center_load() {
 // ---------------------------------------------------------------------------
 // 6. 空间框架悬臂：y 向荷载、z 向荷载、扭矩
 // ---------------------------------------------------------------------------
+//
+// **本组解析式取自 Euler–Bernoulli 经典解**，而 `Frame3D` 默认已是 Timoshenko
+// （含剪切变形，`A_s = κA`）。这里显式 `with_euler_bernoulli()`（`A_s = ∞`，φ = 0）
+// 把单元退化为 Euler–Bernoulli，好让测试继续守住**变换、符号约定与扭转刚度**本身；
+// Timoshenko 的 φ 修正由 `tests/frame3d_timoshenko.rs` 用 Timoshenko 解析解单独验证。
+// ν = 0.3 显式给出（内核不再有 0.3 缺省），故 `G = E/2.6`，扭转角仍对 `GJ` 封闭解。
 #[test]
 fn spatial_cantilever_all_loads() {
     let (l, p, t) = (5.0, 1000.0, 500.0);
@@ -208,7 +214,9 @@ fn spatial_cantilever_all_loads() {
     model.add_node(1, [0.0, 0.0, 0.0]).unwrap();
     model.add_node(2, [l, 0.0, 0.0]).unwrap();
     model
-        .add_element(Box::new(Frame3D::new(1, [1, 2], E, A, iy, iz, j)))
+        .add_element(Box::new(
+            Frame3D::new(1, [1, 2], E, 0.3, A, iy, iz, j).with_euler_bernoulli(),
+        ))
         .unwrap();
     model.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
 
@@ -272,19 +280,25 @@ fn inclined_frame_element_transform() {
 // ---------------------------------------------------------------------------
 #[test]
 fn spatial_fixed_fixed_beam_center_load() {
+    // 同第 6 组：解析式 `PL³/192EI` 是 Euler–Bernoulli 结果，故显式关掉剪切变形
+    // （`A_s = ∞`）。Timoshenko 下解析式应为 `PL³/192EI + PL/(4κGA)`，
+    // 由 `tests/frame3d_timoshenko.rs` 单独覆盖，这里专注弯曲块符号与多单元装配。
     let (l, p) = (10.0, 10.0e3);
     let (iy, iz, j) = (2.0e-3, 1.0e-3, 1.0e-4);
-    let g = E / (2.0 * 1.3);
 
     let mut model = Model::new(6);
     model.add_node(1, [0.0, 0.0, 0.0]).unwrap();
     model.add_node(2, [l / 2.0, 0.0, 0.0]).unwrap();
     model.add_node(3, [l, 0.0, 0.0]).unwrap();
     model
-        .add_element(Box::new(Frame3D::new(1, [1, 2], E, A, iy, iz, j)))
+        .add_element(Box::new(
+            Frame3D::new(1, [1, 2], E, 0.3, A, iy, iz, j).with_euler_bernoulli(),
+        ))
         .unwrap();
     model
-        .add_element(Box::new(Frame3D::new(2, [2, 3], E, A, iy, iz, j)))
+        .add_element(Box::new(
+            Frame3D::new(2, [2, 3], E, 0.3, A, iy, iz, j).with_euler_bernoulli(),
+        ))
         .unwrap();
     for n in [1u32, 3] {
         model.fix(n, &[0, 1, 2, 3, 4, 5]).unwrap();

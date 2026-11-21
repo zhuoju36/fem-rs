@@ -114,7 +114,9 @@ fn spatial_frame_global_equilibrium() {
     for (k, (n1, n2)) in [(1u32, 3u32), (2, 4), (1, 2), (3, 4)].iter().enumerate() {
         model
             .add_element(Box::new(
-                Frame3D::new(k as u32 + 1, [*n1, *n2], e, a, iy, iz, j).with_density(rho),
+                // 默认 Timoshenko；整体平衡与剪切变形无关，ν = 0.3 显式给出
+                Frame3D::new(k as u32 + 1, [*n1, *n2], e, 0.3, a, iy, iz, j)
+                    .with_density(rho),
             ))
             .unwrap();
     }

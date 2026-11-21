@@ -7,13 +7,26 @@
 //!
 //! **局部自由度顺序**：`[u1, v1, w1, rx1, ry1, rz1, u2, v2, w2, rx2, ry2, rz2]`。
 //!
-//! **局部刚度矩阵组成**：
+//! **默认行为：Timoshenko（含剪切变形）**。
+//!
+//! 剪切面积默认取 `A_s = κ·A`（矩形截面 `κ = 5/6`，见 [`SHEAR_FACTOR_RECT`]），
+//! 剪切模量 `G = E/(2(1+ν))` 由构造函数的 `nu` 决定（内核**不再**假定 `ν = 0.3`）。
+//! 把剪切面积显式设为 `f64::INFINITY`（[`Frame3D::with_euler_bernoulli`]）即退化为
+//! Euler–Bernoulli，作为与经典解对拍的开关。
+//!
+//! **局部刚度矩阵组成**（Timoshenko，`φ = 12·E·I/(G·A_s·L²)`）：
 //!
 //! * 轴向（`u1, u2`）：`EA/L`
-//! * 扭转（`rx1, rx2`）：`GJ/L`
-//! * 绕 z 弯曲（`v, rz`）：`EIz/L³ · [12, 6L, -12, 6L; …]`
-//! * 绕 y 弯曲（`w, ry`）：`EIy/L³ · [12, -6L, -12, -6L; -6L, 4L², 6L, 2L²; …]`
-//!   （`ry` 与 `w` 的符号约定：绕 +y 的转动使梁向 −z 弯曲，故该项符号与绕 z 弯曲相反）
+//! * 扭转（`rx1, rx2`）：`GJ/L`，`G = E/(2(1+ν))`
+//! * 绕 z 弯曲（`v, rz`）：`EIz/(L³(1+φ_z)) · [12, 6L, -12, 6L; 6L, (4+φ_z)L², -6L, (2-φ_z)L²; …]`，
+//!   `φ_z = 12·E·Iz/(G·A_sy·L²)`（横向剪力沿局部 y ⇒ 用 `A_sy`）
+//! * 绕 y 弯曲（`w, ry`）：`EIy/(L³(1+φ_y)) · [12, -6L, -12, -6L; -6L, (4+φ_y)L², 6L, (2-φ_y)L²; …]`，
+//!   `φ_y = 12·E·Iy/(G·A_sz·L²)`（横向剪力沿局部 z ⇒ 用 `A_sz`）
+//!   （`ry` 与 `w` 的符号约定：绕 +y 的转动使梁向 −z 弯曲，故 `6L` 项符号与绕 z 弯曲相反）
+//!
+//! `φ = 0` 时 `(4+φ, 2-φ) → (4, 2)`、`1/(1+φ) → 1`，即 Euler–Bernoulli 刚度块。
+//! 注意 Timoshenko 刚度块的 `1/(1+φ)` 因子不可省：缺了它悬臂端部挠度会算成
+//! `PL³(4+φ)/(12EI(1+φ))`，而正确解是 `PL³(4+φ)/(12EI) = PL³/3EI + PL/(κGA)`。
 
 use super::condense::condense;
 use super::{ElemCtx, Element};
@@ -58,6 +71,12 @@ impl Releases3D {
     }
 }
 
+/// 矩形截面的剪切修正系数 `κ = 5/6`。
+///
+/// 剪切面积默认取 `A_s = κ·A`。非矩形截面（工字钢、圆管等）由调用方用
+/// [`Frame3D::with_shear_areas`] / [`Frame3D::with_shear`] 显式给出 `A_s`。
+pub const SHEAR_FACTOR_RECT: f64 = 5.0 / 6.0;
+
 /// 空间框架单元。
 #[derive(Debug, Clone)]
 pub struct Frame3D {
@@ -65,6 +84,8 @@ pub struct Frame3D {
     pub nodes: Vec<u32>,
     /// 弹性模量
     pub e: f64,
+    /// 泊松比 `ν`：`G = E/(2(1+ν))`，同时用于**扭转**刚度 `GJ` 与**剪切**刚度 `G·A_s`
+    pub nu: f64,
     /// 截面面积
     pub a: f64,
     /// 绕 y 轴的惯性矩（用于绕 y 弯曲）
@@ -73,8 +94,12 @@ pub struct Frame3D {
     pub iz: f64,
     /// 扭转常数
     pub j: f64,
-    /// 剪切变形参数 `(G, A_s_y, A_s_z)`；`None` → Euler–Bernoulli
-    pub shear: Option<(f64, f64, f64)>,
+    /// 局部 y 向剪切面积 `A_sy`：承担局部 y 向剪力，用于**绕 z** 弯曲；默认 `κ·A`
+    pub as_y: f64,
+    /// 局部 z 向剪切面积 `A_sz`：承担局部 z 向剪力，用于**绕 y** 弯曲；默认 `κ·A`
+    pub as_z: f64,
+    /// 剪切模量显式覆盖；`None` → `E/(2(1+ν))`
+    pub g_override: Option<f64>,
     /// 两端释放
     pub releases: [Releases3D; 2],
     /// 局部 y 方向均布荷载（力/长度）
@@ -86,17 +111,38 @@ pub struct Frame3D {
 }
 
 impl Frame3D {
-    /// 固结端空间框架单元。
-    pub fn new(id: u32, nodes: [u32; 2], e: f64, a: f64, iy: f64, iz: f64, j: f64) -> Self {
+    /// 固结端空间框架单元，**默认 Timoshenko**。
+    ///
+    /// 默认 `A_s = κ·A`（矩形截面 `κ = 5/6`），`G = E/(2(1+ν))`。
+    /// `nu` **必须由调用方给出** —— 内核不再把 `ν` 写死成 0.3；
+    /// `G(ν)` 同时进入扭转刚度 `GJ` 与剪切刚度 `G·A_s`。
+    ///
+    /// 需要 Euler–Bernoulli 时链式调用 [`Self::with_euler_bernoulli`]；
+    /// 需要非矩形截面的剪切面积时用 [`Self::with_shear_areas`]。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        id: u32,
+        nodes: [u32; 2],
+        e: f64,
+        nu: f64,
+        a: f64,
+        iy: f64,
+        iz: f64,
+        j: f64,
+    ) -> Self {
+        let as_ = SHEAR_FACTOR_RECT * a;
         Self {
             id,
             nodes: nodes.to_vec(),
             e,
+            nu,
             a,
             iy,
             iz,
             j,
-            shear: None,
+            as_y: as_,
+            as_z: as_,
+            g_override: None,
             releases: [Releases3D::fixed(), Releases3D::fixed()],
             udl_y: None,
             udl_z: None,
@@ -104,14 +150,63 @@ impl Frame3D {
         }
     }
 
+    /// 设置端部释放。
     pub fn with_releases(mut self, r1: Releases3D, r2: Releases3D) -> Self {
         self.releases = [r1, r2];
         self
     }
 
+    /// 显式给出剪切模量与两个方向的剪切面积（覆盖默认的 `G(ν)` 与 `κ·A`）。
+    ///
+    /// `as_y` 用于**绕 z** 弯曲（局部 y 向剪力），`as_z` 用于**绕 y** 弯曲。
+    /// 传 `f64::INFINITY` 即忽略该方向的剪切变形（Euler–Bernoulli）。
     pub fn with_shear(mut self, g: f64, as_y: f64, as_z: f64) -> Self {
-        self.shear = Some((g, as_y, as_z));
+        self.g_override = Some(g);
+        self.as_y = as_y;
+        self.as_z = as_z;
         self
+    }
+
+    /// 只覆盖两个方向的剪切面积；`G` 仍由 `ν` 计算。
+    ///
+    /// `as_y` 用于**绕 z** 弯曲，`as_z` 用于**绕 y** 弯曲；
+    /// `f64::INFINITY` → 该方向退化为 Euler–Bernoulli。
+    pub fn with_shear_areas(mut self, as_y: f64, as_z: f64) -> Self {
+        self.as_y = as_y;
+        self.as_z = as_z;
+        self
+    }
+
+    /// 只覆盖剪切模量 `G`；剪切面积保持当前值（默认 `κ·A`）。
+    pub fn with_shear_modulus(mut self, g: f64) -> Self {
+        self.g_override = Some(g);
+        self
+    }
+
+    /// 覆盖泊松比 `ν`（同时改变 `G`、扭转刚度与剪切刚度）。
+    pub fn with_nu(mut self, nu: f64) -> Self {
+        self.nu = nu;
+        self
+    }
+
+    /// 退化为 Euler–Bernoulli（两个方向都令 `A_s = ∞` ⇒ `φ = 0`）。
+    ///
+    /// 用于与经典梁理论对拍：此时刚度块与忽略剪切变形的旧实现完全一致。
+    pub fn with_euler_bernoulli(mut self) -> Self {
+        self.as_y = f64::INFINITY;
+        self.as_z = f64::INFINITY;
+        self
+    }
+
+    /// 剪切模量 `G = E/(2(1+ν))`（或显式覆盖值）。
+    ///
+    /// 扭转刚度 `GJ/L` 与剪切参数 `φ` 都用它。内核**不**提供缺省 `ν`：
+    /// `ν` 由 [`Frame3D::new`] 的 `nu` 参数给出。
+    pub fn shear_modulus(&self) -> f64 {
+        match self.g_override {
+            Some(g) => g,
+            None => self.e / (2.0 * (1.0 + self.nu)),
+        }
     }
 
     pub fn with_udl(mut self, wy: f64, wz: f64) -> Self {
@@ -186,8 +281,8 @@ impl Frame3D {
         ] {
             k[i * n + j] += v;
         }
-        // 扭转：[GJ/L, -GJ/L; -GJ/L, GJ/L]
-        let gj_l = self.j * self.g() / l;
+        // 扭转：[GJ/L, -GJ/L; -GJ/L, GJ/L]，G = E/(2(1+ν))
+        let gj_l = self.j * self.shear_modulus() / l;
         for (i, j, v) in [
             (3usize, 3usize, gj_l),
             (3, 9, -gj_l),
@@ -197,18 +292,27 @@ impl Frame3D {
             k[i * n + j] += v;
         }
 
+        // Timoshenko 剪切参数。`A_s = ∞` → φ = 0 → Euler–Bernoulli。
+        // 绕 z 弯曲的横向剪力沿局部 y，用 A_sy；绕 y 弯曲的横向剪力沿局部 z，用 A_sz。
+        let g = self.shear_modulus();
+        let phi_z = Self::phi(self.e, self.iz, g, self.as_y, l);
+        let phi_y = Self::phi(self.e, self.iy, g, self.as_z, l);
         // 绕 z 弯曲：v(1,7) 与 rz(5,11)
-        let (phi_z, phi_y) = match self.shear {
-            None => (0.0, 0.0),
-            Some((g, as_y, as_z)) => (
-                12.0 * self.e * self.iz / (g * as_y * l * l),
-                12.0 * self.e * self.iy / (g * as_z * l * l),
-            ),
-        };
         self.add_bending_block(&mut k, l, &[1usize, 5, 7, 11], self.iz, phi_z, false);
         // 绕 y 弯曲：w(2,8) 与 ry(4,10)
         self.add_bending_block(&mut k, l, &[2usize, 4, 8, 10], self.iy, phi_y, true);
         k
+    }
+
+    /// Timoshenko 剪切参数 `φ = 12·E·I/(G·A_s·L²)`。
+    ///
+    /// `A_s = f64::INFINITY`（对拍开关）→ `φ = 0`，弯曲块退化为 Euler–Bernoulli。
+    fn phi(e: f64, i: f64, g: f64, as_: f64, l: f64) -> f64 {
+        if as_.is_finite() {
+            12.0 * e * i / (g * as_ * l * l)
+        } else {
+            0.0
+        }
     }
 
     /// 追加一个 4×4 弯曲子块。
@@ -225,10 +329,12 @@ impl Frame3D {
     ) {
         let n = 12;
         let s = if flipped { -1.0 } else { 1.0 };
-        let scale = self.e * inertia / (l * l * l);
+        // Timoshenko：EI/(L³(1+φ))；φ = 0 时即 Euler–Bernoulli 的 EI/L³。
+        let scale = self.e * inertia / (l * l * l * (1.0 + phi));
         // 局部 4×4。**只有耦合"平动–转动"的 6L 项随绕 y / 绕 z 改变符号**；
-        // 转动–转动的 2L² 项在两种弯曲中都是 **正号**（曾经误跟着翻符号，
+        // 转动–转动的 (4+φ)L² / (2-φ)L² 项在两种弯曲中都是 **正号**（曾经误跟着翻符号，
         // 导致刚度矩阵非正定：最小特征值 -6.9e8，迭代法直接 breakdown）。
+        // φ 只进入转动–转动项与 1/(1+φ) 因子，不进入 6L 项的符号。
         let bb = [
             [12.0, s * 6.0 * l, -12.0, s * 6.0 * l],
             [s * 6.0 * l, (4.0 + phi) * l * l, -s * 6.0 * l, (2.0 - phi) * l * l],
@@ -239,14 +345,6 @@ impl Frame3D {
             for (b, &ib) in idx.iter().enumerate() {
                 k[ia * n + ib] += scale * bb[a][b];
             }
-        }
-    }
-
-    /// 剪切模量（无剪切变形参数时按 ν=0.3 估算，仅用于扭转刚度）。
-    fn g(&self) -> f64 {
-        match self.shear {
-            Some((g, _, _)) => g,
-            None => self.e / (2.0 * (1.0 + 0.3)),
         }
     }
 
@@ -507,7 +605,7 @@ mod tests {
     /// 沿 x 轴的单元：局部坐标系应与全局一致（ey = (0,1,0), ez = (0,0,1)）
     #[test]
     fn axis_aligned_transform_is_identity() {
-        let f = Frame3D::new(1, [1, 2], 1.0, 1.0, 1.0, 1.0, 1.0);
+        let f = Frame3D::new(1, [1, 2], 1.0, 0.3, 1.0, 1.0, 1.0, 1.0);
         let c = ctx([[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]], vec![0.0; 12]);
         let t = f.transform(&c).unwrap();
         for i in 0..12 {
@@ -521,7 +619,7 @@ mod tests {
     /// 刚体平移不产生内力
     #[test]
     fn rigid_translation_gives_no_internal_force() {
-        let f = Frame3D::new(1, [1, 2], 200e9, 0.01, 1e-3, 2e-3, 1e-3);
+        let f = Frame3D::new(1, [1, 2], 200e9, 0.3, 0.01, 1e-3, 2e-3, 1e-3);
         let c = ctx(
             [[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]],
             vec![1.0, 2.0, 3.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 0.0, 0.0, 0.0],
@@ -536,7 +634,7 @@ mod tests {
     /// 局部刚度矩阵对称
     #[test]
     fn local_stiffness_is_symmetric() {
-        let f = Frame3D::new(1, [1, 2], 200e9, 0.01, 1e-3, 2e-3, 1e-3);
+        let f = Frame3D::new(1, [1, 2], 200e9, 0.3, 0.01, 1e-3, 2e-3, 1e-3);
         let k = f.local_stiffness(5.0);
         for i in 0..12 {
             for j in 0..12 {
@@ -549,17 +647,45 @@ mod tests {
         }
     }
 
-    /// 绕 z 弯曲子块：k(v1, rz1) = 6EIz/L²（正号）
+    /// 局部 12×12 矩阵的行主序索引。
+    fn at(row: usize, col: usize) -> usize {
+        row * 12 + col
+    }
+
+    /// 绕 z 弯曲子块：Euler 时 `k(v1, rz1) = 6EIz/L²`（正号）；
+    /// Timoshenko 时为 `6EIz/(L²(1+φ_z))`，且绕 y 的 6L 项符号相反。
     #[test]
     fn bending_about_z_block() {
-        let f = Frame3D::new(1, [1, 2], 200e9, 0.01, 1e-3, 2e-3, 1e-3);
         let l = 5.0;
+        let (e, a, iy, iz) = (200e9, 0.01, 1e-3, 2e-3);
+        let eiz = e * iz;
+        let eiy = e * iy;
+
+        // ── Euler–Bernoulli 对拍开关：A_s = ∞ → φ = 0 ──
+        let f = Frame3D::new(1, [1, 2], e, 0.3, a, iy, iz, 1e-3).with_euler_bernoulli();
         let k = f.local_stiffness(l);
-        let eiz = 200e9 * 2e-3;
         // v1 = index 1, rz1 = index 5
-        assert!((k[1 * 12 + 5] - 6.0 * eiz / (l * l)).abs() / (6.0 * eiz / (l * l)) < 1e-12);
+        let expect = 6.0 * eiz / (l * l);
+        assert!((k[at(1, 5)] - expect).abs() / expect < 1e-12);
         // w1 = index 2, ry1 = index 4 → 绕 y 弯曲，符号为负
-        let eiy = 200e9 * 1e-3;
-        assert!((k[2 * 12 + 4] + 6.0 * eiy / (l * l)).abs() / (6.0 * eiy / (l * l)) < 1e-12);
+        let expect = 6.0 * eiy / (l * l);
+        assert!((k[at(2, 4)] + expect).abs() / expect < 1e-12);
+
+        // ── 默认 Timoshenko：6L 项被 1/(1+φ) 折减 ──
+        let f = Frame3D::new(1, [1, 2], e, 0.3, a, iy, iz, 1e-3);
+        let g = f.shear_modulus();
+        let as_ = SHEAR_FACTOR_RECT * a;
+        let phi_z = 12.0 * e * iz / (g * as_ * l * l);
+        let phi_y = 12.0 * e * iy / (g * as_ * l * l);
+        let k = f.local_stiffness(l);
+        let expect = 6.0 * eiz / ((1.0 + phi_z) * l * l);
+        assert!((k[at(1, 5)] - expect).abs() / expect < 1e-12);
+        let expect = 6.0 * eiy / ((1.0 + phi_y) * l * l);
+        assert!((k[at(2, 4)] + expect).abs() / expect < 1e-12);
+        // 转动–转动项 (4+φ)L²·EI/(L³(1+φ))：k(v1, v1) 只用 φ_z
+        let k11 = eiz / (l * l * l * (1.0 + phi_z)) * 12.0;
+        assert!((k[at(1, 1)] - k11).abs() / k11 < 1e-12);
+        // 对称
+        assert!((k[at(1, 5)] - k[at(5, 1)]).abs() < 1e-9 * k[at(1, 1)].abs().max(1.0));
     }
 }
