@@ -277,6 +277,17 @@ impl FemModel {
     /// 添加**空间框架单元**（2 节点，每节点 6 自由度）。
     ///
     /// 局部 x 轴沿杆轴，局部 y 轴取全局 x–y 平面内与杆轴垂直的方向。
+    ///
+    /// **默认 Timoshenko（含剪切变形）**：剪切面积 `A_s = κ·A`（矩形截面
+    /// `κ = 5/6`，见 `fem_core::element::frame3d::SHEAR_FACTOR_RECT`），
+    /// 剪切模量 `G = E/(2(1+ν))`；**扭转刚度 `GJ` 也用同一个 `G`**。
+    ///
+    /// * `nu` —— 泊松比。`None` → **0.3**。⚠️ 0.3 只是**本 wasm 绑定层**的缺省，
+    ///   内核 `Frame3D::new` 要求调用方必填 ν（不再写死 0.3）。
+    /// * `as_y` / `as_z` —— 局部 y / z 向剪切面积。`None` → `κ·A`。
+    ///   `as_y` 用于**绕 z** 弯曲（局部 y 向剪力），`as_z` 用于**绕 y** 弯曲。
+    ///   传 JS `Number.POSITIVE_INFINITY`（Rust `f64::INFINITY`）即该方向退化为
+    ///   Euler–Bernoulli，可作为与经典梁理论对拍的开关。
     #[wasm_bindgen(js_name = addFrame3D)]
     #[allow(clippy::too_many_arguments)]
     pub fn add_frame3d(
@@ -294,9 +305,14 @@ impl FemModel {
         udl_y: Option<f64>,
         udl_z: Option<f64>,
         density: Option<f64>,
+        nu: Option<f64>,
+        as_y: Option<f64>,
+        as_z: Option<f64>,
     ) -> Result<(), wasm_bindgen::JsError> {
-        use fem_core::element::frame3d::Releases3D;
-        let mut el = Frame3D::new(id, [n1, n2], e, a, iy, iz, j).with_releases(
+        use fem_core::element::frame3d::{Releases3D, SHEAR_FACTOR_RECT};
+        // 0.3 仅是 wasm 层的兼容缺省；内核不假定 ν
+        let nu = nu.unwrap_or(0.3);
+        let mut el = Frame3D::new(id, [n1, n2], e, nu, a, iy, iz, j).with_releases(
             if hinge1 {
                 Releases3D::hinge()
             } else {
@@ -308,6 +324,13 @@ impl FemModel {
                 Releases3D::fixed()
             },
         );
+        // 只在显式给出剪切面积时覆盖，缺省方向仍用 κ·A（矩形截面）
+        if as_y.is_some() || as_z.is_some() {
+            el = el.with_shear_areas(
+                as_y.unwrap_or(SHEAR_FACTOR_RECT * a),
+                as_z.unwrap_or(SHEAR_FACTOR_RECT * a),
+            );
+        }
         if let Some(w) = udl_y {
             el = el.with_udl(w, udl_z.unwrap_or(0.0));
         } else if let Some(w) = udl_z {
