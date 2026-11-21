@@ -79,15 +79,12 @@ fn corotational3d_small_deflection_matches_linear() {
                 )))
                 .unwrap();
             } else {
-                m.add_element(Box::new(Frame3D::new(
-                    k as u32 + 1,
-                    [k as u32 + 1, k as u32 + 2],
-                    E,
-                    A,
-                    I,
-                    I,
-                    1.0e-4,
-                )))
+                // 共旋单元用的是 Euler–Bernoulli 局部刚度（无剪切变形），
+                // 故线性对照也必须显式 `A_s = ∞`；ν = 0.3 显式给出。
+                m.add_element(Box::new(
+                    Frame3D::new(k as u32 + 1, [k as u32 + 1, k as u32 + 2], E, 0.3, A, I, I, 1.0e-4)
+                        .with_euler_bernoulli(),
+                ))
                 .unwrap();
             }
         }
