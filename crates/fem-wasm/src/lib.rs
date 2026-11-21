@@ -393,6 +393,42 @@ impl FemModel {
             .map_err(to_js_error)
     }
 
+    /// 添加**弹簧支座**：把节点 `node` 的分量 `comp` 用刚度 `k` 连到地面。
+    ///
+    /// ## 单位与语义（bio 侧接线必读）
+    ///
+    /// * `comp = 0/1/2`（平动）：`k` 单位 **N/m**；
+    /// * `comp = 3/4/5`（转动）：`k` 单位 **N·m/rad**；
+    /// * `k = 0`：**不连接**（不是无穷大刚度），调用无副作用 —— 6 分量刚度向量
+    ///   （bio 的 `Restraint.springs` / `Support.springs`）可以直接逐分量循环传入；
+    /// * 同一自由度多次调用按**并联**累加（`k_total = Σk`）。
+    ///
+    /// 弹簧只把 `k` 加到该自由度的对角：**增加刚度、不影响质量**，
+    /// 静力（含自重）/模态/时程/屈曲都会自动包含它。它不是单元、不产生 `f_int`。
+    ///
+    /// ## 反力口径
+    ///
+    /// * `solveStatic().springForces[d]` = `k·u`（**与位移同号**，即结构作用在
+    ///   弹簧/地面上的力；工程设计里"弹簧反力"的惯用口径）；
+    /// * `solveStatic().reactions[d]` = `−k·u`（地面经弹簧作用在结构上的力，
+    ///   与固定支座反力同口径）。
+    ///
+    /// ## 冲突
+    ///
+    /// 同一自由度既约束（`fixNode` / `setConstraint`）又加弹簧 → 显式抛
+    /// `INVALID_MODEL`（物理上矛盾）；`k < 0`、`NaN`、`Infinity` 同样抛错。
+    #[wasm_bindgen(js_name = addSpring)]
+    pub fn add_spring(
+        &mut self,
+        node: u32,
+        comp: u32,
+        k: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        self.inner
+            .add_spring(node, comp as usize, k)
+            .map_err(to_js_error)
+    }
+
     /// 添加集中荷载（节点 + 自由度分量）。
     #[wasm_bindgen(js_name = addLoad)]
     pub fn add_load(&mut self, node: u32, comp: u32, value: f64) -> Result<(), wasm_bindgen::JsError> {
@@ -559,6 +595,7 @@ impl FemModel {
         Ok(StaticResult {
             displacements: Float64Array::from(&r.displacements[..]),
             reactions: Float64Array::from(&r.reactions[..]),
+            spring_forces: Float64Array::from(&r.spring_forces[..]),
             element_forces: Float64Array::from(&flat[..]),
             element_force_offsets: Uint32Array::from(&offsets[..]),
             element_ids: Uint32Array::from(&ids[..]),
@@ -577,6 +614,7 @@ impl FemModel {
 pub struct StaticResult {
     displacements: Float64Array,
     reactions: Float64Array,
+    spring_forces: Float64Array,
     element_forces: Float64Array,
     element_force_offsets: Uint32Array,
     element_ids: Uint32Array,
@@ -597,6 +635,17 @@ impl StaticResult {
     #[wasm_bindgen(getter)]
     pub fn reactions(&self) -> Float64Array {
         self.reactions.clone()
+    }
+
+    /// **弹簧力** `k·u`（长度 = 总自由度数；仅弹簧支座自由度非零）。
+    ///
+    /// 符号：**与位移同号**，即结构作用在弹簧/地面上的力（"弹簧反力"）。
+    /// 与 `reactions` 的关系：弹簧自由度上 `springForces[d] = −reactions[d]`。
+    ///
+    /// 平动分量单位 N，转动分量单位 N·m。
+    #[wasm_bindgen(getter, js_name = springForces)]
+    pub fn spring_forces(&self) -> Float64Array {
+        self.spring_forces.clone()
     }
 
     /// **逐单元局部端力**（按单元顺序拼接的 `Float64Array`，与 `elementIds` 一一对应）。

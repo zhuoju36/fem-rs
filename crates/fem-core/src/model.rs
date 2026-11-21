@@ -25,9 +25,13 @@ pub enum DofState {
     /// 正常参与计算
     Active,
     /// 被所有相邻单元端部释放（铰接）→ 该自由度的内力恒为零，
-    /// **从方程组中剔除**（其位移值无物理意义）
+    /// **从方程组中剔除**（其位移值无物理意义）。
+    ///
+    /// 例外：若该自由度上还挂了**弹簧支座**（`Model::add_spring`），
+    /// 弹簧给了它独立的刚度，该自由度仍会进入方程组（见 `analysis::assemble`）。
     Released,
-    /// 无任何单元使用（例如 3-DOF 模型中的纯桁架节点的转角）
+    /// 无任何单元使用（例如 3-DOF 模型中的纯桁架节点的转角），
+    /// 且**没有弹簧**。有弹簧时会进入方程组。
     Unused,
     /// 冲突：部分相邻单元释放、另一部分未释放 → 建模错误（应拆分为两个节点）
     Conflict,
@@ -49,6 +53,9 @@ pub struct Model {
     /// `constraint[node_position][comp]`：`Some(v)` 表示该自由度被约束为 `v`
     /// （`v = 0` 即普通固定；非零即**指定位移**，用于沉降/温度/patch test）
     constraint: Vec<Vec<Option<f64>>>,
+    /// `spring[node_position][comp]`：该自由度到地面（支座）的弹簧刚度
+    /// （平动 N/m，转动 N·m/rad）；`0` = 无弹簧。同一自由度多次添加按**并联**累加。
+    spring: Vec<Vec<f64>>,
 }
 
 impl Model {
@@ -61,6 +68,7 @@ impl Model {
             elements: Vec::new(),
             nodal_mass: Vec::new(),
             constraint: Vec::new(),
+            spring: Vec::new(),
         }
     }
 
@@ -73,6 +81,7 @@ impl Model {
         self.nodes.push(Node { id, xyz });
         self.nodal_mass.push(vec![0.0; self.ndf]);
         self.constraint.push(vec![None; self.ndf]);
+        self.spring.push(vec![0.0; self.ndf]);
         Ok(())
     }
 
@@ -123,18 +132,17 @@ impl Model {
         Ok(())
     }
 
-    /// **设置自由度约束值**（若无则新增，已有则覆盖）。
-    ///
-    /// `value = 0` 即普通固定（[`Model::fix`] 就是它的特例）；非零值即
-    /// **指定位移**，用于支座沉降、温度变形与 patch test。
+    /// 施加**指定位移**（非零约束值），用于支座沉降、温度变形与 patch test。
     ///
     /// 语义：该自由度的位移被**强约束**为 `value`（沿该分量的**全局正方向**；
     /// 竖向沉降若定义"向下为正"，调用方需自行取负号 —— 例如全局 Z 向上时
-    /// 沉降 `δ > 0`（向下）应传 `-δ`）。重复调用**覆盖**旧值，不叠加。
+    /// 沉降 `δ > 0`（向下）应传 `-δ`）。
     ///
-    /// 反力仍由 `R = Σ f_int − F_applied` 给出（推导见 `LinearResult::reactions`）：
-    /// 指定位移只把该行换成 `u_d = value`（耦合项移到右端），节点平衡不被破坏，
-    /// 故固定端/指定端的反力都正确。
+    /// `value = 0` 与 [`Model::fix`] 完全等价（`fix` 就是它的 `value = 0` 特例）。
+    /// 同一自由度重复调用**覆盖**旧值（不是叠加）。
+    ///
+    /// 与弹簧的冲突：同一自由度上不允许同时有约束和弹簧（物理上矛盾），
+    /// 这里会显式报 `INVALID_MODEL`。
     pub fn set_constraint(&mut self, node: u32, comp: usize, value: f64) -> Result<()> {
         let pos = self.node_pos(node)?;
         if comp >= self.ndf {
@@ -146,6 +154,13 @@ impl Model {
         if !value.is_finite() {
             return Err(FemError::Invalid(format!(
                 "节点 {node} 分量 {comp} 的指定位移不是有限值：{value}"
+            )));
+        }
+        let k = self.spring[pos][comp];
+        if k != 0.0 {
+            return Err(FemError::Invalid(format!(
+                "节点 {node} 的自由度 {comp} 同时有弹簧支座（k = {k:.6e}）与位移约束 \
+                 （{value:.6e}）：约束自由度上加弹簧在物理上矛盾，请二选一"
             )));
         }
         self.constraint[pos][comp] = Some(value);
@@ -165,6 +180,62 @@ impl Model {
     /// 约束值（`None` = 自由）。
     pub fn constraint_value(&self, node_pos: usize, comp: usize) -> Option<f64> {
         self.constraint[node_pos][comp]
+    }
+
+    /// 添加**弹簧支座**：把节点 `node` 的分量 `comp` 通过刚度为 `k` 的弹簧连到地面。
+    ///
+    /// ## 单位与语义
+    ///
+    /// * `comp = 0/1/2`（平动）：`k` 单位 **N/m**；
+    /// * `comp = 3/4/5`（转动）：`k` 单位 **N·m/rad**；
+    /// * `k = 0`：**不连接**（不是无穷大刚度），调用无副作用 —— 便于 bio 侧把
+    ///   6 个分量的刚度向量原样循环传入；
+    /// * 同一自由度多次调用按**并联**累加（`k_total = Σk`）。
+    ///
+    /// 弹簧只增加刚度（装配时加到该自由度的对角），**不影响质量**；
+    /// 它也不是单元，不产生 `f_int` —— 见 `LinearResult::reactions` /
+    /// `LinearResult::spring_forces` 的符号说明。
+    ///
+    /// ## 冲突
+    ///
+    /// * `k < 0`、非有限值 → `INVALID_MODEL`；
+    /// * 该自由度已被约束（`fix` / `set_constraint`）→ `INVALID_MODEL`
+    ///   （约束了还加弹簧没有意义；反方向在 `set_constraint` 里同样拒绝）。
+    pub fn add_spring(&mut self, node: u32, comp: usize, k: f64) -> Result<()> {
+        let pos = self.node_pos(node)?;
+        if comp >= self.ndf {
+            return Err(FemError::Dimension(format!(
+                "component {comp} exceeds ndf {}",
+                self.ndf
+            )));
+        }
+        if !k.is_finite() || k < 0.0 {
+            return Err(FemError::Invalid(format!(
+                "节点 {node} 分量 {comp} 的弹簧刚度必须为有限非负值（N/m 或 N·m/rad），实际 {k}"
+            )));
+        }
+        if k == 0.0 {
+            // 0 = 不连接：无操作（生物侧 6 分量向量里 0 很常见）
+            return Ok(());
+        }
+        if let Some(v) = self.constraint[pos][comp] {
+            return Err(FemError::Invalid(format!(
+                "节点 {node} 的自由度 {comp} 已被约束为 {v:.6e}，不能再加弹簧支座：\
+                 约束了还加弹簧在物理上矛盾，请二选一"
+            )));
+        }
+        self.spring[pos][comp] += k;
+        Ok(())
+    }
+
+    /// 节点位置与分量的弹簧刚度（`0` = 无弹簧）。
+    pub fn spring_stiffness(&self, node_pos: usize, comp: usize) -> f64 {
+        self.spring[node_pos][comp]
+    }
+
+    /// 节点位置与分量是否有弹簧支座。
+    pub fn has_spring(&self, node_pos: usize, comp: usize) -> bool {
+        self.spring[node_pos][comp] != 0.0
     }
 
     /// 添加**节点集中质量**（与单元自重生成的质量叠加）。
