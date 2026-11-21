@@ -21,6 +21,8 @@
 //! * 刚性三轴 `R_r`：把 `e₁₀` 转到 `e₁` 的**最短旋转**
 //! * 端部相对转动（局部坐标）：`θ̄ᵢ = T₀ᵀ · axial(R_rᵀ · R(θᵢ))`
 //! * 局部刚度 `C`：扭转 `GJ/l·[1 −1; −1 1]`、两向弯曲 `EI/l·[4 2; 2 4]`
+//!   `G = E/(2(1+ν))` 由构造函数的 `nu` 决定（与 [`Frame3D`](super::frame3d::Frame3D) 同口径；
+//!   早期版本把 `G` 写死成 `E/2.6`，等价于假定 ν=0.3）
 //!
 //! 节点转动用**旋转向量**（3 分量）表示。
 
@@ -33,6 +35,8 @@ pub struct Frame3DCorotational {
     pub id: u32,
     nodes: Vec<u32>,
     pub e: f64,
+    /// 泊松比 `ν`：`G = E/(2(1+ν))`，只进入**扭转**刚度 `GJ`（局部弯曲为 Euler–Bernoulli）。
+    pub nu: f64,
     pub a: f64,
     pub iy: f64,
     pub iz: f64,
@@ -114,10 +118,16 @@ pub fn log_rot(r: &[f64; 9]) -> [f64; 3] {
 }
 
 impl Frame3DCorotational {
+    /// 构造共旋 3D 梁柱单元。
+    ///
+    /// `nu` 决定扭转刚度：`G = E/(2(1+ν))`，与 [`Frame3D::new`](super::frame3d::Frame3D::new)
+    /// 的参数顺序/口径一致（`e, nu, a, iy, iz, j`）。
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: u32,
         nodes: [u32; 2],
         e: f64,
+        nu: f64,
         a: f64,
         iy: f64,
         iz: f64,
@@ -127,11 +137,23 @@ impl Frame3DCorotational {
             id,
             nodes: nodes.to_vec(),
             e,
+            nu,
             a,
             iy,
             iz,
             j,
         }
+    }
+
+    /// 剪切模量 `G = E/(2(1+ν))`（与 `Frame3D::shear_modulus` 同口径）。
+    pub fn shear_modulus(&self) -> f64 {
+        self.e / (2.0 * (1.0 + self.nu))
+    }
+
+    /// 覆盖泊松比（同时改变扭转刚度 `GJ` 与扭转角）。
+    pub fn with_nu(mut self, nu: f64) -> Self {
+        self.nu = nu;
+        self
     }
 
     /// 初始三轴（列向量 = 局部轴在全局中的方向），返回 [e1, e2, e3]。
@@ -240,8 +262,10 @@ impl Frame3DCorotational {
             dot3(t0[2], gj),
         ];
 
-        // 局部转动刚度：扭转 + 两向弯曲（G 取 ν=0.3 的 E/2.6）
-        let g_shear = self.e / 2.6;
+        // 局部转动刚度：扭转 + 两向弯曲。
+        // `G = E/(2(1+ν))` 跟随构造参数 `nu`（与 Frame3D 同口径）；
+        // 旧实现写死 `E/2.6`，等于对所有材料强制 ν=0.3。
+        let g_shear = self.shear_modulus();
         let kt = g_shear * self.j / l;
         let ky = self.e * self.iz / l;
         let kz = self.e * self.iy / l;

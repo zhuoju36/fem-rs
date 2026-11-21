@@ -44,7 +44,7 @@ fn corotational3d_rigid_rotation_is_objective() {
         u[9 + i] = rv[i];
         u[3 + i] = rv[i];
     }
-    let el = Frame3DCorotational::new(1, [1, 2], E, A, I, I, 1.0e-4);
+    let el = Frame3DCorotational::new(1, [1, 2], E, 0.3, A, I, I, 1.0e-4);
     let ctx = ElemCtx { coords: &coords, u: &u, dof_index: &dof_index };
     let (_, f) = el.tangent(&ctx).unwrap();
     let fmax = f.iter().fold(0.0f64, |m, v| m.max(v.abs()));
@@ -72,6 +72,7 @@ fn corotational3d_small_deflection_matches_linear() {
                     k as u32 + 1,
                     [k as u32 + 1, k as u32 + 2],
                     E,
+                    0.3,
                     A,
                     I,
                     I,
@@ -124,6 +125,7 @@ fn corotational3d_tip_moment_forms_arc() {
                 k as u32 + 1,
                 [k as u32 + 1, k as u32 + 2],
                 E,
+                0.3,
                 A,
                 I,
                 I,
@@ -152,4 +154,47 @@ fn corotational3d_tip_moment_forms_arc() {
     let r_arc = L / theta_target;
     let y_arc = r_arc * (1.0 - theta_target.cos());
     assert_rel(uy.abs(), y_arc, 0.08, "端部横向位移（圆弧）");
+}
+
+/// 扭转角必须跟随 `ν`：`θ = T·L/(G·J)`，两种 `ν` 下 `θ(ν₁)/θ(ν₂) = G(ν₂)/G(ν₁)`。
+///
+/// 旧实现把 `G` 写死成 `E/2.6`（等价于对所有材料强制 `ν=0.3`），
+/// 改 `ν` 对扭转角毫无影响 —— 本条测试专门钉住这一点。
+#[test]
+fn torsional_rotation_follows_poisson_ratio() {
+    let (l, t, jj) = (5.0, 500.0, 1.0e-4);
+    let g = |nu: f64| E / (2.0 * (1.0 + nu));
+    let solve = |nu: f64| {
+        let mut m = Model::new(6);
+        m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+        m.add_node(2, [l, 0.0, 0.0]).unwrap();
+        m.add_element(Box::new(Frame3DCorotational::new(
+            1,
+            [1, 2],
+            E,
+            nu,
+            A,
+            I,
+            I,
+            jj,
+        )))
+        .unwrap();
+        m.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+        let mut loads = Loads::new();
+        loads.insert((2, 3), t); // 绕 x 的扭矩
+        fem_core::analysis::solve_linear(&m, &loads)
+            .unwrap()
+            .displacements[9] // 节点2 的 rx
+    };
+
+    let (th2, th3) = (solve(0.2), solve(0.3));
+    assert_rel(th3, t * l / (g(0.3) * jj), 1e-6, "ν=0.3 扭转角");
+    assert_rel(th2, t * l / (g(0.2) * jj), 1e-6, "ν=0.2 扭转角");
+    assert_rel(th2 / th3, g(0.3) / g(0.2), 1e-6, "扭转角比值 = G 比值");
+    // G(0.3)/G(0.2) = 2.4/2.6 = 12/13（旧实现恒为 1）
+    assert_rel(th2 / th3, 12.0 / 13.0, 1e-6, "ν=0.2 vs 0.3 的扭转角比值");
+    assert!(
+        (th2 / th3 - 1.0).abs() > 0.05,
+        "改 ν 必须显著改变扭转角（旧实现写死 E/2.6，比值恒为 1）"
+    );
 }
