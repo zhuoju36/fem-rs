@@ -73,6 +73,20 @@ impl Default for NonlinearOptions {
     }
 }
 
+/// 单个**已收敛**载荷增量步的诊断快照（只读输出，不参与算法）。
+///
+/// 用于从**一次**求解恢复完整载荷-位移路径（基准测试/稳定性诊断）。
+/// 折半重试的失败试探步不会出现在这里。
+#[derive(Debug, Clone)]
+pub struct StepSnapshot {
+    /// 该步收敛后的载荷因子（外荷载与指定位移按同一 λ 缩放）
+    pub load_factor: f64,
+    /// 该步收敛后的**总自由度**位移向量（长度 = `Model::n_dofs()`）
+    pub displacements: Vec<f64>,
+    /// 该步的 Newton 迭代次数
+    pub iterations: usize,
+}
+
 /// 非线性求解结果。
 #[derive(Debug, Clone)]
 pub struct NonlinearResult {
@@ -103,6 +117,11 @@ pub struct NonlinearResult {
     /// ⚠️ 只有当 `load_steps` 足够、且没有折半重试时，"每次迭代 ≈ 一个数量级的
     /// 平方下降"才可直接从该序列读出（见 `tests/corotational_nonlinear_api.rs`）。
     pub residual_history: Vec<Vec<f64>>,
+    /// **逐步诊断快照**（长度 = `steps`）：每个成功收敛的增量步记录
+    /// `(载荷因子, 总位移向量, 迭代数)`，可直接拼出完整载荷-位移路径。
+    ///
+    /// 与 `step_iterations` 一一对应；失败/折半的试探步不记录。
+    pub step_history: Vec<StepSnapshot>,
     /// 是否收敛到 load_factor = 1
     pub converged: bool,
     /// 耗时（ms）
@@ -288,7 +307,7 @@ pub fn solve_static_nonlinear(
             }
         }
         return Ok(NonlinearResult {
-            displacements: u,
+            displacements: u.clone(),
             reactions,
             element_forces,
             load_factor: 1.0,
@@ -296,6 +315,11 @@ pub fn solve_static_nonlinear(
             total_iterations: 0,
             step_iterations: vec![0],
             residual_history: Vec::new(),
+            step_history: vec![StepSnapshot {
+                load_factor: 1.0,
+                displacements: u,
+                iterations: 0,
+            }],
             converged: true,
             total_ms: t0.elapsed().as_secs_f64() * 1e3,
         });
@@ -317,6 +341,7 @@ pub fn solve_static_nonlinear(
     let mut total_iters = 0usize;
     let mut step_iterations: Vec<usize> = Vec::new();
     let mut residual_history: Vec<Vec<f64>> = Vec::new();
+    let mut step_history: Vec<StepSnapshot> = Vec::new();
 
     while applied < 1.0 - 1e-12 {
         let target = (applied + dlam).min(1.0);
@@ -395,6 +420,11 @@ pub fn solve_static_nonlinear(
             steps += 1;
             step_iterations.push(step_iters);
             residual_history.push(hist);
+            step_history.push(StepSnapshot {
+                load_factor: applied,
+                displacements: u.clone(),
+                iterations: step_iters,
+            });
             cutbacks = 0;
             // 折半后**逐步恢复**名义步长：否则一次折半会让后续所有步都变细，
             // 载荷步被永久切成几百步（既慢，又偏离用户给的 load_steps 语义）。
@@ -444,6 +474,7 @@ pub fn solve_static_nonlinear(
         total_iterations: total_iters,
         step_iterations,
         residual_history,
+        step_history,
         converged: applied >= 1.0 - 1e-12,
         total_ms: t0.elapsed().as_secs_f64() * 1e3,
     })
