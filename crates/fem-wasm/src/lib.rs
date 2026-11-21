@@ -371,6 +371,209 @@ impl FemModel {
         self.inner.fix(node, &comps).map_err(to_js_error)
     }
 
+    /// 施加**非零指定位移**（沉降 / 强制位移 / 给定位形）。
+    ///
+    /// 与 `fixNode` 的区别只是"约束值非零"。在 `solveNonlinear` 里，指定位移
+    /// 与荷载走**同一条 λ 路径**：第 k 个载荷步取 `λ_k·value`，λ=0 时模型未变形。
+    /// 线性入口 `solveStatic` 也支持（一次性施加到 `value`）。
+    #[wasm_bindgen(js_name = prescribeNode)]
+    pub fn prescribe_node(
+        &mut self,
+        node: u32,
+        comp: u32,
+        value: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        self.inner
+            .prescribe(node, comp as usize, value)
+            .map_err(to_js_error)
+    }
+
+    /// 添加**共旋 3D 梁柱单元**（几何非线性：大位移 / 大转动、小应变）。
+    ///
+    /// ## 参数
+    ///
+    /// 参数表与 [`Self::add_frame3d`] **逐位一致**（尾部可选参数向后兼容），
+    /// 便于 bio 侧两套单元共用同一个单元定义对象：
+    /// `(id, n1, n2, e, a, iy, iz, j, hinge1, hinge2, udl_y, udl_z, density, nu, as_y, as_z)`。
+    ///
+    /// ## 与线性 `addFrame3D` 的**能力差异**（不支持的一律显式报错，不静默忽略）
+    ///
+    /// | 参数 | 共旋单元 | 原因 / bio 侧改法 |
+    /// |------|----------|-------------------|
+    /// | `nu` | ✅ 支持 | 只进扭转刚度 `G = E/(2(1+ν))`；`None` → 0.3（wasm 层缺省）|
+    /// | `hinge1/hinge2` | ❌ 报 `NOT_IMPLEMENTED` | 共旋局部刚度没有做静力凝聚；铰接处**拆节点**建模 |
+    /// | `udl_y/udl_z` | ❌ 报 `NOT_IMPLEMENTED` | 随动/死荷载的分布力在共旋构形下要单独定义；改用 `addLoad` 施加等效节点力（端弯矩也要加）|
+    /// | `density` | ❌ 报 `NOT_IMPLEMENTED` | 非线性求解目前没有重力项；自重改用 `addLoad` 等效节点力 |
+    /// | `as_y/as_z` | ⚠️ 只接受 `Infinity`/省略 | 共旋单元局部刚度是 **Euler–Bernoulli**（无剪切变形）；传有限值会报错 |
+    ///
+    /// ## 数值约定
+    ///
+    /// * 每节点 6 自由度 `[u, v, w, θx, θy, θz]`，**转动自由度是旋转向量**（弧度，
+    ///   不是小角度近似的线性化量）；大转动下 `θ` 可达 O(1)。
+    /// * 单元内力/切线由**应变能数值微分**给出（见
+    ///   `fem_core::element::frame3d_corotational` 的模块文档），客观性由
+    ///   `solveNonlinear` 的刚体旋转验收保证。
+    /// * **不能**与力控制下的线性入口混用：共旋单元只有 `solveNonlinear` 会用它，
+    ///   `solveStatic` 会把它当线性单元（在零构形取一次切线）—— 大位移模型别这么用。
+    #[wasm_bindgen(js_name = addFrame3DCorotational)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_frame3d_corotational(
+        &mut self,
+        id: u32,
+        n1: u32,
+        n2: u32,
+        e: f64,
+        a: f64,
+        iy: f64,
+        iz: f64,
+        j: f64,
+        hinge1: bool,
+        hinge2: bool,
+        udl_y: Option<f64>,
+        udl_z: Option<f64>,
+        density: Option<f64>,
+        nu: Option<f64>,
+        as_y: Option<f64>,
+        as_z: Option<f64>,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        use fem_core::element::frame3d_corotational::Frame3DCorotational;
+        if hinge1 || hinge2 {
+            return Err(unsupported(
+                "共旋单元不支持端部释放（hinge1/hinge2）",
+                "铰接处请拆成两个节点（各自建模），或用带释放的线性 addFrame3D（仅小位移）",
+            ));
+        }
+        if udl_y.map_or(false, |w| w != 0.0) || udl_z.map_or(false, |w| w != 0.0) {
+            return Err(unsupported(
+                "共旋单元不支持 udl（局部均布荷载）",
+                "请用 addLoad 施加等效节点力（两端剪力 + 端弯矩），见报告里的等效公式",
+            ));
+        }
+        if density.map_or(false, |r| r > 0.0) {
+            return Err(unsupported(
+                "共旋单元不支持 density（自重 / 集中质量）",
+                "非线性求解没有重力项；自重请用 addLoad 施加等效节点力",
+            ));
+        }
+        for (v, name) in [(as_y, "as_y"), (as_z, "as_z")] {
+            if let Some(v) = v {
+                if v.is_finite() {
+                    return Err(unsupported(
+                        &format!("共旋单元局部刚度是 Euler–Bernoulli，不支持有限剪切面积 {name}"),
+                        "请省略该参数或传 Number.POSITIVE_INFINITY（Euler–Bernoulli 等价）",
+                    ));
+                }
+            }
+        }
+        let nu = nu.unwrap_or(0.3);
+        let el = Frame3DCorotational::new(id, [n1, n2], e, nu, a, iy, iz, j);
+        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+    }
+
+    /// 添加**共旋桁架单元**（几何非线性：大位移、小应变；张力刚化 / 压杆失稳）。
+    ///
+    /// * 参数：`id, n1, n2, e, a`，末尾可选 `density`。
+    /// * 自由度：取 `min(model.ndf, 3)` 个**平动**分量（共旋桁架没有转角自由度，
+    ///   在 6 自由度模型里也能直接与共旋梁柱混用）。
+    /// * `density` 目前**不支持**（报 `NOT_IMPLEMENTED`）：非线性求解没有重力项，
+    ///   自重请用 `addLoad` 加等效节点力。
+    #[wasm_bindgen(js_name = addTrussCorotational)]
+    pub fn add_truss_corotational(
+        &mut self,
+        id: u32,
+        n1: u32,
+        n2: u32,
+        e: f64,
+        a: f64,
+        density: Option<f64>,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        use fem_core::element::truss_corotational::TrussCorotational;
+        if density.map_or(false, |r| r > 0.0) {
+            return Err(unsupported(
+                "共旋桁架不支持 density（自重 / 集中质量）",
+                "非线性求解没有重力项；自重请用 addLoad 施加等效节点力",
+            ));
+        }
+        let ncomp = self.inner.ndf.min(3);
+        self.inner
+            .add_element(Box::new(TrussCorotational::new(id, [n1, n2], e, a, ncomp)))
+            .map_err(to_js_error)
+    }
+
+    /// **几何非线性静力分析**（Newton–Raphson + 载荷增量 + 自动折半）。
+    ///
+    /// ## 参数
+    ///
+    /// * `load_steps` —— 载荷增量步数（`0` → 缺省 10）。荷载 `addLoad` 与指定位
+    ///   移 `prescribeNode` 一起按 λ = 1/N, 2/N, …, 1 线性加载；
+    /// * `max_iter` —— 每个增量步最大 Newton 迭代次数（`0` → 缺省 50）；
+    /// * `tolerance` —— 残差**相对**容差（`0` → 缺省 1e-8），基准是当前载荷水平
+    ///   `‖λF‖`。实际生效的门槛是 `max(tolerance·‖λF‖, 机器精度地板)`，
+    ///   地板由单元刚度与几何尺度估算（共旋单元约 `ε·EA` 量级），避免为了
+    ///   追求不可达的残差而空转。**实际达到的残差**见 `residualHistory`。
+    ///
+    /// ## 返回
+    ///
+    /// [`NonlinearResultJs`]：位移、端力（CSR 三件套）、反力、每步迭代数与
+    /// 残差历史、是否收敛、最终载荷因子。
+    ///
+    /// ## 载荷步语义（bio 侧必须知道的约定）
+    ///
+    /// * 载荷因子 `load_factor` 只会是 1（收敛）或报错 —— 力控制下不会停在中间；
+    /// * 荷载**方向**在加载过程中不变（死荷载，非随动）；力矩同理；
+    /// * 荷载=0 的工况（纯指定位移，如刚体旋转验收）只需求给定构形下的内力，
+    ///   此时 `steps` = 1、`iterations` = 0。
+    #[wasm_bindgen(js_name = solveNonlinear)]
+    pub fn solve_nonlinear(
+        &mut self,
+        load_steps: u32,
+        max_iter: u32,
+        tolerance: f64,
+    ) -> Result<NonlinearResultJs, wasm_bindgen::JsError> {
+        use fem_core::nonlinear::{solve_static_nonlinear, NonlinearOptions};
+        let opts = NonlinearOptions {
+            max_iter: if max_iter == 0 { 50 } else { max_iter as usize },
+            tol: if tolerance > 0.0 { tolerance } else { 1e-8 },
+            // wasm 只暴露一个容差：关掉能量判据，迭代次数/残差历史只反映残差判据
+            energy_tol: 0.0,
+            load_steps: if load_steps == 0 { 10 } else { load_steps as usize },
+            max_cutbacks: 8,
+        };
+        let r = solve_static_nonlinear(&self.inner, &self.loads, &opts).map_err(to_js_error)?;
+        // 端力：扁平 values + offsets + ids（与 StaticResult 同口径）
+        let mut flat: Vec<f64> = Vec::new();
+        let mut offsets: Vec<u32> = Vec::with_capacity(r.element_forces.len() + 1);
+        let mut ids: Vec<u32> = Vec::with_capacity(r.element_forces.len());
+        offsets.push(0);
+        for ef in &r.element_forces {
+            flat.extend_from_slice(&ef.local);
+            offsets.push(flat.len() as u32);
+            ids.push(ef.element_id);
+        }
+        // 残差历史：同样用 CSR 压成两个数组
+        let mut hist: Vec<f64> = Vec::new();
+        let mut hist_off: Vec<u32> = Vec::with_capacity(r.residual_history.len() + 1);
+        hist_off.push(0);
+        for step in &r.residual_history {
+            hist.extend_from_slice(step);
+            hist_off.push(hist.len() as u32);
+        }
+        Ok(NonlinearResultJs {
+            displacements: Float64Array::from(&r.displacements[..]),
+            reactions: Float64Array::from(&r.reactions[..]),
+            element_forces: Float64Array::from(&flat[..]),
+            element_force_offsets: Uint32Array::from(&offsets[..]),
+            element_ids: Uint32Array::from(&ids[..]),
+            step_iterations: Uint32Array::from(&r.step_iterations.iter().map(|&n| n as u32).collect::<Vec<u32>>()[..]),
+            residual_history: Float64Array::from(&hist[..]),
+            residual_offsets: Uint32Array::from(&hist_off[..]),
+            iterations: r.total_iterations as u32,
+            steps: r.steps as u32,
+            load_factor: r.load_factor,
+            converged: r.converged,
+        })
+    }
+
     /// 添加集中荷载（节点 + 自由度分量）。
     #[wasm_bindgen(js_name = addLoad)]
     pub fn add_load(&mut self, node: u32, comp: u32, value: f64) -> Result<(), wasm_bindgen::JsError> {
@@ -636,6 +839,11 @@ fn to_js_error(e: fem_core::FemError) -> wasm_bindgen::JsError {
     wasm_bindgen::JsError::new(&format!("[{}] {e}", e.code()))
 }
 
+/// 内核**能力边界**的显式报错（不静默忽略参数）。
+fn unsupported(what: &str, hint: &str) -> wasm_bindgen::JsError {
+    wasm_bindgen::JsError::new(&format!("[NOT_IMPLEMENTED] {what}；{hint}"))
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(unused_imports)]
@@ -800,6 +1008,116 @@ impl BucklingResultJs {
     pub fn iterations(&self) -> u32 {
         self.iterations
     }
+    #[wasm_bindgen(getter)]
+    pub fn converged(&self) -> bool {
+        self.converged
+    }
+}
+
+/// **几何非线性静力分析结果**（JS 侧）。
+///
+/// 字段命名与线性 [`StaticResult`] 对齐，便于 bio 侧共用结果读取代码。
+#[wasm_bindgen]
+pub struct NonlinearResultJs {
+    displacements: Float64Array,
+    reactions: Float64Array,
+    element_forces: Float64Array,
+    element_force_offsets: Uint32Array,
+    element_ids: Uint32Array,
+    step_iterations: Uint32Array,
+    residual_history: Float64Array,
+    residual_offsets: Uint32Array,
+    iterations: u32,
+    steps: u32,
+    load_factor: f64,
+    converged: bool,
+}
+
+#[wasm_bindgen]
+impl NonlinearResultJs {
+    /// 最终构形下的全局位移（长度 = 总自由度）。
+    ///
+    /// 转动自由度是**旋转向量**（弧度）；共旋单元在大位移下不动点位移可达跨度的
+    /// 数十个百分点（还有"向支座方向内缩"的轴向位移）。
+    #[wasm_bindgen(getter)]
+    pub fn displacements(&self) -> Float64Array {
+        self.displacements.clone()
+    }
+
+    /// 约束反力（含指定位移处的反力；自由自由度上为 0）。
+    #[wasm_bindgen(getter)]
+    pub fn reactions(&self) -> Float64Array {
+        self.reactions.clone()
+    }
+
+    /// **最终构形下的逐单元端力**（CSR values，与 `elementIds` 一一对应）。
+    ///
+    /// 第 `i` 个单元：`elementForces.slice(offsets[i], offsets[i+1])`，
+    /// 长度 = 该单元自由度数，顺序与内核 `Element::local_u` 一致。
+    ///
+    /// * 共旋梁柱 / 共旋桁架 / 其它无局部转角坐标的单元 → **全局节点分量**下的
+    ///   端力（`Σ相邻单元端力 = 外荷载`，符号约定见 `ElementForces`）；
+    /// * 线性 `addFrame3D` 混用时 → 该单元仍是**局部**端力（12 元组）。
+    ///
+    /// 端力是**当前（变形后）构形**下的内力，不是初始构形。
+    #[wasm_bindgen(getter, js_name = elementForces)]
+    pub fn element_forces(&self) -> Float64Array {
+        self.element_forces.clone()
+    }
+
+    /// 端力偏移量（`Uint32Array`，长度 = 单元数 + 1，首元素恒为 0）。
+    #[wasm_bindgen(getter, js_name = elementForceOffsets)]
+    pub fn element_force_offsets(&self) -> Uint32Array {
+        self.element_force_offsets.clone()
+    }
+
+    /// 单元编号（`Uint32Array`，顺序 = `Model::elements`）。
+    #[wasm_bindgen(getter, js_name = elementIds)]
+    pub fn element_ids(&self) -> Uint32Array {
+        self.element_ids.clone()
+    }
+
+    /// **每步** Newton 迭代次数（`Uint32Array`，长度 = `steps`）。
+    #[wasm_bindgen(getter, js_name = stepIterations)]
+    pub fn step_iterations(&self) -> Uint32Array {
+        self.step_iterations.clone()
+    }
+
+    /// Newton 迭代总次数。
+    #[wasm_bindgen(getter)]
+    pub fn iterations(&self) -> u32 {
+        self.iterations
+    }
+
+    /// **残差历史**（CSR：`residualHistory[residualOffsets[i] .. residualOffsets[i+1]]`
+    /// = 第 `i` 个增量步的相对残差序列 `‖R‖/‖λF‖`）。
+    ///
+    /// 序列首项是该步**未做任何修正前**的残差，末项是收敛时的残差。
+    /// 收敛性诊断（Newton 收敛阶、是否卡在机器精度）都看这个数组。
+    #[wasm_bindgen(getter, js_name = residualHistory)]
+    pub fn residual_history(&self) -> Float64Array {
+        self.residual_history.clone()
+    }
+
+    /// 残差历史偏移量（长度 = `steps` + 1，首元素 0）。
+    #[wasm_bindgen(getter, js_name = residualOffsets)]
+    pub fn residual_offsets(&self) -> Uint32Array {
+        self.residual_offsets.clone()
+    }
+
+    /// 成功完成的增量步数（正常情况下 = `loadSteps`；发生折半重试时会更多）。
+    #[wasm_bindgen(getter)]
+    pub fn steps(&self) -> u32 {
+        self.steps
+    }
+
+    /// 最终达到的载荷因子（力控制下收敛时恒为 1；不足 1 时函数会先报错）。
+    #[wasm_bindgen(getter, js_name = loadFactor)]
+    pub fn load_factor(&self) -> f64 {
+        self.load_factor
+    }
+
+    /// 是否收敛到 `load_factor = 1`。
     #[wasm_bindgen(getter)]
     pub fn converged(&self) -> bool {
         self.converged

@@ -314,66 +314,89 @@ impl Element for Frame3DCorotational {
 
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
         let u0 = ctx.local_u();
-        // 内力 = ∂Π/∂u（中心差分）
+        // 初始长度：差分步长按它取相对量（平动）/ 绝对量（转动，无量纲）
         let p1 = ctx.coords[0];
         let p2 = ctx.coords[1];
         let l0 = ((p2[0] - p1[0]).powi(2)
             + (p2[1] - p1[1]).powi(2)
             + (p2[2] - p1[2]).powi(2))
         .sqrt();
-        // 差分步长：能量法的二阶微分对步长敏感。
-        // 步长过小（1e-8）时，能量的一阶差分在变形后信噪比不足，
-        // 二阶微分出现秩亏（表现为零主元）；过大则有截断误差。
-        // 取 h_disp = L₀·1e-6、h_rot = 1e-6，截断误差 O(h²)≈1e-12 可接受。
-        let h_disp = (l0 * 1e-6).max(1e-9);
-        let h_rot = 1e-6;
-        let step = |j: usize| if j >= 3 && j < 6 || j >= 9 { h_rot } else { h_disp };
-        let mut f = vec![0.0f64; 12];
-        for j in 0..12 {
-            let h = step(j);
-            let mut up = u0.clone();
-            up[j] += h;
-            let ep = self.strain_energy(ctx, &up)?;
-            let mut um = u0.clone();
-            um[j] -= h;
-            let em = self.strain_energy(ctx, &um)?;
-            f[j] = (ep - em) / (2.0 * h);
+        // 内力 = ∂Π/∂u；切线 = ∂²Π/∂u²。
+        //
+        // ## 差分步长的取舍（踩过的坑）
+        //
+        // 中心差分的总误差 = 截断 O(h²)·Π''' + 舍入 ε·Π/h。老的实现取
+        // `h_disp = L₀·1e-6 / h_rot = 1e-6`：**舍入**项占优，切线相对误差约 1e-4，
+        // 且内力的舍入噪声 ε·Π/h 在「小应变 + 大位移」算例里足以把 Newton
+        // 残差卡在 1e-6 N 量级（见 `tests/corotational_objective.rs` 的残差地板说明）。
+        //
+        // 现在的取法：
+        // * 内力用 **4 阶 5 点**格式（截断 (h/L)⁴≈1e-12），步长放大到 `L₀·1e-3 / 1e-3`，
+        //   舍入噪声随之下降 1000 倍；
+        // * 切线仍用二阶中心差分（Hessian 用 4 阶格式代价是 4 倍），步长 `L₀·1e-4 / 1e-4`，
+        //   截断 ≈1e-8、舍入 ≈1e-10 —— Newton 实际收敛阶接近二次（见验收测试）。
+        let h_disp = l0;
+        let step_grad = |j: usize| if (3..6).contains(&j) || j >= 9 { 1e-3 } else { h_disp * 1e-3 };
+        let step_hess = |j: usize| if (3..6).contains(&j) || j >= 9 { 1e-4 } else { h_disp * 1e-4 };
+
+        /// 4 阶 5 点中心差分：f' ≈ [−f(x+2h) + 8f(x+h) − 8f(x−h) + f(x−2h)]/(12h)
+        fn grad4(
+            el: &Frame3DCorotational,
+            ctx: &ElemCtx,
+            u0: &[f64],
+            step: &dyn Fn(usize) -> f64,
+        ) -> Result<[f64; 12]> {
+            let mut f = [0.0f64; 12];
+            for j in 0..12 {
+                let h = step(j);
+                let mut e = [0.0f64; 4];
+                for (k, s) in [-2.0f64, -1.0, 1.0, 2.0].iter().enumerate() {
+                    let mut u = u0.to_vec();
+                    u[j] += s * h;
+                    e[k] = el.strain_energy(ctx, &u)?;
+                }
+                f[j] = (-e[3] + 8.0 * e[2] - 8.0 * e[1] + e[0]) / (12.0 * h);
+            }
+            Ok(f)
         }
-        // 切线 = ∂f/∂u（中心差分）
+
+        /// 2 阶中心差分（只给 Hessian 用；精度足够，代价是 4 阶格式的一半）
+        fn grad2(
+            el: &Frame3DCorotational,
+            ctx: &ElemCtx,
+            u0: &[f64],
+            step: &dyn Fn(usize) -> f64,
+        ) -> Result<[f64; 12]> {
+            let mut f = [0.0f64; 12];
+            for j in 0..12 {
+                let h = step(j);
+                let mut u = u0.to_vec();
+                u[j] += h;
+                let ep = el.strain_energy(ctx, &u)?;
+                u[j] -= 2.0 * h;
+                let em = el.strain_energy(ctx, &u)?;
+                f[j] = (ep - em) / (2.0 * h);
+            }
+            Ok(f)
+        }
+
+        let f = grad4(self, ctx, &u0, &step_grad)?;
+        // 切线 = ∂f/∂u：Hessian 对精度的要求比内力低（它只决定 Newton **路径**，
+        // 不影响收敛终点的残差），因此这里用二阶中心差分，代价减半。
         let mut k = vec![0.0f64; 144];
         for j in 0..12 {
-            let h = step(j);
+            let h = step_hess(j);
             let mut up = u0.clone();
             up[j] += h;
-            let mut fp = vec![0.0f64; 12];
-            for a in 0..12 {
-                let ha = step(a);
-                let mut u2 = up.clone();
-                u2[a] += ha;
-                let ep = self.strain_energy(ctx, &u2)?;
-                let mut u3 = up.clone();
-                u3[a] -= ha;
-                let em = self.strain_energy(ctx, &u3)?;
-                fp[a] = (ep - em) / (2.0 * ha);
-            }
             let mut um = u0.clone();
             um[j] -= h;
-            let mut fm = vec![0.0f64; 12];
+            let gp = grad2(self, ctx, &up, &step_hess)?;
+            let gm = grad2(self, ctx, &um, &step_hess)?;
             for a in 0..12 {
-                let ha = step(a);
-                let mut u2 = um.clone();
-                u2[a] += ha;
-                let ep = self.strain_energy(ctx, &u2)?;
-                let mut u3 = um.clone();
-                u3[a] -= ha;
-                let em = self.strain_energy(ctx, &u3)?;
-                fm[a] = (ep - em) / (2.0 * ha);
-            }
-            for a in 0..12 {
-                k[a * 12 + j] = (fp[a] - fm[a]) / (2.0 * h);
+                k[a * 12 + j] = (gp[a] - gm[a]) / (2.0 * h);
             }
         }
-        // 对称化
+        // 对称化（数值差分天然不对称；对称化后 LDL^T 才能用）
         for a in 0..12 {
             for b in (a + 1)..12 {
                 let v = 0.5 * (k[a * 12 + b] + k[b * 12 + a]);
@@ -381,7 +404,7 @@ impl Element for Frame3DCorotational {
                 k[b * 12 + a] = v;
             }
         }
-        Ok((k, f))
+        Ok((k, f.to_vec()))
     }
 
     fn self_weight(&self, ctx: &ElemCtx, g: f64) -> Result<Vec<f64>> {
