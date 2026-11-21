@@ -372,117 +372,221 @@ impl FemModel {
         self.inner.fix(node, &comps).map_err(to_js_error)
     }
 
-    /// 设置自由度约束值（**指定位移 / 支座沉降**）。
+    /// 施加**非零指定位移**（沉降 / 强制位移 / 给定位形）。
     ///
-    /// * `value = 0` 与 `fixNode` 完全等价（`fixNode` 就是它按分量的 0 值批量调用）；
-    /// * `value ≠ 0`：把该自由度强制到 `value`，方向沿该分量的**全局正方向**。
-    ///   例：`ndf = 6` 的空间模型中全局 Z 向上，中支座向下沉降 `δ` → 传 `-δ`；
-    ///   水平支座沉降沿 +X → 传 `+δ`。转动的单位是 **rad**。
-    /// * 同一自由度重复调用**覆盖**旧值（不叠加）。
-    ///
-    /// 指定位移端的反力同样出现在 `solveStatic().reactions` 中：
-    /// `R = Σ f_int − F_applied` 对非零指定位移依然成立（节点平衡未被破坏）。
-    #[wasm_bindgen(js_name = setConstraint)]
-    pub fn set_constraint(
+    /// 与 `fixNode` 的区别只是"约束值非零"。在 `solveNonlinear` 里，指定位移
+    /// 与荷载走**同一条 λ 路径**：第 k 个载荷步取 `λ_k·value`，λ=0 时模型未变形。
+    /// 线性入口 `solveStatic` 也支持（一次性施加到 `value`）。
+    #[wasm_bindgen(js_name = prescribeNode)]
+    pub fn prescribe_node(
         &mut self,
         node: u32,
         comp: u32,
         value: f64,
     ) -> Result<(), wasm_bindgen::JsError> {
         self.inner
-            .set_constraint(node, comp as usize, value)
+            .prescribe(node, comp as usize, value)
             .map_err(to_js_error)
     }
 
-    /// 添加**弹簧支座**：把节点 `node` 的分量 `comp` 用刚度 `k` 连到地面。
+    /// 添加**共旋 3D 梁柱单元**（几何非线性：大位移 / 大转动、小应变）。
     ///
-    /// ## 单位与语义（bio 侧接线必读）
+    /// ## 参数
     ///
-    /// * `comp = 0/1/2`（平动）：`k` 单位 **N/m**；
-    /// * `comp = 3/4/5`（转动）：`k` 单位 **N·m/rad**；
-    /// * `k = 0`：**不连接**（不是无穷大刚度），调用无副作用 —— 6 分量刚度向量
-    ///   （bio 的 `Restraint.springs` / `Support.springs`）可以直接逐分量循环传入；
-    /// * 同一自由度多次调用按**并联**累加（`k_total = Σk`）。
+    /// 参数表与 [`Self::add_frame3d`] **逐位一致**（尾部可选参数向后兼容），
+    /// 便于 bio 侧两套单元共用同一个单元定义对象：
+    /// `(id, n1, n2, e, a, iy, iz, j, hinge1, hinge2, udl_y, udl_z, density, nu, as_y, as_z)`。
     ///
-    /// 弹簧只把 `k` 加到该自由度的对角：**增加刚度、不影响质量**，
-    /// 静力（含自重）/模态/时程/屈曲都会自动包含它。它不是单元、不产生 `f_int`。
+    /// ## 与线性 `addFrame3D` 的**能力差异**（不支持的一律显式报错，不静默忽略）
     ///
-    /// ⚠️ `solveStaticNonlinear`（Newton 非线性静力）的装配只遍历单元，
-    /// **不包含**节点弹簧：在含弹簧的模型上做非线性静力会静默忽略弹簧。
-    /// 需要弹簧参与非线性时，请改用 `addLink` 把它建成单元。
+    /// | 参数 | 共旋单元 | 原因 / bio 侧改法 |
+    /// |------|----------|-------------------|
+    /// | `nu` | ✅ 支持 | 只进扭转刚度 `G = E/(2(1+ν))`；`None` → 0.3（wasm 层缺省）|
+    /// | `hinge1/hinge2` | ❌ 报 `NOT_IMPLEMENTED` | 共旋局部刚度没有做静力凝聚；铰接处**拆节点**建模 |
+    /// | `udl_y/udl_z` | ❌ 报 `NOT_IMPLEMENTED` | 随动/死荷载的分布力在共旋构形下要单独定义；改用 `addLoad` 施加等效节点力（端弯矩也要加）|
+    /// | `density` | ❌ 报 `NOT_IMPLEMENTED` | 非线性求解目前没有重力项；自重改用 `addLoad` 等效节点力 |
+    /// | `as_y/as_z` | ⚠️ 只接受 `Infinity`/省略 | 共旋单元局部刚度是 **Euler–Bernoulli**（无剪切变形）；传有限值会报错 |
     ///
-    /// ## 反力口径
+    /// ## 数值约定
     ///
-    /// * `solveStatic().springForces[d]` = `k·u`（**与位移同号**，即结构作用在
-    ///   弹簧/地面上的力；工程设计里"弹簧反力"的惯用口径）；
-    /// * `solveStatic().reactions[d]` = `−k·u`（地面经弹簧作用在结构上的力，
-    ///   与固定支座反力同口径）。
+    /// * 每节点 6 自由度 `[u, v, w, θx, θy, θz]`，**转动自由度是旋转向量**（弧度，
+    ///   不是小角度近似的线性化量）；大转动下 `θ` 可达 O(1)。
+    /// * 单元内力/切线由**应变能数值微分**给出（见
+    ///   `fem_core::element::frame3d_corotational` 的模块文档），客观性由
+    ///   `solveNonlinear` 的刚体旋转验收保证。
+    /// ## 与其它入口的关系
     ///
-    /// ## 冲突
+    /// * `solveNonlinear` —— **唯一**正确的用法（当前构形上迭代）；
+    /// * `solveStatic` / `solveStaticWithGravity` —— 会在**零构形**取一次切线，
+    ///   等价于一根线性 Euler–Bernoulli 梁；小位移下可用，大位移下结果无意义；
+    /// * `solveModal` —— 共旋单元没有集中质量（`lumped_mass` 为 0），质量矩阵会奇异；
+    /// * `solveBuckling` —— 共旋单元未实现 `geometric_stiffness`，会显式报
+    ///   `NOT_IMPLEMENTED`（几何刚度已经在单元切线里，用 `solveNonlinear` 做
+    ///   增量加载即可看到失稳）；
+    /// * `solveTransient` —— 无质量，不支持。
     ///
-    /// 同一自由度既约束（`fixNode` / `setConstraint`）又加弹簧 → 显式抛
-    /// `INVALID_MODEL`（物理上矛盾）；`k < 0`、`NaN`、`Infinity` 同样抛错。
-    #[wasm_bindgen(js_name = addSpring)]
-    pub fn add_spring(
-        &mut self,
-        node: u32,
-        comp: u32,
-        k: f64,
-    ) -> Result<(), wasm_bindgen::JsError> {
-        self.inner
-            .add_spring(node, comp as usize, k)
-            .map_err(to_js_error)
-    }
-
-    /// 添加**线性 Link 单元**：零长度两节点、**全局坐标**下 6 个对角刚度。
+    /// ## 重复求解的状态语义
     ///
-    /// `k1 k2 k3` = 全局 X/Y/Z 平动刚度（**N/m**）；
-    /// `k4 k5 k6` = 绕全局 X/Y/Z 的转动刚度（**N·m/rad**）。
-    ///
-    /// ## 语义
-    ///
-    /// * 两个节点通常**坐标重合**（零长度）；内核**完全不使用节点坐标**，
-    ///   即 Link 的刚度与两节点相对位置无关 —— 这样避免"坐标略有差异时
-    ///   局部轴翻转"的隐蔽错误。
-    /// * 每个分量是一根弹簧：`F_c = k_c·(u_c2 − u_c1)`，两节点等值反号耦合；
-    ///   刚体平移/转动不产生内力。
-    /// * `k = 0` 表示该分量**不连接**（不是无穷大刚度）。⚠️ 若某个自由度
-    ///   既没有 Link 刚度、也没有其它单元/约束提供刚度，整体矩阵会奇异
-    ///   （明确报 `MATRIX_SINGULAR`）—— 这是"不连接"的直接后果。
-    /// * **正负号**：转角/力矩沿全局轴右手定则，`k4..k6` 取正值；扭矩方向
-    ///   由两节点相对转角 `θ2 − θ1` 的符号决定。
-    /// * Link 是弹簧、**没有质量也不产生自重**：模态/时程的质量矩阵不受影响。
-    ///
-    /// ## 数值提示
-    ///
-    /// ⚠️ 用 `k = 1e15` 之类的大刚度模拟刚接会恶化整体条件数（与相邻单元
-    /// 刚度差太多），求解精度与迭代法收敛都会受损。经验上弹性连接刚度与
-    /// 相邻构件刚度的量级差**不建议超过 3 个数量级**；真正的刚接请直接
-    /// **共用节点**（固结），不要用大刚度 Link。
-    ///
-    /// ## 端力导出
-    ///
-    /// `solveStatic().elementForces` 中 Link 给出 **12 元组**，顺序
-    /// `[Fx1,Fy1,Fz1,Mx1,My1,Mz1,Fx2,Fy2,Fz2,Mx2,My2,Mz2]`，全部为**全局分量**，
-    /// 符号与其它单元一致（节点作用在单元上的力）；节点2 一侧与节点1 等值反号。
-    #[wasm_bindgen(js_name = addLink)]
+    /// 共旋单元是**无状态**的（应变能只由当前位移决定），同一个模型对象连续调用
+    /// `solveNonlinear` 互不影响。若模型里混入了有状态单元（如塑性单元），后一次
+    /// 求解会**接着**上一次的已提交状态继续（与 native 内核一致）。
+    #[wasm_bindgen(js_name = addFrame3DCorotational)]
     #[allow(clippy::too_many_arguments)]
-    pub fn add_link(
+    pub fn add_frame3d_corotational(
         &mut self,
         id: u32,
         n1: u32,
         n2: u32,
-        k1: f64,
-        k2: f64,
-        k3: f64,
-        k4: f64,
-        k5: f64,
-        k6: f64,
+        e: f64,
+        a: f64,
+        iy: f64,
+        iz: f64,
+        j: f64,
+        hinge1: bool,
+        hinge2: bool,
+        udl_y: Option<f64>,
+        udl_z: Option<f64>,
+        density: Option<f64>,
+        nu: Option<f64>,
+        as_y: Option<f64>,
+        as_z: Option<f64>,
     ) -> Result<(), wasm_bindgen::JsError> {
-        let el = Link::new(id, n1, n2, [k1, k2, k3, k4, k5, k6]);
-        // 早失败：负刚度 / NaN / Infinity 在 addLink 时就报 INVALID_MODEL
-        el.validate().map_err(to_js_error)?;
+        use fem_core::element::frame3d_corotational::Frame3DCorotational;
+        if hinge1 || hinge2 {
+            return Err(unsupported(
+                "共旋单元不支持端部释放（hinge1/hinge2）",
+                "铰接处请拆成两个节点（各自建模），或用带释放的线性 addFrame3D（仅小位移）",
+            ));
+        }
+        if udl_y.map_or(false, |w| w != 0.0) || udl_z.map_or(false, |w| w != 0.0) {
+            return Err(unsupported(
+                "共旋单元不支持 udl（局部均布荷载）",
+                "请用 addLoad 施加等效节点力（两端剪力 + 端弯矩），见报告里的等效公式",
+            ));
+        }
+        if density.map_or(false, |r| r > 0.0) {
+            return Err(unsupported(
+                "共旋单元不支持 density（自重 / 集中质量）",
+                "非线性求解没有重力项；自重请用 addLoad 施加等效节点力",
+            ));
+        }
+        for (v, name) in [(as_y, "as_y"), (as_z, "as_z")] {
+            if let Some(v) = v {
+                if v.is_finite() {
+                    return Err(unsupported(
+                        &format!("共旋单元局部刚度是 Euler–Bernoulli，不支持有限剪切面积 {name}"),
+                        "请省略该参数或传 Number.POSITIVE_INFINITY（Euler–Bernoulli 等价）",
+                    ));
+                }
+            }
+        }
+        let nu = nu.unwrap_or(0.3);
+        let el = Frame3DCorotational::new(id, [n1, n2], e, nu, a, iy, iz, j);
         self.inner.add_element(Box::new(el)).map_err(to_js_error)
+    }
+
+    /// 添加**共旋桁架单元**（几何非线性：大位移、小应变；张力刚化 / 压杆失稳）。
+    ///
+    /// * 参数：`id, n1, n2, e, a`，末尾可选 `density`。
+    /// * 自由度：取 `min(model.ndf, 3)` 个**平动**分量（共旋桁架没有转角自由度，
+    ///   在 6 自由度模型里也能直接与共旋梁柱混用）。
+    /// * `density` 目前**不支持**（报 `NOT_IMPLEMENTED`）：非线性求解没有重力项，
+    ///   自重请用 `addLoad` 加等效节点力。
+    #[wasm_bindgen(js_name = addTrussCorotational)]
+    pub fn add_truss_corotational(
+        &mut self,
+        id: u32,
+        n1: u32,
+        n2: u32,
+        e: f64,
+        a: f64,
+        density: Option<f64>,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        use fem_core::element::truss_corotational::TrussCorotational;
+        if density.map_or(false, |r| r > 0.0) {
+            return Err(unsupported(
+                "共旋桁架不支持 density（自重 / 集中质量）",
+                "非线性求解没有重力项；自重请用 addLoad 施加等效节点力",
+            ));
+        }
+        let ncomp = self.inner.ndf.min(3);
+        self.inner
+            .add_element(Box::new(TrussCorotational::new(id, [n1, n2], e, a, ncomp)))
+            .map_err(to_js_error)
+    }
+
+    /// **几何非线性静力分析**（Newton–Raphson + 载荷增量 + 自动折半）。
+    ///
+    /// ## 参数
+    ///
+    /// * `load_steps` —— 载荷增量步数（`0` → 缺省 10）。荷载 `addLoad` 与指定位
+    ///   移 `prescribeNode` 一起按 λ = 1/N, 2/N, …, 1 线性加载；
+    /// * `max_iter` —— 每个增量步最大 Newton 迭代次数（`0` → 缺省 50）；
+    /// * `tolerance` —— 残差**相对**容差（`0` → 缺省 1e-8），基准是当前载荷水平
+    ///   `‖λF‖`。实际生效的门槛是 `max(tolerance·‖λF‖, 机器精度地板)`，
+    ///   地板由单元刚度与几何尺度估算（共旋单元约 `ε·EA` 量级），避免为了
+    ///   追求不可达的残差而空转。**实际达到的残差**见 `residualHistory`。
+    ///
+    /// ## 返回
+    ///
+    /// [`NonlinearResultJs`]：位移、端力（CSR 三件套）、反力、每步迭代数与
+    /// 残差历史、是否收敛、最终载荷因子。
+    ///
+    /// ## 载荷步语义（bio 侧必须知道的约定）
+    ///
+    /// * 载荷因子 `load_factor` 只会是 1（收敛）或报错 —— 力控制下不会停在中间；
+    /// * 荷载**方向**在加载过程中不变（死荷载，非随动）；力矩同理；
+    /// * 荷载=0 的工况（纯指定位移，如刚体旋转验收）只需求给定构形下的内力，
+    ///   此时 `steps` = 1、`iterations` = 0。
+    #[wasm_bindgen(js_name = solveNonlinear)]
+    pub fn solve_nonlinear(
+        &mut self,
+        load_steps: u32,
+        max_iter: u32,
+        tolerance: f64,
+    ) -> Result<NonlinearResultJs, wasm_bindgen::JsError> {
+        use fem_core::nonlinear::{solve_static_nonlinear, NonlinearOptions};
+        let opts = NonlinearOptions {
+            max_iter: if max_iter == 0 { 50 } else { max_iter as usize },
+            tol: if tolerance > 0.0 { tolerance } else { 1e-8 },
+            // wasm 只暴露一个容差：关掉能量判据，迭代次数/残差历史只反映残差判据
+            energy_tol: 0.0,
+            load_steps: if load_steps == 0 { 10 } else { load_steps as usize },
+            max_cutbacks: 8,
+        };
+        let r = solve_static_nonlinear(&self.inner, &self.loads, &opts).map_err(to_js_error)?;
+        // 端力：扁平 values + offsets + ids（与 StaticResult 同口径）
+        let mut flat: Vec<f64> = Vec::new();
+        let mut offsets: Vec<u32> = Vec::with_capacity(r.element_forces.len() + 1);
+        let mut ids: Vec<u32> = Vec::with_capacity(r.element_forces.len());
+        offsets.push(0);
+        for ef in &r.element_forces {
+            flat.extend_from_slice(&ef.local);
+            offsets.push(flat.len() as u32);
+            ids.push(ef.element_id);
+        }
+        // 残差历史：同样用 CSR 压成两个数组
+        let mut hist: Vec<f64> = Vec::new();
+        let mut hist_off: Vec<u32> = Vec::with_capacity(r.residual_history.len() + 1);
+        hist_off.push(0);
+        for step in &r.residual_history {
+            hist.extend_from_slice(step);
+            hist_off.push(hist.len() as u32);
+        }
+        Ok(NonlinearResultJs {
+            displacements: Float64Array::from(&r.displacements[..]),
+            reactions: Float64Array::from(&r.reactions[..]),
+            element_forces: Float64Array::from(&flat[..]),
+            element_force_offsets: Uint32Array::from(&offsets[..]),
+            element_ids: Uint32Array::from(&ids[..]),
+            step_iterations: Uint32Array::from(&r.step_iterations.iter().map(|&n| n as u32).collect::<Vec<u32>>()[..]),
+            residual_history: Float64Array::from(&hist[..]),
+            residual_offsets: Uint32Array::from(&hist_off[..]),
+            iterations: r.total_iterations as u32,
+            steps: r.steps as u32,
+            load_factor: r.load_factor,
+            converged: r.converged,
+        })
     }
 
     /// 添加集中荷载（节点 + 自由度分量）。
@@ -660,6 +764,119 @@ impl FemModel {
             n_system_dofs: r.n_system_dofs as u32,
         })
     }
+
+    /// 设置自由度约束值（**指定位移 / 支座沉降**）。
+    ///
+    /// * `value = 0` 与 `fixNode` 完全等价（`fixNode` 就是它按分量的 0 值批量调用）；
+    /// * `value ≠ 0`：把该自由度强制到 `value`，方向沿该分量的**全局正方向**。
+    ///   例：`ndf = 6` 的空间模型中全局 Z 向上，中支座向下沉降 `δ` → 传 `-δ`；
+    ///   水平支座沉降沿 +X → 传 `+δ`。转动的单位是 **rad**。
+    /// * 同一自由度重复调用**覆盖**旧值（不叠加）。
+    ///
+    /// 指定位移端的反力同样出现在 `solveStatic().reactions` 中：
+    /// `R = Σ f_int − F_applied` 对非零指定位移依然成立（节点平衡未被破坏）。
+    #[wasm_bindgen(js_name = setConstraint)]
+    pub fn set_constraint(
+        &mut self,
+        node: u32,
+        comp: u32,
+        value: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        self.inner
+            .set_constraint(node, comp as usize, value)
+            .map_err(to_js_error)
+    }
+
+    /// 添加**弹簧支座**：把节点 `node` 的分量 `comp` 用刚度 `k` 连到地面。
+    ///
+    /// ## 单位与语义（bio 侧接线必读）
+    ///
+    /// * `comp = 0/1/2`（平动）：`k` 单位 **N/m**；
+    /// * `comp = 3/4/5`（转动）：`k` 单位 **N·m/rad**；
+    /// * `k = 0`：**不连接**（不是无穷大刚度），调用无副作用 —— 6 分量刚度向量
+    ///   （bio 的 `Restraint.springs` / `Support.springs`）可以直接逐分量循环传入；
+    /// * 同一自由度多次调用按**并联**累加（`k_total = Σk`）。
+    ///
+    /// 弹簧只把 `k` 加到该自由度的对角：**增加刚度、不影响质量**，
+    /// 静力（含自重）/模态/时程/屈曲都会自动包含它。它不是单元、不产生 `f_int`。
+    ///
+    /// ⚠️ `solveStaticNonlinear`（Newton 非线性静力）的装配只遍历单元，
+    /// **不包含**节点弹簧：在含弹簧的模型上做非线性静力会静默忽略弹簧。
+    /// 需要弹簧参与非线性时，请改用 `addLink` 把它建成单元。
+    ///
+    /// ## 反力口径
+    ///
+    /// * `solveStatic().springForces[d]` = `k·u`（**与位移同号**，即结构作用在
+    ///   弹簧/地面上的力；工程设计里"弹簧反力"的惯用口径）；
+    /// * `solveStatic().reactions[d]` = `−k·u`（地面经弹簧作用在结构上的力，
+    ///   与固定支座反力同口径）。
+    ///
+    /// ## 冲突
+    ///
+    /// 同一自由度既约束（`fixNode` / `setConstraint`）又加弹簧 → 显式抛
+    /// `INVALID_MODEL`（物理上矛盾）；`k < 0`、`NaN`、`Infinity` 同样抛错。
+    #[wasm_bindgen(js_name = addSpring)]
+    pub fn add_spring(
+        &mut self,
+        node: u32,
+        comp: u32,
+        k: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        self.inner
+            .add_spring(node, comp as usize, k)
+            .map_err(to_js_error)
+    }
+
+    /// 添加**线性 Link 单元**：零长度两节点、**全局坐标**下 6 个对角刚度。
+    ///
+    /// `k1 k2 k3` = 全局 X/Y/Z 平动刚度（**N/m**）；
+    /// `k4 k5 k6` = 绕全局 X/Y/Z 的转动刚度（**N·m/rad**）。
+    ///
+    /// ## 语义
+    ///
+    /// * 两个节点通常**坐标重合**（零长度）；内核**完全不使用节点坐标**，
+    ///   即 Link 的刚度与两节点相对位置无关 —— 这样避免"坐标略有差异时
+    ///   局部轴翻转"的隐蔽错误。
+    /// * 每个分量是一根弹簧：`F_c = k_c·(u_c2 − u_c1)`，两节点等值反号耦合；
+    ///   刚体平移/转动不产生内力。
+    /// * `k = 0` 表示该分量**不连接**（不是无穷大刚度）。⚠️ 若某个自由度
+    ///   既没有 Link 刚度、也没有其它单元/约束提供刚度，整体矩阵会奇异
+    ///   （明确报 `MATRIX_SINGULAR`）—— 这是"不连接"的直接后果。
+    /// * **正负号**：转角/力矩沿全局轴右手定则，`k4..k6` 取正值；扭矩方向
+    ///   由两节点相对转角 `θ2 − θ1` 的符号决定。
+    /// * Link 是弹簧、**没有质量也不产生自重**：模态/时程的质量矩阵不受影响。
+    ///
+    /// ## 数值提示
+    ///
+    /// ⚠️ 用 `k = 1e15` 之类的大刚度模拟刚接会恶化整体条件数（与相邻单元
+    /// 刚度差太多），求解精度与迭代法收敛都会受损。经验上弹性连接刚度与
+    /// 相邻构件刚度的量级差**不建议超过 3 个数量级**；真正的刚接请直接
+    /// **共用节点**（固结），不要用大刚度 Link。
+    ///
+    /// ## 端力导出
+    ///
+    /// `solveStatic().elementForces` 中 Link 给出 **12 元组**，顺序
+    /// `[Fx1,Fy1,Fz1,Mx1,My1,Mz1,Fx2,Fy2,Fz2,Mx2,My2,Mz2]`，全部为**全局分量**，
+    /// 符号与其它单元一致（节点作用在单元上的力）；节点2 一侧与节点1 等值反号。
+    #[wasm_bindgen(js_name = addLink)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_link(
+        &mut self,
+        id: u32,
+        n1: u32,
+        n2: u32,
+        k1: f64,
+        k2: f64,
+        k3: f64,
+        k4: f64,
+        k5: f64,
+        k6: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        let el = Link::new(id, n1, n2, [k1, k2, k3, k4, k5, k6]);
+        // 早失败：负刚度 / NaN / Infinity 在 addLink 时就报 INVALID_MODEL
+        el.validate().map_err(to_js_error)?;
+        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+    }
 }
 
 /// 静力线性分析结果。
@@ -670,6 +887,7 @@ impl FemModel {
 pub struct StaticResult {
     displacements: Float64Array,
     reactions: Float64Array,
+    /// 弹簧支座反力（结构作用于地面，仅弹簧自由度非零）；与 reactions 反号。
     spring_forces: Float64Array,
     element_forces: Float64Array,
     element_force_offsets: Uint32Array,
@@ -691,17 +909,6 @@ impl StaticResult {
     #[wasm_bindgen(getter)]
     pub fn reactions(&self) -> Float64Array {
         self.reactions.clone()
-    }
-
-    /// **弹簧力** `k·u`（长度 = 总自由度数；仅弹簧支座自由度非零）。
-    ///
-    /// 符号：**与位移同号**，即结构作用在弹簧/地面上的力（"弹簧反力"）。
-    /// 与 `reactions` 的关系：弹簧自由度上 `springForces[d] = −reactions[d]`。
-    ///
-    /// 平动分量单位 N，转动分量单位 N·m。
-    #[wasm_bindgen(getter, js_name = springForces)]
-    pub fn spring_forces(&self) -> Float64Array {
-        self.spring_forces.clone()
     }
 
     /// **逐单元局部端力**（按单元顺序拼接的 `Float64Array`，与 `elementIds` 一一对应）。
@@ -756,11 +963,23 @@ impl StaticResult {
     pub fn n_system_dofs(&self) -> u32 {
         self.n_system_dofs
     }
+
+    ///
+    /// 平动分量单位 N，转动分量单位 N·m。
+    #[wasm_bindgen(getter, js_name = springForces)]
+    pub fn spring_forces(&self) -> Float64Array {
+        self.spring_forces.clone()
+    }
 }
 
 /// 把内核错误映射为带稳定错误码的 JS 异常。
 fn to_js_error(e: fem_core::FemError) -> wasm_bindgen::JsError {
     wasm_bindgen::JsError::new(&format!("[{}] {e}", e.code()))
+}
+
+/// 内核**能力边界**的显式报错（不静默忽略参数）。
+fn unsupported(what: &str, hint: &str) -> wasm_bindgen::JsError {
+    wasm_bindgen::JsError::new(&format!("[NOT_IMPLEMENTED] {what}；{hint}"))
 }
 
 #[cfg(test)]
@@ -927,6 +1146,117 @@ impl BucklingResultJs {
     pub fn iterations(&self) -> u32 {
         self.iterations
     }
+    #[wasm_bindgen(getter)]
+    pub fn converged(&self) -> bool {
+        self.converged
+    }
+}
+
+/// **几何非线性静力分析结果**（JS 侧）。
+///
+/// 字段命名与线性 [`StaticResult`] 对齐，便于 bio 侧共用结果读取代码。
+#[wasm_bindgen]
+pub struct NonlinearResultJs {
+    displacements: Float64Array,
+    reactions: Float64Array,
+    element_forces: Float64Array,
+    element_force_offsets: Uint32Array,
+    element_ids: Uint32Array,
+    step_iterations: Uint32Array,
+    residual_history: Float64Array,
+    residual_offsets: Uint32Array,
+    iterations: u32,
+    steps: u32,
+    load_factor: f64,
+    converged: bool,
+}
+
+#[wasm_bindgen]
+impl NonlinearResultJs {
+    /// 最终构形下的全局位移（长度 = 总自由度）。
+    ///
+    /// 转动自由度是**旋转向量**（弧度）；共旋单元在大位移下不动点位移可达跨度的
+    /// 数十个百分点（还有"向支座方向内缩"的轴向位移）。
+    #[wasm_bindgen(getter)]
+    pub fn displacements(&self) -> Float64Array {
+        self.displacements.clone()
+    }
+
+    /// 约束反力（含指定位移处的反力；自由自由度上为 0）。
+    #[wasm_bindgen(getter)]
+    pub fn reactions(&self) -> Float64Array {
+        self.reactions.clone()
+    }
+
+    /// **最终构形下的逐单元端力**（CSR values，与 `elementIds` 一一对应）。
+    ///
+    /// 第 `i` 个单元：`elementForces.slice(offsets[i], offsets[i+1])`，
+    /// 长度 = 该单元自由度数，顺序与内核 `Element::local_u` 一致。
+    ///
+    /// * 共旋梁柱 / 共旋桁架 / 其它无局部转角坐标的单元 → **全局节点分量**下的
+    ///   端力（`Σ相邻单元端力 = 外荷载`，符号约定见 `ElementForces`）；
+    /// * 线性 `addFrame3D` 混用时 → 该单元仍是**局部**端力（12 元组）。
+    ///
+    /// 端力是**当前（变形后）构形**下的内力，不是初始构形。
+    #[wasm_bindgen(getter, js_name = elementForces)]
+    pub fn element_forces(&self) -> Float64Array {
+        self.element_forces.clone()
+    }
+
+    /// 端力偏移量（`Uint32Array`，长度 = 单元数 + 1，首元素恒为 0）。
+    #[wasm_bindgen(getter, js_name = elementForceOffsets)]
+    pub fn element_force_offsets(&self) -> Uint32Array {
+        self.element_force_offsets.clone()
+    }
+
+    /// 单元编号（`Uint32Array`，顺序 = `Model::elements`）。
+    #[wasm_bindgen(getter, js_name = elementIds)]
+    pub fn element_ids(&self) -> Uint32Array {
+        self.element_ids.clone()
+    }
+
+    /// **每步** Newton 迭代次数（`Uint32Array`，长度 = `steps`）。
+    #[wasm_bindgen(getter, js_name = stepIterations)]
+    pub fn step_iterations(&self) -> Uint32Array {
+        self.step_iterations.clone()
+    }
+
+    /// Newton 迭代总次数。
+    #[wasm_bindgen(getter)]
+    pub fn iterations(&self) -> u32 {
+        self.iterations
+    }
+
+    /// **残差历史**（CSR：`residualHistory[residualOffsets[i] .. residualOffsets[i+1]]`
+    /// = 第 `i` 个增量步的相对残差序列 `‖R‖/‖λF‖`）。
+    ///
+    /// 序列首项是该步**未做任何修正前**的残差，末项是最后一次迭代开始时的残差
+    /// （残差判据触发 ⇒ 即收敛残差）。收敛性诊断（Newton 收敛阶、是否贴到机器
+    /// 精度地板）都看这个数组；`Math.log10` 相邻两项之比就是每步的下降量级。
+    #[wasm_bindgen(getter, js_name = residualHistory)]
+    pub fn residual_history(&self) -> Float64Array {
+        self.residual_history.clone()
+    }
+
+    /// 残差历史偏移量（长度 = `steps` + 1，首元素 0）。
+    #[wasm_bindgen(getter, js_name = residualOffsets)]
+    pub fn residual_offsets(&self) -> Uint32Array {
+        self.residual_offsets.clone()
+    }
+
+    /// 成功完成的增量步数（正常情况下 = `loadSteps`；发生折半重试时会更多）。
+    #[wasm_bindgen(getter)]
+    pub fn steps(&self) -> u32 {
+        self.steps
+    }
+
+    /// 最终达到的载荷因子（力控制下收敛时恒为 1；不足 1 时函数会先报错）。
+    #[wasm_bindgen(getter, js_name = loadFactor)]
+    pub fn load_factor(&self) -> f64 {
+        self.load_factor
+    }
+
+    /// 是否收敛到 `load_factor = 1`。
     #[wasm_bindgen(getter)]
     pub fn converged(&self) -> bool {
         self.converged

@@ -15,6 +15,28 @@
 //!
 //! 单元状态协议见 [`crate::element::Element::set_trial`]：
 //! 有状态的单元在 `set_trial` 里更新试探内变量，`commit` 接受、`revert` 丢弃。
+//!
+//! ## 线性单元与几何非线性单元**可以混用**
+//!
+//! 装配的是**同一个残差** `R = λF_ext − Σf_int`：线性单元贡献 `f_int = K·u − f_equiv`
+//! （常数 K），共旋 / 塑性单元贡献当前构形下的内力。两者都是各自势能对位移的导数，
+//! 因此混合模型的平衡方程仍然自洽，Newton 收敛到同一个势能驻点。这也是
+//! **P-Delta** 建模的常用手法（近处构件用共旋、远处构件用线性）。
+//!
+//! ## 指定位移（`Model::prescribe`）
+//!
+//! 非零指定位移按**同一条 λ 路径**线性加载：第 k 步把被指定自由度的值设为
+//! `λ_k·v`。因此 `λ = 0` 时刻模型处于未变形状态，路径连续，可用于：
+//!
+//! * 支座沉降 / 强制位移；
+//! * **刚体旋转客观性检验**：把整根悬臂的端部 6 个自由度按刚体旋转后的构型指定，
+//!   内力必须为零（见 `tests/corotational_nonlinear_api.rs`）。
+//!
+//! ## 自由度筛选
+//!
+//! 进入方程组的自由自由度 = `DofState::Active` ∧ 未被约束。`Unused`（无单元使用，
+//! 如 3-DOF 模型里纯桁架节点的转角）与 `Released`（端部铰释放）自由度被**剔除**：
+//! 前者方程恒为 0，后者内力恒为 0 —— 与线性路径的 `dof_states` 处理一致。
 
 use web_time::Instant;
 
@@ -22,7 +44,7 @@ use crate::analysis::ElementForces;
 use crate::assembly::CooAssembler;
 use crate::element::ElemCtx;
 use crate::error::{FemError, Result};
-use crate::model::Model;
+use crate::model::{DofState, Model};
 
 /// 非线性求解选项。
 #[derive(Debug, Clone)]
@@ -69,6 +91,18 @@ pub struct NonlinearResult {
     pub steps: usize,
     /// Newton 迭代总次数
     pub total_iterations: usize,
+    /// **每步** Newton 迭代次数（长度 = `steps`；用于收敛性诊断）
+    pub step_iterations: Vec<usize>,
+    /// **每步每迭代**的相对残差历史 `‖R‖/‖λF_ext‖`（长度 = `steps`）。
+    ///
+    /// 第 `i` 个增量步的序列长度为 `step_iterations[i] + 1`：
+    /// 第 0 项是**该步第一次迭代前**的残差（载荷增量刚加载完），末项是该步最后一次
+    /// 迭代**开始时**的残差。残差判据触发时末项就是收敛残差；能量判据触发时，
+    /// 末项是最后一次 Newton 修正之前的残差（修正后即判据退出）。
+    ///
+    /// ⚠️ 只有当 `load_steps` 足够、且没有折半重试时，"每次迭代 ≈ 一个数量级的
+    /// 平方下降"才可直接从该序列读出（见 `tests/corotational_nonlinear_api.rs`）。
+    pub residual_history: Vec<Vec<f64>>,
     /// 是否收敛到 load_factor = 1
     pub converged: bool,
     /// 耗时（ms）
@@ -111,6 +145,12 @@ fn external_load(model: &Model, loads: &crate::analysis::Loads) -> Result<Vec<f6
 struct TrialSystem {
     k: CooAssembler,
     fint: Vec<f64>,
+    /// 机器精度下**可分辨的最小力**估计 `64ε·max_e(‖K_e‖∞·(L_e+‖u_e‖∞))`。
+    ///
+    /// 见 [`solve_static_nonlinear`] 里对收敛判据的说明：内力由位移差算出，
+    /// 坐标/位移的舍入 `ε·(L+|u|)` 被刚度放大成 `ε·k·L` 量级的**加性噪声**，
+    /// 这段噪声无法靠迭代消除。判据若要求残差低于它，Newton 会永远"不收敛"。
+    noise: f64,
 }
 
 fn assemble_trial(
@@ -122,6 +162,7 @@ fn assemble_trial(
     let nf = free.len();
     let mut k = CooAssembler::new(nf);
     let mut fint = vec![0.0f64; nf];
+    let mut noise_scale = 0.0f64;
     for el in &model.elements {
         let coords = model.element_coords(el.as_ref())?;
         let dof_index = model.element_dof_indices(el.as_ref())?;
@@ -133,6 +174,27 @@ fn assemble_trial(
         el.set_trial(&ctx)?;
         let (kl, fl) = el.tangent(&ctx)?;
         let m = dof_index.len();
+        // 单元自身尺度：几何尺寸 L_e 与位移幅值
+        let mut l_e = 0.0f64;
+        for a in 0..coords.len() {
+            for b in (a + 1)..coords.len() {
+                let d = [
+                    coords[b][0] - coords[a][0],
+                    coords[b][1] - coords[a][1],
+                    coords[b][2] - coords[a][2],
+                ];
+                l_e = l_e.max((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt());
+            }
+        }
+        let mut u_e = 0.0f64;
+        let mut k_e = 0.0f64;
+        for a in 0..m {
+            u_e = u_e.max(u[dof_index[a]].abs());
+            for b in 0..m {
+                k_e = k_e.max(kl[a * m + b].abs());
+            }
+        }
+        noise_scale = noise_scale.max(k_e * (l_e + u_e));
         for a in 0..m {
             let fa = free_of[dof_index[a]];
             if fa != usize::MAX {
@@ -146,10 +208,15 @@ fn assemble_trial(
             }
         }
     }
-    Ok(TrialSystem { k, fint })
+    Ok(TrialSystem {
+        k,
+        fint,
+        noise: 64.0 * f64::EPSILON * noise_scale,
+    })
 }
 
 /// 非线性静力分析（Newton–Raphson + 载荷增量 + 自动折半）。
+#[allow(clippy::too_many_lines)]
 pub fn solve_static_nonlinear(
     model: &Model,
     loads: &crate::analysis::Loads,
@@ -158,37 +225,84 @@ pub fn solve_static_nonlinear(
     let t0 = Instant::now();
     let n = model.n_dofs();
 
-    // 约束检查：本框架只支持零约束（非零指定位移请用线性路径或分步处理）
-    for pos in 0..model.n_nodes() {
-        for c in 0..model.ndf {
-            if let Some(v) = model.constraint_value(pos, c) {
-                if v != 0.0 {
-                    return Err(FemError::Invalid(
-                        "非线性框架暂不支持非零指定位移".into(),
-                    ));
+    // ---------- 自由度分类 ----------
+    let states = model.dof_states()?;
+    for (pos, row) in states.iter().enumerate() {
+        for (c, st) in row.iter().enumerate() {
+            if *st == DofState::Conflict {
+                return Err(FemError::Invalid(format!(
+                    "节点 {} 的自由度 {} 被部分相邻单元端部释放、部分未释放：\
+                     请把该节点拆分为两个节点（铰接处必须分节点）",
+                    model.node(pos).id,
+                    c
+                )));
+            }
+        }
+    }
+    let mut free: Vec<usize> = Vec::new();
+    let mut free_of = vec![usize::MAX; n];
+    let mut prescribed: Vec<(usize, f64)> = Vec::new();
+    for (pos, row) in states.iter().enumerate() {
+        for (c, st) in row.iter().enumerate() {
+            let d = model.dof_index(pos, c);
+            match model.constraint_value(pos, c) {
+                Some(v) => {
+                    if v != 0.0 {
+                        prescribed.push((d, v));
+                    }
+                }
+                None => {
+                    // Unused / Released 自由度不进入方程组（与线性路径的 dof_states 一致）
+                    if *st == DofState::Active {
+                        free_of[d] = free.len();
+                        free.push(d);
+                    }
                 }
             }
         }
     }
+    let nf = free.len();
+    let f_ext_all = external_load(model, loads)?;
 
-    // 自由自由度
-    let mut free: Vec<usize> = Vec::new();
-    let mut free_of = vec![usize::MAX; n];
-    for pos in 0..model.n_nodes() {
-        for c in 0..model.ndf {
-            if model.constraint_value(pos, c).is_none() {
-                free_of[model.dof_index(pos, c)] = free.len();
-                free.push(model.dof_index(pos, c));
+    // ---------- 无自由自由度：全约束/全指定构形，直接求该构形下的内力 ----------
+    if nf == 0 {
+        if prescribed.is_empty() {
+            return Err(FemError::Invalid("非线性分析：没有自由自由度".into()));
+        }
+        let mut u = vec![0.0f64; n];
+        for &(d, v) in &prescribed {
+            u[d] = v;
+        }
+        let _ = assemble_trial(model, &u, &free, &free_of)?;
+        for el in &model.elements {
+            el.commit();
+        }
+        let (f_int_all, element_forces) = crate::analysis::recover_element_forces(model, &u)?;
+        let mut reactions = vec![0.0f64; n];
+        for pos in 0..model.n_nodes() {
+            for c in 0..model.ndf {
+                if model.constraint_value(pos, c).is_some() {
+                    let d = model.dof_index(pos, c);
+                    reactions[d] = f_int_all[d] - f_ext_all[d];
+                }
             }
         }
-    }
-    let nf = free.len();
-    if nf == 0 {
-        return Err(FemError::Invalid("非线性分析：没有自由自由度".into()));
+        return Ok(NonlinearResult {
+            displacements: u,
+            reactions,
+            element_forces,
+            load_factor: 1.0,
+            steps: 1,
+            total_iterations: 0,
+            step_iterations: vec![0],
+            residual_history: Vec::new(),
+            converged: true,
+            total_ms: t0.elapsed().as_secs_f64() * 1e3,
+        });
     }
 
-    let f_ext_all = external_load(model, loads)?;
     let f_ext: Vec<f64> = free.iter().map(|&g| f_ext_all[g]).collect();
+    let f_ext_norm = f_ext.iter().map(|v| v * v).sum::<f64>().sqrt();
     let f_ref = f_ext
         .iter()
         .fold(0.0f64, |a, v| a.max(v.abs()))
@@ -196,16 +310,24 @@ pub fn solve_static_nonlinear(
 
     let mut u = vec![0.0f64; n];
     let mut applied = 0.0f64;
-    let mut dlam = 1.0 / opts.load_steps.max(1) as f64;
+    let dlam0 = 1.0 / opts.load_steps.max(1) as f64;
+    let mut dlam = dlam0;
     let mut cutbacks = 0usize;
     let mut steps = 0usize;
     let mut total_iters = 0usize;
+    let mut step_iterations: Vec<usize> = Vec::new();
+    let mut residual_history: Vec<Vec<f64>> = Vec::new();
 
     while applied < 1.0 - 1e-12 {
         let target = (applied + dlam).min(1.0);
         let u_saved = u.clone();
+        // 指定位移按同一条 λ 路径加载（λ=0 时未变形，路径连续）
+        for &(d, v) in &prescribed {
+            u[d] = target * v;
+        }
         let mut converged = false;
         let mut step_iters = 0usize;
+        let mut hist: Vec<f64> = Vec::new();
 
         for _iter in 0..opts.max_iter {
             let sys = assemble_trial(model, &u, &free, &free_of)?;
@@ -215,8 +337,24 @@ pub fn solve_static_nonlinear(
                 r[i] = target * f_ext[i] - sys.fint[i];
             }
             let rnorm = r.iter().fold(0.0f64, |a, v| a + v * v).sqrt();
-            let fscale = target * f_ext.iter().fold(0.0f64, |a, v| a + v * v).sqrt();
-            if rnorm <= opts.tol * fscale.max(f_ref * 1e-12) {
+            let f_load = target * f_ext_norm;
+            // 纯指定位移（无外荷载）时用内力范数作相对基准，否则判据无意义
+            let fscale = if f_load > 0.0 {
+                f_load
+            } else {
+                sys.fint.iter().fold(0.0f64, |a, v| a + v * v).sqrt()
+            };
+            hist.push(if fscale > 0.0 { rnorm / fscale } else { 0.0 });
+            // 收敛判据 = 相对判据 + **机器精度地板**
+            //
+            // 地板 `sys.noise` 是"这套浮点运算根本分辨不出的残差"：内力由
+            // 位移差 `(L+u)` 算出，坐标舍入 ε·(L+|u|) 经刚度 k 放大成 ε·k·L
+            // 量级的加性噪声（共旋单元的轴向力 `N = EA·(l−L₀)/L` 最典型：
+            // `l` 的舍入是 ε·L，于是 `N` 的噪声是 ε·EA，与荷载大小无关）。
+            // 没有这条地板时，`tol` 一收紧（或载荷步一变小）求解器就会在噪声
+            // 上反复"不收敛 → 折半 → 更不收敛"，最终在载荷因子 0 处假失败。
+            let tol_abs = opts.tol * fscale.max(f_ref * 1e-12);
+            if rnorm <= tol_abs.max(sys.noise) {
                 converged = true;
                 break;
             }
@@ -255,8 +393,14 @@ pub fn solve_static_nonlinear(
             }
             applied = target;
             steps += 1;
+            step_iterations.push(step_iters);
+            residual_history.push(hist);
             cutbacks = 0;
-            // 成功后若折半过，可逐步恢复步长（简单策略：保持）
+            // 折半后**逐步恢复**名义步长：否则一次折半会让后续所有步都变细，
+            // 载荷步被永久切成几百步（既慢，又偏离用户给的 load_steps 语义）。
+            if dlam < dlam0 {
+                dlam = (dlam * 2.0).min(dlam0);
+            }
         } else {
             for el in &model.elements {
                 el.revert();
@@ -298,6 +442,8 @@ pub fn solve_static_nonlinear(
         load_factor: applied,
         steps,
         total_iterations: total_iters,
+        step_iterations,
+        residual_history,
         converged: applied >= 1.0 - 1e-12,
         total_ms: t0.elapsed().as_secs_f64() * 1e3,
     })
