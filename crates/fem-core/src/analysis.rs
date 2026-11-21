@@ -154,13 +154,72 @@ pub fn recover_element_forces(
     Ok((f_internal, element_forces))
 }
 
+/// 由位移恢复**反力、弹簧力与逐单元端力**（三条求解路径共用）。
+///
+/// * `reactions[d] = Σ f_int − F_applied`，对**约束**与**弹簧支座**自由度计算；
+///   弹簧自由度上该值等于 `−k·u`（地面经弹簧作用在结构上的力）；
+/// * `spring_forces[d] = k·u`（仅弹簧自由度非零，结构作用在地面上的力）；
+/// * `element_forces` 与 [`recover_element_forces`] 同口径。
+fn recover_results(
+    model: &Model,
+    assembly: &Assembly,
+    solution: &[f64],
+) -> Result<(Vec<f64>, Vec<f64>, Vec<ElementForces>)> {
+    let (f_internal, element_forces) = recover_element_forces(model, solution)?;
+    let n = assembly.n;
+    let mut reactions = vec![0.0f64; n];
+    let mut spring_forces = vec![0.0f64; n];
+    for d in 0..n {
+        let k = assembly.spring_k[d];
+        if assembly.fixed[d] {
+            reactions[d] = f_internal[d] - assembly.f_applied[d];
+        } else if k != 0.0 {
+            // 弹簧自由度的节点平衡：F_applied − Σf_int + (−k·u) = 0
+            // ⇒ 反力 R = Σf_int − F_applied = −k·u，弹簧力（结构→地面）= +k·u。
+            spring_forces[d] = k * solution[d];
+            reactions[d] = f_internal[d] - assembly.f_applied[d];
+        }
+    }
+    Ok((reactions, spring_forces, element_forces))
+}
+
 /// 线性静力分析结果。
 #[derive(Debug, Clone)]
 pub struct LinearResult {
-    /// 全局位移（长度 = 总自由度数；被剔除的自由度置 0，其值无物理意义）
+    /// 全局位移（长度 = 总自由度数；被剔除的自由度置 0，其值无物理意义；
+    /// 指定位移（沉降）自由度上就是指定的约束值）
     pub displacements: Vec<f64>,
-    /// 约束反力（非约束自由度为 0）
+    /// **支座对结构的作用力**（长度 = 总自由度数）。
+    ///
+    /// * 被约束自由度：`R = Σ f_int − F_applied`（见下）；
+    /// * **弹簧支座自由度**：同样为 `R = Σ f_int − F_applied`，由节点平衡可化简为
+    ///   `R = −k·u`（地面通过弹簧作用在结构上的力）；
+    /// * 其余自由度为 0。
+    ///
+    /// ## `R = Σ f_int − F_applied` 的推导（含指定位移）
+    ///
+    /// 对任意自由度 `d`，节点平衡为
+    /// `F_applied[d] + R[d] − Σ f_int[d] = 0`（`f_int` 是**节点作用在单元上**的力，
+    /// 故单元作用在节点上的是 `−f_int`；`f_equiv` 已被单元内力吸收，不出现）。
+    /// 于是 `R = Σ f_int − F_applied`。
+    ///
+    /// 该式**与 `d` 是否指定位移无关**：指定位移只是把该行换成 `u_d = v`
+    /// （耦合项移到右端），求解后 `u_d ≡ v` 精确成立，节点平衡仍然成立；
+    /// 因此指定位移支座的反力同样由 `Σ f_int − F_applied` 给出（轴向杆例：
+    /// 一端固定、另一端强制位移 `δ` → 固定端反力 `= −EAδ/L`）。
+    ///
+    /// 弹簧支座的推导同理：弹簧不是单元、不进 `f_int`，但节点平衡多出
+    /// `−k·u_d` 一项，故 `Σ f_int − F_applied = −k·u_d` —— 弹簧支座"反力"
+    /// 自动由同一公式给出。**"弹簧力 `k·u`" 是它的相反数**（结构对地面），
+    /// 见 [`LinearResult::spring_forces`]。
     pub reactions: Vec<f64>,
+    /// **弹簧力** `k·u`（长度 = 总自由度数；仅弹簧支座自由度非零）。
+    ///
+    /// 符号：**与位移同号**，即**结构作用在弹簧/地面上**的力
+    /// （工程设计里"弹簧反力"的惯用口径：向下压弹簧为正）。
+    /// 与 [`LinearResult::reactions`] 的关系：`spring_forces[d] = −reactions[d]`
+    /// （弹簧自由度上恒成立），单位平动 N、转动 N·m。
+    pub spring_forces: Vec<f64>,
     /// **逐单元局部端力**（顺序 = `Model::elements`；符号约定见 [`ElementForces`]）
     pub element_forces: Vec<ElementForces>,
     /// 集中质量（后续动力分析用）
@@ -279,6 +338,8 @@ struct Assembly {
     f_applied: Vec<f64>,
     /// 全局自由度上的等效节点荷载（分布荷载的离散化，不参与反力平衡）
     f_equiv: Vec<f64>,
+    /// 全局自由度上的弹簧刚度（N/m 或 N·m/rad；`0` = 无弹簧）
+    spring_k: Vec<f64>,
     /// 集中质量
     mass: Vec<f64>,
     n: usize,
@@ -294,12 +355,16 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
     let states = model.dof_states()?;
 
     // ---- 0. 系统自由度映射：被端部释放或无人使用的自由度不进入方程组
+    //
+    // 例外：**挂了弹簧支座**的自由度即使没有单元使用，也必须进入方程组 ——
+    // 弹簧本身就是它的刚度来源（典型场景：只有弹簧支撑的节点、半刚性连接的
+    // 铰接端转动自由度）。
     let mut sys_of_dof = vec![usize::MAX; n];
     let mut sys_to_dof: Vec<usize> = Vec::new();
     for pos in 0..model.n_nodes() {
         for c in 0..model.ndf {
             let d = model.dof_index(pos, c);
-            if states[pos][c] == DofState::Active {
+            if states[pos][c] == DofState::Active || model.has_spring(pos, c) {
                 sys_of_dof[d] = sys_to_dof.len();
                 sys_to_dof.push(d);
             }
@@ -399,6 +464,28 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
         }
     }
 
+    // ---- 2b. 弹簧支座：刚度直接加到该自由度的对角
+    //
+    // 弹簧**不是单元**：它不产生 `f_int`、不产生等效节点荷载、不贡献质量。
+    // 它只在 K 的对角上加 `k`，因此静力/模态/时程/屈曲全部自动包含弹簧刚度；
+    // 反力侧的 `k·u` 由 `recover_results` 单独给出。
+    let mut spring_k = vec![0.0f64; n];
+    for pos in 0..model.n_nodes() {
+        for c in 0..model.ndf {
+            let k = model.spring_stiffness(pos, c);
+            if k == 0.0 {
+                continue;
+            }
+            let d = model.dof_index(pos, c);
+            spring_k[d] = k;
+            let si = sys_of_dof[d];
+            // 有弹簧的自由度在步骤 0 已强制纳入系统
+            debug_assert!(si != usize::MAX);
+            asm.add(si, si, k);
+        }
+    }
+    let n_springs = spring_k.iter().filter(|&&k| k > 0.0).count();
+
     let assembly_ms = t0.elapsed().as_secs_f64() * 1e3;
 
     // ---- 3. 约束自由度集合
@@ -419,16 +506,13 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
             }
         }
     }
-    if n_fixed == 0 {
+    if n_fixed == 0 && n_springs == 0 {
         return Err(FemError::SingularMatrix(
             "model has no constraints: the stiffness matrix is singular".into(),
         ));
     }
-    if n_fixed == ns {
-        return Err(FemError::SingularMatrix(
-            "all degrees of freedom are constrained: no free dof to solve".into(),
-        ));
-    }
+    // 允许 ns == n_fixed（全部自由度都被约束/指定）：此时方程组是单位阵，
+    // 解严格等于指定位移，反力仍有意义 —— 纯支座沉降问题就是这种形态。
 
     // 用户指定的节点集中质量
     for pos in 0..model.n_nodes() {
@@ -457,6 +541,7 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
         fixed,
         f_applied,
         f_equiv,
+        spring_k,
         mass,
         n,
         ns,
@@ -492,6 +577,8 @@ fn solve_with_ldlt(model: &Model, assembly: &Assembly) -> Result<LinearResult> {
         ns,
         assembly_ms,
         prescribed,
+        // 弹簧刚度统一由 `recover_results` 通过 `assembly` 读取
+        spring_k: _,
     } = assembly;
     let (n, ns) = (*n, *ns);
     let t_total = Instant::now();
@@ -565,18 +652,13 @@ fn solve_with_ldlt(model: &Model, assembly: &Assembly) -> Result<LinearResult> {
         solution[gi] = sol[si];
     }
 
-    // 反力 R = Σ f_int − F_applied；顺带恢复逐单元局部端力
-    let (f_internal, element_forces) = recover_element_forces(model, &solution)?;
-    let mut reactions = vec![0.0f64; n];
-    for d in 0..n {
-        if fixed[d] {
-            reactions[d] = f_internal[d] - f_applied[d];
-        }
-    }
+    // 反力 / 弹簧力 / 逐单元端力（统一口径，见 recover_results）
+    let (reactions, spring_forces, element_forces) = recover_results(model, assembly, &solution)?;
 
     Ok(LinearResult {
         displacements: solution,
         reactions,
+        spring_forces,
         element_forces,
         mass: mass.clone(),
         n_dofs: n,
@@ -618,6 +700,8 @@ fn solve_with_block_amg(
         ns,
         assembly_ms,
         prescribed,
+        // 弹簧刚度统一由 `recover_results` 通过 `assembly` 读取
+        spring_k: _,
     } = assembly;
     let (n, ns) = (*n, *ns);
     let t_total = Instant::now();
@@ -705,18 +789,13 @@ fn solve_with_block_amg(
         solution[gi] = x[si];
     }
 
-    // 反力：与直接法一致（R = Σ f_int − F_applied），并恢复逐单元局部端力
-    let (f_internal, element_forces) = recover_element_forces(model, &solution)?;
-    let mut reactions = vec![0.0f64; n];
-    for d in 0..n {
-        if fixed[d] {
-            reactions[d] = f_internal[d] - f_applied[d];
-        }
-    }
+    // 反力 / 弹簧力 / 逐单元端力：与直接法完全一致
+    let (reactions, spring_forces, element_forces) = recover_results(model, assembly, &solution)?;
 
     Ok(LinearResult {
         displacements: solution,
         reactions,
+        spring_forces,
         element_forces,
         mass: mass.clone(),
         n_dofs: n,
@@ -818,6 +897,8 @@ fn solve_with_assembly(
         ns,
         assembly_ms,
         prescribed,
+        // 弹簧刚度统一由 `recover_results` 通过 `assembly` 读取
+        spring_k: _,
     } = assembly;
     let n = *n;
     let ns = *ns;
@@ -979,22 +1060,21 @@ fn solve_with_assembly(
         }
     }
 
-    // ---- 6. 反力：R = Σ f_int − F_applied（支座对结构的作用力）
-    //
-    // 节点平衡：F_applied + Σ(单元作用于节点的内力) + R = 0，
-    // 而"单元作用于节点的内力" = −(K·u − f_equiv)，故 R = Σ f_int − F_applied。
-    // 注意 f_equiv 不出现在此式中（它已被单元内力吸收）。
-    let (f_internal, element_forces) = recover_element_forces(model, &solution)?;
-    let mut reactions = vec![0.0f64; n];
-    for d in 0..n {
-        if fixed[d] {
-            reactions[d] = f_internal[d] - f_applied[d];
+    // 指定位移自由度：直接法从解向量里已得到 v，但迭代法只回代了自由自由度，
+    // 这里统一把解向量中的约束分量钉到指定位移值（0 即普通固定，不受影响）。
+    for &gi in sys_to_dof.iter() {
+        if let Some(v) = prescribed[gi] {
+            solution[gi] = v;
         }
     }
+
+    // ---- 6. 反力 / 弹簧力 / 逐单元端力（统一口径，见 recover_results）
+    let (reactions, spring_forces, element_forces) = recover_results(model, assembly, &solution)?;
 
     Ok(LinearResult {
         displacements: solution,
         reactions,
+        spring_forces,
         element_forces,
         mass: mass.clone(),
         n_dofs: n,
@@ -1206,5 +1286,421 @@ mod tests {
 
         let err = solve_linear(&model, &Loads::new()).unwrap_err();
         assert_eq!(err.code(), "INVALID_MODEL");
+    }
+
+    // ======================================================================
+    // 阶段 1：指定位移（支座沉降）
+    // ======================================================================
+
+    /// 相对误差断言。
+    fn assert_rel(actual: f64, expected: f64, tol: f64, what: &str) {
+        let err = (actual - expected).abs() / expected.abs().max(1e-300);
+        assert!(
+            err < tol,
+            "{what}: 实际 {actual:.12e}，期望 {expected:.12e}，相对误差 {err:.3e} > {tol:.1e}"
+        );
+    }
+
+    /// 一端固定、另一端**强制位移 δ** 的轴向杆：
+    /// 固定端反力 = −EAδ/L，指定位移端反力 = +EAδ/L，两者自平衡。
+    ///
+    /// 这条同时验证了「`R = Σ f_int − F_applied` 在非零指定位移下仍成立」：
+    /// 指定位移只把该行换成 `u = δ`（耦合项移到右端），节点平衡没有被破坏。
+    #[test]
+    fn prescribed_axial_bar_reaction_is_ea_delta_over_l() {
+        let (e, a, l, delta) = (200e9, 0.01, 5.0, 1e-3);
+        let mut model = Model::new(1);
+        model.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+        model.add_node(2, [l, 0.0, 0.0]).unwrap();
+        model
+            .add_element(Box::new(Truss::new(1, [1, 2], e, a, 1)))
+            .unwrap();
+        model.fix(1, &[0]).unwrap();
+        model.set_constraint(2, 0, delta).unwrap();
+
+        let r = solve_linear(&model, &Loads::new()).unwrap();
+        let force = e * a * delta / l; // EAδ/L
+        assert_rel(r.displacements[1], delta, 1e-15, "强制位移被精确满足");
+        assert_rel(r.reactions[0], -force, 1e-12, "固定端反力 −EAδ/L");
+        assert_rel(r.reactions[1], force, 1e-12, "指定位移端反力 +EAδ/L");
+        // 无外荷载 → ΣR = 0
+        assert!(
+            (r.reactions[0] + r.reactions[1]).abs() < 1e-12 * force,
+            "ΣR 应为 0"
+        );
+        // 端力：节点作用在单元上的力 [−N, +N]
+        let local = &r.element_forces[0].local;
+        assert_rel(local[0], -force, 1e-12, "杆端力 N1");
+        assert_rel(local[1], force, 1e-12, "杆端力 N2");
+    }
+
+    /// `fix` 等价于 `set_constraint(.., 0.0)`；重复 `set_constraint` 覆盖旧值。
+    #[test]
+    fn set_constraint_zero_matches_fix_and_overwrites() {
+        let (e, a, l) = (200e9, 0.01, 5.0);
+        let build = |use_set: bool| {
+            let mut m = Model::new(1);
+            m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+            m.add_node(2, [l, 0.0, 0.0]).unwrap();
+            m.add_element(Box::new(Truss::new(1, [1, 2], e, a, 1)))
+                .unwrap();
+            if use_set {
+                m.set_constraint(1, 0, 0.0).unwrap();
+            } else {
+                m.fix(1, &[0]).unwrap();
+            }
+            m
+        };
+        let mut loads = Loads::new();
+        loads.insert((2, 0), 1000.0);
+        let ra = solve_linear(&build(false), &loads).unwrap();
+        let rb = solve_linear(&build(true), &loads).unwrap();
+        assert_eq!(ra.displacements, rb.displacements);
+        assert_eq!(ra.reactions, rb.reactions);
+
+        // 覆盖语义：先 δ，再 2δ → 位移 = 2δ
+        let mut m = build(true);
+        let delta = 1e-3;
+        m.set_constraint(2, 0, delta).unwrap();
+        m.set_constraint(2, 0, 2.0 * delta).unwrap();
+        assert_eq!(m.constraint_value(1, 0), Some(2.0 * delta));
+        let r = solve_linear(&m, &Loads::new()).unwrap();
+        assert_rel(r.displacements[1], 2.0 * delta, 1e-15, "覆盖后的指定位移");
+    }
+
+    /// 两跨连续梁中支座沉降 δ：
+    /// 中支座反力 = **−6EIδ/L³**（解析解；负号 = 支座对结构向下），
+    /// 且响应与 δ 严格线性（沉降=0 基准 + 叠加）。
+    #[test]
+    fn two_span_beam_middle_support_settlement_matches_analytic() {
+        let (e, a, i, l) = (200e9, 0.01, 1.0e-3, 5.0);
+        let build = |delta: f64| {
+            let mut m = Model::new(3);
+            m.add_node(1, [0.0, 0.0, 0.0]).unwrap(); // A
+            m.add_node(2, [l, 0.0, 0.0]).unwrap(); // B（沉降）
+            m.add_node(3, [2.0 * l, 0.0, 0.0]).unwrap(); // C
+            m.add_element(Box::new(Frame2D::new(1, [1, 2], e, a, i)))
+                .unwrap();
+            m.add_element(Box::new(Frame2D::new(2, [2, 3], e, a, i)))
+                .unwrap();
+            m.fix(1, &[0, 1]).unwrap();
+            m.fix(3, &[1]).unwrap();
+            // 沉降 δ 向下；全局 y 向上 → 指定位移 −δ
+            m.set_constraint(2, 1, -delta).unwrap();
+            m
+        };
+        let d = 1e-3;
+        let r0 = solve_linear(&build(0.0), &Loads::new()).unwrap();
+        let r1 = solve_linear(&build(d), &Loads::new()).unwrap();
+        let r2 = solve_linear(&build(2.0 * d), &Loads::new()).unwrap();
+
+        // 基准（无沉降、无荷载）反力为零
+        assert!(r0.reactions[4].abs() < 1e-9, "无沉降时中支座反力应为 0");
+        // 解析：R_B = −6EIδ/L³
+        let expected = -6.0 * e * i * d / (l * l * l);
+        assert_rel(r1.reactions[4], expected, 1e-10, "中支座沉降反力 = −6EIδ/L³");
+        // 线性：2δ 的反力变化 = 2 × δ 的反力变化
+        assert_rel(
+            r2.reactions[4] - r0.reactions[4],
+            2.0 * (r1.reactions[4] - r0.reactions[4]),
+            1e-10,
+            "反力对 δ 线性",
+        );
+        // 线性：中支座竖向位移响应同样与 δ 成正比（对 δ 求差）
+        assert_rel(
+            r2.displacements[4] - r0.displacements[4],
+            2.0 * (r1.displacements[4] - r0.displacements[4]),
+            1e-10,
+            "位移对 δ 线性",
+        );
+        // 无外荷载 → 三个支座竖向反力之和为 0
+        let sum = r1.reactions[1] + r1.reactions[4] + r1.reactions[7];
+        assert!(sum.abs() < 1e-9, "ΣR_vertical = {sum}");
+    }
+
+    /// 迭代法（AMG-PCG）在**非零指定位移**下与直接法一致（沉降工况）。
+    ///
+    /// 迭代法只回代自由自由度，指定位移分量必须显式钉到约束值，
+    /// 否则反力会用 `u = 0` 计算而整段错掉。
+    #[test]
+    fn iterative_prescribed_settlement_matches_direct() {
+        let (e, a, i, l) = (200e9, 0.01, 1.0e-3, 5.0);
+        let delta = 1e-3;
+        let build = || {
+            let mut m = Model::new(3);
+            m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+            m.add_node(2, [l, 0.0, 0.0]).unwrap();
+            m.add_node(3, [2.0 * l, 0.0, 0.0]).unwrap();
+            m.add_element(Box::new(Frame2D::new(1, [1, 2], e, a, i)))
+                .unwrap();
+            m.add_element(Box::new(Frame2D::new(2, [2, 3], e, a, i)))
+                .unwrap();
+            m.fix(1, &[0, 1]).unwrap();
+            m.fix(3, &[1]).unwrap();
+            m.set_constraint(2, 1, -delta).unwrap();
+            m
+        };
+        let direct = solve_linear(&build(), &Loads::new()).unwrap();
+        let iter = solve_linear_iterative(&build(), &Loads::new(), &IterativeOptions::default())
+            .unwrap();
+        // 指定位移本身严格成立
+        assert_rel(iter.displacements[4], -delta, 1e-15, "迭代法指定位移");
+        // 位移与反力与直接法一致
+        for d in 0..direct.displacements.len() {
+            assert!(
+                (iter.displacements[d] - direct.displacements[d]).abs()
+                    <= 1e-8 * direct.displacements[d].abs().max(1e-9),
+                "位移[{d}] 迭代 {} vs 直接 {}",
+                iter.displacements[d],
+                direct.displacements[d]
+            );
+        }
+        assert_rel(iter.reactions[4], direct.reactions[4], 1e-8, "中支座反力");
+    }
+
+    // ======================================================================
+    // 阶段 2a：弹簧支座（连到地面）
+    // ======================================================================
+
+    /// 悬臂梁端部竖向弹簧承受 P：端位移 = P/(k + 3EI/L³)，
+    /// 弹簧力 = k·u、弹簧支座反力 = −k·u，且根部+弹簧反力与 P 平衡。
+    #[test]
+    fn cantilever_with_tip_spring_matches_series_stiffness() {
+        let (e, a, i, l, p, k) = (200e9, 0.01, 1.0e-3, 5.0, 1000.0, 1.0e7);
+        let build = |with_spring: bool| {
+            let mut m = Model::new(3);
+            m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+            m.add_node(2, [l, 0.0, 0.0]).unwrap();
+            m.add_element(Box::new(Frame2D::new(1, [1, 2], e, a, i)))
+                .unwrap();
+            m.fix(1, &[0, 1, 2]).unwrap();
+            if with_spring {
+                m.add_spring(2, 1, k).unwrap();
+            }
+            m
+        };
+        let mut loads = Loads::new();
+        loads.insert((2, 1), -p);
+
+        let r = solve_linear(&build(true), &loads).unwrap();
+        let u_expected = -p / (k + 3.0 * e * i / (l * l * l));
+        assert_rel(r.displacements[4], u_expected, 1e-10, "端部竖向位移");
+        // 弹簧力（结构→地面）= k·u，与位移同号（向下为负）
+        assert_rel(r.spring_forces[4], k * u_expected, 1e-10, "弹簧力 k·u");
+        // 弹簧支座反力（地面→结构）= −k·u
+        assert_rel(r.reactions[4], -k * u_expected, 1e-10, "弹簧支座反力 −k·u");
+        // 根部 + 弹簧竖向反力 = P（向上）
+        assert_rel(r.reactions[1] + r.reactions[4], p, 1e-10, "ΣR_vertical = P");
+
+        // 对照：无弹簧时 δ = PL³/(3EI)，且 spring_forces 全零
+        let r0 = solve_linear(&build(false), &loads).unwrap();
+        assert_rel(
+            r0.displacements[4],
+            -p * l * l * l / (3.0 * e * i),
+            1e-12,
+            "无弹簧悬臂端位移",
+        );
+        assert!(r0.spring_forces.iter().all(|v| *v == 0.0));
+        // 弹簧只加刚度，**不改变质量**
+        assert_eq!(r.mass, r0.mass);
+    }
+
+    /// 轴向杆 + 远端弹簧支座：u = P/(k + EA/L)；
+    /// 两端支座反力（固定端与弹簧）之和 = −P（与外荷载平衡）。
+    #[test]
+    fn axial_bar_with_spring_support() {
+        let (e, a, l, p, k) = (200e9, 0.01, 5.0, 1000.0, 2.0e8);
+        let mut m = Model::new(1);
+        m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+        m.add_node(2, [l, 0.0, 0.0]).unwrap();
+        m.add_element(Box::new(Truss::new(1, [1, 2], e, a, 1)))
+            .unwrap();
+        m.fix(1, &[0]).unwrap();
+        m.add_spring(2, 0, k).unwrap();
+        let mut loads = Loads::new();
+        loads.insert((2, 0), p);
+
+        let r = solve_linear(&m, &loads).unwrap();
+        let ka = e * a / l;
+        let u = p / (k + ka);
+        assert_rel(r.displacements[1], u, 1e-12, "u = P/(k+EA/L)");
+        assert_rel(r.spring_forces[1], k * u, 1e-12, "弹簧力 k·u");
+        assert_rel(r.reactions[1], -k * u, 1e-12, "弹簧支座反力 = −k·u");
+        assert_rel(r.reactions[0], -ka * u, 1e-12, "固定端反力");
+        assert_rel(r.reactions[0] + r.reactions[1], -p, 1e-12, "ΣR = −P");
+    }
+
+    /// 同一自由度多次 `add_spring` 按并联累加；`k = 0` 是无操作。
+    #[test]
+    fn spring_stiffness_accumulates_in_parallel_and_zero_is_noop() {
+        let (e, a, l, p, k) = (200e9, 0.01, 5.0, 1000.0, 1.0e7);
+        let make = |k1: f64, k2: f64| {
+            let mut m = Model::new(1);
+            m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+            m.add_node(2, [l, 0.0, 0.0]).unwrap();
+            m.add_element(Box::new(Truss::new(1, [1, 2], e, a, 1)))
+                .unwrap();
+            m.fix(1, &[0]).unwrap();
+            m.add_spring(2, 0, k1).unwrap();
+            m.add_spring(2, 0, k2).unwrap();
+            m
+        };
+        let mut loads = Loads::new();
+        loads.insert((2, 0), p);
+        let ra = solve_linear(&make(k, 0.0), &loads).unwrap();
+        let rb = solve_linear(&make(k / 2.0, k / 2.0), &loads).unwrap();
+        assert_rel(rb.displacements[1], ra.displacements[1], 1e-14, "并联弹簧累加");
+        assert_eq!(make(k, 0.0).spring_stiffness(1, 0), k);
+        assert_eq!(make(k / 2.0, k / 2.0).spring_stiffness(1, 0), k);
+
+        // k = 0 无操作
+        let m = make(0.0, 0.0);
+        assert!(!m.has_spring(1, 0));
+        assert_eq!(m.spring_stiffness(1, 0), 0.0);
+    }
+
+    /// 只有弹簧、没有任何约束与单元的模型也良态（弹簧本身就是支座）。
+    #[test]
+    fn spring_only_model_without_constraints_is_solvable() {
+        let mut m = Model::new(3);
+        m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+        m.add_spring(1, 2, 4.0e6).unwrap();
+        let mut loads = Loads::new();
+        loads.insert((1, 2), 1000.0);
+
+        let r = solve_linear(&m, &loads).unwrap();
+        assert_rel(r.displacements[2], 1000.0 / 4.0e6, 1e-15, "u = P/k");
+        assert_rel(r.spring_forces[2], 1000.0, 1e-15, "弹簧力 = P");
+        assert_rel(r.reactions[2], -1000.0, 1e-15, "反力 = −P");
+        // 只有挂了弹簧的自由度进入方程组
+        assert_eq!(r.n_system_dofs, 1);
+    }
+
+    /// 约束与弹簧在同一自由度上冲突 → 两个方向都显式拒绝；非法刚度也拒绝。
+    #[test]
+    fn spring_constraint_conflict_is_rejected() {
+        // 先约束后弹簧
+        let mut m = Model::new(3);
+        m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+        m.add_node(2, [1.0, 0.0, 0.0]).unwrap();
+        m.fix(1, &[0, 1, 2]).unwrap();
+        assert_eq!(m.add_spring(1, 1, 1.0e7).unwrap_err().code(), "INVALID_MODEL");
+        // 先弹簧后约束
+        let mut m2 = Model::new(3);
+        m2.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+        m2.add_node(2, [1.0, 0.0, 0.0]).unwrap();
+        m2.add_spring(2, 1, 1.0e7).unwrap();
+        assert_eq!(
+            m2.set_constraint(2, 1, 0.0).unwrap_err().code(),
+            "INVALID_MODEL"
+        );
+        // 负刚度 / 非有限值
+        assert_eq!(
+            m2.add_spring(2, 0, -1.0).unwrap_err().code(),
+            "INVALID_MODEL"
+        );
+        assert_eq!(
+            m2.add_spring(2, 0, f64::NAN).unwrap_err().code(),
+            "INVALID_MODEL"
+        );
+        assert_eq!(
+            m2.add_spring(2, 0, f64::INFINITY).unwrap_err().code(),
+            "INVALID_MODEL"
+        );
+        // 分量越界
+        assert_eq!(
+            m2.add_spring(2, 3, 1.0).unwrap_err().code(),
+            "DIMENSION_MISMATCH"
+        );
+        // 0 刚度 = 不连接，无操作
+        m2.add_spring(2, 0, 0.0).unwrap();
+        assert!(!m2.has_spring(1, 0));
+    }
+
+    /// 自重 + 端部弹簧：总竖向反力（含弹簧）等于总重量；弹簧随梁一起向下变形。
+    #[test]
+    fn gravity_with_spring_balances_total_weight() {
+        let (e, a, i, l, rho, g) = (200e9, 0.01, 1.0e-3, 5.0, 7850.0, 9.81);
+        let mut m = Model::new(3);
+        m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+        m.add_node(2, [l, 0.0, 0.0]).unwrap();
+        m.add_element(Box::new(
+            Frame2D::new(1, [1, 2], e, a, i).with_density(rho),
+        ))
+        .unwrap();
+        m.fix(1, &[0, 1, 2]).unwrap();
+        m.add_spring(2, 1, 1.0e6).unwrap();
+
+        let r = solve_linear_with(&m, &Loads::new(), g).unwrap();
+        let weight = rho * a * l * g;
+        assert_rel(
+            r.reactions[1] + r.reactions[4],
+            weight,
+            1e-10,
+            "根部+弹簧竖向反力 = 自重",
+        );
+        // 自重向下 → 端部与弹簧位移向下（负）
+        assert!(r.displacements[4] < 0.0);
+        assert!(r.spring_forces[4] < 0.0);
+    }
+
+    /// 模态：端部弹簧提高一阶频率（弹簧增加刚度、不增加质量），且不崩。
+    #[test]
+    fn modal_with_spring_runs_and_stiffens() {
+        use crate::modal::{solve_modal, ModalOptions};
+        let (e, a, i, l) = (200e9, 0.01, 1.0e-3, 5.0);
+        let build = |spring: bool| {
+            let mut m = Model::new(3);
+            m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+            m.add_node(2, [l, 0.0, 0.0]).unwrap();
+            m.add_element(Box::new(
+                Frame2D::new(1, [1, 2], e, a, i).with_density(7850.0),
+            ))
+            .unwrap();
+            m.fix(1, &[0, 1, 2]).unwrap();
+            if spring {
+                m.add_spring(2, 1, 1.0e7).unwrap();
+            }
+            m
+        };
+        let opts = ModalOptions {
+            num_modes: 2,
+            ..Default::default()
+        };
+        let plain = solve_modal(&build(false), &opts).unwrap();
+        let stiff = solve_modal(&build(true), &opts).unwrap();
+        assert!(
+            stiff.frequencies[0] > plain.frequencies[0] * 1.001,
+            "弹簧应提高一阶频率：{} vs {}",
+            stiff.frequencies[0],
+            plain.frequencies[0]
+        );
+    }
+
+    /// 时程：含弹簧的模型能跑通；无荷载时保持静止（弹簧不引入初始力）。
+    #[test]
+    fn transient_with_spring_runs() {
+        use crate::transient::{solve_transient, TransientOptions};
+        let (e, a, i, l) = (200e9, 0.01, 1.0e-3, 5.0);
+        let mut m = Model::new(3);
+        m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+        m.add_node(2, [l, 0.0, 0.0]).unwrap();
+        m.add_element(Box::new(
+            Frame2D::new(1, [1, 2], e, a, i).with_density(7850.0),
+        ))
+        .unwrap();
+        m.fix(1, &[0, 1, 2]).unwrap();
+        m.add_spring(2, 1, 1.0e7).unwrap();
+
+        let opts = TransientOptions {
+            dt: 1.0e-4,
+            steps: 5,
+            ..Default::default()
+        };
+        let r = solve_transient(&m, &[], &opts).unwrap();
+        assert_eq!(r.displacements.len(), 6);
+        for step in &r.displacements {
+            assert!(step.iter().all(|v| v.abs() < 1e-15), "无荷载应保持静止");
+        }
     }
 }
