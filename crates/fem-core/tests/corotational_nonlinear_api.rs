@@ -779,3 +779,47 @@ fn prescribed_displacement_ramps_with_load_and_keeps_equilibrium() {
         "位移控制处应有非零反力"
     );
 }
+
+// ============================================================================
+// 附带：线性单元（**含端部释放**）能出现在非线性模型里
+// ============================================================================
+
+/// 端部释放（铰）在非线性路径里的处理：释放自由度被 `DofState::Released` 剔除，
+/// 与线性入口一致 —— 不会被当成"自由但零刚度"的自由度把 LDL^T 顶成零主元。
+///
+/// 算例：一根端部铰接的悬臂（端部弯矩恒为 0，与自由端一致），端部集中力。
+/// 非线性解必须与线性解、解析解 `PL³/(3EI)` 逐位一致。
+#[test]
+fn released_linear_element_works_inside_nonlinear_solver() {
+    use fem_core::element::frame3d::Releases3D;
+    let (p, n) = (-1.0e3f64, 1usize);
+    let mut m = Model::new(6);
+    for k in 0..=n {
+        m.add_node(k as u32 + 1, [k as f64 * L / n as f64, 0.0, 0.0])
+            .unwrap();
+    }
+    for k in 0..n {
+        let id = k as u32 + 1;
+        m.add_element(Box::new(
+            Frame3D::new(id, [id, id + 1], E, 0.3, A, I, I, 1.0e-4)
+                .with_euler_bernoulli()
+                .with_releases(Releases3D::fixed(), Releases3D::hinge()),
+        ))
+        .unwrap();
+    }
+    m.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+    let mut loads = Loads::new();
+    loads.insert((n as u32 + 1, 2), p);
+    let lin = fem_core::analysis::solve_linear(&m, &loads).unwrap();
+    let nl = solve_static_nonlinear(&m, &loads, &opts(5, 1e-10)).unwrap();
+    assert!(nl.converged);
+    let tip = n * 6 + 2;
+    let ana = p * L * L * L / (3.0 * E * I);
+    println!(
+        "端部铰接悬臂：非线性 {:.9e}，线性 {:.9e}，PL³/3EI {ana:.9e}",
+        nl.displacements[tip], lin.displacements[tip]
+    );
+    assert_rel(nl.displacements[tip], lin.displacements[tip], 1e-8, "释放单元的非线性 vs 线性");
+    assert_rel(nl.displacements[tip], ana, 1e-8, "释放单元的解析解");
+    assert_eq!(nl.total_iterations, nl.steps, "线性单元每步应 1 次迭代收敛");
+}
