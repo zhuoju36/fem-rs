@@ -16,6 +16,22 @@
 //! 单元状态协议见 [`crate::element::Element::set_trial`]：
 //! 有状态的单元在 `set_trial` 里更新试探内变量，`commit` 接受、`revert` 丢弃。
 //!
+//! ## 稳定性诊断（负主元 / 跳支）
+//!
+//! 载荷控制下若给定荷载超过结构的极限荷载，主平衡路径上**不存在**解。本求解器
+//! 没有弧长法，Newton 可能静默收敛到**跳跃后**的另一条平衡分支（`Ok`、λ=1、
+//! 残差小，但路径错误）。为让这种"能算但算错"在结果里可见：
+//!
+//! * 每个成功增量步收敛后，对切线刚度 `K_t` 做 `LDL^T` 分解，统计 `D` 的
+//!   负主元数（= 负特征值个数）→ [`NonlinearResult::negative_pivots`]；
+//! * 负主元数相对上一步增加 ⇒ 跨过极限点 → [`NonlinearResult::instability_detected`]；
+//! * 载荷控制下失稳、或某步位移增量突跳（> 前一步的
+//!   [`SNAP_JUMP_RATIO`] 倍）⇒ [`NonlinearResult::snap_through_suspected`]；
+//! * λ 达到 1 且失稳 ⇒ [`NonlinearResult::warning`] 给出可操作文案。
+//!
+//! 这些字段**只读**、不改变求解结果（默认仍返回 `Ok`，保持向后兼容）；是否把
+//! 疑似跳支判为致命由调用方决定。详见 [`NonlinearResult`] 的字段文档。
+//!
 //! ## 线性单元与几何非线性单元**可以混用**
 //!
 //! 装配的是**同一个残差** `R = λF_ext − Σf_int`：线性单元贡献 `f_int = K·u − f_equiv`
@@ -87,7 +103,57 @@ pub struct StepSnapshot {
     pub iterations: usize,
 }
 
+/// 位移增量突跳阈值：某步位移增量范数超过前一步的 `K` 倍即视为疑似跳支。
+///
+/// **取值依据（实测）**：
+///
+/// * 平滑平衡路径上，相邻载荷步的位移增量同量级。步长即使因自动折半再逐步
+///   恢复，单步增量比最多到 2（恢复逻辑见 [`solve_static_nonlinear`]）；
+/// * 极限点附近切线刚度 → 0 会让增量**连续**放大，但这是同一分支上的连续
+///   放大；真正跨越到跳跃后分支时，位移会放大到前一步的十几倍以上；
+/// * 本仓库实测（`tests/stability_detection.rs`）：两个真实的载荷控制跳支算例
+///   （Williams 1.5·P_first、两杆浅拱 1.2·P_cr，各 30 步）的相邻增量比分别为
+///   **19.9** 与 **18.9**；所有"不能误报"的路径（Lee 0.9·P_lim、30% 挠度悬臂、
+///   线性/小荷载、位移控制路径）的相邻增量比均 **< 5**；
+/// * 任务书建议 K = 20，但上述两个真实缺陷的比值恰好卡在 20 以下（上一增量
+///   已因接近极限点而放大），K = 20 会漏报。取 **10**：仍比已观测的
+///   "平滑放大"上限（< 5）高一倍，同时能抓住真实的跳支；
+/// * 比值与步长有关（步越小、跳跃步的比值越大），所以它只是**辅助判据**；
+///   主判据是切线刚度负主元（见 [`NonlinearResult::negative_pivots`]）。
+///
+/// 判据用**位移增量范数之比**（无量纲），因此与模型尺度、单位制无关；
+/// 分母另有相对地板 [`SNAP_JUMP_REL_FLOOR`] 防止除零放大。
+pub const SNAP_JUMP_RATIO: f64 = 10.0;
+
+/// 位移增量相对地板：前一步增量小于当前位移范数的这个比例时，视为数值零，
+/// 用该地板作分母。避免"前一步几乎没动、这一步动了 1e-8"被误判成跳支。
+pub const SNAP_JUMP_REL_FLOOR: f64 = 1e-6;
+
 /// 非线性求解结果。
+///
+/// ## 稳定性诊断（只读输出，不改变求解算法）
+///
+/// 载荷控制下，若用户给定的荷载超过结构极限荷载，主路径上**不存在**平衡解。
+/// 本求解器没有弧长法，Newton 可能"收敛"到跳跃后的另一条平衡分支并返回
+/// `Ok`——结果位移有限、残差很小，但荷载-位移路径是错的。为了不让这种错误
+/// 静默通过，结果里附带四个诊断字段：
+///
+/// * [`Self::negative_pivots`]：逐增量步的切线刚度负主元数；
+/// * [`Self::instability_detected`]：负主元数是否在加载过程中增加过；
+/// * [`Self::snap_through_suspected`]：是否疑似跳支（负主元增加/位移突跳）；
+/// * [`Self::warning`]：λ 达到 1 且失稳时的可操作文案。
+///
+/// **调用方（bio）应该怎么用**：`snap_through_suspected == true` 或
+/// `warning.is_some()` 表示"这次结果可能落在跳跃后的分支，不能当作普通
+/// 非线性结果使用"。求解器**不会**自动把它改成 `Err`（是否致命属于调用方
+/// 的工程判断，某些场景下只需要跳跃后的稳定构形）；建议 bio 侧：
+///
+/// 1. 对静力设计结果，把 `snap_through_suspected == true` 判为**不可用**，
+///    向用户给出明确提示（而不是展示位移云图）；
+/// 2. 需要越过极限点的真实路径时，改用**指定位移控制**（位移单调的情形）
+///    或弧长法（本仓库尚未实现）；
+/// 3. 对 `warning.is_some()` 的结果，至少同时检查
+///    [`Self::step_history`] 的载荷-位移路径是否非单调。
 #[derive(Debug, Clone)]
 pub struct NonlinearResult {
     /// 位移（总自由度）
@@ -122,6 +188,70 @@ pub struct NonlinearResult {
     ///
     /// 与 `step_iterations` 一一对应；失败/折半的试探步不记录。
     pub step_history: Vec<StepSnapshot>,
+    /// **每个成功增量步的切线刚度负主元数**（长度 = `steps`；0 = 稳定）。
+    ///
+    /// 读取方式：每次增量步收敛后，对当前构型的**一致切线刚度** `K_t` 做
+    /// `LDL^T` 分解（[`fem_linalg::ldlt::Ldlt::factorize`]），取对角因子 `D` 中
+    /// `d < 0` 的个数（[`fem_linalg::ldlt::Ldlt::diagonal`]，只读接口，未改动
+    /// 数值算法）。由 Sylvester 惯性定理，换序不改变惯性，因此负主元数 =
+    /// `K_t` 的负特征值个数：
+    ///
+    /// * `0` —— 当前构型稳定（`K_t` 正定）；
+    /// * `> 0` —— 当前构型不稳定（`K_t` 不定/负定）；
+    /// * 相对上一步**增加** —— 加载路径跨过了极限点。
+    ///
+    /// **为什么个别步取"收敛构型 ∪ 位移增量中点"的较大值**：载荷控制下若一个
+    /// 增量步**一步跨过整个不稳定区间**，收敛构型可能已经重新落回稳定的远分支，
+    /// 只看收敛构型会漏掉"这一步跨过了失稳"（两杆浅拱 1.2·P_cr 就是这样：
+    /// 收敛构型负主元全为 0，但求解器确实已跳到远分支）。对这种**位移增量突跳**
+    /// 的步，额外在 `u_prev + Δu/2` 处评估一次切线刚度，两采样点中**较大**的
+    /// 负主元数记作该步的值。中点代表该增量跨越的中间构型；该采样只读取切线，
+    /// 不参与求解。
+    ///
+    /// 只在"疑似跳支步"上做中点检查是刻意的：多自由度结构的位移插值构型会
+    /// **偏离平衡路径**，在极限点附近其切线可能不定、而平衡构型本身仍稳定
+    /// （实测 Lee 框架 0.9·P_lim 若每步都做中点检查会从第 22 步起误报 1 个负
+    /// 主元）。连续小步没有跳支 ⇒ 不触发中点检查，因此不会误报。
+    ///
+    /// 完全由指定位移约束、没有自由自由度的模型（`nf == 0`）没有切线系统可
+    /// 诊断，此时该向量为空。
+    ///
+    /// 若某步的采样点 `LDL^T` 分解都因零主元/非有限值失败（切线恰好奇异），
+    /// 该步记录上一步的计数并直接置位 [`Self::instability_detected`]（奇异本身
+    /// 即稳定性边界）；分解失败的步不会伪造一个负主元数。
+    pub negative_pivots: Vec<usize>,
+    /// **是否检测到失稳**：负主元数在加载过程中增加过（含初始构型基线）。
+    ///
+    /// 初始构型（λ = 0）的负主元数作为基线；任一成功增量步
+    /// [`Self::negative_pivots`] 的计数超过前一步即置 `true`。该计数取
+    /// "收敛构型"与"位移增量中点构型"两者中的较大值（见
+    /// [`Self::negative_pivots`] 的说明），因此**一步跨过整个不稳定区间**的
+    /// 载荷控制跳支也能被检出，而不依赖收敛构型恰好停在不定分支上。
+    ///
+    /// 它只说明"路径跨过了切线刚度奇异点/极限点"，**不区分**加载控制方式，
+    /// 也不单独说明结果是否落在远分支（那由
+    /// [`Self::snap_through_suspected`] 结合载荷/位移控制判断）。
+    pub instability_detected: bool,
+    /// **是否疑似跳支**：结果可能落在跳跃后的平衡分支上（而非用户载荷对应的
+    /// 主路径解）。
+    ///
+    /// 判定（两者取或）：
+    ///
+    /// 1. [`Self::instability_detected`] `== true` **且本次分析是载荷控制**
+    ///    （自由自由度上有外荷载）。载荷控制下越过极限点后，用户要求的荷载在
+    ///    主分支上不存在，求解器可能已经落到远分支；纯指定位移控制下加载参数
+    ///    就是位移、路径连续，越过**载荷**极限点并不意味着换支，因此该条在
+    ///    纯位移控制下**不触发**（否则会误报"跳支"——见
+    ///    `tests/stability_detection.rs` 的位移控制验收）；
+    /// 2. **位移增量突跳**：某增量步的位移增量范数 > 前一步的
+    ///    [`SNAP_JUMP_RATIO`] 倍（相对量，见该常量的取值依据）。
+    pub snap_through_suspected: bool,
+    /// 载荷因子达到 1、但加载过程中检测到失稳时的**可操作警告**。
+    ///
+    /// 仅当 `converged == true && instability_detected == true` 时非空；文案
+    /// 说明"载荷已超过极限点，结果可能落在跳跃后的分支"。按约定求解器**不会**
+    /// 因此返回 `Err`——是否致命由调用方判断（见类型级文档的 bio 使用建议）。
+    pub warning: Option<String>,
     /// 是否收敛到 load_factor = 1
     pub converged: bool,
     /// 耗时（ms）
@@ -234,6 +364,25 @@ fn assemble_trial(
     })
 }
 
+/// 当前切线刚度 `K_t` 的**负主元数**：`LDL^T` 的 `D` 对角中 `d < 0` 的个数。
+///
+/// `LDL^T` 的对称置换 `P K_t Pᵀ` 是合同变换，由 Sylvester 惯性定理，`D` 的负
+/// 元素个数 = `K_t` 的负特征值个数（换序不改变惯性）。这里只读取
+/// [`fem_linalg::ldlt::Ldlt::diagonal`]，不改动 LDL^T 的数值算法。
+///
+/// 返回 `None` = 分解失败（零主元/非有限值 ⇒ 切线奇异到不可分解）。调用方应
+/// 把它视为稳定性边界，而不是"0 个负主元"。
+fn tangent_negative_pivots(k: &CooAssembler, nf: usize) -> Option<usize> {
+    let (col_ptr, row_idx, values) = k.to_csc();
+    let factors = fem_linalg::ldlt::Ldlt::factorize(nf, &col_ptr, &row_idx, &values, None).ok()?;
+    Some(factors.diagonal().iter().filter(|&&d| d < 0.0).count())
+}
+
+/// 位移向量的欧氏范数。
+fn displacement_norm(u: &[f64]) -> f64 {
+    u.iter().map(|v| v * v).sum::<f64>().sqrt()
+}
+
 /// 非线性静力分析（Newton–Raphson + 载荷增量 + 自动折半）。
 #[allow(clippy::too_many_lines)]
 pub fn solve_static_nonlinear(
@@ -320,6 +469,11 @@ pub fn solve_static_nonlinear(
                 displacements: u,
                 iterations: 0,
             }],
+            // 没有自由自由度 ⇒ 没有可分解的切线系统；稳定性诊断为空。
+            negative_pivots: Vec::new(),
+            instability_detected: false,
+            snap_through_suspected: false,
+            warning: None,
             converged: true,
             total_ms: t0.elapsed().as_secs_f64() * 1e3,
         });
@@ -342,6 +496,27 @@ pub fn solve_static_nonlinear(
     let mut step_iterations: Vec<usize> = Vec::new();
     let mut residual_history: Vec<Vec<f64>> = Vec::new();
     let mut step_history: Vec<StepSnapshot> = Vec::new();
+
+    // ---------- 稳定性诊断状态（只读输出，不参与求解决策） ----------
+    // λ = 0 初始构型的负主元数作为"是否增加"的基线（正常结构为 0）。
+    // 注意：这里只做一次额外的装配+分解，且随即 revert，不影响后续加载路径。
+    let initial_negative_pivots = {
+        let sys = assemble_trial(model, &u, &free, &free_of)?;
+        let c = tangent_negative_pivots(&sys.k, nf).unwrap_or(0);
+        for el in &model.elements {
+            el.revert();
+        }
+        c
+    };
+    let mut negative_pivots: Vec<usize> = Vec::with_capacity(opts.load_steps.max(1));
+    let mut previous_negative_pivots = initial_negative_pivots;
+    let mut instability_detected = false;
+    // 首次失稳/突跳发生在第几个成功增量步（1 基；用于 warning 文案）
+    let mut instability_step: Option<usize> = None;
+    let mut displacement_jump = false;
+    let mut jump_step: Option<usize> = None;
+    let mut prev_u_converged = u.clone();
+    let mut prev_du_norm: Option<f64> = None;
 
     while applied < 1.0 - 1e-12 {
         let target = (applied + dlam).min(1.0);
@@ -411,8 +586,78 @@ pub fn solve_static_nonlinear(
         total_iters += step_iters;
 
         if converged {
-            // 在**收敛后的位移**上重算试探状态，保证 commit 的内变量与最终 u 一致
-            let _ = assemble_trial(model, &u, &free, &free_of)?;
+            // ---------- 稳定性诊断（只读；不参与求解决策） ----------
+            // 位移增量范数（用于突跳判定与"疑似跳支步"的切线跨越检查）
+            let du_norm = {
+                let mut s = 0.0f64;
+                for i in 0..n {
+                    let d = u[i] - prev_u_converged[i];
+                    s += d * d;
+                }
+                s.sqrt()
+            };
+            // 相邻增量比是否突变（相对量；见 SNAP_JUMP_RATIO）
+            let jump_now = match prev_du_norm {
+                Some(prev) => {
+                    let u_norm = displacement_norm(&u);
+                    du_norm > SNAP_JUMP_RATIO * prev.max(SNAP_JUMP_REL_FLOOR * u_norm)
+                }
+                None => false,
+            };
+
+            // 探针 A（仅对"疑似跳支步"）：位移增量中点 `u_prev + Δu/2`。
+            //
+            // 为什么只在跳支步上探：载荷控制下一步跨过整个不稳定区间时，收敛构型
+            // 会重新落回稳定的远分支（负主元仍为 0），只看收敛构型会漏报
+            // （两杆浅拱 1.2·P_cr 即如此）。但反过来，在**所有**步上做线性插值
+            // 中点检查会误报：多自由度结构的插值构型偏离平衡路径，其切线在极限点
+            // 附近可能不定，而平衡构型本身仍稳定（实测 Lee 0.9·P_lim 从第 22 步
+            // 起会因此误报）。所以中点检查只用于**已经出现位移突跳的步**，确认
+            // 该步确实跨过了不稳定构型。
+            let mid_count = if jump_now && du_norm > 0.0 {
+                let u_mid: Vec<f64> = u
+                    .iter()
+                    .zip(prev_u_converged.iter())
+                    .map(|(a, b)| 0.5 * (a + b))
+                    .collect();
+                match assemble_trial(model, &u_mid, &free, &free_of) {
+                    Ok(sys_mid) => tangent_negative_pivots(&sys_mid.k, nf),
+                    // 诊断探针失败不影响求解；收敛构型那一次仍会记录
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+
+            // 探针 B：收敛构型。顺带重算试探状态，保证 commit 的内变量与最终 u 一致。
+            let sys = assemble_trial(model, &u, &free, &free_of)?;
+            let conv_count = tangent_negative_pivots(&sys.k, nf);
+            let converged_singular = conv_count.is_none();
+            let count = match (conv_count, mid_count) {
+                (Some(c), Some(m)) => c.max(m),
+                (Some(c), None) => c,
+                (None, Some(m)) => m,
+                // 两个采样点都分解失败（切线奇异到不可分解）⇒ 稳定性边界
+                (None, None) => previous_negative_pivots,
+            };
+            if converged_singular || count > previous_negative_pivots {
+                instability_detected = true;
+                if instability_step.is_none() {
+                    instability_step = Some(steps + 1);
+                }
+            }
+            previous_negative_pivots = count;
+            negative_pivots.push(count);
+
+            if jump_now {
+                displacement_jump = true;
+                if jump_step.is_none() {
+                    jump_step = Some(steps + 1);
+                }
+            }
+            prev_du_norm = Some(du_norm);
+            prev_u_converged.clone_from(&u);
+
             for el in &model.elements {
                 el.commit();
             }
@@ -438,20 +683,54 @@ pub fn solve_static_nonlinear(
             u = u_saved;
             dlam *= 0.5;
             cutbacks += 1;
+            // 可操作的失败提示：位移控制下的"无解"通常是指定位移越过了位移
+            // 极限点（snap-back），与载荷控制越过极限荷载的成因不同。
+            let hint = if prescribed.is_empty() {
+                "常见原因：载荷已超过极限荷载、结构接近机构、或增量步长过大。\
+                 可减小载荷步重试；要跟踪越过极限点的完整路径需要弧长法（尚未实现），\
+                 或改用指定位移控制。"
+            } else {
+                "当前工况含指定位移（位移控制）：位移控制在该自由度上已不可行，\
+                 可能遇到 snap-back（位移极限点）——该自由度的指定位移在主平衡路径上\
+                 不存在。请减小指定位移的总量/步长、检查约束与支座条件，\
+                 或改用载荷控制。"
+            };
             // 死循环保护：dlam 下溢后 target 不再前进，会无限空转
             if dlam < 1e-14 {
                 return Err(FemError::Invalid(format!(
-                    "非线性分析不收敛：载荷因子 {applied:.6} 处增量步长已下溢（{dlam:.2e}）"
+                    "非线性分析不收敛：载荷因子 {applied:.6} 处增量步长已下溢（{dlam:.2e}）。{hint}"
                 )));
             }
             if cutbacks > opts.max_cutbacks {
                 return Err(FemError::Invalid(format!(
-                    "非线性分析不收敛：载荷因子 {applied:.4} 处连续折半 {} 次仍未收敛",
+                    "非线性分析不收敛：载荷因子 {applied:.4} 处连续折半 {} 次仍未收敛。{hint}",
                     opts.max_cutbacks
                 )));
             }
         }
     }
+
+    // ---------- 稳定性诊断汇总（只读输出，不改变返回值：仍返回 Ok） ----------
+    // "载荷控制" = 自由自由度上有外荷载。纯指定位移控制的加载参数就是位移，
+    // 路径连续，越过载荷极限点并不意味着跳到另一条分支，所以判据 1 不触发。
+    let load_controlled = f_ext_norm > 0.0;
+    let snap_through_suspected = (instability_detected && load_controlled) || displacement_jump;
+    let converged_flag = applied >= 1.0 - 1e-12;
+    let warning = if converged_flag && instability_detected {
+        let step = instability_step.unwrap_or(steps.max(1));
+        let jump = match jump_step {
+            Some(k) => format!("，且第 {k} 步位移增量超过前一步 {SNAP_JUMP_RATIO:.0} 倍"),
+            None => String::new(),
+        };
+        Some(format!(
+            "载荷因子已达 1，但第 {step} 个成功增量步起切线刚度出现负主元（结构已越过极限点{jump}）。\
+             载荷控制下给定荷载在主平衡路径上可能不存在，返回的位移/内力可能落在跳跃后的分支；\
+             纯位移控制下路径连续，但当前构形已处于峰后（软化/不稳定）段。\
+             请结合 snap_through_suspected 判断，必要时改用位移控制或弧长法复核。"
+        ))
+    } else {
+        None
+    };
 
     // 反力：R = f_int − λF（约束自由度）；顺带恢复逐单元局部端力
     let (f_int_all, element_forces) = crate::analysis::recover_element_forces(model, &u)?;
@@ -475,7 +754,11 @@ pub fn solve_static_nonlinear(
         step_iterations,
         residual_history,
         step_history,
-        converged: applied >= 1.0 - 1e-12,
+        negative_pivots,
+        instability_detected,
+        snap_through_suspected,
+        warning,
+        converged: converged_flag,
         total_ms: t0.elapsed().as_secs_f64() * 1e3,
     })
 }
