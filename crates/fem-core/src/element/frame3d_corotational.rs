@@ -267,8 +267,17 @@ impl Frame3DCorotational {
         // 旧实现写死 `E/2.6`，等于对所有材料强制 ν=0.3。
         let g_shear = self.shear_modulus();
         let kt = g_shear * self.j / l;
-        let ky = self.e * self.iz / l;
-        let kz = self.e * self.iy / l;
+        // 弯曲刚度必须与线性 `Frame3D` 的局部刚度块（`frame3d.rs::local_stiffness`）
+        // 同一口径：
+        //   `tbi[1]` = 绕局部 **y** 的端部相对转动 θy（对应线性 dofs 2/4/8/10：w, ry）
+        //              ⇒ E·**Iy**
+        //   `tbi[2]` = 绕局部 **z** 的端部相对转动 θz（对应线性 dofs 1/5/7/11：v, rz）
+        //              ⇒ E·**Iz**
+        // 早期版本把两者写反（绕 y 用 Iz、绕 z 用 Iy）；矩形/工字形截面
+        // （`Iy ≠ Iz`）在几何非线性下强弱轴会静默互换，挠度差 `(h/b)²` 倍。
+        // 回归测试：`tests/corotational_iyiz.rs`。
+        let ky = self.e * self.iy / l;
+        let kz = self.e * self.iz / l;
         // 扭转：½·(GJ/l)·(θx1 − θx2)²
         let dtx = tbi[0] - tbj[0];
         energy += 0.5 * kt * dtx * dtx;
