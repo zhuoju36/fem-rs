@@ -436,13 +436,8 @@ impl Frame3D {
     /// 局部均布荷载的等效节点荷载（12 个分量）。
     fn local_equivalent_load(&self, l: f64) -> Vec<f64> {
         // `udl_*` 为 `None` 时对应方向无荷载（取 0 与原先"不写该分量"等价）
-        Self::local_consistent_load(
-            0.0,
-            self.udl_y.unwrap_or(0.0),
-            self.udl_z.unwrap_or(0.0),
-            l,
-        )
-        .to_vec()
+        Self::local_consistent_load(0.0, self.udl_y.unwrap_or(0.0), self.udl_z.unwrap_or(0.0), l)
+            .to_vec()
     }
 
     /// 自重的一致节点荷载（局部坐标，12 分量）。

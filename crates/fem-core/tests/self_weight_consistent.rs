@@ -70,8 +70,7 @@ fn beam2d(n: usize) -> Model {
     }
     for k in 0..n {
         m.add_element(Box::new(
-            Frame2D::new(k as u32 + 1, [k as u32 + 1, k as u32 + 2], E, A, I2D)
-                .with_density(RHO),
+            Frame2D::new(k as u32 + 1, [k as u32 + 1, k as u32 + 2], E, A, I2D).with_density(RHO),
         ))
         .unwrap();
     }
@@ -87,8 +86,17 @@ fn beam3d(n: usize) -> Model {
     }
     for k in 0..n {
         m.add_element(Box::new(
-            Frame3D::new(k as u32 + 1, [k as u32 + 1, k as u32 + 2], E, NU, A, IY, IZ, J)
-                .with_density(RHO),
+            Frame3D::new(
+                k as u32 + 1,
+                [k as u32 + 1, k as u32 + 2],
+                E,
+                NU,
+                A,
+                IY,
+                IZ,
+                J,
+            )
+            .with_density(RHO),
         ))
         .unwrap();
     }
@@ -108,8 +116,16 @@ fn frame2d_fixed_fixed_self_weight_is_mesh_independent() {
         let r = solve_linear_with(&m, &Loads::new(), GRAV).unwrap();
 
         // 反力（= 支座对结构的作用力）
-        assert_rel(r.reactions[2], w() * L * L / 12.0, &format!("n={n} 左端反力弯矩"));
-        assert_rel(r.reactions[1], w() * L / 2.0, &format!("n={n} 左端反力剪力"));
+        assert_rel(
+            r.reactions[2],
+            w() * L * L / 12.0,
+            &format!("n={n} 左端反力弯矩"),
+        );
+        assert_rel(
+            r.reactions[1],
+            w() * L / 2.0,
+            &format!("n={n} 左端反力剪力"),
+        );
         assert_rel(
             r.reactions[n * 3 + 2],
             -w() * L * L / 12.0,
@@ -122,15 +138,27 @@ fn frame2d_fixed_fixed_self_weight_is_mesh_independent() {
         assert_rel(f[1], w() * L / 2.0, &format!("n={n} 根部剪力端力"));
         assert_abs(f[0], 1e-9 * w() * L, &format!("n={n} 根部轴力端力"));
         let f_last = &r.element_forces[n - 1].local;
-        assert_rel(f_last[5], -w() * L * L / 12.0, &format!("n={n} 右端弯矩端力"));
+        assert_rel(
+            f_last[5],
+            -w() * L * L / 12.0,
+            &format!("n={n} 右端弯矩端力"),
+        );
 
         // 自由节点处"相邻单元端力之和 = 外荷载"：自重是分布荷载，
         // 内部节点净外荷载为 0 ⇒ 端力之和必须为 0（弯矩连续、剪力连续）。
         for k in 0..(n - 1) {
             let fl = &r.element_forces[k].local;
             let fr = &r.element_forces[k + 1].local;
-            assert_abs(fl[5] + fr[2], 1e-6 * w() * L * L, &format!("n={n} 节点{} 弯矩和", k + 2));
-            assert_abs(fl[4] + fr[1], 1e-6 * w() * L, &format!("n={n} 节点{} 剪力和", k + 2));
+            assert_abs(
+                fl[5] + fr[2],
+                1e-6 * w() * L * L,
+                &format!("n={n} 节点{} 弯矩和", k + 2),
+            );
+            assert_abs(
+                fl[4] + fr[1],
+                1e-6 * w() * L,
+                &format!("n={n} 节点{} 剪力和", k + 2),
+            );
         }
     }
 }
@@ -148,7 +176,11 @@ fn frame3d_fixed_fixed_self_weight_is_mesh_independent() {
         let r = solve_linear_with(&m, &Loads::new(), GRAV).unwrap();
 
         // 竖向（−z）荷载在局部 ry 上产生负号（`ry` 与 `w` 右手系约定）
-        assert_rel(r.reactions[4], -w() * L * L / 12.0, &format!("n={n} 左端反力 My"));
+        assert_rel(
+            r.reactions[4],
+            -w() * L * L / 12.0,
+            &format!("n={n} 左端反力 My"),
+        );
         assert_rel(r.reactions[2], w() * L / 2.0, &format!("n={n} 左端反力 Fz"));
 
         let f = &r.element_forces[0].local;
@@ -156,8 +188,16 @@ fn frame3d_fixed_fixed_self_weight_is_mesh_independent() {
         assert_rel(f[2], w() * L / 2.0, &format!("n={n} 根部 Fz 端力"));
         assert_abs(f[0], 1e-9 * w() * L, &format!("n={n} 根部轴力"));
         // 竖向荷载只产生绕 y 的弯曲：绕 z 的转角端力应为 0
-        assert_abs(f[5], 1e-9 * w() * L * L, &format!("n={n} 根部 rz 端力应为 0"));
-        assert_abs(f[11], 1e-9 * w() * L * L, &format!("n={n} 远端 rz 端力应为 0"));
+        assert_abs(
+            f[5],
+            1e-9 * w() * L * L,
+            &format!("n={n} 根部 rz 端力应为 0"),
+        );
+        assert_abs(
+            f[11],
+            1e-9 * w() * L * L,
+            &format!("n={n} 远端 rz 端力应为 0"),
+        );
     }
 }
 
@@ -173,7 +213,11 @@ fn frame2d_cantilever_self_weight_root_actions_and_tip_deflection() {
         m.fix(1, &[0, 1, 2]).unwrap();
         let r = solve_linear_with(&m, &Loads::new(), GRAV).unwrap();
 
-        assert_rel(r.reactions[2], w() * L * L / 2.0, &format!("n={n} 根部反力弯矩"));
+        assert_rel(
+            r.reactions[2],
+            w() * L * L / 2.0,
+            &format!("n={n} 根部反力弯矩"),
+        );
         assert_rel(r.reactions[1], w() * L, &format!("n={n} 根部反力剪力"));
         let f = &r.element_forces[0].local;
         assert_rel(f[2], w() * L * L / 2.0, &format!("n={n} 根部弯矩端力"));
@@ -182,7 +226,11 @@ fn frame2d_cantilever_self_weight_root_actions_and_tip_deflection() {
 
         let tip = n * 3 + 1;
         let defl = -r.displacements[tip];
-        assert_rel(defl, w() * L.powi(4) / (8.0 * E * I2D), &format!("n={n} 悬臂端挠度"));
+        assert_rel(
+            defl,
+            w() * L.powi(4) / (8.0 * E * I2D),
+            &format!("n={n} 悬臂端挠度"),
+        );
     }
 
     // Timoshenko：v_tip = wL⁴/(8EI) + wL²/(2·κGA)
@@ -209,7 +257,11 @@ fn frame2d_cantilever_self_weight_root_actions_and_tip_deflection() {
         let expected = w() * L.powi(4) / (8.0 * E * I2D) + w() * L * L / (2.0 * g * as_);
         assert_rel(defl, expected, &format!("n={n} Timoshenko 悬臂端挠度"));
         // 静定结构：剪切变形不改变根部反力
-        assert_rel(r.reactions[2], w() * L * L / 2.0, &format!("n={n} Timoshenko 根部弯矩"));
+        assert_rel(
+            r.reactions[2],
+            w() * L * L / 2.0,
+            &format!("n={n} Timoshenko 根部弯矩"),
+        );
     }
 }
 
@@ -227,7 +279,11 @@ fn frame3d_cantilever_self_weight_both_shear_paths() {
         let mut m = beam3d(n);
         m.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
         let r = solve_linear_with(&m, &Loads::new(), GRAV).unwrap();
-        assert_rel(r.reactions[4], -w() * L * L / 2.0, &format!("n={n} Timo 根部 My"));
+        assert_rel(
+            r.reactions[4],
+            -w() * L * L / 2.0,
+            &format!("n={n} Timo 根部 My"),
+        );
         assert_rel(r.reactions[2], w() * L, &format!("n={n} Timo 根部 Fz"));
         let f = &r.element_forces[0].local;
         assert_rel(f[4], -w() * L * L / 2.0, &format!("n={n} Timo 弯矩端力"));
@@ -245,15 +301,28 @@ fn frame3d_cantilever_self_weight_both_shear_paths() {
         }
         for k in 0..n {
             me.add_element(Box::new(
-                Frame3D::new(k as u32 + 1, [k as u32 + 1, k as u32 + 2], E, NU, A, IY, IZ, J)
-                    .with_euler_bernoulli()
-                    .with_density(RHO),
+                Frame3D::new(
+                    k as u32 + 1,
+                    [k as u32 + 1, k as u32 + 2],
+                    E,
+                    NU,
+                    A,
+                    IY,
+                    IZ,
+                    J,
+                )
+                .with_euler_bernoulli()
+                .with_density(RHO),
             ))
             .unwrap();
         }
         me.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
         let re = solve_linear_with(&me, &Loads::new(), GRAV).unwrap();
-        assert_rel(re.reactions[4], -w() * L * L / 2.0, &format!("n={n} Euler 根部 My"));
+        assert_rel(
+            re.reactions[4],
+            -w() * L * L / 2.0,
+            &format!("n={n} Euler 根部 My"),
+        );
         let defl_e = -re.displacements[tip];
         assert_rel(
             defl_e,
@@ -277,8 +346,16 @@ fn frame2d_simply_supported_self_weight_midspan() {
         let r = solve_linear_with(&m, &Loads::new(), GRAV).unwrap();
 
         assert_rel(r.reactions[1], w() * L / 2.0, &format!("n={n} 左支座反力"));
-        assert_rel(r.reactions[n * 3 + 1], w() * L / 2.0, &format!("n={n} 右支座反力"));
-        assert_abs(r.reactions[0], 1e-9 * w() * L, &format!("n={n} 左支座水平反力"));
+        assert_rel(
+            r.reactions[n * 3 + 1],
+            w() * L / 2.0,
+            &format!("n={n} 右支座反力"),
+        );
+        assert_abs(
+            r.reactions[0],
+            1e-9 * w() * L,
+            &format!("n={n} 左支座水平反力"),
+        );
 
         let mid = n / 2;
         let f_mid = &r.element_forces[mid - 1].local;
@@ -308,16 +385,23 @@ fn frame3d_simply_supported_self_weight_midspan() {
         let r = solve_linear_with(&m, &Loads::new(), GRAV).unwrap();
 
         assert_rel(r.reactions[2], w() * L / 2.0, &format!("n={n} 左支座 Rz"));
-        assert_rel(r.reactions[n * 6 + 2], w() * L / 2.0, &format!("n={n} 右支座 Rz"));
+        assert_rel(
+            r.reactions[n * 6 + 2],
+            w() * L / 2.0,
+            &format!("n={n} 右支座 Rz"),
+        );
 
         let mid = n / 2;
         let f_mid = &r.element_forces[mid - 1].local;
         // 跨中弯矩（单元1 右端 ry = local[10]）：−wL²/8（3D 的 ry 符号约定）
-        assert_rel(f_mid[10], -w() * L * L / 8.0, &format!("n={n} 跨中 My 端力"));
+        assert_rel(
+            f_mid[10],
+            -w() * L * L / 8.0,
+            &format!("n={n} 跨中 My 端力"),
+        );
 
         let defl = -r.displacements[mid * 6 + 2];
-        let expected = 5.0 * w() * L.powi(4) / (384.0 * E * IY)
-            + w() * L * L / (8.0 * g * as_);
+        let expected = 5.0 * w() * L.powi(4) / (384.0 * E * IY) + w() * L * L / (8.0 * g * as_);
         assert_rel(defl, expected, &format!("n={n} 跨中挠度（弯曲 + 剪切）"));
     }
 }
@@ -349,10 +433,18 @@ fn vertical_column_self_weight_is_axial() {
         // 顶部竖向位移 = 轴压 wL²/(2EA)（自重等效为两端 wL/2）
         let top = n * 3 + 1;
         let comp = -r.displacements[top];
-        assert_rel(comp, w() * L * L / (2.0 * E * A), &format!("n={n} 柱顶压缩量"));
+        assert_rel(
+            comp,
+            w() * L * L / (2.0 * E * A),
+            &format!("n={n} 柱顶压缩量"),
+        );
         // 柱底轴力 = 总重；弯曲反力恒为 0（自重纯轴向）
         assert_rel(r.reactions[1], w() * L, &format!("n={n} 柱底反力"));
-        assert_abs(r.reactions[2], 1e-9 * w() * L * L, &format!("n={n} 柱底弯矩反力"));
+        assert_abs(
+            r.reactions[2],
+            1e-9 * w() * L * L,
+            &format!("n={n} 柱底弯矩反力"),
+        );
         for ef in &r.element_forces {
             assert_abs(ef.local[2], 1e-6 * w() * L * L, &format!("n={n} 柱端弯矩"));
             assert_abs(ef.local[4], 1e-6 * w() * L, &format!("n={n} 柱端剪力"));
@@ -368,8 +460,17 @@ fn vertical_column_self_weight_is_axial() {
     }
     for k in 0..n {
         m.add_element(Box::new(
-            Frame3D::new(k as u32 + 1, [k as u32 + 1, k as u32 + 2], E, NU, A, IY, IZ, J)
-                .with_density(RHO),
+            Frame3D::new(
+                k as u32 + 1,
+                [k as u32 + 1, k as u32 + 2],
+                E,
+                NU,
+                A,
+                IY,
+                IZ,
+                J,
+            )
+            .with_density(RHO),
         ))
         .unwrap();
     }
@@ -395,8 +496,8 @@ fn self_weight_with_end_releases_preserves_total_weight() {
             .unwrap();
     }
     for k in 0..n {
-        let mut el = Frame2D::new(k as u32 + 1, [k as u32 + 1, k as u32 + 2], E, A, I2D)
-            .with_density(RHO);
+        let mut el =
+            Frame2D::new(k as u32 + 1, [k as u32 + 1, k as u32 + 2], E, A, I2D).with_density(RHO);
         if k == 0 {
             el = el.with_releases(Releases2D::hinge(), Releases2D::fixed());
         } else if k == n - 1 {
@@ -411,8 +512,16 @@ fn self_weight_with_end_releases_preserves_total_weight() {
     let total = RHO * A * L * GRAV;
     let sum_ry = r.reactions[1] + r.reactions[n * 3 + 1];
     assert_rel(sum_ry, total, "总反力 = 总自重");
-    assert_abs(r.element_forces[0].local[2], 1e-6 * w() * L * L, "左释放端弯矩");
-    assert_abs(r.element_forces[n - 1].local[5], 1e-6 * w() * L * L, "右释放端弯矩");
+    assert_abs(
+        r.element_forces[0].local[2],
+        1e-6 * w() * L * L,
+        "左释放端弯矩",
+    );
+    assert_abs(
+        r.element_forces[n - 1].local[5],
+        1e-6 * w() * L * L,
+        "右释放端弯矩",
+    );
     let mid = n / 2;
     assert_rel(
         r.element_forces[mid - 1].local[5],
@@ -437,8 +546,17 @@ fn slanted_3d_member_self_weight_projection_balances() {
     }
     for k in 0..n {
         m.add_element(Box::new(
-            Frame3D::new(k as u32 + 1, [k as u32 + 1, k as u32 + 2], E, NU, A, IY, IZ, J)
-                .with_density(RHO),
+            Frame3D::new(
+                k as u32 + 1,
+                [k as u32 + 1, k as u32 + 2],
+                E,
+                NU,
+                A,
+                IY,
+                IZ,
+                J,
+            )
+            .with_density(RHO),
         ))
         .unwrap();
     }
@@ -484,7 +602,51 @@ fn self_weight_does_not_leak_between_load_cases() {
     {
         assert_eq!(a.local.len(), b.local.len());
         for c in 0..a.local.len() {
-            assert_abs(a.local[c] - b.local[c], 1e-12 * w() * L * L, &format!("单元{e} 分量{c}"));
+            assert_abs(
+                a.local[c] - b.local[c],
+                1e-12 * w() * L * L,
+                &format!("单元{e} 分量{c}"),
+            );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 11. 自重与用户均布荷载叠加：两条"分布荷载"路径必须可组合
+//    （`local_equivalent_load` 的 udl 与自重一致荷载各自从 `f_int` 扣一次，不重复）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn self_weight_composes_with_user_udl() {
+    let n = 4usize;
+    let q = 10e3_f64;
+    let mut m = Model::new(3);
+    for k in 0..=n {
+        m.add_node(k as u32 + 1, [k as f64 * L / n as f64, 0.0, 0.0])
+            .unwrap();
+    }
+    for k in 0..n {
+        m.add_element(Box::new(
+            Frame2D::new(k as u32 + 1, [k as u32 + 1, k as u32 + 2], E, A, I2D)
+                .with_density(RHO)
+                .with_udl(-q),
+        ))
+        .unwrap();
+    }
+    m.fix(1, &[0, 1]).unwrap();
+    m.fix(n as u32 + 1, &[0, 1]).unwrap();
+    let r = solve_linear_with(&m, &Loads::new(), GRAV).unwrap();
+
+    let total = (q + w()) * L;
+    assert_rel(
+        r.reactions[1] + r.reactions[n * 3 + 1],
+        total,
+        "udl + 自重：总反力",
+    );
+    let mid = n / 2;
+    assert_rel(
+        r.element_forces[mid - 1].local[5],
+        (q + w()) * L * L / 8.0,
+        "udl + 自重：跨中弯矩",
+    );
 }
