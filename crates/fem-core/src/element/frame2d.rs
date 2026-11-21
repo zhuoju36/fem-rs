@@ -94,6 +94,10 @@ impl Frame2D {
     }
 
     /// 设置剪切变形（Timoshenko）。
+    ///
+    /// `g` 为剪切模量（各向同性材料取 `G = E/(2(1+ν))`），`as_` 为剪切面积。
+    /// `φ = 12·E·I/(G·A_s·L²)`；把 `as_` 设为 `f64::INFINITY` 即 `φ = 0`，
+    /// 退化为 Euler–Bernoulli（与 `Frame3D::with_euler_bernoulli` 同口径）。
     pub fn with_shear(mut self, g: f64, as_: f64) -> Self {
         self.shear = Some((g, as_));
         self
@@ -162,15 +166,30 @@ impl Frame2D {
         }
 
         // 弯曲：DOF [1, 2, 4, 5]
+        //
+        // ⚠️ Timoshenko 的 `1/(1+φ)` 因子**必须**乘在整体尺度上，不能只改
+        // `(4+φ, 2−φ)` 两个对角元 —— 后者等价于把抗弯刚度放大 (1+φ) 倍。
+        // 深梁实测：L=1.2、b=0.3、h=0.4、ν=0.2（φ=0.32）时悬臂挠度偏低 24.2%。
+        // 正确形式见模块文档：`EI/(L³(1+φ)) · [12, 6L, …]`。
+        // 与 `frame3d.rs` 的 `phi()` 同口径：`A_s = ∞` ⇒ φ = 0（Euler–Bernoulli 开关）。
         let ei = self.e * self.i;
-        let (f0, f1, f2, f3) = match self.shear {
-            None => (12.0, 4.0, 2.0, 4.0), // Euler: (4+φ), (2-φ), (4+φ)
+        let (f0, f1, f2, f3, scale) = match self.shear {
+            None => (12.0, 4.0, 2.0, 4.0, ei / (l * l * l)),
             Some((g, as_)) => {
-                let phi = 12.0 * ei / (g * as_ * l * l);
-                (12.0, 4.0 + phi, 2.0 - phi, 4.0 + phi)
+                let phi = if as_.is_finite() {
+                    12.0 * ei / (g * as_ * l * l)
+                } else {
+                    0.0
+                };
+                (
+                    12.0,
+                    4.0 + phi,
+                    2.0 - phi,
+                    4.0 + phi,
+                    ei / (l * l * l * (1.0 + phi)),
+                )
             }
         };
-        let scale = ei / (l * l * l);
         let bb = [
             [f0, 6.0 * l, -f0, 6.0 * l],
             [6.0 * l, f1 * l * l, -6.0 * l, f2 * l * l],
@@ -412,6 +431,39 @@ mod tests {
         assert!((k[13] - 6.0 * l * scale).abs() / (6.0 * l * scale) < 1e-12);
         // θ1-θ1：k[2*6+2] = 4L²·scale
         assert!((k[14] - 4.0 * l * l * scale).abs() / (4.0 * l * l * scale) < 1e-12);
+    }
+
+    /// Timoshenko 弯曲块必须带整体 `1/(1+φ)` 因子。
+    ///
+    /// 深梁算例（L=1.2、b=0.3、h=0.4、ν=0.2、φ=0.32）：漏乘该因子等价于把抗弯
+    /// 刚度放大 1.32 倍，悬臂挠度偏低 24.2%（见 `tests/frame2d_timoshenko.rs`）。
+    #[test]
+    fn timoshenko_bending_block_has_shear_factor() {
+        let (e, a, i, l) = (30e9, 0.12, 0.0016, 1.2);
+        let (nu, as_) = (0.2, 5.0 / 6.0 * a);
+        let g = e / (2.0 * (1.0 + nu));
+        let phi: f64 = 12.0 * e * i / (g * as_ * l * l);
+        assert!((phi - 0.32).abs() < 1e-12, "φ = {phi}");
+
+        let f = Frame2D::new(1, [1, 2], e, a, i).with_shear(g, as_);
+        let k = f.local_stiffness(l);
+        // 弯曲 DOF [v1, θ1, v2, θ2] → 全局索引 [1, 2, 4, 5]
+        let scale = e * i / (l * l * l * (1.0 + phi));
+        assert!((k[7] - 12.0 * scale).abs() / (12.0 * scale) < 1e-12, "k(v1,v1)");
+        assert!((k[8] - 6.0 * l * scale).abs() / (6.0 * l * scale) < 1e-12, "k(v1,θ1)");
+        assert!(
+            (k[14] - (4.0 + phi) * l * l * scale).abs() / ((4.0 + phi) * l * l * scale) < 1e-12,
+            "k(θ1,θ1)"
+        );
+        assert!(
+            (k[17] - (2.0 - phi) * l * l * scale).abs() / ((2.0 - phi) * l * l * scale) < 1e-12,
+            "k(θ1,θ2)"
+        );
+
+        // A_s = ∞ ⇒ φ = 0 ⇒ 与 Euler–Bernoulli 完全一致（同一表达式，逐位相等）
+        let euler = Frame2D::new(1, [1, 2], e, a, i).local_stiffness(l);
+        let inf = f.with_shear(g, f64::INFINITY).local_stiffness(l);
+        assert_eq!(inf, euler);
     }
 
     /// 刚体平移 + 刚体转动不产生内力
