@@ -18,6 +18,7 @@
 
 use web_time::Instant;
 
+use crate::analysis::ElementForces;
 use crate::assembly::CooAssembler;
 use crate::element::ElemCtx;
 use crate::error::{FemError, Result};
@@ -57,6 +58,11 @@ pub struct NonlinearResult {
     pub displacements: Vec<f64>,
     /// 反力（仅被约束自由度非零）
     pub reactions: Vec<f64>,
+    /// **逐单元局部端力**（顺序 = `Model::elements`）
+    ///
+    /// 与线性路径同口径（见 [`ElementForces`]）；对**共旋/其它非线性单元**，
+    /// 其局部坐标随构形变化，默认返回全局节点分量（未做局部变换）。
+    pub element_forces: Vec<ElementForces>,
     /// 最终达到的载荷因子
     pub load_factor: f64,
     /// 成功的增量步数
@@ -273,22 +279,8 @@ pub fn solve_static_nonlinear(
         }
     }
 
-    // 反力：R = f_int − λF（约束自由度）
-    let mut f_int_all = vec![0.0f64; n];
-    // 重新在全局自由度上累加内力
-    for el in &model.elements {
-        let coords = model.element_coords(el.as_ref())?;
-        let dof_index = model.element_dof_indices(el.as_ref())?;
-        let ctx = ElemCtx {
-            coords: &coords,
-            u: &u,
-            dof_index: &dof_index,
-        };
-        let (_, fl) = el.tangent(&ctx)?;
-        for (a, &d) in dof_index.iter().enumerate() {
-            f_int_all[d] += fl[a];
-        }
-    }
+    // 反力：R = f_int − λF（约束自由度）；顺带恢复逐单元局部端力
+    let (f_int_all, element_forces) = crate::analysis::recover_element_forces(model, &u)?;
     let mut reactions = vec![0.0f64; n];
     for pos in 0..model.n_nodes() {
         for c in 0..model.ndf {
@@ -302,6 +294,7 @@ pub fn solve_static_nonlinear(
     Ok(NonlinearResult {
         displacements: u,
         reactions,
+        element_forces,
         load_factor: applied,
         steps,
         total_iterations: total_iters,

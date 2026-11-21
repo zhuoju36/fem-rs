@@ -87,6 +87,29 @@ pub trait Element: std::fmt::Debug {
         Ok(vec![0.0; ctx.dof_index.len()])
     }
 
+    /// 把**全局端力** `f_global` 变换为单元**局部端力**（局部坐标/局部自由度顺序）。
+    ///
+    /// `f_global` 必须是同一个 `ctx`（同一状态）下 [`Element::tangent`] 返回的内力向量
+    /// `f_int = K·u − f_equiv`（全局分量）；返回值长度 = [`Element::n_local`]()，
+    /// 顺序与 [`ElemCtx::local_u`] 一致。
+    ///
+    /// ## 符号约定
+    ///
+    /// 局部端力与 `f_int` **同号**，即**节点作用在单元上的力/力矩**（与位移同向）。
+    /// 由此：
+    ///
+    /// * 单元作用在节点上的力 = 局部端力变换回全局后**取负**；
+    /// * 自由节点平衡：`Σ(相邻单元在该节点的 f_int) = 外荷载 F_ext`；
+    /// * 支座反力：`R = Σ f_int − F_applied`。
+    ///
+    /// 2D/3D 框架单元的分量含义见 [`crate::analysis::ElementForces`]。
+    ///
+    /// 默认实现原样返回 `f_global`：**没有局部转角坐标**的单元（桁架、共旋单元、
+    /// 壳、实体）端力本来就在全局节点分量下，长度也与 `local_u` 一致。
+    fn local_end_forces(&self, _ctx: &ElemCtx, f_global: &[f64]) -> Result<Vec<f64>> {
+        Ok(f_global.to_vec())
+    }
+
     /// 单元自重在重力加速度 `g` 下分配到各节点的力（全局分量）。
     ///
     /// 同时用于生成集中质量（后续动力分析用）。

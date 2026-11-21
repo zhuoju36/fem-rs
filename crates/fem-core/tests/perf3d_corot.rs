@@ -8,7 +8,7 @@ fn measure_tangent_cost() {
     let dof_index: Vec<usize> = (0..12).collect();
     let mut u = vec![0.0f64; 12];
     u[9] = 0.3;
-    let el = Frame3DCorotational::new(1, [1, 2], 200e9, 0.01, 1e-3, 1e-3, 1e-4);
+    let el = Frame3DCorotational::new(1, [1, 2], 200e9, 0.3, 0.01, 1e-3, 1e-3, 1e-4);
     let ctx = ElemCtx { coords: &coords, u: &u, dof_index: &dof_index };
     let n = 200;
     let t0 = Instant::now();

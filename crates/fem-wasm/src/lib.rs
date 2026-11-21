@@ -16,7 +16,7 @@ use fem_core::buckling::{solve_buckling, BucklingOptions};
 use fem_core::modal::{solve_modal, ModalOptions};
 use fem_core::transient::{solve_transient, LoadPattern, TimeSeries, TransientOptions};
 use fem_core::model::Model;
-use js_sys::Float64Array;
+use js_sys::{Float64Array, Uint32Array};
 use wasm_bindgen::prelude::*;
 
 /// 内核版本。
@@ -501,9 +501,23 @@ impl FemModel {
         gravity: f64,
     ) -> Result<StaticResult, wasm_bindgen::JsError> {
         let r = solve_linear_with(&self.inner, &self.loads, gravity).map_err(to_js_error)?;
+        // 端力按单元顺序拼接成扁平数组，配套 offsets（长度 = 单元数+1）与 ids，
+        // 跨 wasm 边界只做 3 次 TypedArray 拷贝（单元数量级远小于自由度）。
+        let mut flat: Vec<f64> = Vec::new();
+        let mut offsets: Vec<u32> = Vec::with_capacity(r.element_forces.len() + 1);
+        let mut ids: Vec<u32> = Vec::with_capacity(r.element_forces.len());
+        offsets.push(0);
+        for ef in &r.element_forces {
+            flat.extend_from_slice(&ef.local);
+            offsets.push(flat.len() as u32);
+            ids.push(ef.element_id);
+        }
         Ok(StaticResult {
             displacements: Float64Array::from(&r.displacements[..]),
             reactions: Float64Array::from(&r.reactions[..]),
+            element_forces: Float64Array::from(&flat[..]),
+            element_force_offsets: Uint32Array::from(&offsets[..]),
+            element_ids: Uint32Array::from(&ids[..]),
             mass: Float64Array::from(&r.mass[..]),
             n_dofs: r.n_dofs as u32,
             n_system_dofs: r.n_system_dofs as u32,
@@ -519,6 +533,9 @@ impl FemModel {
 pub struct StaticResult {
     displacements: Float64Array,
     reactions: Float64Array,
+    element_forces: Float64Array,
+    element_force_offsets: Uint32Array,
+    element_ids: Uint32Array,
     mass: Float64Array,
     n_dofs: u32,
     n_system_dofs: u32,
@@ -536,6 +553,41 @@ impl StaticResult {
     #[wasm_bindgen(getter)]
     pub fn reactions(&self) -> Float64Array {
         self.reactions.clone()
+    }
+
+    /// **逐单元局部端力**（按单元顺序拼接的 `Float64Array`，与 `elementIds` 一一对应）。
+    ///
+    /// 第 `i` 个单元的端力 = `elementForces.slice(offsets[i], offsets[i+1])`，
+    /// 长度 = 该单元局部自由度数，顺序与内核 `Element::local_u` 一致。
+    ///
+    /// **符号约定**：局部端力 = **节点作用在单元上的力/力矩**
+    /// （与内核 `f_int = K·u − f_equiv` 同号）；单元作用在节点上的力取其相反数。
+    ///
+    /// 分量含义：
+    /// * `addFrame2D` → 6 元组 `[N1, V1, M1, N2, V2, M2]`（局部 `[u,v,θ]×2`）；
+    ///   轴力 `N = −local[0]`（拉为正），左端弯矩图值 `M = −local[2]`、右端 `+local[5]`；
+    /// * `addFrame3D` → 12 元组（局部 `[u,v,w,rx,ry,rz]×2`）；轴力 `N = −local[0]`，
+    ///   扭矩 `T = −local[3]`；
+    /// * `addTruss*` / 壳 / 实体 / 共旋单元 → 全局节点分量下的端力（无局部转角坐标）。
+    ///
+    /// 详细分量表见 `fem_core::analysis::ElementForces`。
+    #[wasm_bindgen(getter, js_name = elementForces)]
+    pub fn element_forces(&self) -> Float64Array {
+        self.element_forces.clone()
+    }
+
+    /// 端力偏移量（`Uint32Array`，长度 = 单元数 + 1，首元素恒为 0）。
+    ///
+    /// 第 `i` 个单元的端力区间为 `[offsets[i], offsets[i+1])`。
+    #[wasm_bindgen(getter, js_name = elementForceOffsets)]
+    pub fn element_force_offsets(&self) -> Uint32Array {
+        self.element_force_offsets.clone()
+    }
+
+    /// 单元编号（`Uint32Array`，顺序与 `Model::elements` 一致）。
+    #[wasm_bindgen(getter, js_name = elementIds)]
+    pub fn element_ids(&self) -> Uint32Array {
+        self.element_ids.clone()
     }
 
     /// 集中质量（后续动力分析用）
