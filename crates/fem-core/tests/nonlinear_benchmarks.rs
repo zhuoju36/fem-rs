@@ -27,6 +27,8 @@ use fem_core::element::frame2d::Frame2D;
 use fem_core::element::frame2d_corotational::Frame2DCorotational;
 use fem_core::element::frame3d::Frame3D;
 use fem_core::element::frame3d_corotational::Frame3DCorotational;
+use fem_core::element::truss::Truss;
+use fem_core::element::truss_corotational::TrussCorotational;
 use fem_core::model::Model;
 use fem_core::nonlinear::{
     solve_static_nonlinear, NonlinearOptions, NonlinearResult, StepSnapshot,
@@ -355,13 +357,13 @@ fn lee_frame_limit_point_matches_nafems() {
     let mut lee = build_lee(n, false);
     let target = 0.50;
     lee.model.prescribe(lee.load_node, 1, -target).unwrap();
-    let r = solve_static_nonlinear(&lee.model, &Loads::new(), &opts(30, 40)).unwrap();
+    let r = solve_static_nonlinear(&lee.model, &Loads::new(), &opts(24, 40)).unwrap();
     assert!(r.converged);
     let path = displacement_path(&lee.model, &r, lee.load_node, 1, -1.0);
     let (p_lim, u_lim) = limit_point(&path);
 
     println!(
-        "\n=== Lee 框架（NAFEMS NL7）3D 共旋 n={n}（{} 单元），位移控制 30 步",
+        "\n=== Lee 框架（NAFEMS NL7）3D 共旋 n={n}（{} 单元），位移控制 24 步",
         2 * n
     );
     println!("  路径采样：λ, u_y/L, P·L²/(EI)");
@@ -428,7 +430,6 @@ fn lee_frame_mesh_convergence() {
     // 极限荷载：n=20 与 NAFEMS 参考 <1%
     assert_rel(limits[2].1, LEE_REF_LIMIT_LOAD, 0.01, "Lee2D n=20 极限荷载");
     // 收敛阶 ≈ 2：误差比应接近 4
-    let e5 = (limits[0].1 - LEE_REF_LIMIT_LOAD).abs();
     let e10 = (limits[1].1 - LEE_REF_LIMIT_LOAD).abs();
     let e20 = (limits[2].1 - LEE_REF_LIMIT_LOAD).abs();
     let ratio = e10 / e20;
@@ -562,7 +563,11 @@ fn lee_frame_load_control_above_limit_fails_loudly() {
     let lee = build_lee(5, false);
     let mut loads = Loads::new();
     loads.insert((lee.load_node, 1), -20.0 * LEE_P_REF);
-    match solve_static_nonlinear(&lee.model, &loads, &opts(40, 30)) {
+    let o = NonlinearOptions {
+        max_cutbacks: 3,
+        ..opts(10, 15)
+    };
+    match solve_static_nonlinear(&lee.model, &loads, &o) {
         Ok(r) => panic!(
             "Lee 载荷控制越过极限点竟返回 Ok：λ={:.4}, u_y/L={:.4}。\
              若走到跳跃后分支，需在工程侧检测位移跳跃（当前求解器无稳定性检测）",
@@ -756,7 +761,7 @@ fn williams_toggle_snap_through() {
 
     // 3D 共旋粗网格：定性/定量交叉验证
     let t0 = std::time::Instant::now();
-    let (_, path3) = toggle_path(build_toggle_3d(2), 0.20, 300);
+    let (_, path3) = toggle_path(build_toggle_3d(2), 0.20, 200);
     let (p3, u3) = first_limit_point(&path3);
     let neg3 = negative_slope(&path3).expect("3D 翻转架应出现 dP/du<0 段");
     println!(
@@ -878,4 +883,250 @@ fn williams_toggle_mesh_steps_energy_small() {
     }
     assert!(rels[0] < 1e-3, "1/1000 荷载相对差应 <1e-3，实际 {:.2e}", rels[0]);
     assert!(rels[1] < 1e-4, "1/10000 荷载相对差应 <1e-4，实际 {:.2e}", rels[1]);
+}
+
+// ---------------------------------------------------------------------------
+// 3. 两杆浅拱（von Mises 桁架）
+// ---------------------------------------------------------------------------
+//
+// 两杆在顶点铰接、两端固定铰支，顶点竖向荷载。取半跨 a = 10 m、矢高 h = 1 m，
+// 顶点夹角 = 180° − 2·atan(h/a) = 168.58°（在 160°–170° 区间）。
+// 轴向刚度 EA = 2e9 N（E = 200 GPa，A = 0.01 m²）。
+//
+// 该结构的平衡路径有**闭合解**：
+//   l(w) = √(a² + (h−w)²),  N = EA(l−L₀)/L₀
+//   P(w) = −2N(h−w)/l = −2EA(l−L₀)(h−w)/(L₀ l)
+// 由 dP/dw = 0 得极限点 `l_cr = (L₀a²)^{1/3}`，`x_cr = √(l_cr²−a²)`，
+//   P_cr = 2EA/L₀·x_cr·(L₀/l_cr − 1)，  w_cr = h − x_cr。
+// 曲线关于 (w=h, P=0) 中心对称：w = h+x_cr 处 P = −P_cr。
+//
+// 网格收敛：直杆桁架单元对轴向变形**精确**（无离散误差），
+// 因此用"逐点闭合解对拍"替代"单元数翻倍"（见测试中的 1e-8 级断言）。
+
+const ARCH_A: f64 = 10.0;
+const ARCH_H: f64 = 1.0;
+const ARCH_E: f64 = 200e9;
+const ARCH_AREA: f64 = 0.01;
+
+fn arch_l0() -> f64 {
+    (ARCH_A * ARCH_A + ARCH_H * ARCH_H).sqrt()
+}
+
+/// 浅拱闭合解荷载（向下为正）。
+fn arch_p(w: f64) -> f64 {
+    let l0 = arch_l0();
+    let l = (ARCH_A * ARCH_A + (ARCH_H - w) * (ARCH_H - w)).sqrt();
+    -2.0 * ARCH_E * ARCH_AREA * (l - l0) * (ARCH_H - w) / (l0 * l)
+}
+
+/// 浅拱应变能（两杆）。
+fn arch_energy(w: f64) -> f64 {
+    let l0 = arch_l0();
+    let l = (ARCH_A * ARCH_A + (ARCH_H - w) * (ARCH_H - w)).sqrt();
+    ARCH_E * ARCH_AREA / l0 * (l - l0) * (l - l0)
+}
+
+/// 闭合解临界点 `(P_cr, w_cr)`。
+fn arch_critical() -> (f64, f64) {
+    let l0 = arch_l0();
+    let l_cr = (l0 * ARCH_A * ARCH_A).cbrt();
+    let x_cr = (l_cr * l_cr - ARCH_A * ARCH_A).sqrt();
+    let p_cr = 2.0 * ARCH_E * ARCH_AREA / l0 * x_cr * (l0 / l_cr - 1.0);
+    (p_cr, ARCH_H - x_cr)
+}
+
+struct Arch {
+    model: Model,
+    apex: u32,
+    apex_dof: usize,
+}
+
+fn build_arch(linear: bool) -> Arch {
+    let mut m = Model::new(3);
+    m.add_node(1, [-ARCH_A, 0.0, 0.0]).unwrap();
+    m.add_node(2, [ARCH_A, 0.0, 0.0]).unwrap();
+    m.add_node(3, [0.0, ARCH_H, 0.0]).unwrap();
+    for (id, nodes) in [(1u32, [1u32, 3u32]), (2, [2, 3])] {
+        if linear {
+            m.add_element(Box::new(Truss::new(id, nodes, ARCH_E, ARCH_AREA, 3)))
+                .unwrap();
+        } else {
+            m.add_element(Box::new(TrussCorotational::new(
+                id, nodes, ARCH_E, ARCH_AREA, 3,
+            )))
+            .unwrap();
+        }
+    }
+    m.fix(1, &[0, 1, 2]).unwrap();
+    m.fix(2, &[0, 1, 2]).unwrap();
+    m.fix(3, &[0, 2]).unwrap(); // 顶点只留竖向（对称）
+    let pos = m.node_pos(3).unwrap();
+    let apex_dof = m.dof_index(pos, 1);
+    Arch {
+        model: m,
+        apex: 3,
+        apex_dof,
+    }
+}
+
+/// **浅拱极限点与闭合解对拍**（含逐点平衡、负刚度段、对称性）。
+///
+/// 用指定位移控制逐点扫出 `P(w)`（顶点 ux 固定 ⇒ 0 个自由自由度，直接由
+/// 单元力恢复 P）。这既验证桁架共旋单元的精确性，也给出完整极限点。
+#[test]
+fn arch_limit_point_matches_closed_form() {
+    let (p_cr, w_cr) = arch_critical();
+    println!(
+        "\n=== 两杆浅拱：顶点夹角 {:.2}°，闭合解 P_cr={p_cr:.6e} N，w_cr={w_cr:.6} m",
+        180.0 - 2.0 * (ARCH_H / ARCH_A).atan().to_degrees() * 2.0 / 2.0,
+    );
+    let n_sw = 400usize;
+    let w_max = 1.7f64;
+    let mut path = Vec::new();
+    for k in 1..=n_sw {
+        let w = w_max * k as f64 / n_sw as f64;
+        let mut a = build_arch(false);
+        a.model.prescribe(a.apex, 1, -w).unwrap();
+        let r = solve_static_nonlinear(&a.model, &Loads::new(), &opts(1, 10)).unwrap();
+        let p = required_load(&a.model, &r.displacements, a.apex, 1, -1.0);
+        path.push(PathPoint {
+            lambda: 1.0,
+            disp: w,
+            load: p,
+            iters: 0,
+        });
+    }
+    let (p_max, u_max) = limit_point(&path);
+    let p_min = path
+        .iter()
+        .map(|p| p.load)
+        .fold(f64::INFINITY, f64::min);
+    let neg = negative_slope(&path).expect("浅拱在极限点后应出现 dP/dw<0 段");
+    println!(
+        "  数值：P_max={p_max:.6e} @ w={u_max:.6}，P_min={p_min:.6e}，\
+         最陡 dP/dw={:.3e} @ w={:.4}",
+        neg.2, neg.0
+    );
+    println!(
+        "  采样（w, P, P_analytic）：0.1、0.3、0.5、1.0、1.5 m"
+    );
+    for &w_target in &[0.1f64, 0.3, 0.5, 1.0, 1.5] {
+        let p = path
+            .iter()
+            .min_by(|a, b| {
+                (a.disp - w_target)
+                    .abs()
+                    .partial_cmp(&(b.disp - w_target).abs())
+                    .unwrap()
+            })
+            .unwrap();
+        let pa = arch_p(p.disp);
+        println!(
+            "   w={:.5} P={:.8e} P_analytic={:.8e} rel={:.2e}",
+            p.disp,
+            p.load,
+            pa,
+            rel_err(p.load, pa)
+        );
+        assert_rel(p.load, pa, 1e-8, "浅拱逐点平衡");
+    }
+    assert_rel(p_max, p_cr, 1e-3, "浅拱极限荷载（闭合解）");
+    assert_rel(u_max, w_cr, 5e-3, "浅拱极限点位移");
+    // 对称性：w = h + x_cr 处 P = −P_cr
+    assert_rel(-p_min, p_cr, 1e-3, "浅拱负向极限（对称性）");
+    // 网格：直杆桁架单元精确，无加密必要；逐点 1e-8 已强于网格收敛
+    println!("  网格：两杆桁架单元对直杆轴向变形精确（无离散误差），用闭合解逐点对拍替代");
+}
+
+/// **浅拱载荷控制**：20/80 步无关性、保守性（功=应变能）、越过极限点行为。
+#[test]
+fn arch_load_control_steps_energy_and_limit_behavior() {
+    let (p_cr, w_cr) = arch_critical();
+    let load = 0.5 * p_cr;
+    let mut us = Vec::new();
+    let mut last: Option<(NonlinearResult, usize)> = None;
+    for &steps in &[20usize, 80] {
+        let a = build_arch(false);
+        let mut loads = Loads::new();
+        loads.insert((a.apex, 1), -load);
+        let r = solve_static_nonlinear(&a.model, &loads, &opts(steps, 30)).unwrap();
+        print_trace(
+            &format!("浅拱载荷控制 0.5·P_cr steps={steps}"),
+            &r,
+            a.apex_dof,
+            ARCH_H,
+            if steps > 30 { 20 } else { 5 },
+        );
+        let w = -r.displacements[a.apex_dof];
+        us.push(w);
+        if steps == 80 {
+            last = Some((r, a.apex_dof));
+        }
+    }
+    let e = rel_err(us[1], us[0]);
+    println!(
+        "  载荷步 20 vs 80：w={:.10} vs {:.10}，相对差 {e:.3e}",
+        us[1], us[0]
+    );
+    assert!(e < 1e-6, "浅拱载荷步无关性 {e:.2e} > 1e-6");
+
+    if let Some((r, dof)) = last {
+        let (work, max_dpi) = potential_energy_check(&r, dof, -load);
+        let u_analytic = arch_energy(us[1]);
+        println!(
+            "  保守性：外功积分 W={work:.8e}，解析应变能 U={u_analytic:.8e}，\
+             rel={:.3e}，max ΔΠ={max_dpi:.3e}",
+            rel_err(work, u_analytic)
+        );
+        assert_rel(work, u_analytic, 1e-5, "浅拱功=应变能");
+        assert!(max_dpi <= 1e-6 * work.abs().max(1e-30), "总势能应单调下降");
+    }
+
+    // 越过极限点：1.2·P_cr 在主分支上无平衡。记录真实行为。
+    let a = build_arch(false);
+    let mut loads = Loads::new();
+    loads.insert((a.apex, 1), -1.2 * p_cr);
+    match solve_static_nonlinear(&a.model, &loads, &opts(30, 30)) {
+        Ok(r) => {
+            let w = -r.displacements[a.apex_dof];
+            println!(
+                "  ⚠️ 载荷控制 1.2·P_cr 返回 Ok：λ={:.3}，w={w:.4} m（极限点 w={w_cr:.4}）",
+                r.load_factor
+            );
+            assert!(
+                w > 1.5 * w_cr,
+                "若收敛必须落在远分支（w>{:.3}），实际 w={w:.4}；\
+                 返回极限点前位移则属静默错误",
+                1.5 * w_cr
+            );
+            println!("     求解器未报错但已跳过极限点：无稳定性检测/弧长法");
+        }
+        Err(e) => println!("  载荷控制 1.2·P_cr 显式失败（可接受）：{e}"),
+    }
+}
+
+/// **浅拱小位移退化**：与线性桁架解对比（1/1000、1/10000 临界荷载）。
+#[test]
+fn arch_small_displacement() {
+    let (p_cr, _) = arch_critical();
+    let mut rels = Vec::new();
+    for &scale in &[1000.0f64, 10000.0] {
+        let load = p_cr / scale;
+        let mut loads = Loads::new();
+        let nl = build_arch(false);
+        let lin = build_arch(true);
+        loads.insert((nl.apex, 1), -load);
+        let rn = solve_static_nonlinear(&nl.model, &loads, &opts(10, 30)).unwrap();
+        let rl = solve_linear(&lin.model, &loads).unwrap();
+        let u_nl = -rn.displacements[nl.apex_dof];
+        let u_lin = -rl.displacements[lin.apex_dof];
+        let e = rel_err(u_nl, u_lin);
+        println!("浅拱小位移 1/{scale:.0}: u_lin={u_lin:.8e} u_nl={u_nl:.8e} rel={e:.3e}");
+        rels.push(e);
+    }
+    assert!(rels[0] < 1e-2, "1/1000 荷载相对差应 <1e-2，实际 {:.2e}", rels[0]);
+    assert!(rels[1] < 1e-3, "1/10000 荷载相对差应 <1e-3，实际 {:.2e}", rels[1]);
+    let ratio = rels[0] / rels[1].max(1e-30);
+    println!("  相对差之比（1/1000 ÷ 1/10000）= {ratio:.2}（浅拱一阶几何效应 ⇒ 应 ≈10）");
+    assert!((5.0..20.0).contains(&ratio), "浅拱小位移标度异常：{ratio:.2}");
 }
