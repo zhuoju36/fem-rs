@@ -196,6 +196,11 @@ impl Model {
     /// 它也不是单元，不产生 `f_int` —— 见 `LinearResult::reactions` /
     /// `LinearResult::spring_forces` 的符号说明。
     ///
+    /// ⚠️ **兼容范围**：弹簧参与 `analysis::assemble` 的全部路径（静力/自重/
+    /// 模态/时程/屈曲）。`nonlinear::solve_static_nonlinear` 的 Newton 装配
+    /// 只遍历单元，**不包含**节点弹簧（当前版本）；在含弹簧的模型上调用非线性
+    /// 静力会**静默忽略**弹簧，请改用线性路径或把弹簧显式建模为 `Link` 单元。
+    ///
     /// ## 冲突
     ///
     /// * `k < 0`、非有限值 → `INVALID_MODEL`；

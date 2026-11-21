@@ -1060,6 +1060,14 @@ fn solve_with_assembly(
         }
     }
 
+    // 指定位移自由度：直接法从解向量里已得到 v，但迭代法只回代了自由自由度，
+    // 这里统一把解向量中的约束分量钉到指定位移值（0 即普通固定，不受影响）。
+    for &gi in sys_to_dof.iter() {
+        if let Some(v) = prescribed[gi] {
+            solution[gi] = v;
+        }
+    }
+
     // ---- 6. 反力 / 弹簧力 / 逐单元端力（统一口径，见 recover_results）
     let (reactions, spring_forces, element_forces) = recover_results(model, assembly, &solution)?;
 
@@ -1408,6 +1416,46 @@ mod tests {
         // 无外荷载 → 三个支座竖向反力之和为 0
         let sum = r1.reactions[1] + r1.reactions[4] + r1.reactions[7];
         assert!(sum.abs() < 1e-9, "ΣR_vertical = {sum}");
+    }
+
+    /// 迭代法（AMG-PCG）在**非零指定位移**下与直接法一致（沉降工况）。
+    ///
+    /// 迭代法只回代自由自由度，指定位移分量必须显式钉到约束值，
+    /// 否则反力会用 `u = 0` 计算而整段错掉。
+    #[test]
+    fn iterative_prescribed_settlement_matches_direct() {
+        let (e, a, i, l) = (200e9, 0.01, 1.0e-3, 5.0);
+        let delta = 1e-3;
+        let build = || {
+            let mut m = Model::new(3);
+            m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+            m.add_node(2, [l, 0.0, 0.0]).unwrap();
+            m.add_node(3, [2.0 * l, 0.0, 0.0]).unwrap();
+            m.add_element(Box::new(Frame2D::new(1, [1, 2], e, a, i)))
+                .unwrap();
+            m.add_element(Box::new(Frame2D::new(2, [2, 3], e, a, i)))
+                .unwrap();
+            m.fix(1, &[0, 1]).unwrap();
+            m.fix(3, &[1]).unwrap();
+            m.set_constraint(2, 1, -delta).unwrap();
+            m
+        };
+        let direct = solve_linear(&build(), &Loads::new()).unwrap();
+        let iter = solve_linear_iterative(&build(), &Loads::new(), &IterativeOptions::default())
+            .unwrap();
+        // 指定位移本身严格成立
+        assert_rel(iter.displacements[4], -delta, 1e-15, "迭代法指定位移");
+        // 位移与反力与直接法一致
+        for d in 0..direct.displacements.len() {
+            assert!(
+                (iter.displacements[d] - direct.displacements[d]).abs()
+                    <= 1e-8 * direct.displacements[d].abs().max(1e-9),
+                "位移[{d}] 迭代 {} vs 直接 {}",
+                iter.displacements[d],
+                direct.displacements[d]
+            );
+        }
+        assert_rel(iter.reactions[4], direct.reactions[4], 1e-8, "中支座反力");
     }
 
     // ======================================================================
