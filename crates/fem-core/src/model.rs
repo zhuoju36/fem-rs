@@ -114,22 +114,28 @@ impl Model {
     }
 
     /// 施加位移约束（约束值为 0）。`comps` 为该节点要约束的自由度分量。
+    ///
+    /// 等价于对每个分量调用 [`Model::set_constraint`]`(node, c, 0.0)`。
     pub fn fix(&mut self, node: u32, comps: &[usize]) -> Result<()> {
-        let pos = self.node_pos(node)?;
         for &c in comps {
-            if c >= self.ndf {
-                return Err(FemError::Dimension(format!(
-                    "component {c} exceeds ndf {}",
-                    self.ndf
-                )));
-            }
-            self.constraint[pos][c] = Some(0.0);
+            self.set_constraint(node, c, 0.0)?;
         }
         Ok(())
     }
 
-    /// 施加**指定位移**（非零约束值），用于支沉降、温度变形与 patch test。
-    pub fn prescribe(&mut self, node: u32, comp: usize, value: f64) -> Result<()> {
+    /// **设置自由度约束值**（若无则新增，已有则覆盖）。
+    ///
+    /// `value = 0` 即普通固定（[`Model::fix`] 就是它的特例）；非零值即
+    /// **指定位移**，用于支座沉降、温度变形与 patch test。
+    ///
+    /// 语义：该自由度的位移被**强约束**为 `value`（沿该分量的**全局正方向**；
+    /// 竖向沉降若定义"向下为正"，调用方需自行取负号 —— 例如全局 Z 向上时
+    /// 沉降 `δ > 0`（向下）应传 `-δ`）。重复调用**覆盖**旧值，不叠加。
+    ///
+    /// 反力仍由 `R = Σ f_int − F_applied` 给出（推导见 `LinearResult::reactions`）：
+    /// 指定位移只把该行换成 `u_d = value`（耦合项移到右端），节点平衡不被破坏，
+    /// 故固定端/指定端的反力都正确。
+    pub fn set_constraint(&mut self, node: u32, comp: usize, value: f64) -> Result<()> {
         let pos = self.node_pos(node)?;
         if comp >= self.ndf {
             return Err(FemError::Dimension(format!(
@@ -137,8 +143,18 @@ impl Model {
                 self.ndf
             )));
         }
+        if !value.is_finite() {
+            return Err(FemError::Invalid(format!(
+                "节点 {node} 分量 {comp} 的指定位移不是有限值：{value}"
+            )));
+        }
         self.constraint[pos][comp] = Some(value);
         Ok(())
+    }
+
+    /// 旧名，等价于 [`Model::set_constraint`]（保留以兼容既有测试/调用）。
+    pub fn prescribe(&mut self, node: u32, comp: usize, value: f64) -> Result<()> {
+        self.set_constraint(node, comp, value)
     }
 
     /// 节点位置与分量的约束标记。

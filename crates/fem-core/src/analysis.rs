@@ -424,11 +424,8 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
             "model has no constraints: the stiffness matrix is singular".into(),
         ));
     }
-    if n_fixed == ns {
-        return Err(FemError::SingularMatrix(
-            "all degrees of freedom are constrained: no free dof to solve".into(),
-        ));
-    }
+    // 允许 ns == n_fixed（全部自由度都被约束/指定）：此时方程组是单位阵，
+    // 解严格等于指定位移，反力仍有意义 —— 纯支座沉降问题就是这种形态。
 
     // 用户指定的节点集中质量
     for pos in 0..model.n_nodes() {
@@ -1207,4 +1204,136 @@ mod tests {
         let err = solve_linear(&model, &Loads::new()).unwrap_err();
         assert_eq!(err.code(), "INVALID_MODEL");
     }
+
+    // ======================================================================
+    // 阶段 1：指定位移（支座沉降）
+    // ======================================================================
+
+    /// 相对误差断言。
+    fn assert_rel(actual: f64, expected: f64, tol: f64, what: &str) {
+        let err = (actual - expected).abs() / expected.abs().max(1e-300);
+        assert!(
+            err < tol,
+            "{what}: 实际 {actual:.12e}，期望 {expected:.12e}，相对误差 {err:.3e} > {tol:.1e}"
+        );
+    }
+
+    /// 一端固定、另一端**强制位移 δ** 的轴向杆：
+    /// 固定端反力 = −EAδ/L，指定位移端反力 = +EAδ/L，两者自平衡。
+    ///
+    /// 这条同时验证了「`R = Σ f_int − F_applied` 在非零指定位移下仍成立」：
+    /// 指定位移只把该行换成 `u = δ`（耦合项移到右端），节点平衡没有被破坏。
+    #[test]
+    fn prescribed_axial_bar_reaction_is_ea_delta_over_l() {
+        let (e, a, l, delta) = (200e9, 0.01, 5.0, 1e-3);
+        let mut model = Model::new(1);
+        model.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+        model.add_node(2, [l, 0.0, 0.0]).unwrap();
+        model
+            .add_element(Box::new(Truss::new(1, [1, 2], e, a, 1)))
+            .unwrap();
+        model.fix(1, &[0]).unwrap();
+        model.set_constraint(2, 0, delta).unwrap();
+
+        let r = solve_linear(&model, &Loads::new()).unwrap();
+        let force = e * a * delta / l; // EAδ/L
+        assert_rel(r.displacements[1], delta, 1e-15, "强制位移被精确满足");
+        assert_rel(r.reactions[0], -force, 1e-12, "固定端反力 −EAδ/L");
+        assert_rel(r.reactions[1], force, 1e-12, "指定位移端反力 +EAδ/L");
+        // 无外荷载 → ΣR = 0
+        assert!(
+            (r.reactions[0] + r.reactions[1]).abs() < 1e-12 * force,
+            "ΣR 应为 0"
+        );
+        // 端力：节点作用在单元上的力 [−N, +N]
+        let local = &r.element_forces[0].local;
+        assert_rel(local[0], -force, 1e-12, "杆端力 N1");
+        assert_rel(local[1], force, 1e-12, "杆端力 N2");
+    }
+
+    /// `fix` 等价于 `set_constraint(.., 0.0)`；重复 `set_constraint` 覆盖旧值。
+    #[test]
+    fn set_constraint_zero_matches_fix_and_overwrites() {
+        let (e, a, l) = (200e9, 0.01, 5.0);
+        let build = |use_set: bool| {
+            let mut m = Model::new(1);
+            m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+            m.add_node(2, [l, 0.0, 0.0]).unwrap();
+            m.add_element(Box::new(Truss::new(1, [1, 2], e, a, 1)))
+                .unwrap();
+            if use_set {
+                m.set_constraint(1, 0, 0.0).unwrap();
+            } else {
+                m.fix(1, &[0]).unwrap();
+            }
+            m
+        };
+        let mut loads = Loads::new();
+        loads.insert((2, 0), 1000.0);
+        let ra = solve_linear(&build(false), &loads).unwrap();
+        let rb = solve_linear(&build(true), &loads).unwrap();
+        assert_eq!(ra.displacements, rb.displacements);
+        assert_eq!(ra.reactions, rb.reactions);
+
+        // 覆盖语义：先 δ，再 2δ → 位移 = 2δ
+        let mut m = build(true);
+        let delta = 1e-3;
+        m.set_constraint(2, 0, delta).unwrap();
+        m.set_constraint(2, 0, 2.0 * delta).unwrap();
+        assert_eq!(m.constraint_value(1, 0), Some(2.0 * delta));
+        let r = solve_linear(&m, &Loads::new()).unwrap();
+        assert_rel(r.displacements[1], 2.0 * delta, 1e-15, "覆盖后的指定位移");
+    }
+
+    /// 两跨连续梁中支座沉降 δ：
+    /// 中支座反力 = **−6EIδ/L³**（解析解；负号 = 支座对结构向下），
+    /// 且响应与 δ 严格线性（沉降=0 基准 + 叠加）。
+    #[test]
+    fn two_span_beam_middle_support_settlement_matches_analytic() {
+        let (e, a, i, l) = (200e9, 0.01, 1.0e-3, 5.0);
+        let build = |delta: f64| {
+            let mut m = Model::new(3);
+            m.add_node(1, [0.0, 0.0, 0.0]).unwrap(); // A
+            m.add_node(2, [l, 0.0, 0.0]).unwrap(); // B（沉降）
+            m.add_node(3, [2.0 * l, 0.0, 0.0]).unwrap(); // C
+            m.add_element(Box::new(Frame2D::new(1, [1, 2], e, a, i)))
+                .unwrap();
+            m.add_element(Box::new(Frame2D::new(2, [2, 3], e, a, i)))
+                .unwrap();
+            m.fix(1, &[0, 1]).unwrap();
+            m.fix(3, &[1]).unwrap();
+            // 沉降 δ 向下；全局 y 向上 → 指定位移 −δ
+            m.set_constraint(2, 1, -delta).unwrap();
+            m
+        };
+        let d = 1e-3;
+        let r0 = solve_linear(&build(0.0), &Loads::new()).unwrap();
+        let r1 = solve_linear(&build(d), &Loads::new()).unwrap();
+        let r2 = solve_linear(&build(2.0 * d), &Loads::new()).unwrap();
+
+        // 基准（无沉降、无荷载）反力为零
+        assert!(r0.reactions[4].abs() < 1e-9, "无沉降时中支座反力应为 0");
+        // 解析：R_B = −6EIδ/L³
+        let expected = -6.0 * e * i * d / (l * l * l);
+        assert_rel(r1.reactions[4], expected, 1e-10, "中支座沉降反力 = −6EIδ/L³");
+        // 线性：2δ 的反力变化 = 2 × δ 的反力变化
+        assert_rel(
+            r2.reactions[4] - r0.reactions[4],
+            2.0 * (r1.reactions[4] - r0.reactions[4]),
+            1e-10,
+            "反力对 δ 线性",
+        );
+        // 线性：中支座竖向位移响应同样与 δ 成正比（对 δ 求差）
+        assert_rel(
+            r2.displacements[4] - r0.displacements[4],
+            2.0 * (r1.displacements[4] - r0.displacements[4]),
+            1e-10,
+            "位移对 δ 线性",
+        );
+        // 无外荷载 → 三个支座竖向反力之和为 0
+        let sum = r1.reactions[1] + r1.reactions[4] + r1.reactions[7];
+        assert!(sum.abs() < 1e-9, "ΣR_vertical = {sum}");
+    }
+
 }
+

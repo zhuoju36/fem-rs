@@ -371,6 +371,28 @@ impl FemModel {
         self.inner.fix(node, &comps).map_err(to_js_error)
     }
 
+    /// 设置自由度约束值（**指定位移 / 支座沉降**）。
+    ///
+    /// * `value = 0` 与 `fixNode` 完全等价（`fixNode` 就是它按分量的 0 值批量调用）；
+    /// * `value ≠ 0`：把该自由度强制到 `value`，方向沿该分量的**全局正方向**。
+    ///   例：`ndf = 6` 的空间模型中全局 Z 向上，中支座向下沉降 `δ` → 传 `-δ`；
+    ///   水平支座沉降沿 +X → 传 `+δ`。转动的单位是 **rad**。
+    /// * 同一自由度重复调用**覆盖**旧值（不叠加）。
+    ///
+    /// 指定位移端的反力同样出现在 `solveStatic().reactions` 中：
+    /// `R = Σ f_int − F_applied` 对非零指定位移依然成立（节点平衡未被破坏）。
+    #[wasm_bindgen(js_name = setConstraint)]
+    pub fn set_constraint(
+        &mut self,
+        node: u32,
+        comp: u32,
+        value: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        self.inner
+            .set_constraint(node, comp as usize, value)
+            .map_err(to_js_error)
+    }
+
     /// 添加集中荷载（节点 + 自由度分量）。
     #[wasm_bindgen(js_name = addLoad)]
     pub fn add_load(&mut self, node: u32, comp: u32, value: f64) -> Result<(), wasm_bindgen::JsError> {
