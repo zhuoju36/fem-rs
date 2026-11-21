@@ -150,16 +150,106 @@
 //! 不存在需要补的耦合项 —— 补一个反而是错的。测试
 //! `geometric_stiffness_is_independent_of_iyz` 对此给出逐位证据。
 //!
+//! # 端部刚域偏移（`offset_i / offset_j`）
+//!
+//! ## 语义
+//!
+//! **构件端面相对节点（单元端点）的刚臂偏移，全局坐标**。取全局坐标的理由与
+//! [`Link`](super::link::Link) 一致：局部系随几何转动，若偏移按局部坐标解释，
+//! 改变截面朝向或杆件方位时偏移会"跟着转"，同样的输入描述的是不同的构件 ——
+//! 这是最难察觉的一类建模错误。`offset_i = [e, 0, 0]` 永远是全局 `+x` 方向。
+//!
+//! 记 `r_i = offset_i`：构件 i 端面位于 `x_node_i + r_i`。
+//! **刚臂是纯运动学连杆**：构件自身的弹性长度仍是两节点间距 `L`，偏移**不改变 `L`**
+//! （要缩短构件，请在偏移点建节点）。这就是 `K_node = Aᵀ·K_member·A` 的含义。
+//!
+//! ## 变换矩阵
+//!
+//! 小转动下（`θ` 为节点转角，`S = skew(r) = [[0,−r_z,r_y],[r_z,0,−r_x],[−r_y,r_x,0]]`）：
+//!
+//! ```text
+//!   u_m = u_n + θ × r = u_n − S·θ ,        θ_m = θ_n
+//!
+//!        [ I   −S ]                        [ q_m,i ]   [ A₆(r_i)   0      ] [ q_n,i ]
+//!   A₆ = [ 0    I ] ,          q_m =      [ q_m,j ] = [   0     A₆(r_j) ] [ q_n,j ]
+//! ```
+//!
+//! `A` 为 12×12（两块 6×6 块对角），`q = (u_x,u_y,u_z,θ_x,θ_y,θ_z)`。
+//! 刚度与等效荷载：
+//!
+//! ```text
+//!   K_node = Aᵀ·K_member·A ,    f_node = Aᵀ·f_member
+//! ```
+//!
+//! ## 端力反变换（只报构件端面）
+//!
+//! ```text
+//!   F_m = F_n ,    M_m = M_n − r × F_n      ⇔   f_member = A⁻ᵀ·f_node
+//! ```
+//!
+//! 等价的节点侧关系是 **`M_node = M_member + r × F_member`** —— 刚臂把构件端面的
+//! 力原样搬到节点，并把"力 × 偏心"的力矩加到节点上。
+//! [`Element::local_end_forces`] 报的是**构件端面**的力；
+//! **刚臂内部的弯矩/剪力不输出**（刚臂是刚体，内部无内力，端力只在构件端面有定义）。
+//!
+//! 例（验收测试 `offset_axial_eccentricity_gives_node_moment`）：沿全局 `x` 的悬臂、
+//! 节点在 `z = 0`、i 端轴向偏心 `r_i = (e,0,0)`、端部竖向力 `P`（全局 `z`）⇒
+//! 构件端面弯矩 `P·L`，而节点弯矩 `M_y = P·L + P·e`（`(e,0,0)×(0,0,−P) = (0, e·P, 0)`）。
+//!
+//! ## 与端部释放的次序
+//!
+//! **先释放（在构件端面上静力凝聚）→ 再上刚臂**：
+//! `K_member(12×12) → condense(释放自由度) → 旋转 T → Aᵀ(·)A`。
+//! 物理上铰在**构件端面**而不是节点上；若先上刚臂再释放，被凝聚掉的会是**节点**的
+//! 转角（刚臂平移使节点力矩 ≠ 构件端面力矩），出来的零弯矩落在错误的面。
+//! 测试 `offset_with_release_moves_hinge_to_member_end` 验证：端部铰 + 偏心时
+//! 构件端面弯矩为 0，而节点处仍有偏心弯矩 `r × F`。
+//!
+//! ⚠️ **模型层的既有行为（不是本单元的选择）**：`Model` 把"被端部释放的自由度"
+//! 直接从方程组里**剔除**（见 `model::DofState`），因此该节点的转角解恒为 0。
+//! 于是铰端的刚臂只保留平动传递（`u_m = u_n`），转动耦合 `θ × r` 在铰端不参与。
+//! 端部铰 + 大偏心请**拆节点**建模（或改用偏移点建节点），否则偏心转动效应会丢失。
+//!
+//! ## 自重与等效节点荷载
+//!
+//! 一致节点荷载先在**构件局部系**生成（含端弯矩），经释放凝聚、`T` 旋转后，
+//! 再过 `Aᵀ` 变换到节点：`f_node = Aᵀ·Tᵀ·f_member`。
+//! 于是偏心构件在节点上得到**附加节点弯矩** `r × F`（分布力合力对节点的矩），
+//! 总反力仍严格等于总重量（测试 `offset_self_weight_equilibrium`）。
+//!
+//! ## 质量
+//!
+//! [`Element::lumped_mass`] 仍按"每端一半"放到**节点**上：集中质量模型里质量
+//! 本来就挂在节点上，刚臂只影响刚度与荷载，不移动集中质量、也不产生转动惯量。
+//!
+//! ## 几何一致性的边界（显式说明，不是"未实现"）
+//!
+//! 本实现把偏移当作**纯运动学连杆**：构件仍在**节点连线上**、弹性长度仍是节点间距
+//! `L`、局部轴仍由节点连线定义（这正是 `K_node = Aᵀ·K_member·A` 的含义）。
+//! 由此产生一条必须知道的限制：
+//!
+//! * **刚体运动**：`r_i = r_j`（整根构件被平移）时，刚体平移/转动都**严格**不产生内力；
+//!   `r_i ≠ r_j` 时构件在模型里仍按节点连线定位，而刚臂把它的端面放到了
+//!   `x_node + r`，两者差一个 `O(r_j − r_i)` 的几何错位 —— 整体刚体转动会带来
+//!   该量级的伪变形。**线性静力分析（支座已约束、无整体刚体位移）不受影响**，
+//!   但不要指望这个单元在"整体刚体转动"下内力严格为零。
+//! * **构件长度**：偏移**不缩短**构件。要建"截面从柱边开始"的真实构件，
+//!   **请在偏移点建节点**（此时 `offset = 0`，模型完全精确），
+//!   或按 `L_member = L − e_i − e_j` 另行换算截面/刚度。
+//! * 侧向偏移在两端不同（两端偏移之差不为零且不沿杆轴）等价于一根**斜置**构件；
+//!   本模型按节点连线定向，属于小偏心的近似处理 —— 这种建模请优先用偏移点建节点。
+//!
+//! 没有把这些组合做成 `NOT_IMPLEMENTED` 的理由：它们的运动学（`A` / `A⁻ᵀ`）是
+//! **精确**的，误差只来自"构件位置按节点连线理想化"这一条建模约定，
+//! 而这正是 `K_node = Tᵀ·K_member·T` 这一提法本身指定的约定；
+//! 强行拒绝会挡住"两端同偏移"这种完全精确的常用建模。
+//!
 //! ## 零值与逐位一致
 //!
-//! `Iyz == +0.0`（缺省）走**独立分支**：完全不经过新增的 2×2 运算，因此与改造前的
-//! 实现**逐位一致**（`assert_eq!` 级别：`zero_iyz_is_bit_identical_to_legacy`、
-//! `iyz_zero_at_beta_0_and_90_is_bit_identical`）。
-//!
-//! ## 零值与逐位一致
-//!
+//! `Iyz == +0.0`（缺省）与 `offset_i == offset_j == [0,0,0]`（缺省）都走
 //! **独立分支**：完全不经过新增的 2×2 / 刚臂运算，因此与改造前的实现
 //! **逐位一致**（`assert_eq!` 级别的测试：`zero_iyz_is_bit_identical_to_legacy`、
+//! `zero_offset_is_bit_identical_to_legacy`）。
 
 use super::condense::condense;
 use super::{ElemCtx, Element};
@@ -256,6 +346,14 @@ pub struct Frame3D {
     ///
     /// 几何刚度（P-Δ）与 `Iyz` **无关**：它只含轴力与横向斜率，不含惯性矩。
     pub iyz: f64,
+    /// **构件 i 端端面相对节点的刚臂偏移（全局坐标）**，缺省 `[0,0,0]`。
+    ///
+    /// 语义与变换矩阵见模块文档"端部刚域偏移"：构件端面位于 `x_node + offset_i`，
+    /// `K_node = Aᵀ·K_member·A`，端力报**构件端面**的力（刚臂内部不输出内力）。
+    /// 全零时走改造前的代码路径，与旧实现逐位一致。
+    pub offset_i: [f64; 3],
+    /// **构件 j 端端面相对节点的刚臂偏移（全局坐标）**，缺省 `[0,0,0]`。
+    pub offset_j: [f64; 3],
     /// 局部 y 向剪切面积 `A_sy`：承担局部 y 向剪力，用于**绕 z** 弯曲；默认 `κ·A`
     pub as_y: f64,
     /// 局部 z 向剪切面积 `A_sz`：承担局部 z 向剪力，用于**绕 y** 弯曲；默认 `κ·A`
@@ -314,6 +412,8 @@ impl Frame3D {
             iz,
             j,
             iyz: 0.0,
+            offset_i: [0.0; 3],
+            offset_j: [0.0; 3],
             as_y: as_,
             as_z: as_,
             g_override: None,
@@ -334,6 +434,17 @@ impl Frame3D {
     /// 单位：长度⁴（与 `Iy / Iz` 相同）。
     pub fn with_iyz(mut self, iyz: f64) -> Self {
         self.iyz = iyz;
+        self
+    }
+
+    /// 设置两端**刚域偏移**（构件端面相对节点的刚臂，**全局坐标**，缺省零）。
+    ///
+    /// `oi = offset_i` 是构件 i 端面相对节点 1 的偏移、`oj` 是构件 j 端面相对
+    /// 节点 2 的偏移；变换见模块文档"端部刚域偏移"。两端都给 `[0.0;3]` 即
+    /// 退化为无偏移（与旧实现逐位一致）。
+    pub fn with_offsets(mut self, oi: [f64; 3], oj: [f64; 3]) -> Self {
+        self.offset_i = oi;
+        self.offset_j = oj;
         self
     }
 
@@ -741,6 +852,119 @@ impl Frame3D {
         let qz = -w * t[2][2];
         Ok(Self::local_consistent_load(qx, qy, qz, l).to_vec())
     }
+
+    /// 两端刚臂偏移是否全零（⇒ 走改造前的代码路径，逐位一致）。
+    fn arm_is_identity(&self) -> bool {
+        self.offset_i == [0.0; 3] && self.offset_j == [0.0; 3]
+    }
+
+    /// 刚臂运动学矩阵 `A`（12×12，`q_member = A·q_node`）。
+    ///
+    /// 每节点 6×6 块：
+    ///
+    /// ```text
+    ///        [ I   −S ]        S = skew(r) = [[0,−rz,ry],[rz,0,−rx],[−ry,rx,0]]
+    ///   A₆ = [ 0    I ]        u_m = u_n + θ×r = u_n − S·θ ,  θ_m = θ_n
+    /// ```
+    ///
+    /// 理由：构件端面位于 `x_node + r`，节点平移 `u_n` 与转动 `θ_n` 使端面位移为
+    /// `u_n + θ_n×r`；转动本身刚性传递（`θ_m = θ_n`）。
+    fn arm_matrix(&self) -> [[f64; 12]; 12] {
+        let mut a = [[0.0f64; 12]; 12];
+        for (i, row) in a.iter_mut().enumerate() {
+            row[i] = 1.0;
+        }
+        for (blk, r) in [self.offset_i, self.offset_j].iter().enumerate() {
+            let s = [
+                [0.0, -r[2], r[1]],
+                [r[2], 0.0, -r[0]],
+                [-r[1], r[0], 0.0],
+            ];
+            let off = blk * 6;
+            for i in 0..3 {
+                for j in 0..3 {
+                    a[off + i][off + 3 + j] = -s[i][j];
+                }
+            }
+        }
+        a
+    }
+
+    /// 刚臂**端力**矩阵 `A⁻ᵀ`（12×12，`f_member = A⁻ᵀ·f_node`）。
+    ///
+    /// `A₆ = [[I,−S],[0,I]]` ⇒ `A₆⁻ᵀ = [[I,0],[−S,I]]`，即
+    ///
+    /// ```text
+    ///   F_m = F_n ,    M_m = M_n − r × F_n  = M_n − S·F_n
+    /// ```
+    ///
+    /// 等价地 `M_node = M_member + r × F_member`（刚臂把力原样搬到节点，
+    /// 并把"力 × 偏心"的力矩加到节点上）。
+    fn arm_force_matrix(&self) -> [[f64; 12]; 12] {
+        let mut b = [[0.0f64; 12]; 12];
+        for (i, row) in b.iter_mut().enumerate() {
+            row[i] = 1.0;
+        }
+        for (blk, r) in [self.offset_i, self.offset_j].iter().enumerate() {
+            let s = [
+                [0.0, -r[2], r[1]],
+                [r[2], 0.0, -r[0]],
+                [-r[1], r[0], 0.0],
+            ];
+            let off = blk * 6;
+            for i in 0..3 {
+                for j in 0..3 {
+                    b[off + 3 + i][off + j] = -s[i][j];
+                }
+            }
+        }
+        b
+    }
+
+    /// 把 12×12 节点侧矩阵 `m` 变换到**构件**侧：`Aᵀ·m·A`。
+    fn to_member(&self, m: &[f64]) -> Vec<f64> {
+        if self.arm_is_identity() {
+            return m.to_vec();
+        }
+        let a = self.arm_matrix();
+        let a_flat: Vec<f64> = a.iter().flatten().copied().collect();
+        let a_t = transpose(&a_flat, 12, 12);
+        let tmp = mat_mul(&a_t, 12, 12, m, 12);
+        mat_mul(&tmp, 12, 12, &a_flat, 12)
+    }
+
+    /// 把 12 维节点侧向量 `v` 变换到**构件**侧：`A⁻ᵀ·v`（端力反变换）。
+    fn force_to_member(&self, v: &[f64]) -> Vec<f64> {
+        if self.arm_is_identity() {
+            return v.to_vec();
+        }
+        let b = self.arm_force_matrix();
+        let b_flat: Vec<f64> = b.iter().flatten().copied().collect();
+        mat_mul(&b_flat, 12, 12, v, 1)
+    }
+
+    /// 把 12 维节点侧向量 `v` 变换到**构件**侧的运动学：`A·v`。
+    fn motion_to_member(&self, v: &[f64]) -> Vec<f64> {
+        if self.arm_is_identity() {
+            return v.to_vec();
+        }
+        let a = self.arm_matrix();
+        let a_flat: Vec<f64> = a.iter().flatten().copied().collect();
+        mat_mul(&a_flat, 12, 12, v, 1)
+    }
+
+    /// 构件侧的等效节点荷载（全局分量）变换到节点侧：`f_node = Aᵀ·f_member`。
+    ///
+    /// 零偏移时原样返回（⇒ 与改造前逐位一致）。
+    fn equivalent_load_to_node(&self, f_member: &[f64]) -> Vec<f64> {
+        if self.arm_is_identity() {
+            return f_member.to_vec();
+        }
+        let a = self.arm_matrix();
+        let a_flat: Vec<f64> = a.iter().flatten().copied().collect();
+        let a_t = transpose(&a_flat, 12, 12);
+        mat_mul(&a_t, 12, 12, f_member, 1)
+    }
 }
 
 impl Element for Frame3D {
@@ -778,7 +1002,9 @@ impl Element for Frame3D {
         let t_flat: Vec<f64> = t.iter().flatten().copied().collect();
         let t_t = transpose(&t_flat, 12, 12);
         let tmp = mat_mul(&t_t, 12, 12, &k_full, 12);
-        let k_global = mat_mul(&tmp, 12, 12, &t_flat, 12);
+        let k_member_global = mat_mul(&tmp, 12, 12, &t_flat, 12);
+        // 刚臂：K_node = Aᵀ·K_member·A（零偏移时原样返回 ⇒ 逐位一致）
+        let k_global = self.to_member(&k_member_global);
 
         // 内力：f_int = K_global·u_global − f_equiv_global
         //
@@ -786,7 +1012,8 @@ impl Element for Frame3D {
         // 必须与**全局刚度矩阵** k_global 配对使用；
         // 若改用局部刚度 k_full 直接乘全局位移，非轴对齐构件的内力会全错，
         // 而位移仍然正确 —— 这类 bug 只在反力上暴露，极难察觉。
-        let f_equiv_global = mat_mul(&t_t, 12, 12, &f_full, 1);
+        let f_equiv_member = mat_mul(&t_t, 12, 12, &f_full, 1);
+        let f_equiv_global = self.equivalent_load_to_node(&f_equiv_member);
         let u_global = ctx.local_u();
         let mut f_int = vec![0.0; 12];
         for i in 0..12 {
@@ -816,7 +1043,9 @@ impl Element for Frame3D {
         let t = self.transform(ctx)?;
         let t_flat: Vec<f64> = t.iter().flatten().copied().collect();
         let t_t = transpose(&t_flat, 12, 12);
-        Ok(mat_mul(&t_t, 12, 12, &f_full, 1))
+        let f_member = mat_mul(&t_t, 12, 12, &f_full, 1);
+        // 释放作用在**构件端面** ⇒ 凝聚先于刚臂；这里再经 Aᵀ 搬到节点
+        Ok(self.equivalent_load_to_node(&f_member))
     }
 
     fn local_end_forces(&self, ctx: &ElemCtx, f_global: &[f64]) -> Result<Vec<f64>> {
@@ -827,15 +1056,24 @@ impl Element for Frame3D {
         // 所以 `f_int = K·u` 里不含这份自重的弯曲贡献。恢复物理端力
         // `f_phys = K·u − f_selfweight` 必须扣掉它 —— 否则固定端/跨中弯矩会按
         // `~1/n²` 偏小（见字段 `self_weight_applied` 的文档）。
+        //
+        // **端部刚域**：本入口报的是**构件端面**的力（刚臂内部不输出内力）。
+        // 先在节点分量下扣掉自重，再 `A⁻ᵀ` 换成构件端面的力
+        // （`M_member = M_node − r×F`），最后旋转到局部系。
+        // 零偏移时 `A⁻ᵀ = I`，与原实现**逐位一致**。
         let t = self.transform(ctx)?;
         let sw = self.self_weight_applied.borrow();
         let n_sw = if sw.len() == 12 { 12 } else { 0 };
+        let mut f_node = vec![0.0; 12];
+        for j in 0..12 {
+            f_node[j] = f_global[j] - if n_sw == 12 { sw[j] } else { 0.0 };
+        }
+        let f_member = self.force_to_member(&f_node);
         let mut out = vec![0.0; 12];
         for i in 0..12 {
             let mut s = 0.0;
             for j in 0..12 {
-                let fj = f_global[j] - if n_sw == 12 { sw[j] } else { 0.0 };
-                s += t[i][j] * fj;
+                s += t[i][j] * f_member[j];
             }
             out[i] = s;
         }
@@ -851,6 +1089,7 @@ impl Element for Frame3D {
         // 二阶功 `½∫N[(v')²+(w')²]dx` 对 v/w 对角，且**不含** Iy/Iz/Iyz ——
         // 轴力是截面积分、不是惯性矩。所以 Iyz≠0 时**不需要补耦合项**
         // （补反而是错的），也**不需要拒绝**：矩阵本来就与 Iyz 无关。
+        // 端部刚域只做一致的 `Aᵀ(·)A` 变换（轴力由**构件**局部位移算出）。
         const K1: [[f64; 4]; 4] = [
             [36.0, 3.0, -36.0, 3.0],
             [3.0, 4.0, -3.0, -1.0],
@@ -864,12 +1103,14 @@ impl Element for Frame3D {
             [-3.0, -1.0, 3.0, 4.0],
         ];
         let t = self.transform(ctx)?;
+        // 构件侧位移：q_member = A·q_node，再旋转到构件局部系
         let u_global = ctx.local_u();
+        let u_member = self.motion_to_member(&u_global);
         let mut ul = [0.0f64; 12];
         for i in 0..12 {
             let mut s = 0.0;
             for j in 0..12 {
-                s += t[i][j] * u_global[j];
+                s += t[i][j] * u_member[j];
             }
             ul[i] = s;
         }
@@ -912,7 +1153,8 @@ impl Element for Frame3D {
                 kg[a * 12 + b] = s;
             }
         }
-        Ok(kg)
+        // 刚臂：K_node = Aᵀ·K_member·A（零偏移原样返回 ⇒ 逐位一致）
+        Ok(self.to_member(&kg))
     }
 
     fn self_weight(&self, ctx: &ElemCtx, g: f64) -> Result<Vec<f64>> {
@@ -935,13 +1177,18 @@ impl Element for Frame3D {
         // 局部 → 全局：f_global = Tᵀ · f_local（与 equivalent_nodal_loads 同口径）
         let t_flat: Vec<f64> = t.iter().flatten().copied().collect();
         let t_t = transpose(&t_flat, 12, 12);
-        let f_global = mat_mul(&t_t, 12, 12, &f_cond, 1);
+        let f_member = mat_mul(&t_t, 12, 12, &f_cond, 1);
+        // 刚臂：自重的等效荷载同样经 Aᵀ 搬到节点（于是偏心构件得到
+        // **附加节点弯矩** r × F —— 分布力合力对节点的矩）
+        let f_global = self.equivalent_load_to_node(&f_member);
         // 记下这份一致荷载：端力恢复要从 `K·u` 里扣掉它（见字段文档）
         *self.self_weight_applied.borrow_mut() = f_global.clone();
         Ok(f_global)
     }
 
     fn lumped_mass(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        // 集中质量：每端一半放到**节点**上。端部刚域**不**移动集中质量、
+        // 也不产生转动惯量（刚臂只影响刚度与荷载；质量本来就在节点上）。
         let mut m = vec![0.0; ctx.dof_index.len()];
         if self.density <= 0.0 {
             return Ok(m);
@@ -967,7 +1214,7 @@ impl Element for Frame3D {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analysis::{solve_linear, Loads};
+    use crate::analysis::{solve_linear, solve_linear_with, Loads};
     use crate::model::Model;
 
     fn ctx(coords: [[f64; 3]; 2], u: Vec<f64>) -> ElemCtx<'static> {
@@ -1878,6 +2125,440 @@ mod tests {
         let ok = Frame3D::new(1, [1, 2], 200e9, 0.3, 0.01, 1e-3, 2e-3, 1e-4)
             .with_iyz(0.99 * (1e-3 * 2e-3f64).sqrt());
         assert!(ok.tangent(&c).is_ok(), "正定截面不应被拒绝");
+    }
+
+    // =====================================================================
+    // 端部刚域偏移（任务二）
+    // =====================================================================
+
+    /// 零偏移时全链路与改造前**逐位一致**（`Iyz = 0`，即完全走旧路径）。
+    #[test]
+    fn zero_offset_is_bit_identical_to_legacy() {
+        let mk = |oi: [f64; 3], oj: [f64; 3]| {
+            Frame3D::new(1, [1, 2], 200e9, 0.3, 0.01, 1e-3, 2e-3, 1e-4)
+                .with_udl(500.0, -300.0)
+                .with_density(7850.0)
+                .with_releases(Releases3D::fixed(), Releases3D::hinge())
+                .with_offsets(oi, oj)
+        };
+        let coords = [[0.0, 0.0, 0.0], [2.0, 3.0, 4.0]];
+        let u = [
+            1e-5, -2e-5, 3e-5, 1e-6, -2e-6, 3e-6, -1e-5, 2e-5, -3e-5, -1e-6, 2e-6, -3e-6,
+        ];
+        let c = ctx(coords, u.to_vec());
+        let a = mk([0.0; 3], [0.0; 3]);
+        let b = mk([0.0; 3], [0.0; 3]);
+        let (k_new, f_new) = a.tangent(&c).unwrap();
+        let (k_old, f_old) = legacy_tangent(&b, &c);
+        assert_bit_eq(&k_new, &k_old, "零偏移：K");
+        assert_bit_eq(&f_new, &f_old, "零偏移：f_int");
+        assert_bit_eq(
+            &a.equivalent_nodal_loads(&c).unwrap(),
+            &legacy_equivalent_nodal_loads(&b, &c),
+            "零偏移：equivalent_nodal_loads",
+        );
+        assert_bit_eq(
+            &a.self_weight(&c, 9.81).unwrap(),
+            &legacy_self_weight(&b, &c, 9.81),
+            "零偏移：self_weight",
+        );
+        assert_bit_eq(
+            &a.local_end_forces(&c, &f_new).unwrap(),
+            &legacy_local_end_forces(&b, &c, &f_old),
+            "零偏移：local_end_forces",
+        );
+        assert_bit_eq(
+            &a.geometric_stiffness(&c).unwrap(),
+            &legacy_geometric_stiffness(&b, &c),
+            "零偏移：geometric_stiffness",
+        );
+        // 显式给零偏移与完全不调用 builder 也逐位一致
+        let default = Frame3D::new(1, [1, 2], 200e9, 0.3, 0.01, 1e-3, 2e-3, 1e-4)
+            .with_udl(500.0, -300.0)
+            .with_density(7850.0)
+            .with_releases(Releases3D::fixed(), Releases3D::hinge());
+        assert_bit_eq(
+            &a.tangent(&c).unwrap().0,
+            &default.tangent(&c).unwrap().0,
+            "显式零偏移 vs 缺省",
+        );
+        println!("零偏移全链路逐位一致：K/f_int/等效荷载/自重/端力/几何刚度");
+    }
+
+    /// **验收**：悬臂 + i 端轴向刚臂 e + 端部竖向力 P
+    /// ⇒ 构件端面弯矩 `P·L`、节点弯矩 `P·(L+e)`、端部挠度按刚臂运动学对拍。
+    #[test]
+    fn offset_base_eccentricity_member_moment_and_node_moment() {
+        let (e_mod, nu, by, hz, l, p, ecc) = (2.0e11, 0.3, 0.30, 0.40, 4.0, 1.0e3, 0.25);
+        let a = by * hz;
+        let iy = by * hz * hz * hz / 12.0;
+        let as_z = SHEAR_FACTOR_RECT * a;
+        let g = e_mod / (2.0 * (1.0 + nu));
+        let el = Frame3D::new(1, [1, 2], e_mod, nu, a, iy, hz * by * by * by / 12.0, 1e-3)
+            .with_offsets([ecc, 0.0, 0.0], [0.0; 3]);
+        let model = cantilever_along_x(el, l);
+        let mut loads = Loads::new();
+        loads.insert((2, 2), -p); // 全局 z 向下
+        let res = solve_linear(&model, &loads).unwrap();
+        let ef = &res.element_forces[0].local;
+        let fscale = p * l;
+
+        // (1) 构件端面：i 端剪力 +P、弯矩 −P·L；j 端剪力 −P、弯矩 0
+        assert_rel(ef[2], p, 1e-12, "构件端面 i 剪力 = P");
+        assert_rel(ef[4], -p * l, 1e-12, "构件端面 i 弯矩 = −P·L");
+        assert!(
+            ef[10].abs() < 1e-12 * fscale,
+            "构件端面 j 弯矩应为 0：{}",
+            ef[10]
+        );
+        assert_rel(ef[8], -p, 1e-12, "构件端面 j 剪力 = −P");
+
+        // (2) 节点处：M_node = M_member + r×F，r_i=(e,0,0)、F_i=(0,0,P)
+        //     ⇒ r×F = (0,−eP,0) ⇒ M_y,node = −P·L − P·e = −P(L+e)
+        assert_rel(res.reactions[4], -p * (l + ecc), 1e-12, "节点 i 弯矩 = −P(L+e)");
+        assert_rel(res.reactions[2], p, 1e-12, "节点 i 竖向反力 = P");
+        assert_rel(
+            res.reactions[4] - (-p * l),
+            -p * ecc,
+            1e-12,
+            "节点附加弯矩 = −P·e",
+        );
+
+        // (3) 刚臂不改变构件弹性长度 ⇒ 端部挠度与无偏移悬臂相同
+        let w_expect = -(p * l * l * l / (3.0 * e_mod * iy) + p * l / (g * as_z));
+        assert_rel(res.displacements[8], w_expect, 1e-12, "端部挠度（手算 Timoshenko）");
+        println!(
+            "i 端偏心 e={ecc}: 构件端面弯矩 {:+.9e}（=−PL={:.3e}），\
+             节点弯矩 {:+.9e}（=−P(L+e)={:.3e}），端部挠度 {:.9e}（解析 {:.9e}）",
+            ef[4],
+            -p * l,
+            res.reactions[4],
+            -p * (l + ecc),
+            res.displacements[8],
+            w_expect
+        );
+    }
+
+    /// **验收**：j 端轴向刚臂 ⇒ 构件端面 j 出现 `+P·e` 弯矩、i 端 `−(L+e)·P`；
+    /// 节点 2 无外加弯矩 ⇒ 节点弯矩为 0；位移按刚臂运动学手算对拍（< 1e-10）。
+    #[test]
+    fn offset_tip_eccentricity_hand_kinematics() {
+        let (e_mod, nu, by, hz, l, p, ecc) = (2.0e11, 0.3, 0.30, 0.40, 4.0, 1.0e3, 0.25);
+        let a = by * hz;
+        let iy = by * hz * hz * hz / 12.0;
+        let as_z = SHEAR_FACTOR_RECT * a;
+        let g = e_mod / (2.0 * (1.0 + nu));
+        let el = Frame3D::new(1, [1, 2], e_mod, nu, a, iy, hz * by * by * by / 12.0, 1e-3)
+            .with_offsets([0.0; 3], [-ecc, 0.0, 0.0]);
+        let model = cantilever_along_x(el, l);
+        let mut loads = Loads::new();
+        loads.insert((2, 2), -p);
+        let res = solve_linear(&model, &loads).unwrap();
+        let ef = &res.element_forces[0].local;
+
+        // 构件端面 j：M_node2 = 0（自由节点）⇒ M_m,j = −r_j×F = +P·e（绕 y）
+        assert_rel(ef[10], p * ecc, 1e-12, "构件端面 j 弯矩 = +P·e");
+        assert_rel(ef[4], -p * (l + ecc), 1e-12, "构件端面 i 弯矩 = −P(L+e)");
+        // 自由节点 2 无外加弯矩 ⇒ 节点 2 反力弯矩为 0（节点平衡）
+        assert!(
+            res.reactions[10].abs() < 1e-10 * p * l,
+            "节点 2 弯矩应为 0：{}",
+            res.reactions[10]
+        );
+        // 手算刚臂运动学：u_node2 = u_member,j + r_j × θ_j
+        let phi_y = 12.0 * e_mod * iy / (g * as_z * l * l);
+        let m_tip = p * ecc;
+        let w_j = -p * l * l * l * (4.0 + phi_y) / (12.0 * e_mod * iy)
+            - m_tip * l * l / (2.0 * e_mod * iy);
+        let ry_j = p * l * l / (2.0 * e_mod * iy) + m_tip * l / (e_mod * iy);
+        let w_node2 = w_j - ecc * ry_j; // (−e,0,0)×(0,ry,0) = (0,0,−e·ry)
+        assert_rel(res.displacements[8], w_node2, 1e-10, "端部挠度（刚臂运动学手算）");
+        assert_rel(res.displacements[10], ry_j, 1e-10, "端部转角（手算）");
+        println!(
+            "j 端偏心 e={ecc}: 端面 j 弯矩 {:+.9e}（=+Pe），端面 i 弯矩 {:+.9e}\
+             （=−P(L+e)={:.9e}），w_node2={:.9e}（手算 {:.9e}）",
+            ef[10],
+            ef[4],
+            -p * (l + ecc),
+            res.displacements[8],
+            w_node2
+        );
+    }
+
+    /// 一般关系：`M_node = M_member + r × F`、`F_node = F_member`（两端、多组任意偏移）。
+    #[test]
+    fn offset_node_moment_equals_member_moment_plus_r_cross_f() {
+        let (e_mod, nu, l) = (2.0e11, 0.3, 3.5);
+        let (by, hz) = (0.25, 0.35);
+        let a = by * hz;
+        let u = [
+            0.0, 2e-5, -3e-5, 0.0, 4e-6, -5e-6, 0.0, 1e-5, 2e-5, 0.0, -3e-6, 6e-6,
+        ];
+        let coords = [[0.0, 0.0, 0.0], [l, 0.0, 0.0]]; // 沿 x ⇒ 局部系 = 全局系
+        let offsets = [
+            ([0.1, 0.0, 0.0], [0.0, 0.0, 0.0]),
+            ([0.0, 0.2, 0.0], [0.0, 0.0, 0.0]),
+            ([0.0, 0.0, 0.3], [0.0, 0.0, 0.0]),
+            ([0.1, 0.2, 0.3], [-0.15, 0.05, -0.25]),
+            ([0.0, 0.0, 0.0], [0.0, -0.2, 0.0]),
+        ];
+        let c = ctx(coords, u.to_vec());
+        for (oi, oj) in offsets {
+            let el = Frame3D::new(1, [1, 2], e_mod, nu, a, 2e-4, 5e-4, 1e-4)
+                .with_euler_bernoulli()
+                .with_offsets(oi, oj);
+            let (k, f_int) = el.tangent(&c).unwrap();
+            let ef = el.local_end_forces(&c, &f_int).unwrap();
+            let scale = k.iter().fold(0.0f64, |m, v| m.max(v.abs()))
+                * u.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            for (blk, r) in [(0usize, oi), (1usize, oj)] {
+                let f_m = [ef[blk * 6], ef[blk * 6 + 1], ef[blk * 6 + 2]];
+                let m_m = [ef[blk * 6 + 3], ef[blk * 6 + 4], ef[blk * 6 + 5]];
+                let f_n = [f_int[blk * 6], f_int[blk * 6 + 1], f_int[blk * 6 + 2]];
+                let m_n = [
+                    f_int[blk * 6 + 3],
+                    f_int[blk * 6 + 4],
+                    f_int[blk * 6 + 5],
+                ];
+                let cr = [
+                    r[1] * f_m[2] - r[2] * f_m[1],
+                    r[2] * f_m[0] - r[0] * f_m[2],
+                    r[0] * f_m[1] - r[1] * f_m[0],
+                ];
+                for i in 0..3 {
+                    assert_rel_scale(f_n[i], f_m[i], scale, 1e-12, "F_node = F_member");
+                    assert_rel_scale(m_n[i], m_m[i] + cr[i], scale, 1e-12, "M_node = M_m + r×F");
+                }
+            }
+        }
+    }
+
+    /// **验收**：端部铰（释放）+ 偏心 ⇒ 铰在**构件端面**（端面弯矩为 0），
+    /// 而节点侧仍有偏心弯矩 `r × F`。
+    ///
+    /// 用单元级检验（`tangent` 给出的节点侧内力 + `local_end_forces` 给出的构件端面力）：
+    /// 模型层不允许约束"已被端部释放"的自由度，所以"节点弯矩"只能在单元级观察
+    /// （节点侧内力 = `Aᵀ·f_member`；铰释放掉的是**构件端面**弯矩，不是节点弯矩）。
+    #[test]
+    fn offset_with_release_moves_hinge_to_member_end() {
+        let (e_mod, nu, l, ecc) = (2.0e11, 0.3, 4.0, 0.3);
+        let (by, hz) = (0.3, 0.4);
+        let a = by * hz;
+        let el = Frame3D::new(
+            1,
+            [1, 2],
+            e_mod,
+            nu,
+            a,
+            by * hz * hz * hz / 12.0,
+            hz * by * by * by / 12.0,
+            1e-3,
+        )
+        .with_releases(Releases3D::fixed(), Releases3D::hinge())
+        .with_offsets([0.0; 3], [-ecc, 0.0, 0.0]);
+        // 悬臂位移场：端部横向位移 + 转角（沿 x ⇒ 局部系 = 全局系）
+        let u = [
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1e-3, 0.0, 2e-4, 0.0,
+        ];
+        let c = ctx([[0.0, 0.0, 0.0], [l, 0.0, 0.0]], u.to_vec());
+        let (k, f_int) = el.tangent(&c).unwrap();
+        let ef = el.local_end_forces(&c, &f_int).unwrap();
+        let fscale = k.iter().fold(0.0f64, |m, v| m.max(v.abs()))
+            * u.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+
+        // (1) 铰在**构件端面**：端面 j 的弯矩分量严格为 0
+        assert!(
+            ef[10].abs() < 1e-12 * fscale,
+            "构件端面 j 弯矩应为 0（铰在端面）：{:.3e}",
+            ef[10]
+        );
+        assert!(
+            ef[11].abs() < 1e-12 * fscale,
+            "构件端面 j 弯矩应为 0（铰在端面）：{:.3e}",
+            ef[11]
+        );
+        // (2) 节点侧：M_node = M_member + r×F，r_j = (−e,0,0)
+        //     ⇒ 节点 ry 分量 = 0 + (r×F)_y ≠ 0（偏心弯矩确实落在节点上）
+        let f_m = [ef[6], ef[7], ef[8]];
+        let r = [-ecc, 0.0, 0.0];
+        let cr = [
+            r[1] * f_m[2] - r[2] * f_m[1],
+            r[2] * f_m[0] - r[0] * f_m[2],
+            r[0] * f_m[1] - r[1] * f_m[0],
+        ];
+        assert!(
+            f_int[10].abs() > 1e-6 * fscale,
+            "节点侧弯矩不应被释放掉：{:.3e}",
+            f_int[10]
+        );
+        assert_rel_scale(f_int[10], cr[1], fscale, 1e-12, "节点 2 弯矩 = r×F");
+        assert_rel_scale(f_int[6], f_m[0], fscale, 1e-12, "F_node = F_member");
+        assert_rel_scale(f_int[7], f_m[1], fscale, 1e-12, "F_node = F_member");
+        assert_rel_scale(f_int[8], f_m[2], fscale, 1e-12, "F_node = F_member");
+        println!(
+            "端部铰 + 偏心：构件端面 j 弯矩 {:.3e}/{:.3e}（=0），\
+             节点侧弯矩 {:.6e}（= r×F）",
+            ef[10], ef[11], f_int[10]
+        );
+    }
+
+    /// **验收**：带偏心构件的自重 ⇒ 总反力 = 总重量（平衡仍成立，< 1e-12）。
+    #[test]
+    fn offset_self_weight_equilibrium() {
+        let (e_mod, nu, l, rho, g) = (2.0e11, 0.3, 4.0, 7850.0, 9.81);
+        let (by, hz) = (0.3, 0.4);
+        let a = by * hz;
+        let total_w = rho * a * l * g;
+        for (oi, oj) in [
+            ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+            ([0.3, 0.0, 0.0], [-0.3, 0.0, 0.0]),
+            ([0.0, 0.2, 0.25], [0.0, -0.1, 0.15]),
+        ] {
+            let el = Frame3D::new(1, [1, 2], e_mod, nu, a, 2e-4, 5e-4, 1e-4)
+                .with_density(rho)
+                .with_offsets(oi, oj);
+            let model = cantilever_along_x(el, l);
+            let res = solve_linear_with(&model, &Loads::new(), g).unwrap();
+            // 唯一约束在节点 1：总竖向反力 = 总重量
+            assert_rel(res.reactions[2], total_w, 1e-12, "总竖向反力 = 总重量");
+            assert!(
+                res.reactions[0].abs() < 1e-12 * total_w,
+                "自重不应产生水平反力：{}",
+                res.reactions[0]
+            );
+            assert!(
+                res.reactions[1].abs() < 1e-12 * total_w,
+                "自重不应产生 y 向反力：{}",
+                res.reactions[1]
+            );
+        }
+        println!("自重平衡：总重 {total_w:.9e}，3 组偏心均闭合（< 1e-12）");
+    }
+
+    /// 均布荷载的等效节点荷载经同一刚臂变换：合力与**合力矩**不变，
+    /// 且偏心构件得到附加节点弯矩。
+    #[test]
+    fn offset_udl_equivalent_load_keeps_resultant() {
+        let (e_mod, nu, l, q) = (2.0e11, 0.3, 4.0, -1200.0);
+        let (by, hz) = (0.3, 0.4);
+        let a = by * hz;
+        let c = ctx([[0.0, 0.0, 0.0], [l, 0.0, 0.0]], vec![0.0; 12]);
+        let el = Frame3D::new(1, [1, 2], e_mod, nu, a, 2e-4, 5e-4, 1e-4)
+            .with_udl(0.0, q)
+            .with_offsets([0.2, 0.1, 0.0], [-0.05, 0.0, 0.3]);
+        let el0 = Frame3D::new(1, [1, 2], e_mod, nu, a, 2e-4, 5e-4, 1e-4).with_udl(0.0, q);
+        let f = el.equivalent_nodal_loads(&c).unwrap();
+        let f0 = el0.equivalent_nodal_loads(&c).unwrap();
+
+        // 合力 = q·L
+        assert_rel(f[2] + f[8], q * l, 1e-12, "等效荷载合力 = q·L");
+        // 合力矩（关于原点）应与无偏移一致：刚臂是刚体变换
+        let moment = |fv: &[f64]| -> [f64; 3] {
+            let mut m = [fv[3] + fv[9], fv[4] + fv[10], fv[5] + fv[11]];
+            let xs = [[0.0, 0.0, 0.0], [l, 0.0, 0.0]];
+            for (blk, rr) in xs.iter().enumerate() {
+                let ff = [fv[blk * 6], fv[blk * 6 + 1], fv[blk * 6 + 2]];
+                m[0] += rr[1] * ff[2] - rr[2] * ff[1];
+                m[1] += rr[2] * ff[0] - rr[0] * ff[2];
+                m[2] += rr[0] * ff[1] - rr[1] * ff[0];
+            }
+            m
+        };
+        // 刚臂是刚体变换：节点侧荷载对原点的合力矩
+        //   Σ( x_node × F_node + M_node ) = Σ( x_member × F_member + M_member )
+        // 其中 x_member = x_node + offset。逐项展开即
+        //   M_node_sys = M_member_sys + Σ r × F_member ，
+        // 这里就按这个精确恒等式断言（多出来的 Σ r×F 正是"力 × 偏心"的力偶）。
+        let (m_new, m_old) = (moment(&f), moment(&f0));
+        let mut extra = [0.0f64; 3];
+        for (blk, r) in [(0usize, [0.2, 0.1, 0.0]), (1usize, [-0.05, 0.0, 0.3])] {
+            let fm = [f0[blk * 6], f0[blk * 6 + 1], f0[blk * 6 + 2]];
+            extra[0] += r[1] * fm[2] - r[2] * fm[1];
+            extra[1] += r[2] * fm[0] - r[0] * fm[2];
+            extra[2] += r[0] * fm[1] - r[1] * fm[0];
+        }
+        let scale = (q * l * l).abs();
+        for k in 0..3 {
+            assert_rel_scale(m_new[k] - m_old[k], extra[k], scale, 1e-12, "刚臂力矩关系");
+        }
+        // 偏心 ⇒ 附加节点弯矩非零
+        let add = f[3].abs() + f[4].abs() + f[5].abs() + f[9].abs() + f[10].abs() + f[11].abs();
+        assert!(
+            add > 1e-6 * scale,
+            "偏心构件的等效节点荷载应含附加节点弯矩：{add:.3e}"
+        );
+    }
+
+    /// 刚体平移 + `Iyz ≠ 0` + 偏心：不产生内力。
+    #[test]
+    fn offset_rigid_translation_gives_no_internal_force() {
+        let el = Frame3D::new(1, [1, 2], 200e9, 0.3, 0.01, 1e-3, 2e-3, 1e-4)
+            .with_iyz(3e-4)
+            .with_offsets([0.1, -0.2, 0.3], [-0.15, 0.05, -0.25]);
+        let c = ctx(
+            [[0.0, 0.0, 0.0], [2.0, 3.0, 4.0]],
+            vec![1.0, 2.0, 3.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 0.0, 0.0, 0.0],
+        );
+        let (k, f_int) = el.tangent(&c).unwrap();
+        let scale = k.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        for (i, v) in f_int.iter().enumerate() {
+            assert!(v.abs() < 1e-12 * scale, "刚体平移内力 f[{i}] = {v}");
+        }
+        // 刚体转动也不产生内力：θy = 1 ⇒ u = (0,0,−L)（沿 x 的构件）。
+        // ⚠️ 纯连杆刚臂模型下这一条**只在两端偏移相同的"构件整体平移"时严格成立**
+        //    （见模块文档"端部刚域偏移 / 几何一致性的边界"）：两端偏移不等时，
+        //    构件在模型里仍按节点连线定位，刚体转动会带来 O(偏移/长度) 的伪变形。
+        //    下面用 r_i = r_j（构件整体平移）验证严格成立的那一支。
+        let l = 5.0;
+        let rel = Frame3D::new(1, [1, 2], 200e9, 0.3, 0.01, 1e-3, 2e-3, 1e-4)
+            .with_iyz(3e-4)
+            .with_offsets([0.1, -0.2, 0.3], [0.1, -0.2, 0.3]);
+        let c2 = ctx(
+            [[0.0, 0.0, 0.0], [l, 0.0, 0.0]],
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -l, 0.0, 1.0, 0.0],
+        );
+        let (k2, f2) = rel.tangent(&c2).unwrap();
+        let scale2 = k2.iter().fold(0.0f64, |m, v| m.max(v.abs())).max(1e-30);
+        for (i, v) in f2.iter().enumerate() {
+            assert!(v.abs() < 1e-12 * scale2, "刚体转动内力 f[{i}] = {v}");
+        }
+    }
+
+    /// `Iyz ≠ 0` 与偏移**同时**启用：全局刚度对称、模型可解。
+    #[test]
+    fn iyz_and_offset_together_are_consistent() {
+        let (by, hz, l) = (0.40, 0.20, 4.0);
+        let (iy, iz, iyz) = rotated_rect(by, hz, 30f64.to_radians());
+        let mk = || {
+            Frame3D::new(1, [1, 2], 200e9, 0.3, by * hz, iy, iz, 1e-3)
+                .with_iyz(iyz)
+                .with_offsets([0.15, 0.0, 0.0], [-0.2, 0.1, 0.05])
+                .with_density(7850.0)
+        };
+        let c = ctx(
+            [[0.0, 0.0, 0.0], [2.0, 3.0, 4.0]],
+            vec![
+                1e-5, -2e-5, 3e-5, 1e-6, -2e-6, 3e-6, -1e-5, 2e-5, -3e-5, -1e-6, 2e-6, -3e-6,
+            ],
+        );
+        let (k, _) = mk().tangent(&c).unwrap();
+        let scale = k.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        for i in 0..12 {
+            for j in 0..12 {
+                let d = (k[i * 12 + j] - k[j * 12 + i]).abs();
+                assert!(d <= 1e-12 * scale, "K[{i}][{j}] 不对称：{d:.3e}");
+            }
+        }
+        let mut model = cantilever_along_x(mk(), l);
+        model.fix(2, &[0]).unwrap();
+        let mut loads = Loads::new();
+        loads.insert((2, 2), -1000.0);
+        let res = solve_linear_with(&model, &loads, 9.81).unwrap();
+        assert!(res.displacements.iter().all(|v| v.is_finite()));
+        println!(
+            "Iyz+偏移：端部 w={:.6e}、节点 1 反力 M_y={:.6e}、M_z={:.6e}",
+            res.displacements[8], res.reactions[4], res.reactions[5]
+        );
     }
 
 }
