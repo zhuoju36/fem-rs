@@ -26,6 +26,21 @@
 //!
 //! 节点转动用**旋转向量**（3 分量）表示。
 
+//! ## 不支持的输入（显式拒绝，绝不静默忽略）
+//!
+//! 共旋单元的局部弯曲刚度是**对角**的（`EIy` / `EIz` 两个独立平面），
+//! 应变能里没有惯性积耦合项，也没有刚臂运动学。因此：
+//!
+//! * **惯性积 `Iyz`**：本单元**不支持**。斜交截面的耦合弯曲请用线性
+//!   [`Frame3D`](super::frame3d::Frame3D)（`with_iyz`，小位移）；大位移的耦合弯曲
+//!   需要把应变能写成 `½∫ψ'ᵀ·C·ψ'`（`C = E·[[Iy,Iyz],[Iyz,Iz]]`）并对共旋变形求导，
+//!   当前未实现。`fem-wasm` 的 `addFrame3DCorotational` 对 `iyz ≠ 0`
+//!   显式报 `NOT_IMPLEMENTED`。
+//! * **端部刚域偏移**：本单元**不支持**。共旋应变能按两节点连线定义构件几何，
+//!   刚臂会同时改变局部坐标系与变形度量。请改为在偏移点建节点 + 刚性 `Link`，
+//!   或使用线性 [`Frame3D`](super::frame3d::Frame3D)（`with_offsets`）。
+//!   `fem-wasm` 的 `addFrame3DCorotational` 对非零偏移显式报 `NOT_IMPLEMENTED`。
+
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
 
