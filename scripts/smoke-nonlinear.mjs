@@ -175,6 +175,15 @@ const maxAbs = (arr) => arr.reduce((a, v) => Math.max(a, Math.abs(v)), 0);
     `steps=${r.steps}，stepIterations=${Array.from(r.stepIterations)}`
   );
   ok("4. 载荷因子 = 1", Math.abs(r.loadFactor - 1) < 1e-12, `${r.loadFactor}`);
+  // nf = 0（全指定构形）没有切线系统可诊断 ⇒ 诊断数组为空、无失稳标记
+  ok(
+    "4. nf=0 稳定性诊断为空",
+    r.negativePivots.length === 0 &&
+      r.instabilityDetected === false &&
+      r.snapThroughSuspected === false &&
+      r.warning === undefined,
+    `negativePivots=${Array.from(r.negativePivots)}，instability=${r.instabilityDetected}，snap=${r.snapThroughSuspected}`
+  );
 }
 
 // ============================================================================
@@ -287,6 +296,38 @@ const maxAbs = (arr) => arr.reduce((a, v) => Math.max(a, Math.abs(v)), 0);
   const r = m.solveStatic();
   const expect = (-1000 * L ** 3) / (3 * E * I);
   checkRel("6. 线性悬臂（solveStatic）未受影响", r.displacements[4], expect, 1e-10);
+}
+
+// ============================================================================
+// 7. 稳定性诊断字段（wasm 暴露）
+// ============================================================================
+{
+  const [p] = elasticaForDeflection(0.3, E * I, L);
+  const n = 10;
+  const m = corotCantilever(n);
+  m.addLoad(n + 1, 2, -p);
+  const r = m.solveNonlinear(10, 50, 1e-12);
+  const piv = Array.from(r.negativePivots);
+  ok(
+    "7. negativePivots 是 Uint32Array 且长度 = 步数",
+    r.negativePivots instanceof Uint32Array && piv.length === r.steps,
+    `length=${piv.length}，steps=${r.steps}`
+  );
+  ok(
+    "7. 单调稳定路径负主元全 0",
+    piv.every((v) => v === 0),
+    `negativePivots=${piv}`
+  );
+  ok(
+    "7. 未误报失稳 / 跳支",
+    r.instabilityDetected === false && r.snapThroughSuspected === false,
+    `instability=${r.instabilityDetected}，snap=${r.snapThroughSuspected}`
+  );
+  ok(
+    "7. 稳定结果无 warning（undefined）",
+    r.warning === undefined,
+    `warning=${r.warning}`
+  );
 }
 
 console.log(failures === 0 ? "\n全部通过" : `\n${failures} 项失败`);

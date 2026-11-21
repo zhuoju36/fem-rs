@@ -530,7 +530,14 @@ impl FemModel {
     /// ## 返回
     ///
     /// [`NonlinearResultJs`]：位移、端力（CSR 三件套）、反力、每步迭代数与
-    /// 残差历史、是否收敛、最终载荷因子。
+    /// 残差历史、是否收敛、最终载荷因子，以及**稳定性诊断**
+    /// （`negativePivots` / `instabilityDetected` / `snapThroughSuspected` /
+    /// `warning`）。
+    ///
+    /// ⚠️ **bio 侧必须读取 `snapThroughSuspected`**：载荷控制下给定荷载超过
+    /// 极限荷载时，求解器默认仍返回 `Ok`（向后兼容），但结果可能落在跳跃后的
+    /// 分支。此时 `snapThroughSuspected === true`（且通常带 `warning`），
+    /// 静力设计结果应判为不可用。是否需要改成 `Err` 由调用方决定。
     ///
     /// ## 载荷步语义（bio 侧必须知道的约定）
     ///
@@ -582,6 +589,15 @@ impl FemModel {
             step_iterations: Uint32Array::from(&r.step_iterations.iter().map(|&n| n as u32).collect::<Vec<u32>>()[..]),
             residual_history: Float64Array::from(&hist[..]),
             residual_offsets: Uint32Array::from(&hist_off[..]),
+            negative_pivots: Uint32Array::from(
+                &r.negative_pivots
+                    .iter()
+                    .map(|&n| u32::try_from(n).unwrap_or(u32::MAX))
+                    .collect::<Vec<u32>>()[..],
+            ),
+            instability_detected: r.instability_detected,
+            snap_through_suspected: r.snap_through_suspected,
+            warning: r.warning.clone(),
             iterations: r.total_iterations as u32,
             steps: r.steps as u32,
             load_factor: r.load_factor,
@@ -1155,6 +1171,22 @@ impl BucklingResultJs {
 /// **几何非线性静力分析结果**（JS 侧）。
 ///
 /// 字段命名与线性 [`StaticResult`] 对齐，便于 bio 侧共用结果读取代码。
+///
+/// ## 稳定性诊断（bio 侧必须读取）
+///
+/// 载荷控制下若给定荷载超过结构极限荷载，主平衡路径上不存在解；Newton 可能
+/// 静默收敛到**跳跃后**的另一条平衡分支并返回 `converged = true`。此时：
+///
+/// * [`Self::snap_through_suspected`] `=== true` —— 本次结果疑似落在跳跃后的
+///   分支。静力设计结果应判为**不可用**（不要展示位移云图/配筋），提示用户
+///   减小荷载、改用位移控制或弧长法；
+/// * [`Self::instability_detected`] `=== true` —— 加载路径跨过了切线刚度奇异点
+///   （极限点）；位移控制下越过载荷极限点也会为 true，但那是连续路径、无换支，
+///   此时 `snapThroughSuspected` 为 false；
+/// * [`Self::negative_pivots`] —— 每个成功增量步的切线刚度负主元数（0 = 稳定），
+///   可用来定位失稳发生在哪一步；
+/// * [`Self::warning`] —— 当载荷因子达到 1 且检测到失稳时给出的可操作文案
+///   （`undefined` = 无警告）。
 #[wasm_bindgen]
 pub struct NonlinearResultJs {
     displacements: Float64Array,
@@ -1165,6 +1197,10 @@ pub struct NonlinearResultJs {
     step_iterations: Uint32Array,
     residual_history: Float64Array,
     residual_offsets: Uint32Array,
+    negative_pivots: Uint32Array,
+    instability_detected: bool,
+    snap_through_suspected: bool,
+    warning: Option<String>,
     iterations: u32,
     steps: u32,
     load_factor: f64,
@@ -1242,6 +1278,48 @@ impl NonlinearResultJs {
     #[wasm_bindgen(getter, js_name = residualOffsets)]
     pub fn residual_offsets(&self) -> Uint32Array {
         self.residual_offsets.clone()
+    }
+
+    /// **每个成功增量步的切线刚度负主元数**（`Uint32Array`，长度 = `steps`）。
+    ///
+    /// 对每个收敛构型（以及疑似跳支步的位移增量中点）做 `LDL^T` 分解，统计
+    /// `D` 的负元素个数，即切线刚度的负特征值个数：
+    ///
+    /// * 全 `0` —— 全程稳定；
+    /// * 由 `0` 变为 `≥ 1` —— 加载路径跨过了极限点/失稳；
+    /// * 跳支步可能只在一个步点上出现非零（求解器一步跨过了不稳定区间）。
+    ///
+    /// 与 [`Self::stepIterations`] 一一对应，可用来定位失稳发生在第几步。
+    #[wasm_bindgen(getter, js_name = negativePivots)]
+    pub fn negative_pivots(&self) -> Uint32Array {
+        self.negative_pivots.clone()
+    }
+
+    /// **是否检测到失稳**：负主元数在加载过程中增加过（跨过极限点）。
+    ///
+    /// 载荷控制与位移控制都会置位；它本身不区分"是否落在跳跃后的分支"
+    /// （那看 [`Self::snap_through_suspected`]）。
+    #[wasm_bindgen(getter, js_name = instabilityDetected)]
+    pub fn instability_detected(&self) -> bool {
+        self.instability_detected
+    }
+
+    /// **是否疑似跳支**：结果可能落在跳跃后的平衡分支上（载荷控制越过极限点）。
+    ///
+    /// 位移控制下路径连续、没有换支，因此只有"位移增量突跳"才会置位。
+    /// `true` 时 bio 侧应把该结果判为不可用。
+    #[wasm_bindgen(getter, js_name = snapThroughSuspected)]
+    pub fn snap_through_suspected(&self) -> bool {
+        self.snap_through_suspected
+    }
+
+    /// 载荷因子达到 1、但加载过程中检测到失稳时的可操作警告（`undefined` = 无）。
+    ///
+    /// 文案说明"载荷已超过极限点，结果可能落在跳跃后的分支"，并建议改用位移
+    /// 控制/弧长法复核。求解器**不会**因此返回 `Err`（是否致命由调用方判断）。
+    #[wasm_bindgen(getter)]
+    pub fn warning(&self) -> Option<String> {
+        self.warning.clone()
     }
 
     /// 成功完成的增量步数（正常情况下 = `loadSteps`；发生折半重试时会更多）。
