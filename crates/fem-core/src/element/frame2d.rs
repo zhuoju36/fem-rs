@@ -69,6 +69,16 @@ pub struct Frame2D {
     pub udl: Option<f64>,
     /// 材料密度（kg/m³）
     pub density: f64,
+    /// **最近一次自重装配**装入的一致节点荷载（全局分量，长度 6；空 = 无自重）。
+    ///
+    /// 装配层把 [`Element::self_weight`] 的返回值当作**真实外力**累加进 `f_applied`，
+    /// 因此单元内力 `f_int = K·u` 里**不含**这份分布自重的贡献。端力恢复
+    /// （[`Element::local_end_forces`]）必须把它扣掉才是物理端力 ——
+    /// 否则固定端/跨中弯矩会按 `~1/n²`（`n` = 单元数）偏小，粗网格上偏不安全。
+    ///
+    /// 生命周期：`equivalent_nodal_loads()`（装配每个单元的第一步）清零，
+    /// `self_weight()` 重新装入 —— 换工况（包括 `gravity = 0`）重新装配后不会残留。
+    self_weight_applied: std::cell::RefCell<Vec<f64>>,
 }
 
 impl Frame2D {
@@ -84,6 +94,7 @@ impl Frame2D {
             releases: [Releases2D::fixed(), Releases2D::fixed()],
             udl: None,
             density: 0.0,
+            self_weight_applied: std::cell::RefCell::new(Vec::new()),
         }
     }
 
@@ -230,17 +241,38 @@ impl Frame2D {
         Ok(t)
     }
 
+    /// **局部一致节点荷载**（6 分量）：局部轴向 `qx` + 局部横向 `qy` 均布线荷载。
+    ///
+    /// * 轴向均布：两端各 `qx·L/2`（无端弯矩）；
+    /// * 横向均布：两端剪力 `qy·L/2` + 端弯矩 `+qy·L²/12`（左）/ `−qy·L²/12`（右）。
+    fn local_consistent_load(qx: f64, qy: f64, l: f64) -> [f64; 6] {
+        let mut f = [0.0; 6];
+        // 轴向
+        f[0] = qx * l / 2.0;
+        f[3] = qx * l / 2.0;
+        // 横向（绕 z 弯曲）
+        f[1] = qy * l / 2.0;
+        f[2] = qy * l * l / 12.0;
+        f[4] = qy * l / 2.0;
+        f[5] = -qy * l * l / 12.0;
+        f
+    }
+
     /// 局部均布荷载的等效节点荷载（6 个分量）。
     fn local_equivalent_load(&self, l: f64) -> Vec<f64> {
-        let mut f = vec![0.0; 6];
-        if let Some(w) = self.udl {
-            // 局部 +y 方向的均布荷载：v1 = wL/2, θ1 = +wL²/12, v2 = wL/2, θ2 = -wL²/12
-            f[1] = w * l / 2.0;
-            f[2] = w * l * l / 12.0;
-            f[4] = w * l / 2.0;
-            f[5] = -w * l * l / 12.0;
-        }
-        f
+        // 局部 +y 方向的均布荷载：v1 = wL/2, θ1 = +wL²/12, v2 = wL/2, θ2 = -wL²/12
+        Self::local_consistent_load(0.0, self.udl.unwrap_or(0.0), l).to_vec()
+    }
+
+    /// 自重的一致节点荷载（局部坐标，6 分量）。
+    ///
+    /// 自重沿全局 −y（单位长度力 `w = ρ·A·g`）；投影到局部 x（轴向）与局部 y（横向）：
+    /// `qx = −w·ex_y`、`qy = −w·ey_y`。竖直柱只有轴向分量，水平梁只有横向分量。
+    fn local_self_weight(&self, t: &[[f64; 6]; 6], l: f64, g: f64) -> Vec<f64> {
+        let w = self.density * self.a * g;
+        let qx = -w * t[0][1];
+        let qy = -w * t[1][1];
+        Self::local_consistent_load(qx, qy, l).to_vec()
     }
 }
 
@@ -302,6 +334,9 @@ impl Element for Frame2D {
     }
 
     fn equivalent_nodal_loads(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        // 装配每单元的第一步：清掉上一个工况残留的自重一致荷载
+        //（`gravity = 0` 时 `self_weight` 不会被调用，这里清不掉就会污染端力恢复）。
+        self.self_weight_applied.borrow_mut().clear();
         let l = self.length(ctx)?;
         let f_local = self.local_equivalent_load(l);
         let released = self.released_local_dofs();
@@ -320,12 +355,20 @@ impl Element for Frame2D {
     fn local_end_forces(&self, ctx: &ElemCtx, f_global: &[f64]) -> Result<Vec<f64>> {
         // 端力与位移用同一个 T 变换：f_local = T · f_global（T 正交）。
         // 被释放自由度的行/列在内力向量中已经为 0，变换后仍为 0。
+        //
+        // 自重是**分布荷载**：装配层把它的等效节点荷载当作外力加进了 `f_applied`，
+        // 所以 `f_int = K·u` 里不含这份自重的弯曲贡献。恢复物理端力
+        // `f_phys = K·u − f_selfweight` 必须扣掉它 —— 否则固定端/跨中弯矩会按
+        // `~1/n²` 偏小（见字段 `self_weight_applied` 的文档）。
         let t = self.transform(ctx)?;
+        let sw = self.self_weight_applied.borrow();
+        let has_sw = sw.len() == 6;
         let mut out = vec![0.0; 6];
         for i in 0..6 {
             let mut s = 0.0;
             for j in 0..6 {
-                s += t[i][j] * f_global[j];
+                let fj = f_global[j] - if has_sw { sw[j] } else { 0.0 };
+                s += t[i][j] * fj;
             }
             out[i] = s;
         }
@@ -381,14 +424,26 @@ impl Element for Frame2D {
     fn self_weight(&self, ctx: &ElemCtx, g: f64) -> Result<Vec<f64>> {
         let mut f = vec![0.0; ctx.dof_index.len()];
         if self.density <= 0.0 || g == 0.0 {
+            self.self_weight_applied.borrow_mut().clear();
             return Ok(f);
         }
         let l = self.length(ctx)?;
-        let half = 0.5 * self.density * self.a * l * g;
-        // 局部自由度顺序 [u1,v1,θ1,u2,v2,θ2] → 竖向分量索引 1 与 4
-        f[1] -= half;
-        f[4] -= half;
-        Ok(f)
+        let t = self.transform(ctx)?;
+        let f_local = self.local_self_weight(&t, l, g);
+        // 端部释放：与局部均布荷载同一口径（静力凝聚，释放端弯矩为 0）
+        let released = self.released_local_dofs();
+        let (_kc, fc, kept) = condense(&self.local_stiffness(l), &f_local, &released)?;
+        let mut f_cond = vec![0.0; 6];
+        for (i, &ki) in kept.iter().enumerate() {
+            f_cond[ki] = fc[i];
+        }
+        // 局部 → 全局：f_global = Tᵀ · f_local（与 equivalent_nodal_loads 同口径）
+        let t_flat: Vec<f64> = t.iter().flatten().copied().collect();
+        let t_t = transpose(&t_flat, 6, 6);
+        let f_global = mat_mul(&t_t, 6, 6, &f_cond, 1);
+        // 记下这份一致荷载：端力恢复要从 `K·u` 里扣掉它（见字段文档）
+        *self.self_weight_applied.borrow_mut() = f_global.clone();
+        Ok(f_global)
     }
 
     fn lumped_mass(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
@@ -525,5 +580,44 @@ mod tests {
         let r = f.released_dofs();
         assert!(r[0] && r[2] && r[5]);
         assert!(!r[3] && !r[1] && !r[4]);
+    }
+
+    /// 自重一致节点荷载（水平构件）：局部 y 向剪力 `wL/2` + 端弯矩 `∓wL²/12`。
+    #[test]
+    fn self_weight_local_vector_horizontal_member() {
+        let (rho, g, l) = (2500.0, 9.81, 5.0);
+        let f = Frame2D::new(1, [1, 2], 200e9, 0.01, 1e-3).with_density(rho);
+        let c = ctx([[0.0, 0.0, 0.0], [l, 0.0, 0.0]], vec![0.0; 6], (0..6).collect());
+        let t = f.transform(&c).unwrap();
+        let fl = f.local_self_weight(&t, l, g);
+        let w = rho * 0.01 * g;
+        assert!((fl[1] + w * l / 2.0).abs() < 1e-12);
+        assert!((fl[2] + w * l * l / 12.0).abs() < 1e-12);
+        assert!((fl[4] + w * l / 2.0).abs() < 1e-12);
+        assert!((fl[5] - w * l * l / 12.0).abs() < 1e-12);
+        for (i, v) in fl.iter().enumerate() {
+            if ![1usize, 2, 4, 5].contains(&i) {
+                assert!(v.abs() < 1e-12, "f[{i}] = {v} 应为 0");
+            }
+        }
+        assert!((fl[1] + fl[4] + w * l).abs() < 1e-12);
+    }
+
+    /// 自重一致节点荷载（竖直构件）：重量全在**局部 x**（轴向），两端各 `wL/2`。
+    #[test]
+    fn self_weight_local_vector_vertical_member_is_axial() {
+        let (rho, g, l) = (2500.0, 9.81, 5.0);
+        let f = Frame2D::new(1, [1, 2], 200e9, 0.01, 1e-3).with_density(rho);
+        let c = ctx([[0.0, 0.0, 0.0], [0.0, l, 0.0]], vec![0.0; 6], (0..6).collect());
+        let t = f.transform(&c).unwrap();
+        let fl = f.local_self_weight(&t, l, g);
+        let w = rho * 0.01 * g;
+        assert!((fl[0] + w * l / 2.0).abs() < 1e-12);
+        assert!((fl[3] + w * l / 2.0).abs() < 1e-12);
+        for (i, v) in fl.iter().enumerate() {
+            if i != 0 && i != 3 {
+                assert!(v.abs() < 1e-12, "f[{i}] = {v} 应为 0");
+            }
+        }
     }
 }
