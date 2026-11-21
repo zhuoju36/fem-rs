@@ -108,6 +108,17 @@ pub struct Frame3D {
     pub udl_z: Option<f64>,
     /// 材料密度（kg/m³）
     pub density: f64,
+    /// **最近一次自重装配**装入的一致节点荷载（全局分量，长度 12；空 = 无自重）。
+    ///
+    /// 装配层把 [`Element::self_weight`] 的返回值当作**真实外力**累加进 `f_applied`，
+    /// 因此单元内力 `f_int = K·u` 里**不含**这份分布自重的贡献。端力恢复
+    /// （[`Element::local_end_forces`]）必须把它扣掉才是物理端力 ——
+    /// 否则根部/跨中弯矩会按 `~1/n²`（`n` = 单元数）偏小，粗网格上偏不安全。
+    ///
+    /// 生命周期：`equivalent_nodal_loads()`（装配每个单元的第一步）清零，
+    /// `self_weight()` 重新装入 —— 所以换工况（包括 `gravity = 0`）重新装配后
+    /// 不会残留上一个工况的自重。
+    self_weight_applied: std::cell::RefCell<Vec<f64>>,
 }
 
 impl Frame3D {
@@ -147,6 +158,7 @@ impl Frame3D {
             udl_y: None,
             udl_z: None,
             density: 0.0,
+            self_weight_applied: std::cell::RefCell::new(Vec::new()),
         }
     }
 
@@ -392,23 +404,56 @@ impl Frame3D {
         Ok(t)
     }
 
+    /// **局部一致节点荷载**（12 分量）：三个局部方向的均布线荷载 `qx / qy / qz`。
+    ///
+    /// 与经典梁单元的一致节点荷载同口径（Hermite 形函数积分）：
+    ///
+    /// * 轴向均布 `qx`：两端各 `qx·L/2`（无端弯矩）；
+    /// * 局部 y 向均布 `qy`：剪力 `qy·L/2` + 端弯矩 `±qy·L²/12`；
+    /// * 局部 z 向均布 `qz`：剪力 `qz·L/2` + 端弯矩 `∓qz·L²/12`
+    ///   （`ry` 与 `w` 的右手系约定：`θ = −ry`，故 `f_ry = −f_θ`）。
+    ///
+    /// 一致荷载与"半半集中"的差别正在于端弯矩项：少了它，杆件根部/跨中的弯矩
+    /// 会按 `~1/n²` 偏小（`n` = 单元数），重力工况的承载力验算偏不安全。
+    fn local_consistent_load(qx: f64, qy: f64, qz: f64, l: f64) -> [f64; 12] {
+        let mut f = [0.0; 12];
+        // 轴向：均布轴力只产生两端 qx·L/2
+        f[0] = qx * l / 2.0;
+        f[6] = qx * l / 2.0;
+        // 局部 y（绕 z 弯曲）
+        f[1] = qy * l / 2.0;
+        f[5] = qy * l * l / 12.0;
+        f[7] = qy * l / 2.0;
+        f[11] = -qy * l * l / 12.0;
+        // 局部 z（绕 y 弯曲）
+        f[2] = qz * l / 2.0;
+        f[4] = -qz * l * l / 12.0;
+        f[8] = qz * l / 2.0;
+        f[10] = qz * l * l / 12.0;
+        f
+    }
+
     /// 局部均布荷载的等效节点荷载（12 个分量）。
     fn local_equivalent_load(&self, l: f64) -> Vec<f64> {
-        let mut f = vec![0.0; 12];
-        if let Some(w) = self.udl_y {
-            f[1] = w * l / 2.0;
-            f[5] = w * l * l / 12.0;
-            f[7] = w * l / 2.0;
-            f[11] = -w * l * l / 12.0;
-        }
-        if let Some(w) = self.udl_z {
-            // w 与 ry 的右手系约定：θ = −ry，故 f_ry = −f_θ
-            f[2] = w * l / 2.0;
-            f[4] = -w * l * l / 12.0;
-            f[8] = w * l / 2.0;
-            f[10] = w * l * l / 12.0;
-        }
-        f
+        // `udl_*` 为 `None` 时对应方向无荷载（取 0 与原先"不写该分量"等价）
+        Self::local_consistent_load(0.0, self.udl_y.unwrap_or(0.0), self.udl_z.unwrap_or(0.0), l)
+            .to_vec()
+    }
+
+    /// 自重的一致节点荷载（局部坐标，12 分量）。
+    ///
+    /// 自重是**沿全局 −z 的体荷载**（单位长度力 `w = ρ·A·g`）。对斜杆/竖杆，它同时有
+    /// 局部 x（轴向）与局部 y/z（横向）分量：把全局重力矢量投影到局部坐标轴即可。
+    fn local_self_weight(&self, ctx: &ElemCtx, t: &[[f64; 12]; 12], g: f64) -> Result<Vec<f64>> {
+        let l = self.length(ctx)?;
+        // 单位长度自重（沿全局 −z）：w = ρ·A·g
+        let w = self.density * self.a * g;
+        // T 的每节点 3×3 块的行即局部坐标轴（ex, ey, ez）。
+        // q_axis = w·(axis · (0,0,−1)) = −w·axis_z
+        let qx = -w * t[0][2];
+        let qy = -w * t[1][2];
+        let qz = -w * t[2][2];
+        Ok(Self::local_consistent_load(qx, qy, qz, l).to_vec())
     }
 }
 
@@ -469,6 +514,9 @@ impl Element for Frame3D {
     }
 
     fn equivalent_nodal_loads(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        // 装配每单元的第一步：清掉上一个工况残留的自重一致荷载
+        //（`gravity = 0` 时 `self_weight` 不会被调用，这里清不掉就会污染端力恢复）。
+        self.self_weight_applied.borrow_mut().clear();
         let l = self.length(ctx)?;
         let f_local = self.local_equivalent_load(l);
         let released = self.released_local_dofs();
@@ -486,12 +534,20 @@ impl Element for Frame3D {
     fn local_end_forces(&self, ctx: &ElemCtx, f_global: &[f64]) -> Result<Vec<f64>> {
         // 端力与位移用同一个 T 变换：f_local = T · f_global（T 正交）。
         // 被释放自由度的行/列在内力向量中已经为 0，变换后仍为 0。
+        //
+        // 自重是**分布荷载**：装配层把它的等效节点荷载当作外力加进了 `f_applied`，
+        // 所以 `f_int = K·u` 里不含这份自重的弯曲贡献。恢复物理端力
+        // `f_phys = K·u − f_selfweight` 必须扣掉它 —— 否则固定端/跨中弯矩会按
+        // `~1/n²` 偏小（见字段 `self_weight_applied` 的文档）。
         let t = self.transform(ctx)?;
+        let sw = self.self_weight_applied.borrow();
+        let n_sw = if sw.len() == 12 { 12 } else { 0 };
         let mut out = vec![0.0; 12];
         for i in 0..12 {
             let mut s = 0.0;
             for j in 0..12 {
-                s += t[i][j] * f_global[j];
+                let fj = f_global[j] - if n_sw == 12 { sw[j] } else { 0.0 };
+                s += t[i][j] * fj;
             }
             out[i] = s;
         }
@@ -568,14 +624,26 @@ impl Element for Frame3D {
     fn self_weight(&self, ctx: &ElemCtx, g: f64) -> Result<Vec<f64>> {
         let mut f = vec![0.0; ctx.dof_index.len()];
         if self.density <= 0.0 || g == 0.0 {
+            self.self_weight_applied.borrow_mut().clear();
             return Ok(f);
         }
         let l = self.length(ctx)?;
-        let half = 0.5 * self.density * self.a * l * g;
-        // 空间框架：重力沿全局 −z（局部自由度 2 与 8）
-        f[2] -= half;
-        f[8] -= half;
-        Ok(f)
+        let t = self.transform(ctx)?;
+        let f_local = self.local_self_weight(ctx, &t, g)?;
+        // 端部释放：与局部均布荷载同一口径（静力凝聚，释放端弯矩为 0）
+        let released = self.released_local_dofs();
+        let (_kc, fc, kept) = condense(&self.local_stiffness(l), &f_local, &released)?;
+        let mut f_cond = vec![0.0; 12];
+        for (i, &ki) in kept.iter().enumerate() {
+            f_cond[ki] = fc[i];
+        }
+        // 局部 → 全局：f_global = Tᵀ · f_local（与 equivalent_nodal_loads 同口径）
+        let t_flat: Vec<f64> = t.iter().flatten().copied().collect();
+        let t_t = transpose(&t_flat, 12, 12);
+        let f_global = mat_mul(&t_t, 12, 12, &f_cond, 1);
+        // 记下这份一致荷载：端力恢复要从 `K·u` 里扣掉它（见字段文档）
+        *self.self_weight_applied.borrow_mut() = f_global.clone();
+        Ok(f_global)
     }
 
     fn lumped_mass(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
@@ -702,5 +770,50 @@ mod tests {
         assert!((k[at(1, 1)] - k11).abs() / k11 < 1e-12);
         // 对称
         assert!((k[at(1, 5)] - k[at(5, 1)]).abs() < 1e-9 * k[at(1, 1)].abs().max(1.0));
+    }
+
+    /// 自重一致节点荷载（水平构件）：重量全在局部 z，剪力 `wL/2` + 端弯矩 `±wL²/12`。
+    #[test]
+    fn self_weight_local_vector_horizontal_member() {
+        let (rho, g, l) = (2500.0, 9.81, 5.0);
+        let f = Frame3D::new(1, [1, 2], 200e9, 0.3, 0.01, 1e-3, 2e-3, 1e-4)
+            .with_density(rho);
+        let c = ctx([[0.0, 0.0, 0.0], [l, 0.0, 0.0]], vec![0.0; 12]);
+        let t = f.transform(&c).unwrap();
+        let fl = f.local_self_weight(&c, &t, g).unwrap();
+        let w = rho * 0.01 * g;
+        // 局部 z 向（绕 y 弯曲）：剪力 −wL/2，端弯矩 ry1 = +wL²/12、ry2 = −wL²/12
+        assert!((fl[2] + w * l / 2.0).abs() < 1e-12);
+        assert!((fl[4] - w * l * l / 12.0).abs() < 1e-12);
+        assert!((fl[8] + w * l / 2.0).abs() < 1e-12);
+        assert!((fl[10] + w * l * l / 12.0).abs() < 1e-12);
+        // 其余分量为 0（水平梁无轴向/局部 y 分量）
+        for (i, v) in fl.iter().enumerate() {
+            if ![2usize, 4, 8, 10].contains(&i) {
+                assert!(v.abs() < 1e-12, "f[{i}] = {v} 应为 0");
+            }
+        }
+        // 合力 = 总重（方向为全局 −z），端弯矩自平衡
+        let total: f64 = [fl[2], fl[8]].iter().sum();
+        assert!((total + w * l).abs() < 1e-12);
+    }
+
+    /// 自重一致节点荷载（竖直构件）：重量全在**局部 x**（轴向），两端各 `wL/2`，无端弯矩。
+    #[test]
+    fn self_weight_local_vector_vertical_member_is_axial() {
+        let (rho, g, l) = (2500.0, 9.81, 5.0);
+        let f = Frame3D::new(1, [1, 2], 200e9, 0.3, 0.01, 1e-3, 2e-3, 1e-4)
+            .with_density(rho);
+        let c = ctx([[0.0, 0.0, 0.0], [0.0, 0.0, l]], vec![0.0; 12]);
+        let t = f.transform(&c).unwrap();
+        let fl = f.local_self_weight(&c, &t, g).unwrap();
+        let w = rho * 0.01 * g;
+        assert!((fl[0] + w * l / 2.0).abs() < 1e-12);
+        assert!((fl[6] + w * l / 2.0).abs() < 1e-12);
+        for (i, v) in fl.iter().enumerate() {
+            if i != 0 && i != 6 {
+                assert!(v.abs() < 1e-12, "f[{i}] = {v} 应为 0");
+            }
+        }
     }
 }
