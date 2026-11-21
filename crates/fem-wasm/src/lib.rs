@@ -220,7 +220,28 @@ impl FemModel {
     /// 添加**平壳单元**（4 节点，6 自由度/节点：u,v,w,θx,θy,θz）。
     ///
     /// 膜（Q4）+ 板弯曲（MITC4，无剪切锁死）+ 钻孔自由度。
+    ///
+    /// * `density` —— 材料密度（自重/集中质量用）；不要时传 0。
+    /// * `pressure` —— **法向均布压力**（力/面积，`Option<f64>`，旧调用可省略）。
+    ///   `None`/`undefined` 表示无面荷载，行为与旧版逐位一致。
+    ///
+    /// **压力方向约定**：局部 z（单元法向）由节点 **1→2→3→4 右手定则**决定，
+    /// **正 `pressure` 沿 +n**。要"向下压"水平板（−全局 Z）传**负值**。
+    ///
+    /// ⚠️ 内核只认沿单元法向的标量。若 bio 侧拿到的是**全局方向**面荷载
+    /// （如 `SurfaceLoad.global-Z = p`），先由调用方投影：
+    ///
+    /// ```text
+    ///   q = p · n_z        // 水平板 n_z = +1 → q = p（向下压取 p 的符号）
+    /// ```
+    ///
+    /// 其中 `n_z` 是节点 1→2→3→4 右手定则法向的全局 Z 分量；斜板/墙用
+    /// `q = p_vec · n`（p_vec 为单位面积荷载向量，n 为单元法向单位向量）。
+    /// 需要 `n` 的 JS 侧算法：`n = normalize((p3−p1) × (p4−p2))` 再按右手定则
+    /// 校验方向（与内核 `local_frame` 一致）。内核不做全局→局部投影 —— 一个
+    /// 全局方向荷载投影到翘曲单元后不是常数分布，属建模层决策。
     #[wasm_bindgen(js_name = addShell4)]
+    #[allow(clippy::too_many_arguments)]
     pub fn add_shell4(
         &mut self,
         id: u32,
@@ -229,15 +250,16 @@ impl FemModel {
         nu: f64,
         thickness: f64,
         density: f64,
+        pressure: Option<f64>,
     ) -> Result<(), wasm_bindgen::JsError> {
         let n: [u32; 4] = nodes
             .try_into()
             .map_err(|_| wasm_bindgen::JsError::new("[INVALID_MODEL] addShell4 需要 4 个节点"))?;
-        self.inner
-            .add_element(Box::new(
-                Shell4::new(id, n, e, nu, thickness).with_density(density),
-            ))
-            .map_err(to_js_error)
+        let mut el = Shell4::new(id, n, e, nu, thickness).with_density(density);
+        if let Some(q) = pressure {
+            el = el.with_pressure(q);
+        }
+        self.inner.add_element(Box::new(el)).map_err(to_js_error)
     }
 
     /// 添加**六面体实体单元**（8 节点，3 自由度/节点）。

@@ -21,6 +21,23 @@
 //!
 //! 再经 `[γxz,γyz] = J⁻¹·[γξz,γηz]` 转回笛卡尔分量。这样薄板极限下不锁死，
 //! 且厚板仍保有 Mindlin 的剪切变形能力。
+//!
+//! ## 面荷载（法向均布压力）
+//!
+//! `Shell4::pressure` 是**单元属性**（builder `with_pressure(q)`），与 `Frame2D::udl`
+//! 同一套设计。选择单元属性而不是单独的 `set_shell_pressure(id, q)` 接口的理由：
+//!
+//! 1. `Element::tangent` 只能拿到 `ElemCtx`（坐标 + 位移），拿不到模型级 `Loads`；
+//!    而 `f_int = K·u − f_equiv` 必须知道 `q` 才能扣掉面荷载。单元属性是唯一不
+//!    改动装配/RHS 路径就能让内力自洽的做法；
+//! 2. `Model::elements: Vec<Box<dyn Element>>` 没有 downcast，外部按 id 回写压力
+//!    需要额外注册表；单元属性在创建时一次到位；
+//! 3. 与框架 UDL 的行为一致，`assemble` 只是多调用一次 `equivalent_nodal_loads`，
+//!    不需要 `analysis.rs` 任何改动。
+//!
+//! 压力方向：局部 z（单元法向 `e3`）由节点 **1→2→3→4 右手定则**决定；
+//! **正 `q` 沿 +n**。要"向下压"（−全局 Z）就取 `q = −p_z`（单元水平时）。
+//! 一般方向由调用方投影：`q = p_z · n_z`，内核只认沿单元法向的标量。
 
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
@@ -57,6 +74,23 @@ pub struct Shell4 {
     /// 厚度
     pub thickness: f64,
     pub density: f64,
+    /// **法向均布压力**（力/面积）。
+    ///
+    /// 装配时由 [`Element::equivalent_nodal_loads`] 折算为 4 个角点的
+    /// **一致等效节点荷载**（`∫ N_i·q·n dA`，2×2 Gauss）。
+    ///
+    /// * `None` —— 不受面荷载（与旧行为逐位一致）；
+    /// * `Some(q)` —— 沿单元法向的单位面积压力，**正值沿 +n**。
+    ///
+    /// 法向约定：局部 z（`e3`）由节点 **1→2→3→4 右手定则**决定，也与
+    /// `local_frame` 的对角线叉积同向。因此"向 −n 压"（楼面/墙面常见的
+    /// 向下荷载）取 `q < 0`。
+    ///
+    /// ⚠️ 内核只认**沿单元法向的标量**；全局 Z 等方向的面荷载由调用方投影：
+    /// `q = p_z · n_z`（`n_z` = 单元法向的全局 Z 分量），或等价地用全局压力
+    /// 向量与 `n` 的点积。内核不做全局→局部投影，因为一个全局方向的面荷载
+    /// 投影到翘曲单元后并不是常数分布（见 `pressure_load_global` 文档）。
+    pub pressure: Option<f64>,
     /// 钻孔自由度的相对刚度（相对于膜刚度尺度）
     pub drilling_factor: f64,
 }
@@ -70,12 +104,19 @@ impl Shell4 {
             nu,
             thickness,
             density: 0.0,
+            pressure: None,
             drilling_factor: 1e-4,
         }
     }
 
     pub fn with_density(mut self, density: f64) -> Self {
         self.density = density;
+        self
+    }
+
+    /// 设置**法向均布压力** `q`（力/面积，正值沿单元法向 +n）。
+    pub fn with_pressure(mut self, q: f64) -> Self {
+        self.pressure = Some(q);
         self
     }
 
@@ -170,6 +211,71 @@ impl Shell4 {
             dny[i] = i21 * dxi[i] + i22 * deta[i];
         }
         Ok((dnx, dny, det))
+    }
+
+    /// **法向均布压力的一致等效节点荷载**（全局分量，长度 24）。
+    ///
+    /// 4 节点等参壳的一致性节点力为
+    ///
+    /// ```text
+    ///   f_i = ∫ N_i(ξ,η) · q · n dA
+    ///       = Σ_gp  N_i(ξ_gp,η_gp) · q · (r,_ξ × r,_η)      （2×2 Gauss，权重 = 1）
+    /// ```
+    ///
+    /// 其中 `r(ξ,η) = Σ N_j(ξ,η)·p_j` 是**三维**等参映射，`r,_ξ × r,_η` 是曲面
+    /// 面积向量（大小 = `|J|`，方向 = 该点的曲面法向）。这样：
+    ///
+    /// * **平面矩形**：`r,_ξ × r,_η` 为常数 `A·n`，且 `Σ_gp N_i = 1`，
+    ///   于是 `f_i = q·A/4 · n`；与测试侧手工加 `q·A/4` 逐位等价；
+    /// * **平面梯形**：`|J|` 对 `ξ,η` 线性，`N_i·|J|` 的奇次项积分恰为零，
+    ///   仍有 `f_i = q·A/4 · n`（A = 真实多边形面积）——2×2 Gauss 对
+    ///   每个变量 3 次以内精确；
+    /// * **翘曲（非共面）四边形**：用真实曲面面积向量，荷载跟随曲面法向，
+    ///   比"投影到平均平面"更接近壳面的实际受压状态。
+    ///
+    /// 符号：正 `q` 沿 +n，`n` 由节点 1→2→3→4 的右手定则（`local_frame` 的 `e3`）
+    /// 定出；每个 Gauss 点的面积向量都先与该参考法向点积定向，保证翘曲单元上
+    /// 不会出现个别积分点反号。
+    fn pressure_load_global(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        let mut f = vec![0.0f64; 24];
+        let q = match self.pressure {
+            Some(q) if q != 0.0 => q,
+            _ => return Ok(f),
+        };
+        let (_, r) = self.local_frame(ctx)?;
+        let e3 = r[2];
+        for &gx in &[-GP, GP] {
+            for &gy in &[-GP, GP] {
+                let (n, dxi, deta) = shape_q4(gx, gy);
+                let mut r_xi = [0.0f64; 3];
+                let mut r_eta = [0.0f64; 3];
+                for i in 0..4 {
+                    for c in 0..3 {
+                        r_xi[c] += dxi[i] * ctx.coords[i][c];
+                        r_eta[c] += deta[i] * ctx.coords[i][c];
+                    }
+                }
+                // 面积向量 a = r,ξ × r,η（大小 = |J|，方向 = 曲面法向）
+                let mut a = [
+                    r_xi[1] * r_eta[2] - r_xi[2] * r_eta[1],
+                    r_xi[2] * r_eta[0] - r_xi[0] * r_eta[2],
+                    r_xi[0] * r_eta[1] - r_xi[1] * r_eta[0],
+                ];
+                // 用单元参考法向 e3 定向：+q 始终沿 +e3 一侧
+                if a[0] * e3[0] + a[1] * e3[1] + a[2] * e3[2] < 0.0 {
+                    for v in a.iter_mut() {
+                        *v = -*v;
+                    }
+                }
+                for i in 0..4 {
+                    let c = 6 * i;
+                    f[c] += q * n[i] * a[0];
+                    f[c + 1] += q * n[i] * a[1];
+                    f[c + 2] += q * n[i] * a[2];
+                }
+            }
+        }
+        Ok(f)
     }
 
     /// 某采样点的**协变剪应变** B 行（各 1×12，局部 dof 顺序 w,θx,θy）。
@@ -384,17 +490,26 @@ impl Element for Shell4 {
                 kg[a * 24 + b] = s;
             }
         }
-        // 内力 = K_global · u_global
+        // 内力：f_int = K_global·u_global − f_equiv_global
+        //
+        // 面荷载 `q` 是**单元属性**，不是节点集中力：装配时它的等效节点荷载
+        // 进入 RHS（`f_equiv`），因此单元内力必须扣掉同一份 `f_equiv`，
+        // 否则反力会多算一份面荷载（端力/反力正确、位移也正确的假象）。
         let u = ctx.local_u();
+        let f_equiv = self.pressure_load_global(ctx)?;
         let mut f = vec![0.0f64; 24];
         for a in 0..24 {
             let mut s = 0.0;
             for b in 0..24 {
                 s += kg[a * 24 + b] * u[b];
             }
-            f[a] = s;
+            f[a] = s - f_equiv[a];
         }
         Ok((kg, f))
+    }
+
+    fn equivalent_nodal_loads(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        self.pressure_load_global(ctx)
     }
 
     fn geometric_stiffness(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
