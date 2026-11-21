@@ -853,7 +853,7 @@ fn williams_toggle_mesh_steps_energy_small() {
     }
     let e = rel_err(us[1], us[0]);
     println!(
-        "Williams 载荷步 20 vs 80（P=0.3P_max）：u {:.10} vs {:.10}，相对差 {e:.3e}",
+        "Williams 载荷步 20 vs 80（P=0.5·P_first）：u {:.10} vs {:.10}，相对差 {e:.3e}",
         us[1], us[0]
     );
     assert!(e < 1e-6, "载荷步无关性 {e:.2e} > 1e-6");
