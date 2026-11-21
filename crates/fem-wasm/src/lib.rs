@@ -11,6 +11,7 @@ use fem_core::element::shell4::Shell4;
 use fem_core::material::PlaneKind;
 use fem_core::element::frame2d::{Frame2D, Releases2D};
 use fem_core::element::frame3d::Frame3D;
+use fem_core::element::link::Link;
 use fem_core::element::truss::Truss;
 use fem_core::buckling::{solve_buckling, BucklingOptions};
 use fem_core::modal::{solve_modal, ModalOptions};
@@ -427,6 +428,57 @@ impl FemModel {
         self.inner
             .add_spring(node, comp as usize, k)
             .map_err(to_js_error)
+    }
+
+    /// 添加**线性 Link 单元**：零长度两节点、**全局坐标**下 6 个对角刚度。
+    ///
+    /// `k1 k2 k3` = 全局 X/Y/Z 平动刚度（**N/m**）；
+    /// `k4 k5 k6` = 绕全局 X/Y/Z 的转动刚度（**N·m/rad**）。
+    ///
+    /// ## 语义
+    ///
+    /// * 两个节点通常**坐标重合**（零长度）；内核**完全不使用节点坐标**，
+    ///   即 Link 的刚度与两节点相对位置无关 —— 这样避免"坐标略有差异时
+    ///   局部轴翻转"的隐蔽错误。
+    /// * 每个分量是一根弹簧：`F_c = k_c·(u_c2 − u_c1)`，两节点等值反号耦合；
+    ///   刚体平移/转动不产生内力。
+    /// * `k = 0` 表示该分量**不连接**（不是无穷大刚度）。⚠️ 若某个自由度
+    ///   既没有 Link 刚度、也没有其它单元/约束提供刚度，整体矩阵会奇异
+    ///   （明确报 `MATRIX_SINGULAR`）—— 这是"不连接"的直接后果。
+    /// * **正负号**：转角/力矩沿全局轴右手定则，`k4..k6` 取正值；扭矩方向
+    ///   由两节点相对转角 `θ2 − θ1` 的符号决定。
+    /// * Link 是弹簧、**没有质量也不产生自重**：模态/时程的质量矩阵不受影响。
+    ///
+    /// ## 数值提示
+    ///
+    /// ⚠️ 用 `k = 1e15` 之类的大刚度模拟刚接会恶化整体条件数（与相邻单元
+    /// 刚度差太多），求解精度与迭代法收敛都会受损。经验上弹性连接刚度与
+    /// 相邻构件刚度的量级差**不建议超过 3 个数量级**；真正的刚接请直接
+    /// **共用节点**（固结），不要用大刚度 Link。
+    ///
+    /// ## 端力导出
+    ///
+    /// `solveStatic().elementForces` 中 Link 给出 **12 元组**，顺序
+    /// `[Fx1,Fy1,Fz1,Mx1,My1,Mz1,Fx2,Fy2,Fz2,Mx2,My2,Mz2]`，全部为**全局分量**，
+    /// 符号与其它单元一致（节点作用在单元上的力）；节点2 一侧与节点1 等值反号。
+    #[wasm_bindgen(js_name = addLink)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_link(
+        &mut self,
+        id: u32,
+        n1: u32,
+        n2: u32,
+        k1: f64,
+        k2: f64,
+        k3: f64,
+        k4: f64,
+        k5: f64,
+        k6: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        let el = Link::new(id, n1, n2, [k1, k2, k3, k4, k5, k6]);
+        // 早失败：负刚度 / NaN / Infinity 在 addLink 时就报 INVALID_MODEL
+        el.validate().map_err(to_js_error)?;
+        self.inner.add_element(Box::new(el)).map_err(to_js_error)
     }
 
     /// 添加集中荷载（节点 + 自由度分量）。
