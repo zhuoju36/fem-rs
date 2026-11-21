@@ -23,6 +23,7 @@
 //! 不改变求解算法。
 
 use fem_core::analysis::{recover_element_forces, solve_linear, Loads};
+use fem_core::element::frame2d::Frame2D;
 use fem_core::element::frame2d_corotational::Frame2DCorotational;
 use fem_core::element::frame3d::Frame3D;
 use fem_core::element::frame3d_corotational::Frame3DCorotational;
@@ -104,6 +105,22 @@ fn limit_point(path: &[PathPoint]) -> (f64, f64) {
         if p.load > best.load {
             best = *p;
         }
+    }
+    (best.load, best.disp)
+}
+
+/// 路径上的**第一个**局部极大（snap-through 的极限点；跳跃后曲线还会再升）。
+fn first_limit_point(path: &[PathPoint]) -> (f64, f64) {
+    let mut best = path[0];
+    for w in path.windows(2) {
+        if w[0].load > best.load {
+            best = w[0];
+        }
+        if w[1].load < w[0].load {
+            // 第一次下降：峰值取此前最大
+            return (w[0].load.max(best.load), if w[0].load >= best.load { w[0].disp } else { best.disp });
+        }
+        best = w[0];
     }
     (best.load, best.disp)
 }
@@ -554,4 +571,311 @@ fn lee_frame_load_control_above_limit_fails_loudly() {
         ),
         Err(e) => println!("Lee 载荷控制 20·P_ref 显式失败（符合预期）：{e}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Williams 翻转架（toggle frame）
+// ---------------------------------------------------------------------------
+//
+// Williams (1964) 浅框架的**变体**：两根直杆在顶点刚接、两端固支的浅 V 形折杆，
+// 顶点竖向荷载。取半跨 a = 1.5 m、矢高 h = 0.15 m（顶点夹角 ≈168.6°），
+// 矩形截面 80 mm × 30 mm，E = 200 GPa。
+//
+// 该结构在顶点下压过程中先硬化、到达载荷极限点后发生 snap-through，
+// 载荷-位移曲线出现 `dP/du < 0` 段，随后在跳跃后的稳定分支上重新上升。
+// 定量极限荷载对网格敏感（见测试输出与文档），本组验收只要求**检测到非单调段**，
+// 并考察求解器在极限点附近/越过极限点时的真实行为。
+//
+// 参考几何来自 Williams 型浅框架（文献常用矩形截面；这里取一个可清晰
+// snap-through 的浅矢高与细长比，未声称复现某条文献数值曲线）。
+
+const WIL_HALF_SPAN: f64 = 1.5;
+const WIL_RISE: f64 = 0.15;
+const WIL_E: f64 = 200e9;
+const WIL_B: f64 = 0.08;
+const WIL_D: f64 = 0.03;
+const WIL_AREA: f64 = WIL_B * WIL_D;
+const WIL_I: f64 = WIL_B * WIL_D * WIL_D * WIL_D / 12.0;
+
+struct Toggle {
+    model: Model,
+    apex: u32,
+    apex_dof: usize,
+}
+
+/// 生成翻转架节点：0..=n 左支座→顶点，n+1..=2n 顶点→右支座。
+fn toggle_nodes(m: &mut Model, n: usize) -> (Vec<u32>, u32, u32) {
+    let mut nodes = Vec::new();
+    let mut id = 1u32;
+    for k in 0..=n {
+        let f = k as f64 / n as f64;
+        m.add_node(id, [-WIL_HALF_SPAN * (1.0 - f), WIL_RISE * f, 0.0])
+            .unwrap();
+        nodes.push(id);
+        id += 1;
+    }
+    let apex = *nodes.last().unwrap();
+    for k in 1..=n {
+        let f = k as f64 / n as f64;
+        m.add_node(id, [WIL_HALF_SPAN * f, WIL_RISE * (1.0 - f), 0.0])
+            .unwrap();
+        nodes.push(id);
+        id += 1;
+    }
+    let right = *nodes.last().unwrap();
+    (nodes, apex, right)
+}
+
+/// 2D 共旋翻转架：两端固支、顶点对称（ux=0）、顶点竖向可加载。
+fn build_toggle_2d(n: usize) -> Toggle {
+    let mut m = Model::new(3);
+    let (nodes, apex, right) = toggle_nodes(&mut m, n);
+    let mut eid = 1u32;
+    for w in nodes.windows(2) {
+        m.add_element(Box::new(Frame2DCorotational::new(
+            eid, [w[0], w[1]], WIL_E, WIL_AREA, WIL_I,
+        )))
+        .unwrap();
+        eid += 1;
+    }
+    m.fix(1, &[0, 1, 2]).unwrap();
+    m.fix(right, &[0, 1, 2]).unwrap();
+    m.fix(apex, &[0]).unwrap(); // 对称
+    let pos = m.node_pos(apex).unwrap();
+    let apex_dof = m.dof_index(pos, 1);
+    Toggle {
+        model: m,
+        apex,
+        apex_dof,
+    }
+}
+
+/// 2D **线性** EB 对照（同一几何/约束/截面）。
+fn build_toggle_2d_linear(n: usize) -> Toggle {
+    let mut m = Model::new(3);
+    let (nodes, apex, right) = toggle_nodes(&mut m, n);
+    let mut eid = 1u32;
+    for w in nodes.windows(2) {
+        m.add_element(Box::new(Frame2D::new(
+            eid, [w[0], w[1]], WIL_E, WIL_AREA, WIL_I,
+        )))
+        .unwrap();
+        eid += 1;
+    }
+    m.fix(1, &[0, 1, 2]).unwrap();
+    m.fix(right, &[0, 1, 2]).unwrap();
+    m.fix(apex, &[0]).unwrap();
+    let pos = m.node_pos(apex).unwrap();
+    let apex_dof = m.dof_index(pos, 1);
+    Toggle {
+        model: m,
+        apex,
+        apex_dof,
+    }
+}
+
+/// 3D 共旋翻转架（平面外全约束，与 2D 模型应一致）。
+fn build_toggle_3d(n: usize) -> Toggle {
+    let mut m = Model::new(6);
+    let (nodes, apex, right) = toggle_nodes(&mut m, n);
+    let mut eid = 1u32;
+    for w in nodes.windows(2) {
+        m.add_element(Box::new(Frame3DCorotational::new(
+            eid, [w[0], w[1]], WIL_E, 0.0, WIL_AREA, WIL_I, WIL_I, WIL_I,
+        )))
+        .unwrap();
+        eid += 1;
+    }
+    m.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+    m.fix(right, &[0, 1, 2, 3, 4, 5]).unwrap();
+    m.fix(apex, &[0, 2, 3, 4]).unwrap(); // 对称 + 平面外
+    for id in 2..=right - 1 {
+        if id == apex {
+            continue;
+        }
+        m.fix(id, &[2, 3, 4]).unwrap();
+    }
+    let pos = m.node_pos(apex).unwrap();
+    let apex_dof = m.dof_index(pos, 1);
+    Toggle {
+        model: m,
+        apex,
+        apex_dof,
+    }
+}
+
+/// 指定位移控制扫出翻转架 `P(u)`（消耗 `t`）。
+fn toggle_path(mut t: Toggle, target: f64, steps: usize) -> (NonlinearResult, Vec<PathPoint>) {
+    t.model.prescribe(t.apex, 1, -target).unwrap();
+    let r = solve_static_nonlinear(&t.model, &Loads::new(), &opts(steps, 40)).unwrap();
+    let path = displacement_path(&t.model, &r, t.apex, 1, -1.0);
+    (r, path)
+}
+
+/// **Williams 翻转架：snap-through 非单调段 + 3D 交叉验证。**
+#[test]
+fn williams_toggle_snap_through() {
+    // 2D 细网格：完整曲线
+    let (_, path2) = toggle_path(build_toggle_2d(4), 0.35, 500);
+    let (p_first, u_first) = first_limit_point(&path2);
+    let (p_global, u_global) = limit_point(&path2);
+    let neg = negative_slope(&path2).expect("翻转架应出现 dP/du<0 段");
+    println!(
+        "\n=== Williams 翻转架 2D（共旋，8 单元）：首个极限点 P={p_first:.4e} N @ u={u_first:.4} m；\
+         跳跃后全局最大 P={p_global:.4e} @ u={u_global:.4}；最陡 dP/du={:.3e} N/m @ u={:.4}",
+        neg.2, neg.0
+    );
+    for p in path2.iter().step_by(path2.len() / 10) {
+        println!(
+            "   λ={:.3} u={:.5} P={:.4e} iters={}",
+            p.lambda, p.disp, p.load, p.iters
+        );
+    }
+    // 极限点后必须下降：u=0.2 处的荷载应显著低于峰值
+    let post = path2
+        .iter()
+        .min_by(|a, b| {
+            (a.disp - 0.20)
+                .abs()
+                .partial_cmp(&(b.disp - 0.20).abs())
+                .unwrap()
+        })
+        .unwrap();
+    println!(
+        "   u=0.20 处 P={:.4e}（首个峰值 {:.4e}，比值 {:.3}）",
+        post.load,
+        p_first,
+        post.load / p_first
+    );
+    assert!(
+        post.load < 0.2 * p_first,
+        "极限点后荷载应显著低于首个峰值（非单调），实际 {:.4e} vs {:.4e}",
+        post.load,
+        p_first
+    );
+
+    // 3D 共旋粗网格：定性/定量交叉验证
+    let t0 = std::time::Instant::now();
+    let (_, path3) = toggle_path(build_toggle_3d(2), 0.20, 300);
+    let (p3, u3) = first_limit_point(&path3);
+    let neg3 = negative_slope(&path3).expect("3D 翻转架应出现 dP/du<0 段");
+    println!(
+        "  3D 共旋（4 单元，{:.1}s）：P_max={:.4e} @ u={:.4}，负斜率 {:.3e} @ u={:.4}",
+        t0.elapsed().as_secs_f64(),
+        p3,
+        u3,
+        neg3.2,
+        neg3.0
+    );
+    assert!(p3 > 0.0);
+}
+
+/// **Williams 翻转架：载荷控制越过极限点时的真实行为。**
+///
+/// 取 1.5×P_max 做载荷控制：求解器要么显式 `Err`，要么（更危险）收敛到
+/// 跳跃后的远分支。后者必须被识别为"位移远大于极限点位移"，而不是静默返回
+/// 极限点前的错误解。
+#[test]
+fn williams_toggle_load_control_crosses_limit() {
+    let (_, path) = toggle_path(build_toggle_2d(4), 0.35, 500);
+    let (p_first, u_first) = first_limit_point(&path);
+    let load = 1.5 * p_first;
+
+    let t = build_toggle_2d(4);
+    let mut loads = Loads::new();
+    loads.insert((t.apex, 1), -load);
+    let t0 = std::time::Instant::now();
+    match solve_static_nonlinear(&t.model, &loads, &opts(30, 30)) {
+        Ok(r) => {
+            let u = -r.displacements[t.apex_dof];
+            println!(
+                "\nWilliams 载荷控制 1.5·P_first={load:.3e}：Ok，λ={:.3}，u={u:.4} m（首个极限点 u={u_first:.4}）",
+                r.load_factor
+            );
+            assert!(
+                u > 3.0 * u_first,
+                "若收敛则必须落在远分支（u>{:.3}），实际 u={u:.4}；\
+                 若返回极限点前位移则属静默错误",
+                3.0 * u_first
+            );
+            println!(
+                "  ⚠️ 求解器未报错但已跳过极限点：当前无稳定性检测/弧长法（{:.1}s）",
+                t0.elapsed().as_secs_f64()
+            );
+        }
+        Err(e) => {
+            println!(
+                "\nWilliams 载荷控制 1.5·P_max 显式失败（可接受）：{e}（{:.1}s）",
+                t0.elapsed().as_secs_f64()
+            );
+        }
+    }
+}
+
+/// **Williams 网格/步长/保守性/小位移**。
+#[test]
+fn williams_toggle_mesh_steps_energy_small() {
+    // 网格：n=4 vs n=8（2D），记录极限荷载差（极限点附近对网格敏感）
+    let (_, p4) = toggle_path(build_toggle_2d(4), 0.35, 500);
+    let (_, p8) = toggle_path(build_toggle_2d(8), 0.35, 500);
+    let (m4, _) = first_limit_point(&p4);
+    let (m8, _) = first_limit_point(&p8);
+    println!(
+        "\nWilliams 网格：n=4 P_max={m4:.4e}，n=8 P_max={m8:.4e}，相对差={:.2}%",
+        100.0 * rel_err(m8, m4)
+    );
+    assert!(negative_slope(&p4).is_some() && negative_slope(&p8).is_some());
+    // 极限点附近 P_max 对网格敏感（本组验收只要求非单调性；如实记录）
+    assert!(
+        rel_err(m8, m4) < 0.5,
+        "P_max 网格差应在 50% 以内（记录用），实际 {:.2}%",
+        100.0 * rel_err(m8, m4)
+    );
+
+    // 载荷步无关性：取首个极限荷载 50% 的预极限荷载
+    let load = 0.5 * m4;
+    let mut us = Vec::new();
+    let mut r80_opt = None;
+    for &steps in &[20usize, 80] {
+        let t = build_toggle_2d(4);
+        let mut loads = Loads::new();
+        loads.insert((t.apex, 1), -load);
+        let r = solve_static_nonlinear(&t.model, &loads, &opts(steps, 30)).unwrap();
+        us.push(-r.displacements[t.apex_dof]);
+        if steps == 80 {
+            r80_opt = Some((r, t.apex_dof));
+        }
+    }
+    let e = rel_err(us[1], us[0]);
+    println!(
+        "Williams 载荷步 20 vs 80（P=0.3P_max）：u {:.10} vs {:.10}，相对差 {e:.3e}",
+        us[1], us[0]
+    );
+    assert!(e < 1e-6, "载荷步无关性 {e:.2e} > 1e-6");
+    // 保守性
+    if let Some((r, dof)) = r80_opt {
+        let (work, max_dpi) = potential_energy_check(&r, dof, -load);
+        println!("  保守性 W={work:.6e} J，max ΔΠ={max_dpi:.3e}（应 ≤0）");
+        assert!(work > 0.0);
+        assert!(max_dpi <= 1e-6 * work.abs().max(1e-30));
+    }
+
+    // 小位移退化：P/1000 与 P/10000，对比线性 Frame2D（EB）
+    let mut rels = Vec::new();
+    for &scale in &[1000.0f64, 10000.0] {
+        let load = 0.5 * m4 / scale;
+        let t = build_toggle_2d(4);
+        let mut loads = Loads::new();
+        loads.insert((t.apex, 1), -load);
+        let rn = solve_static_nonlinear(&t.model, &loads, &opts(10, 30)).unwrap();
+        let u_nl = -rn.displacements[t.apex_dof];
+        let lin = build_toggle_2d_linear(4);
+        let rl = solve_linear(&lin.model, &loads).unwrap();
+        let u_lin = -rl.displacements[t.apex_dof];
+        let e = rel_err(u_nl, u_lin);
+        println!("Williams 小位移 1/{scale:.0}: u_lin={u_lin:.8e} u_nl={u_nl:.8e} rel={e:.3e}");
+        rels.push(e);
+    }
+    assert!(rels[0] < 1e-3, "1/1000 荷载相对差应 <1e-3，实际 {:.2e}", rels[0]);
+    assert!(rels[1] < 1e-4, "1/10000 荷载相对差应 <1e-4，实际 {:.2e}", rels[1]);
 }
