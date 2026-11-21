@@ -42,6 +42,118 @@ pub struct Timing {
     pub relative_residual: f64,
 }
 
+/// 单元**局部端力**（每个单元一条）。
+///
+/// ## 符号约定（与内核其余部分一致，务必先读）
+///
+/// `local` 与 [`crate::element::Element::tangent`] 返回的内力向量 `f_int` **同号**：
+///
+/// ```text
+///   local = T · f_int,   f_int = K·u − f_equiv      （T = 单元全局→局部变换）
+/// ```
+///
+/// 即局部端力是**节点作用在单元上的力/力矩**（与位移同向）。由此：
+///
+/// * **单元作用在节点上的力** = `−local`（再变换回全局）；
+/// * **自由节点平衡**：`Σ(相邻单元的 f_int) = 外荷载 F_ext`；
+/// * **支座反力**：`R = Σ f_int − F_applied`（见 [`LinearResult::reactions`]）。
+///
+/// `local` 的长度 = 该单元局部自由度数（`Element::n_local()`），顺序与
+/// [`ElemCtx::local_u`] 完全一致（节点顺序 × `comps()` 升序）。
+///
+/// ## frame2d：6 元组，顺序 `[u1, v1, θ1, u2, v2, θ2]`
+///
+/// | 下标 | 端力 | 物理含义 | 与截面内力（图值）的关系 |
+/// |------|------|----------|--------------------------|
+/// | 0 | `N1` | 节点1 沿局部 x 的力 | 轴力 `N = −local[0]`（拉为正） |
+/// | 1 | `V1` | 节点1 沿局部 y 的力 | 左端剪力 `V = +local[1]`（`V = dM/dx` 约定） |
+/// | 2 | `M1` | 节点1 的力矩（逆时针为正） | 左端弯矩 `M₁ = −local[2]`（下缘受拉为正） |
+/// | 3 | `N2` | 节点2 沿局部 x 的力 | `N = +local[3]` |
+/// | 4 | `V2` | 节点2 沿局部 y 的力 | 右端剪力 `V = −local[4]` |
+/// | 5 | `M2` | 节点2 的力矩（逆时针为正） | 右端弯矩 `M₂ = +local[5]` |
+///
+/// 例：水平悬臂梁（固定节点1）端部受向下集中力 `P`，则
+/// `local[1] = +P`、`local[2] = +P·L`、`local[4] = −P`、其余为 0；
+/// 对应轴力 0、左端剪力 `+P`、左端弯矩 `−P·L`（上缘受拉的负弯矩）。
+///
+/// ## frame3d：12 元组，顺序 `[u1,v1,w1,rx1,ry1,rz1,u2,v2,w2,rx2,ry2,rz2]`
+///
+/// | 下标 | 端力 | 物理含义 |
+/// |------|------|----------|
+/// | 0 / 6 | 轴力端力 | `N = −local[0] = +local[6]`（拉为正） |
+/// | 1 / 7 | 局部 y 向端力 | 绕 z 弯曲的剪力 |
+/// | 2 / 8 | 局部 z 向端力 | 绕 y 弯曲的剪力 |
+/// | 3 / 9 | 绕局部 x 的端力矩 | `T = −local[3] = +local[9]`（扭矩） |
+/// | 4 / 10 | 绕局部 y 的端力矩 | 绕 y 弯曲的端弯矩（右手定则，+y 为正） |
+/// | 5 / 11 | 绕局部 z 的端力矩 | 绕 z 弯曲的端弯矩（右手定则，+z 为正） |
+///
+/// 3D 端弯矩的符号就按**局部坐标轴右手定则**理解（不同弯曲平面内"正负"的
+/// 物理含义不同），承载力验算请取绝对值并配合轴力符号；2D 另有上表的
+/// "下缘受拉为正"图值约定。
+///
+/// ## 桁架 / 共旋 / 壳 / 实体
+///
+/// 这些单元没有独立的局部转角坐标，`local` 就是**全局节点分量**下的端力
+/// （长度仍等于该单元自由度数）。桁架轴力可由 `local` 与方向余弦得到：
+/// `N = local[nc+c]·c`（`c` 为杆轴方向余弦）。
+#[derive(Debug, Clone)]
+pub struct ElementForces {
+    /// 单元编号（`Element::id()`）
+    pub element_id: u32,
+    /// 局部端力（长度 = 该单元局部自由度数，顺序同 `ElemCtx::local_u`）
+    pub local: Vec<f64>,
+}
+
+/// 恢复所有单元的**局部端力**，并顺带给出全局内力向量。
+///
+/// 返回 `(f_internal, element_forces)`：
+///
+/// * `f_internal` —— 按全局自由度累加的 `f_int = K·u − f_equiv`（用于反力/平衡校核）；
+/// * `element_forces` —— 按模型中的单元顺序（`Model::elements`）逐单元给出局部端力。
+///
+/// 端力的符号约定见 [`ElementForces`]。
+pub fn recover_element_forces(
+    model: &Model,
+    u: &[f64],
+) -> Result<(Vec<f64>, Vec<ElementForces>)> {
+    let n = model.n_dofs();
+    if u.len() != n {
+        return Err(FemError::Dimension(format!(
+            "位移向量长度 {} 与模型自由度数 {n} 不符",
+            u.len()
+        )));
+    }
+    let mut f_internal = vec![0.0f64; n];
+    let mut element_forces = Vec::with_capacity(model.elements.len());
+    for element in &model.elements {
+        let coords = model.element_coords(element.as_ref())?;
+        let dof_index = model.element_dof_indices(element.as_ref())?;
+        let ctx = ElemCtx {
+            coords: &coords,
+            u,
+            dof_index: &dof_index,
+        };
+        let (_k, f_global) = element.tangent(&ctx)?;
+        for (a, &d) in dof_index.iter().enumerate() {
+            f_internal[d] += f_global[a];
+        }
+        let local = element.local_end_forces(&ctx, &f_global)?;
+        if local.len() != dof_index.len() {
+            return Err(FemError::Dimension(format!(
+                "element {} returned {} local end forces, expected {}",
+                element.id(),
+                local.len(),
+                dof_index.len()
+            )));
+        }
+        element_forces.push(ElementForces {
+            element_id: element.id(),
+            local,
+        });
+    }
+    Ok((f_internal, element_forces))
+}
+
 /// 线性静力分析结果。
 #[derive(Debug, Clone)]
 pub struct LinearResult {
@@ -49,6 +161,8 @@ pub struct LinearResult {
     pub displacements: Vec<f64>,
     /// 约束反力（非约束自由度为 0）
     pub reactions: Vec<f64>,
+    /// **逐单元局部端力**（顺序 = `Model::elements`；符号约定见 [`ElementForces`]）
+    pub element_forces: Vec<ElementForces>,
     /// 集中质量（后续动力分析用）
     pub mass: Vec<f64>,
     /// 总自由度数（模型级）
@@ -451,21 +565,8 @@ fn solve_with_ldlt(model: &Model, assembly: &Assembly) -> Result<LinearResult> {
         solution[gi] = sol[si];
     }
 
-    // 反力
-    let mut f_internal = vec![0.0f64; n];
-    for element in &model.elements {
-        let coords = model.element_coords(element.as_ref())?;
-        let dof_index = model.element_dof_indices(element.as_ref())?;
-        let ctx = ElemCtx {
-            coords: &coords,
-            u: &solution,
-            dof_index: &dof_index,
-        };
-        let (_k, f_int) = element.tangent(&ctx)?;
-        for (a, &d) in dof_index.iter().enumerate() {
-            f_internal[d] += f_int[a];
-        }
-    }
+    // 反力 R = Σ f_int − F_applied；顺带恢复逐单元局部端力
+    let (f_internal, element_forces) = recover_element_forces(model, &solution)?;
     let mut reactions = vec![0.0f64; n];
     for d in 0..n {
         if fixed[d] {
@@ -476,6 +577,7 @@ fn solve_with_ldlt(model: &Model, assembly: &Assembly) -> Result<LinearResult> {
     Ok(LinearResult {
         displacements: solution,
         reactions,
+        element_forces,
         mass: mass.clone(),
         n_dofs: n,
         n_system_dofs: ns,
@@ -603,21 +705,8 @@ fn solve_with_block_amg(
         solution[gi] = x[si];
     }
 
-    // 反力：与直接法一致
-    let mut f_internal = vec![0.0f64; n];
-    for element in &model.elements {
-        let coords = model.element_coords(element.as_ref())?;
-        let dof_index = model.element_dof_indices(element.as_ref())?;
-        let ctx = ElemCtx {
-            coords: &coords,
-            u: &solution,
-            dof_index: &dof_index,
-        };
-        let (_k, f_int) = element.tangent(&ctx)?;
-        for (a, &d) in dof_index.iter().enumerate() {
-            f_internal[d] += f_int[a];
-        }
-    }
+    // 反力：与直接法一致（R = Σ f_int − F_applied），并恢复逐单元局部端力
+    let (f_internal, element_forces) = recover_element_forces(model, &solution)?;
     let mut reactions = vec![0.0f64; n];
     for d in 0..n {
         if fixed[d] {
@@ -628,6 +717,7 @@ fn solve_with_block_amg(
     Ok(LinearResult {
         displacements: solution,
         reactions,
+        element_forces,
         mass: mass.clone(),
         n_dofs: n,
         n_system_dofs: ns,
@@ -894,20 +984,7 @@ fn solve_with_assembly(
     // 节点平衡：F_applied + Σ(单元作用于节点的内力) + R = 0，
     // 而"单元作用于节点的内力" = −(K·u − f_equiv)，故 R = Σ f_int − F_applied。
     // 注意 f_equiv 不出现在此式中（它已被单元内力吸收）。
-    let mut f_internal = vec![0.0f64; n];
-    for element in &model.elements {
-        let coords = model.element_coords(element.as_ref())?;
-        let dof_index = model.element_dof_indices(element.as_ref())?;
-        let ctx = ElemCtx {
-            coords: &coords,
-            u: &solution,
-            dof_index: &dof_index,
-        };
-        let (_k, f_int) = element.tangent(&ctx)?;
-        for (a, &d) in dof_index.iter().enumerate() {
-            f_internal[d] += f_int[a];
-        }
-    }
+    let (f_internal, element_forces) = recover_element_forces(model, &solution)?;
     let mut reactions = vec![0.0f64; n];
     for d in 0..n {
         if fixed[d] {
@@ -918,6 +995,7 @@ fn solve_with_assembly(
     Ok(LinearResult {
         displacements: solution,
         reactions,
+        element_forces,
         mass: mass.clone(),
         n_dofs: n,
         n_system_dofs: ns,
