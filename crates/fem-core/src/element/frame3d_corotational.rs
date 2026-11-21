@@ -328,7 +328,7 @@ impl Element for Frame3DCorotational {
         // 中心差分的总误差 = 截断 O(h²)·Π''' + 舍入 ε·Π/h。老的实现取
         // `h_disp = L₀·1e-6 / h_rot = 1e-6`：**舍入**项占优，切线相对误差约 1e-4，
         // 且内力的舍入噪声 ε·Π/h 在「小应变 + 大位移」算例里足以把 Newton
-        // 残差卡在 1e-6 N 量级（见 `tests/corotational_objective.rs` 的残差地板说明）。
+        // 残差卡在 1e-6 N 量级（见 `tests/corotational_nonlinear_api.rs` 的残差地板说明）。
         //
         // 现在的取法：
         // * 内力用 **4 阶 5 点**格式（截断 (h/L)⁴≈1e-12），步长放大到 `L₀·1e-3 / 1e-3`，

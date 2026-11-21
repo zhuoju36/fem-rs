@@ -413,8 +413,22 @@ impl FemModel {
     /// * 单元内力/切线由**应变能数值微分**给出（见
     ///   `fem_core::element::frame3d_corotational` 的模块文档），客观性由
     ///   `solveNonlinear` 的刚体旋转验收保证。
-    /// * **不能**与力控制下的线性入口混用：共旋单元只有 `solveNonlinear` 会用它，
-    ///   `solveStatic` 会把它当线性单元（在零构形取一次切线）—— 大位移模型别这么用。
+    /// ## 与其它入口的关系
+    ///
+    /// * `solveNonlinear` —— **唯一**正确的用法（当前构形上迭代）；
+    /// * `solveStatic` / `solveStaticWithGravity` —— 会在**零构形**取一次切线，
+    ///   等价于一根线性 Euler–Bernoulli 梁；小位移下可用，大位移下结果无意义；
+    /// * `solveModal` —— 共旋单元没有集中质量（`lumped_mass` 为 0），质量矩阵会奇异；
+    /// * `solveBuckling` —— 共旋单元未实现 `geometric_stiffness`，会显式报
+    ///   `NOT_IMPLEMENTED`（几何刚度已经在单元切线里，用 `solveNonlinear` 做
+    ///   增量加载即可看到失稳）；
+    /// * `solveTransient` —— 无质量，不支持。
+    ///
+    /// ## 重复求解的状态语义
+    ///
+    /// 共旋单元是**无状态**的（应变能只由当前位移决定），同一个模型对象连续调用
+    /// `solveNonlinear` 互不影响。若模型里混入了有状态单元（如塑性单元），后一次
+    /// 求解会**接着**上一次的已提交状态继续（与 native 内核一致）。
     #[wasm_bindgen(js_name = addFrame3DCorotational)]
     #[allow(clippy::too_many_arguments)]
     pub fn add_frame3d_corotational(
@@ -1092,8 +1106,9 @@ impl NonlinearResultJs {
     /// **残差历史**（CSR：`residualHistory[residualOffsets[i] .. residualOffsets[i+1]]`
     /// = 第 `i` 个增量步的相对残差序列 `‖R‖/‖λF‖`）。
     ///
-    /// 序列首项是该步**未做任何修正前**的残差，末项是收敛时的残差。
-    /// 收敛性诊断（Newton 收敛阶、是否卡在机器精度）都看这个数组。
+    /// 序列首项是该步**未做任何修正前**的残差，末项是最后一次迭代开始时的残差
+    /// （残差判据触发 ⇒ 即收敛残差）。收敛性诊断（Newton 收敛阶、是否贴到机器
+    /// 精度地板）都看这个数组；`Math.log10` 相邻两项之比就是每步的下降量级。
     #[wasm_bindgen(getter, js_name = residualHistory)]
     pub fn residual_history(&self) -> Float64Array {
         self.residual_history.clone()

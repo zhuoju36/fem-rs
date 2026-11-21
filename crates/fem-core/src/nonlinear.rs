@@ -30,7 +30,7 @@
 //!
 //! * 支座沉降 / 强制位移；
 //! * **刚体旋转客观性检验**：把整根悬臂的端部 6 个自由度按刚体旋转后的构型指定，
-//!   内力必须为零（见 `tests/corotational_objective.rs`）。
+//!   内力必须为零（见 `tests/corotational_nonlinear_api.rs`）。
 //!
 //! ## 自由度筛选
 //!
@@ -95,12 +95,13 @@ pub struct NonlinearResult {
     pub step_iterations: Vec<usize>,
     /// **每步每迭代**的相对残差历史 `‖R‖/‖λF_ext‖`（长度 = `steps`）。
     ///
-    /// 第 `i` 个增量步的序列为 `residual_history[i][0..=step_iterations[i]]`：
-    /// 第 0 项是**该步第一次迭代前**的残差（载荷增量刚加载完），末项是收敛时的残差。
-    /// 若残差判据未触发而由能量判据退出，末项就是能量判据触发时的残差。
+    /// 第 `i` 个增量步的序列长度为 `step_iterations[i] + 1`：
+    /// 第 0 项是**该步第一次迭代前**的残差（载荷增量刚加载完），末项是该步最后一次
+    /// 迭代**开始时**的残差。残差判据触发时末项就是收敛残差；能量判据触发时，
+    /// 末项是最后一次 Newton 修正之前的残差（修正后即判据退出）。
     ///
     /// ⚠️ 只有当 `load_steps` 足够、且没有折半重试时，"每次迭代 ≈ 一个数量级的
-    /// 平方下降"才可直接从该序列读出（见 `tests/corotational_objective.rs`）。
+    /// 平方下降"才可直接从该序列读出（见 `tests/corotational_nonlinear_api.rs`）。
     pub residual_history: Vec<Vec<f64>>,
     /// 是否收敛到 load_factor = 1
     pub converged: bool,
@@ -241,8 +242,8 @@ pub fn solve_static_nonlinear(
     let mut free: Vec<usize> = Vec::new();
     let mut free_of = vec![usize::MAX; n];
     let mut prescribed: Vec<(usize, f64)> = Vec::new();
-    for pos in 0..model.n_nodes() {
-        for c in 0..model.ndf {
+    for (pos, row) in states.iter().enumerate() {
+        for (c, st) in row.iter().enumerate() {
             let d = model.dof_index(pos, c);
             match model.constraint_value(pos, c) {
                 Some(v) => {
@@ -252,7 +253,7 @@ pub fn solve_static_nonlinear(
                 }
                 None => {
                     // Unused / Released 自由度不进入方程组（与线性路径的 dof_states 一致）
-                    if states[pos][c] == DofState::Active {
+                    if *st == DofState::Active {
                         free_of[d] = free.len();
                         free.push(d);
                     }

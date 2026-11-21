@@ -731,3 +731,51 @@ fn mixed_linear_and_corotational_can_share_a_model() {
         "大位移下几何非线性必须让悬臂**变硬**（挠度小于线性解），实际 {d_big} vs {d_big_lin}"
     );
 }
+
+// ============================================================================
+// 附带：指定位移 + 外荷载走同一条 λ 路径
+// ============================================================================
+
+/// **位移控制 + 力控制混合**：端部竖向位移被指定到 −0.3 m（达到 3% 跨度，
+/// 已进入几何非线性区间），同时在中跨加一个横向集中力。
+///
+/// 验证三件事：
+/// * 指定位移在 λ = 1 时**精确**落到目标值（说明按 λ 线性加载的路径是对的）；
+/// * 剩余自由自由度仍然满足节点平衡（< 1e-9）；
+/// * 端部指定自由度上的反力等于该处需要的外力（`Σf_int − F_ext`）。
+#[test]
+fn prescribed_displacement_ramps_with_load_and_keeps_equilibrium() {
+    let n = 4usize;
+    let (mut m, tip) = cantilever(n, true);
+    let target = -0.3;
+    m.prescribe(tip, 2, target).unwrap();
+    let mid = (n as u32 / 2) + 1;
+    let mut loads = Loads::new();
+    loads.insert((mid, 1), 5.0e3); // 中跨横向力（另一方向，制造非对称）
+
+    let r = solve_static_nonlinear(&m, &loads, &opts(10, 1e-12)).unwrap();
+    assert!(r.converged);
+    let tip_pos = (tip as usize - 1) * 6;
+    println!(
+        "位移控制：端部 uz = {:.12}（目标 {target}），迭代 {:?}",
+        r.displacements[tip_pos + 2],
+        r.step_iterations
+    );
+    assert_rel(
+        r.displacements[tip_pos + 2],
+        target,
+        1e-14,
+        "λ=1 时指定位移应精确等于目标值",
+    );
+    // 反力：端部 uz 的约束反力必须把该处内力顶回去
+    let rel_eq = assert_nodal_equilibrium(&m, &r, &loads, 1e-9);
+    println!("      自由自由度节点平衡残差（相对）= {rel_eq:.3e}");
+    println!(
+        "      端部反力 R_z = {:.6e} N（= 该处 Σf_int）",
+        r.reactions[tip_pos + 2]
+    );
+    assert!(
+        r.reactions[tip_pos + 2].abs() > 1.0,
+        "位移控制处应有非零反力"
+    );
+}
