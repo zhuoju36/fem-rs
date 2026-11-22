@@ -96,7 +96,13 @@ pub struct FemModel {
 
 #[wasm_bindgen]
 impl FemModel {
-    /// 新建模型。`ndf` = 每节点自由度个数（1D=1, 2D=2, 3D=3）。
+    /// 新建模型。`ndf` = **每节点自由度个数**。
+    ///
+    /// * 1D 杆 `ndf = 1`；2D 桁架 `ndf = 2`；3D 桁架 `ndf = 3`；
+    /// * 2D 框架（`u,v,θz`）`ndf = 3`；3D 框架 / 壳（`u,v,w,θx,θy,θz`）`ndf = 6`。
+    ///
+    /// 同一模型里可以混用使用不同自由度子集的单元（例如 `ndf = 6` 的 3D 框架
+    /// 体系里加 `addTruss` 支撑）：单元级别只取自己需要的那几个分量。
     ///
     /// 注意：wasm ABI 不支持 `usize`，跨界一律用 `u32`。
     #[wasm_bindgen(constructor)]
@@ -114,7 +120,24 @@ impl FemModel {
         self.inner.add_node(id, [x, y, z]).map_err(to_js_error)
     }
 
-    /// 添加轴向杆单元（1D/2D/3D 通用，取模型的 ndf）。
+    /// 添加**轴向杆（桁架）单元**（1D/2D/3D 通用）。
+    ///
+    /// 单元只使用每节点前 `min(ndf, 3)` 个**平动**自由度分量 `[0]` / `[0,1]` /
+    /// `[0,1,2]`，没有转角自由度：
+    ///
+    /// * `ndf = 1/2/3` → 1D/2D/3D 桁架（与旧行为一致）；
+    /// * `ndf = 6`（3D 框架体系）→ 取 `[0,1,2]`（`u,v,w`），仅凭平动自由度与
+    ///   框架单元共存；转角分量 `3..5` 不参与桁架，因此桁架**不产生弯矩**，
+    ///   也不会把转角当成空间坐标（旧版把整个 `ndf` 传给内核 → 6 维时越界 panic）。
+    ///
+    /// `ndf = 0`（非法模型）时返回 `INVALID_MODEL`；几何长度为零的杆在求解时
+    /// 返回 `DEGENERATE_ELEMENT`。
+    ///
+    /// ⚠️ `ndf = 3` 既可能是 3D 桁架模型、也可能是 2D 框架（`u,v,θz`）模型，
+    /// 内核没有"模型是 2D 还是 3D"的元数据，无法自动区分；本入口沿用旧行为按
+    /// **3D 桁架** 取 `[0,1,2]`。在 2D 框架模型里加平面支撑时，第三个分量在
+    /// 平面内方向余弦为 0（不贡献刚度），但该自由度会被视为本单元使用。需要严格
+    /// 2D 支撑语义时，请用 `ndf = 2` 的桁架模型。
     #[wasm_bindgen(js_name = addTruss)]
     pub fn add_truss(
         &mut self,
@@ -124,10 +147,13 @@ impl FemModel {
         e: f64,
         a: f64,
     ) -> Result<(), wasm_bindgen::JsError> {
-        let ncomp = self.inner.ndf;
-        self.inner
-            .add_element(Box::new(Truss::new(id, [n1, n2], e, a, ncomp)))
-            .map_err(to_js_error)
+        // 桁架是**平动**单元：空间维数最多 3，绝不能把模型 ndf（6 = 3 平动 +
+        // 3 转动）当成维数传进内核。与 addTrussCorotational 保持同一口径。
+        let ncomp = self.inner.ndf.min(3);
+        let el = Truss::new(id, [n1, n2], e, a, ncomp);
+        // 早失败：ndf = 0 等非法维数在 addTruss 时就报 INVALID_MODEL
+        el.validate().map_err(to_js_error)?;
+        self.inner.add_element(Box::new(el)).map_err(to_js_error)
     }
 
     /// 添加**平面框架单元**（2 节点，每节点 3 自由度 u/v/θz）。
