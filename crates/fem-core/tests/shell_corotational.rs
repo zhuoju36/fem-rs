@@ -20,7 +20,10 @@
 //! 7. `pressure_and_membrane_loads` —— 压力/膜荷载入口与线性 `Shell4` 同口径；
 //!    温度显式 `NOT_IMPLEMENTED`。
 //!
-//! 现有 373 项内核测试全绿 + 本文件，由 `cargo test -p fem-core` 统一验证。
+//! 另：`local_end_forces_are_global` 钉住共旋壳的端力口径（全局节点分量，
+//! 与 `Frame3DCorotational` 相同；没有独立局部转角坐标）。
+//!
+//! 现有内核测试全绿 + 本文件，由 `cargo test -p fem-core` 统一验证。
 
 use fem_core::analysis::{solve_linear, Loads};
 use fem_core::element::shell4::Shell4;
@@ -648,4 +651,45 @@ fn pressure_and_membrane_loads() {
     el.set_membrane_load(100.0, -50.0).unwrap();
     assert!(el.membrane_active());
     assert!(el.set_membrane_load(f64::NAN, 0.0).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// 8. 端力口径：共旋壳没有独立局部转角坐标 ⇒ localEndForces 为全局分量
+// ---------------------------------------------------------------------------
+
+#[test]
+fn local_end_forces_are_global() {
+    let coords = vec![
+        [0.0, 0.0, 0.0],
+        [2.5, 0.0, 0.0],
+        [2.5, 2.5, 0.0],
+        [0.0, 2.5, 0.0],
+    ];
+    let dofs: Vec<usize> = (0..24).collect();
+    let mut u = vec![0.0f64; 24];
+    // 弯曲 + 膜 + 少量钻孔，确保 f 非零
+    for i in 0..4 {
+        u[6 * i] = 1e-6 * (i as f64);
+        u[6 * i + 1] = -2e-6 * (i as f64);
+        u[6 * i + 2] = 3e-6 * (i as f64 + 1.0);
+        u[6 * i + 3] = 1e-5;
+        u[6 * i + 4] = -2e-5;
+        u[6 * i + 5] = 1e-6;
+    }
+    let ctx = ElemCtx {
+        coords: &coords,
+        u: &u,
+        dof_index: &dofs,
+    };
+    let el = Shell4Corotational::new(1, [1, 2, 3, 4], E, 0.3, T);
+    let (_, f) = el.tangent(&ctx).unwrap();
+    let local = el.local_end_forces(&ctx, &f).unwrap();
+    assert_eq!(local.len(), 24);
+    for (i, (a, b)) in f.iter().zip(local.iter()).enumerate() {
+        assert_eq!(
+            a.to_bits(),
+            b.to_bits(),
+            "共旋壳端力第 {i} 个分量不是全局分量（f={a:.6e} local={b:.6e}）"
+        );
+    }
 }
