@@ -651,3 +651,136 @@ fn fixed_end_moments_are_equal_and_same_sign() {
         -expected
     );
 }
+
+// ---------------------------------------------------------------------------
+// 约定 4：12 元组自由度位置语义
+// ---------------------------------------------------------------------------
+
+/// `frame3d` 局部端力 12 元组的**支撑集**：给局部自由度 `k` 一个单位位移/转角时，
+/// 局部端力哪些下标可以非零（= 局部刚度矩阵第 `k` 列的非零行，按对称性）。
+///
+/// 顺序 `[u,v,w,rx,ry,rz] × 2`：
+/// * 轴力 `u`：`{0, 6}`；
+/// * y 向弯曲（`v`, `rz`）：`{1, 5, 7, 11}`；
+/// * z 向弯曲（`w`, `ry`）：`{2, 4, 8, 10}`；
+/// * 扭转 `rx`：`{3, 9}`。
+const LOCAL_DOF_SUPPORT: [&[usize]; 12] = [
+    &[0, 6],
+    &[1, 5, 7, 11],
+    &[2, 4, 8, 10],
+    &[3, 9],
+    &[2, 4, 8, 10],
+    &[1, 5, 7, 11],
+    &[0, 6],
+    &[1, 5, 7, 11],
+    &[2, 4, 8, 10],
+    &[3, 9],
+    &[2, 4, 8, 10],
+    &[1, 5, 7, 11],
+];
+
+/// 在轴对齐的 `frame3d`（`T = I`）上给局部自由度 `k` 一个单位位移/转角，返回局部端力。
+///
+/// 轴对齐是刻意的：此时 `T = I` 严格成立，未被激起的端力分量是**精确的 0**
+/// （不是 `1e-7` 量级的 `TᵀKT` 舍入残差），才能用 ADR 要求的 `< 1e-12` 判零。
+fn probe_local_dof(local_dof: usize) -> Vec<f64> {
+    let coords = [[0.0f64, 0.0, 0.0], [2.0, 0.0, 0.0]]; // 沿 +X ⇒ e1=X, e2=Y, e3=Z
+    let el = Frame3D::new(1, [1, 2], E, NU, A, IY, IZ, J);
+    let n = 12;
+    let mut u = vec![0.0f64; n];
+    u[local_dof] = 1.0;
+    let dofs: Vec<usize> = (0..n).collect();
+    let ctx = ElemCtx {
+        coords: &coords,
+        u: &u,
+        dof_index: &dofs,
+    };
+    let (_, f_int) = el.tangent(&ctx).expect("tangent 不应失败");
+    el.local_end_forces(&ctx, &f_int)
+        .expect("local_end_forces 不应失败")
+}
+
+/// **约定 4**：`frame3d` 端力/位移 12 元组是 `[u,v,w,rx,ry,rz] × 2`
+/// （i 端下标 0–5，j 端 6–11），逐位验证「一个分量只影响哪些位置」。
+///
+/// 关键个案（ADR-0021 §二.3 的例子）：
+/// * 只在 i 端 `+u` 指定位移 → 只出现 `local[0]`/`local[6]` 轴力，其余 `< 1e-12`；
+/// * 只在 j 端 `+ry`（下标 10）→ 只耦合到 `local[2]/[8]`（`w` 向剪力）与
+///   `local[4]/[10]`（弯矩），`local[0]/[1]/[3]/[5]` 为 0。
+///
+/// **破坏方式 → 变红**：交换 12 元组里 `u` 与 `v` 的位置后，`+u` 探针（下标 0）
+/// 会按 `v` 的刚度列产生 `local[1]/[5]/[7]/[11]`，而 `local[0]/[6]` 变成 0，
+/// 第一条断言立即红。对调任何两个分量都会让对应行与支撑集表不匹配。
+#[test]
+fn twelve_tuple_dof_positions_have_fixed_meaning() {
+    let n = 12;
+    let scale = E * A / 2.0; // EA/L 的量级，用于「非零」判断
+    for k in 0..n {
+        let local = probe_local_dof(k);
+        let support = LOCAL_DOF_SUPPORT[k];
+        for i in 0..n {
+            if support.contains(&i) {
+                assert!(
+                    local[i].abs() > 1e-6 * scale,
+                    "局部自由度 {k}（{}）本应激起 local[{i}]，实测 {:.6e} 近似为 0；\
+                     若交换了分量位置，这里会变红",
+                    dof_name(k),
+                    local[i]
+                );
+            } else {
+                assert!(
+                    local[i].abs() < 1e-12,
+                    "局部自由度 {k}（{}）不应激起 local[{i}]，实测 {:.6e} ≥ 1e-12",
+                    dof_name(k),
+                    local[i]
+                );
+            }
+        }
+    }
+
+    // ---- 个案 1：i 端 +u（下标 0）----
+    let local = probe_local_dof(0);
+    let ea_l = E * A / 2.0;
+    assert!(
+        (local[0] - ea_l).abs() < 1e-12 * ea_l,
+        "i 端 +u：local[0] = {:.16e}，期望 +EA/L = {ea_l:.16e}",
+        local[0]
+    );
+    assert!(
+        (local[6] + ea_l).abs() < 1e-12 * ea_l,
+        "i 端 +u：local[6] = {:.16e}，期望 −EA/L = {:.16e}",
+        local[6],
+        -ea_l
+    );
+    for (i, v) in local.iter().enumerate() {
+        if i != 0 && i != 6 {
+            assert!(
+                v.abs() < 1e-12,
+                "i 端 +u：local[{i}] = {v:.6e} 应精确为 0（只允许 0/6 两个下标非零）"
+            );
+        }
+    }
+
+    // ---- 个案 2：j 端 +ry（下标 10）----
+    let local = probe_local_dof(10);
+    for i in [2usize, 4, 8, 10] {
+        assert!(
+            local[i].abs() > 1e-6 * scale,
+            "j 端 +ry：local[{i}] = {:.6e}，应被 z 向弯曲激起",
+            local[i]
+        );
+    }
+    for i in [0usize, 1, 3, 5, 6, 7, 9, 11] {
+        assert!(
+            local[i].abs() < 1e-12,
+            "j 端 +ry：local[{i}] = {:.6e} 应精确为 0（ry 只耦合 w 与弯矩）",
+            local[i]
+        );
+    }
+}
+
+fn dof_name(k: usize) -> String {
+    let names = ["u", "v", "w", "rx", "ry", "rz"];
+    let node = if k < 6 { "i" } else { "j" };
+    format!("{node} 端 {}", names[k % 6])
+}
