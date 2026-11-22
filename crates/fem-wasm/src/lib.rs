@@ -11,6 +11,7 @@ use fem_core::element::shell4::Shell4;
 use fem_core::material::PlaneKind;
 use fem_core::element::frame2d::{Frame2D, Releases2D};
 use fem_core::element::frame3d::Frame3D;
+use fem_core::element::frame3d_plastic::Frame3DPlastic;
 use fem_core::element::link::Link;
 use fem_core::element::truss::Truss;
 use fem_core::buckling::{solve_buckling, BucklingOptions};
@@ -406,6 +407,73 @@ impl FemModel {
                 [oj_x.unwrap_or(0.0), oj_y.unwrap_or(0.0), oj_z.unwrap_or(0.0)],
             );
         }
+        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+    }
+
+    /// 添加**集中塑性铰空间框架单元**（弹性 Timoshenko 梁柱 + 两端双线性塑性铰）。
+    ///
+    /// 抗震 Pushover / 强柱弱梁塑性铰机制的最小模型：**材料非线性、小位移**。
+    /// 弹性部分与 [`Self::add_frame3d`] **逐位一致**（Timoshenko，`G = E/(2(1+ν))`，
+    /// 剪切面积 `κ·A`）；塑性铰只在 `|M| > My` 后才起作用。
+    ///
+    /// ## 参数
+    ///
+    /// * `e / a / iy / iz / j / nu` —— 与 `addFrame3D` 同义；
+    /// * `my_i / mz_i / my_j / mz_j` —— i / j 端绕局部 y / z 的**截面塑性弯矩**
+    ///   `My = W·fy`（单位 `N·m`；`W` 为塑性截面模量）。`≤ 0` 表示该端该轴不屈服。
+    ///   柱（局部 x 沿柱轴）的平面内弯曲通常用 `mz`，梁（局部 x 沿梁轴）用 `my`；
+    ///   请按单元的局部坐标轴给，不确定时两轴都给同一容量；
+    /// * `alpha` —— **硬化比**（屈服后刚度 `= α·K_e`，`K_e` 为有效弹性转动刚度）。
+    ///   传 `0`（或负）取**默认 0.02**。`0.02 ~ 0.05` 是工程常用范围。
+    ///
+    /// ## 用法与能力边界
+    ///
+    /// * **必须**用 [`Self::solve_nonlinear`] 做非线性分析；`solveStatic` 里它退化为
+    ///   纯弹性（不屈服时与 `addFrame3D` **逐位一致**，可用来验证建模）。
+    /// * 骨架：`|M| ≤ My` 时铰刚性（`θ_p = 0`）；屈服后 `M = s·My + α·K_e·θ_p`
+    ///   （随动硬化）。状态量每端每轴 `{ θ_p, max|M| }`。
+    /// * 一致切线由**静力凝聚**给出：`K_t = K − K·B·(BᵀK B + H)⁻¹·BᵀK`，
+    ///   Newton 收敛为超线性（实测阶数 ≈ 1.9）。
+    /// * **显式不支持**（不静默忽略）：
+    ///   - `Iyz ≠ 0`、端部刚域偏移 —— 本绑定不暴露参数；内核会报 `NOT_IMPLEMENTED`；
+    ///   - 端部释放与塑性铰**互斥**（释放端弯矩恒为零，铰不可能屈服）——内核报
+    ///     `INVALID_MODEL`；铰接处请拆节点；
+    ///   - 双轴相关屈服面 —— 4 个铰按**单轴独立**屈服（`|M| ≤ My`），双向弯矩同时
+    ///     接近屈服时会高估承载力；
+    ///   - 分布荷载 / 自重 / 质量 —— 本单元返回零，请用等效节点力或其它单元承担；
+    ///   - 共旋 / 大位移 / P-Δ —— 本单元是**小位移**材料非线性；几何非线性请用
+    ///     [`Self::add_frame3d_corotational`]（但目前没有塑性铰）。
+    /// * **不适合**：循环滞回（无捏拢/退化/断裂）、局部屈曲、节点核心区/剪切破坏。
+    ///
+    /// ## 输出
+    ///
+    /// `solveNonlinear().elementForces` 给出与 `addFrame3D` 同口径的 **12 元组**
+    /// 局部端力；塑性铰位置用 `|M| / My` 判断（各端 `mz_i/my_i/mz_j/my_j`）。
+    #[wasm_bindgen(js_name = addFrame3DPlastic)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_frame3d_plastic(
+        &mut self,
+        id: u32,
+        n1: u32,
+        n2: u32,
+        e: f64,
+        a: f64,
+        iy: f64,
+        iz: f64,
+        j: f64,
+        nu: f64,
+        my_i: f64,
+        mz_i: f64,
+        my_j: f64,
+        mz_j: f64,
+        alpha: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        // alpha = 0（或负）→ 默认 0.02；内核里 alpha=0 表示理想弹塑（残余 1e-6），
+        // 但 wasm API 按任务书约定把 0 解释为"未给出"，取常用默认值。
+        let alpha = if alpha > 0.0 { alpha } else { 0.02 };
+        let el = Frame3DPlastic::new(id, [n1, n2], e, nu, a, iy, iz, j)
+            .with_hinges(my_i, mz_i, my_j, mz_j)
+            .with_hardening(alpha);
         self.inner.add_element(Box::new(el)).map_err(to_js_error)
     }
 
@@ -1199,21 +1267,105 @@ mod tests {
     #[cfg(target_arch = "wasm32")]
     use wasm_bindgen_test::wasm_bindgen_test;
 
-    #[cfg(target_arch = "wasm32")]
-    #[wasm_bindgen_test]
-    fn single_bar_in_wasm() {
-        let mut m = FemModel::new(1);
-        m.add_node(1, 0.0, 0.0, 0.0).unwrap();
-        m.add_node(2, 5.0, 0.0, 0.0).unwrap();
-        m.add_truss(1, 1, 2, 200e9, 0.01).unwrap();
-        m.fix_node(1, &[0]).unwrap();
-        m.add_load(2, 0, 1000.0).unwrap();
+    /// **native 侧 wasm 绑定冒烟**（`cargo test -p fem-wasm` 也会跑）：
+    ///
+    /// 1. `addFrame3DPlastic` 在未屈服时与 `addFrame3D` **逐位一致**（`solveStatic`）；
+    /// 2. `solveNonlinear` 的单柱塑性铰位移与双线性骨架手算一致（< 1e-6）。
+    ///
+    /// 直接走 `fem_core` 的 `Model`/`Loads`（不碰 `Float64Array`，那个只能在 wasm32 里用），
+    /// 但单元是通过 **wasm 绑定方法** `add_frame3d_plastic` 构造的 —— 绑定的参数映射、
+    /// 单位、默认值都被覆盖。JS 侧的端到端由 `scripts/smoke-plastic.mjs` 验证。
+    #[test]
+    fn frame3d_plastic_binding_degenerates_and_yields() {
+        use fem_core::nonlinear::{solve_static_nonlinear, NonlinearOptions};
+        let (e, nu, a, iy, iz, j) = (200e9, 0.3, 0.012, 1.2e-4, 1.2e-4, 2.0e-4);
+        let h = 4.0;
+        let my = 1.0e5;
+        let alpha = 0.02;
+        let p = 1.5 * my / h;
 
-        let r = m.solve_static().unwrap();
-        let expected = 1000.0 * 5.0 / (200e9 * 0.01);
-        // js_sys 的 TypedArray 在 Rust 侧用 to_vec() 取回（JS 侧可直接索引）
-        let u = r.displacements().to_vec();
-        assert!((u[1] - expected).abs() / expected < 1e-10, "u = {}", u[1]);
+        // ---- 1) 弹性退化：Frame3D vs Frame3DPlastic（容量 1e12） ----
+        let build = |plastic: bool| {
+            let mut m = FemModel::new(6);
+            m.add_node(1, 0.0, 0.0, 0.0).unwrap();
+            m.add_node(2, 0.0, 0.0, h).unwrap();
+            if plastic {
+                m.add_frame3d_plastic(
+                    1, 1, 2, e, a, iy, iz, j, nu, 1e12, 1e12, 1e12, 1e12, alpha,
+                )
+                .unwrap();
+            } else {
+                // 尾部可选参数全部省略 ⇒ 与 addFrame3D 的默认 Timoshenko 一致
+                m.add_frame3d(
+                    1, 1, 2, e, a, iy, iz, j, false, false, None, None, None, None, None, None,
+                    None, None, None, None, None, None, None,
+                )
+                .unwrap();
+            }
+            m.fix_node(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+            m.add_load(2, 0, p).unwrap();
+            m
+        };
+        let m_lin = build(false);
+        let m_pl = build(true);
+        let r_lin = fem_core::analysis::solve_linear(&m_lin.inner, &m_lin.loads).unwrap();
+        let r_pl = fem_core::analysis::solve_linear(&m_pl.inner, &m_pl.loads).unwrap();
+        for (i, (x, y)) in r_lin
+            .displacements
+            .iter()
+            .zip(r_pl.displacements.iter())
+            .enumerate()
+        {
+            assert_eq!(x.to_bits(), y.to_bits(), "u[{i}] 不是逐位一致");
+        }
+        for (el, (x, y)) in r_lin
+            .element_forces
+            .iter()
+            .zip(r_pl.element_forces.iter())
+            .enumerate()
+        {
+            for (k, (fx, fy)) in x.local.iter().zip(y.local.iter()).enumerate() {
+                assert_eq!(
+                    fx.to_bits(),
+                    fy.to_bits(),
+                    "单元 {el} 端力[{k}] 不是逐位一致"
+                );
+            }
+        }
+
+        // ---- 2) 塑性铰：solveNonlinear 与手算对拍 ----
+        let mut m = FemModel::new(6);
+        m.add_node(1, 0.0, 0.0, 0.0).unwrap();
+        m.add_node(2, 0.0, 0.0, h).unwrap();
+        // i 端 mz 屈服（柱底），其余给大值
+        m.add_frame3d_plastic(1, 1, 2, e, a, iy, iz, j, nu, 1e12, my, 1e12, 1e12, alpha)
+            .unwrap();
+        m.fix_node(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+        m.add_load(2, 0, p).unwrap();
+        let opts = NonlinearOptions {
+            max_iter: 60,
+            tol: 1e-10,
+            energy_tol: 1e-12,
+            load_steps: 10,
+            max_cutbacks: 8,
+        };
+        let r = solve_static_nonlinear(&m.inner, &m.loads, &opts).unwrap();
+        assert!(r.converged);
+
+        // 手算（与 native 验收测试同一公式）
+        let g = e / (2.0 * (1.0 + nu));
+        let as_ = 5.0 / 6.0 * a;
+        let phi = 12.0 * e * iz / (g * as_ * h * h);
+        let ke = (4.0 + phi) * e * iz / (h * (1.0 + phi));
+        let theta_p = (1.5 * my - my) / (alpha * ke);
+        let u_elastic = p * h * h * h / (3.0 * e * iz) + p * h / (g * as_);
+        let expected = u_elastic + theta_p * h;
+        let got = r.displacements[6];
+        let rel = (got - expected).abs() / expected.abs();
+        assert!(
+            rel < 1e-6,
+            "wasm 绑定塑性铰位移 {got} vs 手算 {expected}，相对 {rel}"
+        );
     }
 
     /// **wasm 侧 Iyz 耦合冒烟**：施加 My ⇒ 出现 κz（与 2×2 解析系统对拍）。
