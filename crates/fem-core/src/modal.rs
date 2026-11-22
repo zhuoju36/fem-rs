@@ -23,6 +23,62 @@
 //! ```
 //!
 //! 小型 `p×p` 对称特征问题用自带 **Jacobi** 旋转求解（确定性、无布局歧义）。
+//!
+//! # 参与系数与有效模态质量
+//!
+//! 反应谱（SRSS / CQC）按方向组合时需要每个振型对地面运动的**参与程度**。
+//! 对方向 `d ∈ {X, Y, Z}` 定义方向影响向量 `r_d`：在全局自由度的**平动分量**
+//! `d`（`0 = X, 1 = Y, 2 = Z`）上取 1，其余分量取 0（转动分量不参与平动激励）。
+//!
+//! 第 `j` 阶振型 `φ_j` 的参与系数与有效模态质量：
+//!
+//! ```text
+//!   Γ_j^d      = φ_jᵀ M r_d / (φ_jᵀ M φ_j)
+//!   m_eff,j^d  = (Γ_j^d)² · m_j ,        m_j = φ_jᵀ M φ_j
+//! ```
+//!
+//! ## 归一化约定
+//!
+//! 子空间迭代的 M-正交化把每阶振型归一化为 **`φ_jᵀ M φ_j = 1`**（质量归一化），
+//! 因此本实现中通常 `m_j = 1`、`Γ_j^d = φ_jᵀ M r_d`。计算仍显式除以 `m_j`，
+//! 使结果不依赖归一化选择（若将来加入别的归一化，公式不变）。
+//!
+//! 振型的**整体符号是任意的**（特征向量只定到 `±φ`），所以 `Γ_j^d` 也会随之一并
+//! 变号；SRSS/CQC 只用 `(Γ_j^d)²`（有效模态质量、累计参与比均不受影响）。
+//! 需要“正参与系数”的报表请对每阶取 `|Γ|` 或按主导方向统一符号。
+//!
+//! ## 总质量与守恒判据
+//!
+//! ```text
+//!   total_mass[d] = Σ_{i ∈ 自由自由度, comp(i) = d} M_ii
+//! ```
+//!
+//! **只取自由自由度**：约束自由度上的集中质量（例如固定端节点由单元集中质量
+//! 分到的一半质量）振型恒为 0，不参与振动；把它算进分母会让累计参与比永远到不了
+//! 1。参与系数与 `total_mass` 用**同一份** `M_ii`，所以取全部模态时严格守恒：
+//!
+//! ```text
+//!   Σ_j m_eff,j^d = total_mass[d]        （相对误差 < 1e-8，见
+//!                                         tests/modal_participation.rs）
+//! ```
+//!
+//! 这是参与系数实现最强的自检：它同时验证了质量矩阵、振型归一化与方向映射。
+//! 工程上要求的“累计质量参与比 ≥ 90%”即
+//! `cumulative_ratio[d] = Σ_{j<q} m_eff,j^d / total_mass[d]`（`total_mass[d] = 0`
+//! 时定义为 0，例如二维框架的 `Z` 方向没有平动自由度）。
+//!
+//! ## 方向与分量的对应（重要）
+//!
+//! 方向 `d` 直接取全局自由度分量 `d`。对标准模型：1D 杆只有 `X`；2D 桁架/平面
+//! 单元有 `X/Y`；**2D 框架的 `comp = 2` 是 `θz`（转动）而不是 `Z` 平动**，
+//! 其集中质量恒为 0，故 `total_mass[Z] = 0`、`cumulative_ratio[Z] = 0`；3D 框架 /
+//! 壳 / 实体有 `X/Y/Z`，转动分量 `3..5` 不进入任何方向。
+//!
+//! ## 无质量模态与请求阶数
+//!
+//! `M` 奇异（转动自由度无质量）时，广义特征问题另有 `nf − rank(M)` 个
+//! “无限频率”方向。求解器把请求阶数 `q` 与子空间维数都限制在有质量的自由度数
+//! `rank(M)` 以内：请求更多阶时只返回 `rank(M)` 阶（其余不是有限模态）。
 
 use web_time::Instant;
 
@@ -40,6 +96,10 @@ pub struct ModalOptions {
     pub tol: f64,
     /// 最大迭代次数
     pub max_iter: usize,
+    /// 是否计算参与系数 / 有效模态质量（缺省 `true`）。
+    ///
+    /// 关闭时 [`ModalResult::participation`] 为 `None`，频率/振型逐位不变。
+    pub compute_participation: bool,
 }
 
 impl Default for ModalOptions {
@@ -49,8 +109,37 @@ impl Default for ModalOptions {
             subspace_extra: 8,
             tol: 1e-10,
             max_iter: 100,
+            compute_participation: true,
         }
     }
+}
+
+/// 方向个数：X / Y / Z。
+pub const N_DIRECTIONS: usize = 3;
+
+/// 模态参与系数与有效模态质量（反应谱组合用）。
+///
+/// 定义、归一化约定与守恒判据见[模块文档](self)。
+#[derive(Debug, Clone)]
+pub struct ModalParticipation {
+    /// 每阶每方向的参与系数，按 `[mode][dir]` 展平（`dir: 0 = X, 1 = Y, 2 = Z`）。
+    ///
+    /// 长度 = `模态数 × 3`；`factors[j * 3 + d] = Γ_j^d`。
+    /// 符号随振型整体符号（任意）；组合只用 `Γ²`，报表可对每阶取绝对值。
+    pub factors: Vec<f64>,
+    /// 每阶每方向的有效模态质量（kg），布局同 [`Self::factors`]。
+    ///
+    /// `effective_mass[j * 3 + d] = (Γ_j^d)² · m_j`。
+    pub effective_mass: Vec<f64>,
+    /// 各方向的累计质量参与比（长度 3），按当前返回的全部阶数累加后的最终值。
+    ///
+    /// `cumulative_ratio[d] = Σ_j m_eff,j^d / total_mass[d]`；
+    /// `total_mass[d] == 0` 时取 0。取全部有限模态时 → 1。
+    pub cumulative_ratio: Vec<f64>,
+    /// 各方向的总质量（长度 3）= 方向 `d` 的**自由自由度**集中质量之和。
+    ///
+    /// 与参与系数使用同一份质量；约束自由度不计（振型恒 0）。
+    pub total_mass: Vec<f64>,
 }
 
 /// 模态分析结果。
@@ -66,6 +155,8 @@ pub struct ModalResult {
     pub iterations: usize,
     /// 是否收敛
     pub converged: bool,
+    /// 参与系数 / 有效模态质量（`options.compute_participation` 控制，缺省计算）
+    pub participation: Option<ModalParticipation>,
     /// 分析耗时（ms）
     pub total_ms: f64,
 }
@@ -151,8 +242,12 @@ pub fn solve_modal(model: &Model, opts: &ModalOptions) -> Result<ModalResult> {
     if nf == 0 {
         return Err(FemError::Invalid("模态分析：没有自由自由度".into()));
     }
-    let q = opts.num_modes.min(nf).max(1);
-    let p = (q + opts.subspace_extra).min(nf).max(q);
+    // 有质量的自由自由度数 = M 的秩。剩余自由度对应“无限频率”方向：
+    // 广义特征问题只有 rank(M) 个有限模态，请求更多阶没有意义，也会让
+    // M-正交化在零空间里退化。故把 q、p 都限制在 rank(M) 以内。
+    let n_massed = asm.mass.iter().filter(|&&m| m > 0.0).count();
+    let q = opts.num_modes.min(nf).min(n_massed).max(1);
+    let p = (q + opts.subspace_extra).min(nf).min(n_massed).max(q);
 
     // K 的 LDL^T（符号分解一次，迭代中反复回代）
     let order_perm = asm.perm.clone();
@@ -285,14 +380,84 @@ pub fn solve_modal(model: &Model, opts: &ModalOptions) -> Result<ModalResult> {
         .map(|&l| l.max(0.0).sqrt() / (2.0 * std::f64::consts::PI))
         .collect();
 
+    // 参与系数：与振型展开用同一份自由自由度质量（`asm.mass`）
+    let participation = if opts.compute_participation {
+        Some(compute_participation(model.ndf, &asm, &x[..q]))
+    } else {
+        None
+    };
+
     Ok(ModalResult {
         eigenvalues: lambda,
         frequencies,
         modes,
         iterations,
         converged,
+        participation,
         total_ms: t0.elapsed().as_secs_f64() * 1e3,
     })
+}
+
+/// 由质量归一化振型（自由自由度向量）计算参与系数与有效模态质量。
+///
+/// `modes_free[k][i]` 是第 `k` 阶振型在自由自由度 `i` 上的分量；
+/// 方向 `d` 取全局自由度分量 `d`（见模块文档“方向与分量的对应”）。
+fn compute_participation(
+    ndf: usize,
+    asm: &ModalAssembly,
+    modes_free: &[Vec<f64>],
+) -> ModalParticipation {
+    let n = asm.n_free;
+    let n_modes = modes_free.len();
+
+    // 各方向总质量：只统计自由自由度，且与参与系数用同一份质量
+    let mut total_mass = vec![0.0f64; N_DIRECTIONS];
+    for i in 0..n {
+        let comp = asm.free_global[i] % ndf;
+        if comp < N_DIRECTIONS {
+            total_mass[comp] += asm.mass[i];
+        }
+    }
+
+    let mut factors = vec![0.0f64; n_modes * N_DIRECTIONS];
+    let mut effective_mass = vec![0.0f64; n_modes * N_DIRECTIONS];
+    for (k, phi) in modes_free.iter().enumerate() {
+        // m_j = φᵀ M φ（质量归一化下 ≈ 1；显式计算以保持公式一般性）
+        let mut m_j = 0.0;
+        for i in 0..n {
+            m_j += asm.mass[i] * phi[i] * phi[i];
+        }
+        for d in 0..N_DIRECTIONS {
+            // Γ = φᵀ M r_d（r_d 在分量 d 上为 1）
+            let mut g = 0.0;
+            for i in 0..n {
+                if asm.free_global[i] % ndf == d {
+                    g += asm.mass[i] * phi[i];
+                }
+            }
+            let factor = if m_j > 0.0 { g / m_j } else { 0.0 };
+            factors[k * N_DIRECTIONS + d] = factor;
+            effective_mass[k * N_DIRECTIONS + d] = factor * factor * m_j;
+        }
+    }
+
+    let mut cumulative_ratio = vec![0.0f64; N_DIRECTIONS];
+    for d in 0..N_DIRECTIONS {
+        if total_mass[d] > 0.0 {
+            let mut sum = 0.0;
+            for k in 0..n_modes {
+                sum += effective_mass[k * N_DIRECTIONS + d];
+            }
+            cumulative_ratio[d] = sum / total_mass[d];
+        }
+    }
+
+    ModalParticipation {
+        factors,
+        effective_mass,
+        cumulative_ratio,
+        total_mass,
+    }
 }
 
 /// 模态分析用的静力凝聚数据（由 `analysis` 模块装配）。
