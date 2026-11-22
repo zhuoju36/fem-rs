@@ -89,6 +89,20 @@ pub trait Element: std::fmt::Debug {
         Ok(vec![0.0; ctx.dof_index.len()])
     }
 
+    /// 设置单元的**局部线性分布荷载**（两端集度 `q1 → q2`，`s = 0 → L`）。
+    ///
+    /// 供建模层（如 wasm 的 `setFrameLoad`）在单元添加**之后**覆盖/设置分布荷载，
+    /// 避免把梯形荷载继续堆进 `addFrame*` 的位置参数。`comp` 是**局部平动方向**：
+    /// 框架单元 `1 = y`、`2 = z`（2D 只有 `1`）。
+    ///
+    /// 默认实现显式返回 `NOT_IMPLEMENTED`（不静默忽略）：只有真正支持分布荷载的
+    /// 单元（`Frame2D` / `Frame3D`）覆盖它。
+    fn set_local_distributed_load(&mut self, _comp: usize, _q1: f64, _q2: f64) -> Result<()> {
+        Err(FemError::NotImplemented(
+            "该单元不支持直接设置局部线性分布荷载",
+        ))
+    }
+
     /// 把**全局端力** `f_global` 变换为单元**局部端力**（局部坐标/局部自由度顺序）。
     ///
     /// `f_global` 必须是同一个 `ctx`（同一状态）下 [`Element::tangent`] 返回的内力向量
