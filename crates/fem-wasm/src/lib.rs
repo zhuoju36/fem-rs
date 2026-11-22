@@ -15,6 +15,7 @@ use fem_core::element::link::Link;
 use fem_core::element::truss::Truss;
 use fem_core::buckling::{solve_buckling, BucklingOptions};
 use fem_core::modal::{solve_modal, ModalOptions};
+use fem_core::pdelta::{solve_p_delta, PDeltaOptions};
 use fem_core::transient::{solve_transient, LoadPattern, TimeSeries, TransientOptions};
 use fem_core::model::Model;
 use js_sys::{Float64Array, Uint32Array};
@@ -857,6 +858,55 @@ impl FemModel {
         })
     }
 
+    /// **P-Δ 二阶分析**（几何刚度迭代；线性单元 + `K_g(u)`，非大位移 Newton）。
+    ///
+    /// 与 `solveStaticNonlinear`（共旋单元 + Newton，几何精确）的区别：
+    /// P-Δ 用**线性**单元与应力刚度迭代，是二阶**近似**；接近临界荷载时有明显示误差。
+    /// 与线性静力相比，它捕捉"轴力使侧移放大"的效应（高层整体稳定、二阶内力）。
+    ///
+    /// * `maxIter`：迭代上限（`0` → 20）；
+    /// * `tolerance`：位移相对变化容差（`0` → 1e-6）。
+    ///
+    /// 结果字段与 `solveStatic` 对齐，另有 `iterations` / `converged` /
+    /// `nearCritical` / `iterationHistory`（每轮相对位移变化，诊断用）。
+    ///
+    /// ⚠️ **不收敛时仍返回 Ok**（`converged=false`，取最后一轮值）：
+    /// 二阶分析的失效模式不是崩，而是给一个平滑但错的放大系数，
+    /// 所以调用方**必须**检查 `converged` 与 `nearCritical`，不能只看位移。
+    #[wasm_bindgen(js_name = solvePDelta)]
+    pub fn solve_p_delta(
+        &self,
+        max_iter: u32,
+        tolerance: f64,
+    ) -> Result<PDeltaResultJs, wasm_bindgen::JsError> {
+        let opts = PDeltaOptions {
+            max_iter: if max_iter == 0 { 20 } else { max_iter as usize },
+            tolerance: if tolerance > 0.0 { tolerance } else { 1e-6 },
+        };
+        let r = solve_p_delta(&self.inner, &self.loads, &opts).map_err(to_js_error)?;
+        let mut flat: Vec<f64> = Vec::new();
+        let mut offsets: Vec<u32> = Vec::with_capacity(r.element_forces.len() + 1);
+        let mut ids: Vec<u32> = Vec::with_capacity(r.element_forces.len());
+        offsets.push(0);
+        for ef in &r.element_forces {
+            flat.extend_from_slice(&ef.local);
+            offsets.push(flat.len() as u32);
+            ids.push(ef.element_id);
+        }
+        Ok(PDeltaResultJs {
+            displacements: Float64Array::from(&r.displacements[..]),
+            reactions: Float64Array::from(&r.reactions[..]),
+            spring_forces: Float64Array::from(&r.spring_forces[..]),
+            element_forces: Float64Array::from(&flat[..]),
+            element_force_offsets: Uint32Array::from(&offsets[..]),
+            element_ids: Uint32Array::from(&ids[..]),
+            iterations: r.iterations as u32,
+            converged: r.converged,
+            near_critical: r.near_critical,
+            iteration_history: Float64Array::from(&r.iteration_history[..]),
+        })
+    }
+
     /// 设置自由度约束值（**指定位移 / 支座沉降**）。
     ///
     /// * `value = 0` 与 `fixNode` 完全等价（`fixNode` 就是它按分量的 0 值批量调用）；
@@ -975,6 +1025,72 @@ impl FemModel {
 ///
 /// 注意：`js_sys::Float64Array` 不是 `Copy`，所以字段必须私有、
 /// 通过 `#[wasm_bindgen(getter)]` 方法暴露（`Float64Array` 是 `Clone`，可以安全克隆）。
+/// P-Δ 二阶分析结果。
+///
+/// 与 [`StaticResult`] 对齐（位移/反力/弹簧力/端力），另加迭代诊断。
+/// 端力口径同线性路径（局部坐标，`frame3d` 12 元组）。
+#[wasm_bindgen]
+pub struct PDeltaResultJs {
+    displacements: Float64Array,
+    reactions: Float64Array,
+    spring_forces: Float64Array,
+    element_forces: Float64Array,
+    element_force_offsets: Uint32Array,
+    element_ids: Uint32Array,
+    iterations: u32,
+    converged: bool,
+    near_critical: bool,
+    iteration_history: Float64Array,
+}
+
+#[wasm_bindgen]
+impl PDeltaResultJs {
+    #[wasm_bindgen(getter)]
+    pub fn displacements(&self) -> Float64Array {
+        self.displacements.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn reactions(&self) -> Float64Array {
+        self.reactions.clone()
+    }
+    #[wasm_bindgen(getter, js_name = springForces)]
+    pub fn spring_forces(&self) -> Float64Array {
+        self.spring_forces.clone()
+    }
+    #[wasm_bindgen(getter, js_name = elementForces)]
+    pub fn element_forces(&self) -> Float64Array {
+        self.element_forces.clone()
+    }
+    #[wasm_bindgen(getter, js_name = elementForceOffsets)]
+    pub fn element_force_offsets(&self) -> Uint32Array {
+        self.element_force_offsets.clone()
+    }
+    #[wasm_bindgen(getter, js_name = elementIds)]
+    pub fn element_ids(&self) -> Uint32Array {
+        self.element_ids.clone()
+    }
+    /// Newton 迭代次数（P-Δ 的几何刚度回代轮数）。
+    #[wasm_bindgen(getter)]
+    pub fn iterations(&self) -> u32 {
+        self.iterations
+    }
+    /// 是否收敛；false 时位移是最后一轮值，**不能当平衡解用**。
+    #[wasm_bindgen(getter)]
+    pub fn converged(&self) -> bool {
+        self.converged
+    }
+    /// 是否接近临界荷载（迭代发散趋势或位移放大过大）。
+    #[wasm_bindgen(getter, js_name = nearCritical)]
+    pub fn near_critical(&self) -> bool {
+        self.near_critical
+    }
+    /// 每轮迭代的位移相对变化（诊断用，长度 = iterations）。
+    #[wasm_bindgen(getter, js_name = iterationHistory)]
+    pub fn iteration_history(&self) -> Float64Array {
+        self.iteration_history.clone()
+    }
+}
+
 #[wasm_bindgen]
 pub struct StaticResult {
     displacements: Float64Array,
