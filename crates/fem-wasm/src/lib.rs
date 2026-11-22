@@ -1241,6 +1241,16 @@ impl FemModel {
     /// **模态分析**：返回前 `num_modes` 阶自振频率与振型。
     ///
     /// 质量来自材料密度（自重）与 `addNodalMass` 指定的节点集中质量。
+    ///
+    /// 同时返回参与系数 / 有效模态质量（[`ModalResultJs::participation`]）：
+    /// * `factors` —— 每阶每方向参与系数，展平 `[mode][dir]`（`dir: 0=X,1=Y,2=Z`）；
+    /// * `effectiveMass` —— 有效模态质量（kg），布局同上；
+    /// * `cumulativeRatio` —— 各方向累计质量参与比（长度 3，当前阶数下的最终值）；
+    /// * `cumulativeRatios` —— **逐阶**累计质量参与比（`[mode][dir]`），
+    ///   用于判断“取多少阶够”（工程上通常要求 ≥ 0.9）；
+    /// * `totalMass` —— 各方向总质量（自由自由度，长度 3）。
+    ///
+    /// 请求阶数超过有质量自由度数时只返回 `rank(M)` 阶（其余为无限频率）。
     #[wasm_bindgen(js_name = solveModal)]
     pub fn solve_modal_js(
         &self,
@@ -1255,12 +1265,55 @@ impl FemModel {
         for m in &r.modes {
             modes.push(&Float64Array::from(&m[..]));
         }
+        // 参与系数：展平 + 逐阶累计表（判断阶数够不够用）
+        let (pf, pem, pcr, pcrs, ptm, pnm, pnd) = match &r.participation {
+            Some(p) => {
+                let n_modes = p.factors.len() / 3;
+                let mut table = vec![0.0f64; n_modes * 3];
+                for d in 0..3 {
+                    let mut sum = 0.0;
+                    for k in 0..n_modes {
+                        sum += p.effective_mass[k * 3 + d];
+                        table[k * 3 + d] = if p.total_mass[d] > 0.0 {
+                            sum / p.total_mass[d]
+                        } else {
+                            0.0
+                        };
+                    }
+                }
+                (
+                    Float64Array::from(&p.factors[..]),
+                    Float64Array::from(&p.effective_mass[..]),
+                    Float64Array::from(&p.cumulative_ratio[..]),
+                    Float64Array::from(&table[..]),
+                    Float64Array::from(&p.total_mass[..]),
+                    n_modes as u32,
+                    3u32,
+                )
+            }
+            None => (
+                Float64Array::new_with_length(0),
+                Float64Array::new_with_length(0),
+                Float64Array::new_with_length(0),
+                Float64Array::new_with_length(0),
+                Float64Array::new_with_length(0),
+                0,
+                3,
+            ),
+        };
         Ok(ModalResultJs {
             frequencies: Float64Array::from(&r.frequencies[..]),
             eigenvalues: Float64Array::from(&r.eigenvalues[..]),
             modes,
             iterations: r.iterations as u32,
             converged: r.converged,
+            participation_factors: pf,
+            participation_effective_mass: pem,
+            participation_cumulative_ratio: pcr,
+            participation_cumulative_ratios: pcrs,
+            participation_total_mass: ptm,
+            participation_num_modes: pnm,
+            participation_num_dirs: pnd,
         })
     }
 
@@ -2040,6 +2093,18 @@ pub struct ModalResultJs {
     modes: js_sys::Array,
     iterations: u32,
     converged: bool,
+    /// 参与系数展平 `[mode][dir]`（`dir: 0=X,1=Y,2=Z`）
+    participation_factors: Float64Array,
+    /// 有效模态质量（kg），布局同上
+    participation_effective_mass: Float64Array,
+    /// 各方向累计质量参与比（长度 3，最终值）
+    participation_cumulative_ratio: Float64Array,
+    /// 逐阶累计质量参与比 `[mode][dir]`（长度 = 模态数 × 3）
+    participation_cumulative_ratios: Float64Array,
+    /// 各方向总质量（长度 3）
+    participation_total_mass: Float64Array,
+    participation_num_modes: u32,
+    participation_num_dirs: u32,
 }
 
 #[wasm_bindgen]
@@ -2072,6 +2137,99 @@ impl ModalResultJs {
     #[wasm_bindgen(getter)]
     pub fn converged(&self) -> bool {
         self.converged
+    }
+
+    /// 参与系数 / 有效模态质量（见 [`ModalParticipationJs`]）。
+    #[wasm_bindgen(getter)]
+    pub fn participation(&self) -> ModalParticipationJs {
+        ModalParticipationJs {
+            factors: self.participation_factors.clone(),
+            effective_mass: self.participation_effective_mass.clone(),
+            cumulative_ratio: self.participation_cumulative_ratio.clone(),
+            cumulative_ratios: self.participation_cumulative_ratios.clone(),
+            total_mass: self.participation_total_mass.clone(),
+            num_modes: self.participation_num_modes,
+            num_dirs: self.participation_num_dirs,
+        }
+    }
+
+    /// 各方向累计质量参与比（长度 3，`0=X, 1=Y, 2=Z`）的快捷访问。
+    ///
+    /// 等价于 `result.participation.cumulativeRatio`。
+    #[wasm_bindgen(getter, js_name = cumulativeRatio)]
+    pub fn cumulative_ratio(&self) -> Float64Array {
+        self.participation_cumulative_ratio.clone()
+    }
+}
+
+/// 模态参与系数 / 有效模态质量（JS 侧）。
+///
+/// 布局一律 **`[mode][dir]` 展平**（`dir: 0 = X, 1 = Y, 2 = Z`），
+/// 长度 = `numModes × numDirs`；`cumulativeRatio` / `totalMass` 长度 = 3。
+///
+/// ```js
+/// const r = model.solveModal(12);
+/// const p = r.participation;
+/// // 判断取多少阶够：逐阶累计参与比首次 ≥ 0.9 的阶数
+/// let needed = 1;
+/// for (let k = 0; k < p.numModes; k++) {
+///   if (p.cumulativeRatios[k * 3 + 0] >= 0.9) { needed = k + 1; break; }
+/// }
+/// ```
+#[wasm_bindgen]
+pub struct ModalParticipationJs {
+    factors: Float64Array,
+    effective_mass: Float64Array,
+    cumulative_ratio: Float64Array,
+    cumulative_ratios: Float64Array,
+    total_mass: Float64Array,
+    num_modes: u32,
+    num_dirs: u32,
+}
+
+#[wasm_bindgen]
+impl ModalParticipationJs {
+    /// 每阶每方向参与系数 `Γ_j^d`，展平 `[mode][dir]`。
+    #[wasm_bindgen(getter)]
+    pub fn factors(&self) -> Float64Array {
+        self.factors.clone()
+    }
+
+    /// 每阶每方向有效模态质量 `(Γ_j^d)²·m_j`（kg），布局同 `factors`。
+    #[wasm_bindgen(getter, js_name = effectiveMass)]
+    pub fn effective_mass(&self) -> Float64Array {
+        self.effective_mass.clone()
+    }
+
+    /// 各方向累计质量参与比（长度 3，当前返回阶数下的最终值）。
+    #[wasm_bindgen(getter, js_name = cumulativeRatio)]
+    pub fn cumulative_ratio(&self) -> Float64Array {
+        self.cumulative_ratio.clone()
+    }
+
+    /// **逐阶**累计质量参与比（`[mode][dir]`）：`cumulativeRatios[k*3+d]` 是前
+    /// `k+1` 阶在方向 `d` 上的累计值。用它判断“阶数够不够”。
+    #[wasm_bindgen(getter, js_name = cumulativeRatios)]
+    pub fn cumulative_ratios(&self) -> Float64Array {
+        self.cumulative_ratios.clone()
+    }
+
+    /// 各方向总质量（自由自由度，长度 3）。
+    #[wasm_bindgen(getter, js_name = totalMass)]
+    pub fn total_mass(&self) -> Float64Array {
+        self.total_mass.clone()
+    }
+
+    /// 返回的模态阶数（= `factors.length / 3`）。
+    #[wasm_bindgen(getter, js_name = numModes)]
+    pub fn num_modes(&self) -> u32 {
+        self.num_modes
+    }
+
+    /// 方向数（恒为 3：X/Y/Z）。
+    #[wasm_bindgen(getter, js_name = numDirs)]
+    pub fn num_dirs(&self) -> u32 {
+        self.num_dirs
     }
 }
 
