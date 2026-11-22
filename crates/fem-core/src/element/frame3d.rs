@@ -2,8 +2,10 @@
 //!
 //! 结构工程中最常用的空间梁柱单元（12 自由度、12×12 局部刚度矩阵）。
 //!
-//! **局部坐标**：x 轴由节点 1 指向节点 2；y 轴取全局 x–y 平面内与 x 垂直的方向；
-//! z 轴由 `ez = ex × ey` 确定（右手系）。
+//! **局部坐标**：`e1` 轴由节点 1 指向节点 2；`e2` 轴取全局 x–y 平面内与 `e1`
+//! 垂直的方向；`e3` 轴由 `e3 = e1 × e2` 确定（右手系）。
+//! 局部轴命名按 **ADR-0021**（bio 仓 `docs/adr/0021-sign-conventions.md`）统一为
+//! `e1, e2, e3`。
 //!
 //! **局部自由度顺序**：`[u1, v1, w1, rx1, ry1, rz1, u2, v2, w2, rx2, ry2, rz2]`。
 //!
@@ -1101,24 +1103,24 @@ impl Frame3D {
                 self.id
             )));
         }
-        let ex = [dx / l, dy / l, dz / l];
+        let e1 = [dx / l, dy / l, dz / l];
         let h = (dx * dx + dy * dy).sqrt();
-        let ey = if h > 1e-12 {
+        let e2 = if h > 1e-12 {
             [-dy / h, dx / h, 0.0]
         } else {
             [1.0, 0.0, 0.0]
         };
-        // ez = ex × ey
-        let ez = [
-            ex[1] * ey[2] - ex[2] * ey[1],
-            ex[2] * ey[0] - ex[0] * ey[2],
-            ex[0] * ey[1] - ex[1] * ey[0],
+        // e3 = e1 × e2
+        let e3 = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
         ];
-        // R 的行 = ex, ey, ez（v_local = R·v_global）
+        // R 的行 = e1, e2, e3（v_local = R·v_global）
         let r = [
-            [ex[0], ex[1], ex[2]],
-            [ey[0], ey[1], ey[2]],
-            [ez[0], ez[1], ez[2]],
+            [e1[0], e1[1], e1[2]],
+            [e2[0], e2[1], e2[2]],
+            [e3[0], e3[1], e3[2]],
         ];
         let mut t = [[0.0f64; 12]; 12];
         for b in 0..4 {
@@ -1229,7 +1231,7 @@ impl Frame3D {
         let l = self.length(ctx)?;
         // 单位长度自重（沿全局 −z）：w = ρ·A·g
         let w = self.density * self.a * g;
-        // T 的每节点 3×3 块的行即局部坐标轴（ex, ey, ez）。
+        // T 的每节点 3×3 块的行即局部坐标轴（e1, e2, e3）。
         // q_axis = w·(axis · (0,0,−1)) = −w·axis_z
         let qx = -w * t[0][2];
         let qy = -w * t[1][2];
@@ -1658,7 +1660,7 @@ mod tests {
         }
     }
 
-    /// 沿 x 轴的单元：局部坐标系应与全局一致（ey = (0,1,0), ez = (0,0,1)）
+    /// 沿 x 轴的单元：局部坐标系应与全局一致（e2 = (0,1,0), e3 = (0,0,1)）
     #[test]
     fn axis_aligned_transform_is_identity() {
         let f = Frame3D::new(1, [1, 2], 1.0, 0.3, 1.0, 1.0, 1.0, 1.0);
@@ -2154,14 +2156,14 @@ mod tests {
         let (iy, _, _) = rotated_rect(by, hz, beta);
         let (a1, _, _) = fiber_second_moments(by, hz, beta, 200);
         let (a2, _, _) = fiber_second_moments(by, hz, beta, 400);
-        let e1 = (a1 - iy).abs();
-        let e2 = (a2 - iy).abs();
+        let err_n200 = (a1 - iy).abs();
+        let err_n400 = (a2 - iy).abs();
         println!(
-            "纤维中点积分（Iy, β=30°）：n=200 误差 {e1:.3e}，n=400 误差 {e2:.3e}，\
+            "纤维中点积分（Iy, β=30°）：n=200 误差 {err_n200:.3e}，n=400 误差 {err_n400:.3e}，\
              比值 {:.2}（O(h²) 理论 4）",
-            e1 / e2
+            err_n200 / err_n400
         );
-        assert!(e1 / e2 > 3.5 && e1 / e2 < 4.5, "中点法收敛阶不是 O(h²)");
+        assert!(err_n200 / err_n400 > 3.5 && err_n200 / err_n400 < 4.5, "中点法收敛阶不是 O(h²)");
         println!(
             "截面数值积分最大偏差：Simpson {worst_simpson:.3e}，\
              纤维+Richardson {worst_richardson:.3e}（要求 < 1e-8）"
