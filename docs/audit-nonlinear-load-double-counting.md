@@ -11,6 +11,9 @@
 
 ## 0. 结论（一句话）
 
+> **修复状态**：§0–§4 描述的是**修复前**（审计时）的状态；修复已按 §4.1 实施，
+> 实测数字、逐位不变证据与已知限制见 **§7 修复记录**。
+
 **确认重复计数。** 非线性静力 `solve_static_nonlinear` 与弧长法 `solve_arc_length`
 的残差是
 
@@ -264,19 +267,16 @@ cargo test -p fem-core --test audit_nl_load -- --nocapture
     `tests/arc_length.rs`、`tests/stability_detection.rs` 全部只用节点力 / 指定位移。
 - 因此**既有测试没有断言错误行为**，只是**没有覆盖**这些组合。
 - 修复后（只改 `f_equiv ≠ 0` 的路径），既有 **381** 项 fem-core 测试
-  （workspace 既有 **397** 项，其中 2 项在普通运行中 `ignored` ⇒ **395 项可运行**，
-  与任务书的"395"一致；本分支实测：`cargo test -p fem-core` = 388 passed
-  （381 既有 + 本审计 7），`cargo test --workspace` = 402 passed + 2 ignored
-  （397 既有 + 7 审计））**应当全部保持通过**，数值上对 `f_equiv = 0` 的模型逐位不变。
-- **唯一会红的是本审计文件里"钉住缺陷"的断言**：
-  `b2_nonlinear_shell_pressure_documents_double_count`、
-  `c2_nonlinear_frame3d_udl_documents_double_count`、
-  `e_nonlinear_frame3d_temperature_documents_double_count`
-  （现在断言 `ratio ≈ 2.0`；修复后应改为 `ratio ≈ 1.0`）。
+  （workspace 既有 **395** 项可运行 + 2 ignored）**全部保持通过**；数值上对
+  `f_equiv = 0` 的模型**逐位不变**（证据见 §7.2）。
+- 本审计文件现在 **8** 项：7 项 A/B1/B2/C1/C2/D/E 更新为修复后的正确断言，
+  并新增 **F**（弧长 + 压力路径回归，验收 §4）。实测：
+  `cargo test -p fem-core` = **389 passed**（381 既有 + 8 本文件），
+  `cargo test --workspace` = **403 passed + 2 ignored**（395 既有可运行 + 8 本文件）。
 
 ---
 
-## 4. 修复建议（本次未实施，因为不是"一行且低风险"）
+## 4. 修复方案（已按本节实施，记录见 §7）
 
 ### 4.1 推荐方案：在**非线性装配器**里把 `f_equiv` 加回内力，而不是改单元 `tangent`
 
@@ -320,21 +320,21 @@ cargo test -p fem-core --test audit_nl_load -- --nocapture
 
 `f_equiv` 里混着温度约束应变 `f_th`（shell4.rs:534-538、frame3d.rs:1221-1226、
 frame2d.rs:507-512）。按 4.1 修复后 `f_th` 会随 `λ` 线性放大——对目前能进入
-非线性路径的**线性弹性**单元，终点（λ=1）仍正确；共旋单元与集中塑性铰单元
+非线性路径的**线性弹性**单元，终点（λ=1）正确；共旋单元与集中塑性铰单元
 根本没有温度入口（显式 `NOT_IMPLEMENTED`），所以可接受。若将来要支持
 "非线性 + 温度"的严格路径，应把 `f_th` 从 `f_equiv` 中拆出、作为**不随 λ 缩放**的
-独立向量（温度是参考构形的约束应变，不是比例外荷载）。当前缺陷的实测后果见 E：
-自由膨胀被算成 2·α·ΔT·L。
+独立向量（温度是参考构形的约束应变，不是比例外荷载）。修复后 E 的自由膨胀
+已回到 `α·ΔT·L`；但"温度按 λ 缩放"这一路径近似仍在（见 §7.5）。
 
-### 4.4 修改后哪些数值会变
+### 4.4 修复后哪些数值会变
 
 - **会变**：只有 `f_equiv ≠ 0` 且走 `solve_static_nonlinear` / `solve_arc_length` 的模型
   （pressure / 膜荷载 / udl / 温度）——位移、反力、端力都会改变（从"2 倍荷载"的
-  错误状态回到正确解）。
+  错误状态回到正确解，见 §7.1）。
 - **不变**：所有 `f_equiv = 0` 的模型（纯节点力 / 纯指定位移 / 共旋梁柱），
-  加 0 与"反力减 `f_applied`（此时等于 `f_ext`）"逐位等价。
-- **测试**：既有 381（fem-core）/ 395 可运行（workspace 397 含 2 ignored）项预计全部保持通过；
-  本审计文件中的 B2/C2/E 三条缺陷钉桩断言会红，应改成 `ratio ≈ 1.0`。
+  加 0 与"反力减 `f_applied`（此时等于 `f_ext`）"逐位等价（实测见 §7.2）。
+- **测试**：既有 381（fem-core）/ 395 可运行（workspace）项全部保持通过；
+  本审计文件的 B2/C2/E 三条钉桩断言已改成 `ratio ≈ 1.0`，并新增弧长回归 F。
 
 ---
 
@@ -342,9 +342,9 @@ frame2d.rs:507-512）。按 4.1 修复后 `f_th` 会随 `λ` 线性放大——�
 
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"
-export CARGO_TARGET_DIR=/home/zhuoju36/software-automation/fem-wt/nlaudit/target
+export CARGO_TARGET_DIR=/home/zhuoju36/software-automation/fem-wt/fixnl/target
 
-# 审计证据（7 项）
+# 审计证据（8 项，含修复回归）
 cargo test -p fem-core --test audit_nl_load -- --nocapture
 
 # 交付验证
@@ -355,9 +355,171 @@ cargo test -p fem-core && cargo test --workspace
 
 | 文件 | 说明 |
 |---|---|
-| `docs/audit-nonlinear-load-double-counting.md` | 本报告 |
-| `crates/fem-core/tests/audit_nl_load.rs` | 7 项证据测试（A / B1 / B2 / C1 / C2 / D / E） |
+| `docs/audit-nonlinear-load-double-counting.md` | 本报告（含 §7 修复记录） |
+| `crates/fem-core/tests/audit_nl_load.rs` | 8 项证据/回归测试（A / B1 / B2 / C1 / C2 / D / E / F） |
 
-**未修改任何 `src/**` 实现**，也未做"一行修复"提交：本缺陷的正确修复需要同时动
-非线性残差装配、弧长残差装配与两处反力恢复（且要处理 `f_applied` 与 `f_equiv` 的
-拆分），不属于"明显、低风险的一行修复"。
+**修复已实施**：改动 `crates/fem-core/src/nonlinear.rs`、
+`crates/fem-core/src/arclength.rs` 与上述测试文件；`element/**`、`analysis.rs`、
+`pdelta.rs`、`buckling.rs`、`modal.rs`、`mpc.rs`、`transient.rs`、`fem-linalg/**`、
+`fem-cli/**` 均未改动（"不动单元 tangent"是本次修复的前提，见 §4.1）。
+
+---
+
+## 7. 修复记录（`fix/nl-load-double`）
+
+### 7.1 改了什么
+
+按 §4.1 的方案实施，**没有改任何单元 `tangent`**（`element/**` 零改动）：
+
+1. **`external_load` 拆分**（`nonlinear.rs`）：
+   ```text
+   // 旧：pub(crate) fn external_load(model, loads) -> Result<Vec<f64>>
+   // 新：pub(crate) fn external_load(model, loads) -> Result<ExternalLoad>
+   pub(crate) struct ExternalLoad {
+       pub applied: Vec<f64>,   // 真实外力（集中荷载），参与反力平衡
+       pub equiv:   Vec<f64>,   // 单元分布荷载等效节点力，只进残差 RHS
+   }
+   // ExternalLoad::total() = applied + equiv（残差 RHS 用，按 λ 缩放）
+   ```
+   线性路径里 `f_applied` / `f_equiv` 本来就是两支（`analysis::assemble`），
+   现在非线性 / 弧长与它**同名同义**，不再混成一支。
+
+2. **装配内力补回 `f_equiv`**（`nonlinear::assemble_trial`、
+   `arclength::assemble`）：在 `el.tangent()` 之后取同一份
+   `el.equivalent_nodal_loads(&ctx)`，只加回**残差**的 `fint`：
+   ```text
+   fint[fa] += fl[a] + f_equiv[a];   // fl = K·u − f_equiv ⇒ fint = K·u
+   ```
+   * 仅在 `f_equiv[a] != 0.0` 时才做这次加法 —— 无等效荷载的单元保持
+     "加 0" 的旧路径，逐位不变（§7.2）。
+   * 弧长法里 `fint_all`（反力）与逐单元 `local_end_forces`（端力）**不加回**
+     `f_equiv`，保持 `K·u − f_equiv`，与线性路径同口径。
+   * 结果：残差 `R = λ·(f_applied + f_equiv) − K·u`，`f_equiv` 净系数 = λ。
+
+3. **反力只减真实外力**：
+   * `nonlinear.rs` 收敛后反力：`reactions[d] = f_int_all[d] − λ·f_applied[d]`
+     （最终 λ = `applied` = 1.0；`λ = 1` 时逐位乘 1 不变）；
+     `nf == 0`（全约束）分支同样改为只减 `f_applied`；
+   * `arclength.rs`：`reactions[d] = fint_all[d] − λ·f_applied[d]`，
+     `Ctx::f_ext_all` 重命名为 `Ctx::f_applied_all`，`f_ref` 仍用
+     `applied + equiv` 的总和（参考荷载方向不变）。
+   与 `analysis.rs:183` 的线性路径**同口径**。
+
+4. **注释**：两处装配点、两处残差、两处反力都写明
+   "装配内力 = K·u，`f_equiv` 只在 RHS"，并引用本报告，防止后人把
+   `f_equiv` 又加回外荷载或从残差里漏加。
+
+5. **测试**（`tests/audit_nl_load.rs`，8 项）：
+   * B2 / C2 / E 由"钉住 ratio ≈ 2.0"改为断言正确值（见 §7.3）；
+   * B2 增加反力自洽：`R_nl == R_lin`（1e-9）、`R_nl ≠ 2·R_lin`、
+     `ΣR_w = −p·A`（1e-9）；
+   * 新增 F：弧长 + 压力，整条路径 `u(λ) = λ·u_lin`（1e-9），末态与
+     "同 λ 下非线性 + 压力"一致（1e-9）；
+   * A / B1 / C1 / D 保留（D 的"自重缺失"仍是显式行为，见 §7.4）。
+
+### 7.2 逐位不变（`to_bits` 级证据）
+
+用一个**临时证据 harness**（`tests/zz_bits_baseline.rs`，只用于本次修复、
+已删除且未提交）在修复前记录 5 个**不应受影响**模型的 FNV-1a 64 位摘要
+（对 `displacements` / `reactions` / `element_forces` 的 `f64::to_bits`
+逐位喂入，另含 `steps` / `total_iterations` / 屈曲迭代数等整数），修复后
+重跑，摘要**完全相同**：
+
+| 模型 | 分析入口 | 修复前摘要 | 修复后摘要 | 状态 |
+|---|---|---|---|---|
+| 四边简支壳 + 压力（4×4，p=−10） | `solve_linear` | `b8be06810b4d5a8f` | `b8be06810b4d5a8f` | ✅ 逐位不变 |
+| 悬臂柱 P-Δ（P/P_cr = 0.5，H=1e4） | `solve_p_delta` | `343a8d4bf92752aa`（2 轮） | `343a8d4bf92752aa`（2 轮） | ✅ 逐位不变 |
+| 铰接-铰接柱屈曲（p_ref=1e5） | `solve_buckling` | `15d55a069c41fd23`（10 次） | `15d55a069c41fd23`（10 次） | ✅ 逐位不变 |
+| 2D 共旋悬臂大位移（纯节点力，**无分布荷载**） | `solve_static_nonlinear` | `e16c0d5d5edbaca7`（5 步/18 迭代） | `e16c0d5d5edbaca7`（5 步/18 迭代） | ✅ 逐位不变 |
+| 3D 共旋悬臂（纯节点力，**无分布荷载**） | `solve_static_nonlinear` | `06d75aa945932528`（5 步/10 迭代） | `06d75aa945932528`（5 步/10 迭代） | ✅ 逐位不变 |
+
+另外 B1（非线性 vs 线性，纯节点荷载）保持在 `ratio = 1.000000000001`
+（rel 5.44e−13），与修复前一致。说明本次改动只触及 `f_equiv ≠ 0` 的路径。
+
+### 7.3 修复前后数字（B2 / C2 / E）
+
+| 组 | 问题 | 修复前 | 修复后 | 修复后误差 |
+|---|---|---|---|---|
+| **B2** | 非线性壳 + pressure vs 等效节点力（板中心 `w`） | `−4.338271193e−6` vs `−2.169135597e−6`，**ratio = 2.000000000000** | **`−2.169135597e−6` vs `−2.169135597e−6`，ratio = 1.000000000000** | rel = **6.74e−14** |
+| **C2** | 非线性 frame3d + udl vs 等效节点力（自由端 `w`） | `−2.624000000e−5` vs `−1.312000000e−5`，**ratio = 2.000000000000** | **`−1.312000000e−5` vs `−1.312000000e−5`，ratio = 1.000000000000** | rel = **0** |
+| **E** | 非线性 frame3d + 温度（自由膨胀 `u`） | `2.400000000e−3`，**2 × 解析 `αΔtL`** | **`1.200000000e−3` = `αΔtL`**（ratio 1.0） | rel = **0** |
+
+B2 反力自洽（验收 §5）：
+
+```text
+max|R_nl − R_lin|   = 7.389e−12   （反力尺度 1.047，相对 7.1e−12）  ✅ 与线性同口径
+max|R_nl − 2·R_lin| = 1.047e0                                        ✅ 不再是 2 倍
+ΣR_w = 1.000000000e1，−p·A = 1.000000000e1（rel 2.42e−14）           ✅ 修复前为 2e1
+```
+
+即修复前的"自洽的 2p 解"被替换为真正的 `p` 解：位移、反力、总反力三者同时回到正确值。
+
+### 7.4 自重缺失的处理（**保持显式缺失，未补 gravity**）
+
+`solve_static_nonlinear` / `solve_arc_length` 至今**没有 `gravity` 参数**，
+`external_load` 只累加 `equivalent_nodal_loads()`，**不调用** `self_weight()`
+（`D′` 仍实测 `max|u| = 0`）。本次**刻意不"顺手"加 gravity**：
+
+* 那是独立的**功能**（非线性路径的重力加载与荷载路径语义），不是本缺陷的修复；
+  把它塞进本次提交会把"修 2×"与"新增功能"混在一起，无法单独回归；
+* `bio` 层已经在 IR 校验里显式拒绝 `nonlinear-static` / `arc-length` 的
+  `gravity ≠ 0`（`loadcase-gravity-in-nonlinear`，error；见 §3.2），
+  调用方不会静默踩中；
+* 调用方仍可**自己**把自重折算成节点力（D 实测与 `solve_linear_with(gravity)`
+  一致，rel 5.0e−16）；这条路径的 `f_applied` 只来自 `Loads`，本次修复不改变它。
+
+因此状态是"**显式缺失 + bio 拒绝 + 调用方可折算**"，不是静默丢弃；若产品上要
+开放"非线性 + 自重"，应作为后续功能单独实现（给两个入口加 `gravity` 并把
+`self_weight` 累加进 `f_applied`，而不是 `f_equiv`）。
+
+### 7.5 已知限制（本次未改，记录在案）
+
+1. **弧长路径的中间点端力/反力仍带未缩放的 `f_equiv`**：
+   `f_equiv` 是单元的"死荷载"，单元 `tangent` 给的是 `K·u − f_equiv`
+   （不随 λ 缩放）。按验收指定的反力口径（`R = f_int − λ·f_applied`，
+   与线性路径一致），在 `λ ≠ 1` 的**中间路径点**上：
+   * 约束自由度反力会残留 `(λ−1)·f_equiv`；
+   * 逐单元端力会残留 `(1−λ)·f_equiv`（相对 λ 缩放后的物理端力）。
+   `λ = 1` 时两项都为零 —— 所以非线性终态（B2/C2/D/E）与弧长末态在 λ=1
+   时正确；弧长在 λ ≠ 1 的中间点**位移/λ 路径**是正确的（F 实测
+   `u(λ) = λ·u_lin`，rel 3.7e−13），只有端力/反力的中间值有此偏差。
+   彻底修需要让 `f_equiv` 随 λ 缩放（单元接口要知道 λ）或新增
+   `Element::internal_force()`；均超出"不改单元"的本次范围。
+2. **温度按 λ 缩放**：`f_th` 混在 `f_equiv` 里随 λ 线性放大。对线性弹性
+   单元终点正确（E 已修好 2×），但严格来说温度是参考构形的约束应变、
+   不应按比例荷载缩放；见 §4.3。
+3. **`shell4_corotational.rs` 的文档注释已过时**：该文件 `element/**` 顶部
+   仍写着"非线性求解器把 `equivalent_nodal_loads` 加进外荷载……与 Shell4
+   的既有权衡相同；需要非线性 + 压力时请把压力换算成等效节点力"。本次修复
+   已统一口径，该警告不再成立；但 `element/**` 属于本次的**不可改**范围
+   （"不改单元"是修复前提），故**留待后续**删除/更新该注释，避免本次提交
+   触碰单元目录。
+
+### 7.6 验证命令与结果
+
+```bash
+export PATH="$HOME/.cargo/bin:$PATH"
+export CARGO_TARGET_DIR=/home/zhuoju36/software-automation/fem-wt/fixnl/target
+
+cargo test -p fem-core      # 389 passed（381 既有 + 8 审计/回归）
+cargo test --workspace      # 403 passed + 2 ignored（395 既有可运行 + 8）
+cd crates/fem-wasm && wasm-pack build --target nodejs --release --no-opt --out-dir pkg --out-name femrs
+node scripts/smoke-nonlinear.mjs
+node scripts/smoke-shell-corotational.mjs
+node scripts/smoke-membrane.mjs
+```
+
+实测（本机）：
+
+```text
+cargo test -p fem-core   -> 389 passed; 0 failed; 0 ignored
+cargo test --workspace   -> 403 passed; 0 failed; 2 ignored（均为 fem-linalg doc-test）
+wasm-pack build          -> Done（pkg 就绪）
+smoke-nonlinear          -> 全部通过
+smoke-shell-corotational -> 全部通过（压力/膜荷载线性入口差 1e-13）
+smoke-membrane           -> 全部通过
+smoke-arc-length（额外） -> 全部通过（Williams 翻转架完整路径）
+```
+
+这三个 smoke 脚本主要走节点力 / 线性压力，修复对它们等价于"加 0"；
+额外跑 `smoke-arc-length` 是因为本次动了弧长装配器。

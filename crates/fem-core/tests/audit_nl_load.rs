@@ -2,30 +2,32 @@
 //! 与自重是否被重复计数（或丢失）。
 //!
 //! 对应报告：`docs/audit-nonlinear-load-double-counting.md`
+//! （§0 缺陷、§4 修复方案、§7 修复记录）。
 //!
-//! ## 待确认的机制
+//! ## 修复后的口径（本文件断言的行为）
 //!
-//! 两条路径对 `f_equiv`（分布荷载的等效节点荷载）的口径**符号相反**：
+//! `f_equiv`（分布荷载的等效节点荷载）**只在残差 RHS 出现一次**：
 //!
-//! * `analysis::assemble`（线性）：`rhs = f_applied + f_equiv`，
-//!   单元 `tangent()` 返回 `f_int = K·u − f_equiv`；线性方程解出
-//!   `K·u = f_applied + f_equiv` —— **一次**。
-//! * `nonlinear::external_load`：`f_ext = f_applied + f_equiv`；
-//!   `nonlinear::assemble_trial` 用的是 `tangent()` 的 `f_int = K·u − f_equiv`。
-//!   残差 `R = λ·f_ext − f_int = λ·f_applied + (λ+1)·f_equiv − K·u`，
-//!   `λ = 1` 时 `K·u = f_applied + **2**·f_equiv` —— **两次**。
+//! * `external_load` 拆成 `f_applied`（集中荷载）与 `f_equiv` 两支；
+//! * 非线性 / 弧长装配器把单元 `tangent()` 扣掉的 `f_equiv` **加回**内部力，
+//!   使参与残差的装配内力为 `K·u`；残差 `R = λ·(f_applied + f_equiv) − K·u`；
+//! * 反力只减 `λ·f_applied`（与线性路径 `analysis.rs:183` 同口径）。
 //!
-//! ⚠️ 本文件里 `*_documents_double_count` 系列测试**断言的是当前的（错误）行为**，
-//! 用于把缺陷钉成可复现的数字。修复后这些断言应改为 `ratio == 1.0`
-//! （或改为断言正确的物理结果）。
+//! 因此 `λ = 1` 时 `K·u = f_applied + f_equiv`（**一次**）。修复前残差是
+//! `R = λ·f_applied + (λ+1)·f_equiv − K·u`，纯分布荷载工况的位移正好是 2 倍；
+//! 本文件的 B2/C2/E 三条曾经钉住 `ratio ≈ 2`，现在断言 `ratio ≈ 1`。
 //!
-//! 数值口径：
-//! * **A** 线性壳：`pressure=p` vs 等效节点力 —— 期望 1.0（现在 1.0）。
-//! * **B** 非线性壳：`pressure=p` vs 等效节点力 —— 期望 1.0（现在 2.0）。
-//! * **C** 线性/非线性 frame3d `udl` —— 期望 1.0（线性 1.0，非线性 2.0）。
-//! * **D** 自重：非线性入口**没有 gravity 参数** —— 不是"两次"，是"丢失"。
+//! ## 数值口径
+//!
+//! * **A** 线性壳：`pressure=p` vs 等效节点力 —— 期望 1.0；
+//! * **B** 非线性壳：`pressure=p` vs 等效节点力 —— 期望 1.0（修复前 2.0）；
+//! * **C** 线性/非线性 frame3d `udl` —— 期望 1.0（非线性修复前 2.0）；
+//! * **D** 自重：非线性入口**没有 gravity 参数** —— 不是"两次"，是"丢失"
+//!   （本仓库**不**在非线性路径静默补 gravity，见报告 §7.4）；
+//! * **E** 非线性温度自由膨胀 —— 期望 `α·ΔT·L`（修复前 2 倍）。
 
 use fem_core::analysis::{solve_linear, solve_linear_with, Loads};
+use fem_core::arclength::{solve_arc_length, ArcLengthOptions};
 use fem_core::element::frame3d::Frame3D;
 use fem_core::element::shell4::Shell4;
 use fem_core::element::ElemCtx;
@@ -238,7 +240,7 @@ fn a_linear_shell_pressure_equals_equivalent_nodal_loads() {
 }
 
 // ===========================================================================
-// B. 非线性壳：pressure vs 等效节点力 —— 期望一致；实测 2×
+// B. 非线性壳：pressure vs 等效节点力 —— 修复后一致（ratio = 1.0）
 // ===========================================================================
 #[test]
 fn b1_nonlinear_nodal_loads_match_linear_nodal_loads() {
@@ -264,7 +266,7 @@ fn b1_nonlinear_nodal_loads_match_linear_nodal_loads() {
 }
 
 #[test]
-fn b2_nonlinear_shell_pressure_documents_double_count() {
+fn b2_nonlinear_shell_pressure_matches_equivalent_nodal_loads() {
     let (n, l, t, p) = (4usize, 1.0f64, 0.01f64, -10.0f64);
 
     // 方式 1：pressure 作为单元属性
@@ -280,35 +282,62 @@ fn b2_nonlinear_shell_pressure_documents_double_count() {
     let w1 = r1.displacements[c];
     let w2 = r2.displacements[c];
     let ratio = w1 / w2;
+    // ✅ 修复后：pressure 在残差里只出现一次 ⇒ 两种口径必须一致（1e-9）。
+    let rel = assert_rel(w1, w2, 1e-9, "[B2] 非线性壳 pressure vs 等效节点力");
     println!(
-        "[B2] 非线性壳: w_pressure={w1:.9e}  w_equiv={w2:.9e}  ratio={ratio:.12}"
+        "[B2] 非线性壳: w_pressure={w1:.9e}  w_equiv={w2:.9e}  ratio={ratio:.12}  rel={rel:.3e}"
     );
 
-    // ⚠️ 断言的是当前缺陷：pressure 进入残差两次 ⇒ 正好 2 倍。
-    // 修复后应改为 `ratio == 1.0`。
-    assert!(
-        (ratio - 2.0).abs() < 1e-6,
-        "[B2] 预期当前缺陷给出 ratio ≈ 2.0（重复计数），实际 {ratio:.12}\n\
-         w_pressure={w1:.9e}, w_equiv={w2:.9e}\n\
-         若已修复，请把本断言改为 ratio ≈ 1.0"
-    );
-
-    // 反力同样按 2 倍荷载给出（自洽的"假象"）：与线性解 ×2 比较。
+    // ---- 反力自洽（§5）：R_nl 必须与线性路径同口径，且**不能**是 2× ----
     let r_lin = solve_linear(&model_p, &Loads::new()).unwrap();
     let scale = r_lin.reactions.iter().fold(0.0f64, |a, &v| a.max(v.abs()));
     let max_err = r1
         .reactions
         .iter()
         .zip(r_lin.reactions.iter())
+        .fold(0.0f64, |a, (x, y)| a.max((x - y).abs()));
+    let max_err_2x = r1
+        .reactions
+        .iter()
+        .zip(r_lin.reactions.iter())
         .fold(0.0f64, |a, (x, y)| a.max((x - 2.0 * y).abs()));
     println!(
-        "[B2] 反力: max|R_nl - 2·R_lin| = {max_err:.3e}（尺度 {scale:.3e}，rel {:.3e}）",
-        max_err / scale.max(1e-300)
+        "[B2] 反力: max|R_nl - R_lin| = {max_err:.3e}（尺度 {scale:.3e}）；\
+         max|R_nl - 2·R_lin| = {max_err_2x:.3e}"
+    );
+    assert!(
+        max_err <= 1e-9 * scale,
+        "[B2] 非线性反力应与线性路径同口径（R_nl ≠ R_lin，max 误差 {max_err:.3e}）"
+    );
+    assert!(
+        max_err_2x > 0.1 * scale,
+        "[B2] 反力不应是线性解的 2 倍（max|R_nl − 2·R_lin| = {max_err_2x:.3e} 过小）"
+    );
+
+    // 竖向反力总和 = −(总压力 p·A)：压力向下 ⇒ 支座反力向上（+10 N）。
+    // 修复前位移/反力都对应"2p 工况"，这里会是 −2·p·A。
+    let sum_w: f64 = r1
+        .reactions
+        .iter()
+        .enumerate()
+        .filter(|(d, _)| d % model_p.ndf == 2)
+        .map(|(_, &v)| v)
+        .sum();
+    let total_pressure = p * l * l;
+    let rel_sum = assert_rel(
+        sum_w,
+        -total_pressure,
+        1e-9,
+        "[B2] Σ竖向反力 vs −总压力",
+    );
+    println!(
+        "[B2] ΣR_w = {sum_w:.9e}，-p·A = {:.9e}（rel {rel_sum:.3e}）",
+        -total_pressure
     );
 }
 
 // ===========================================================================
-// C. frame3d udl：线性一致；非线性 2×
+// C. frame3d udl：线性一致；非线性修复后也一致（ratio = 1.0）
 // ===========================================================================
 #[test]
 fn c1_linear_frame3d_udl_equals_equivalent_nodal_loads() {
@@ -333,7 +362,7 @@ fn c1_linear_frame3d_udl_equals_equivalent_nodal_loads() {
 }
 
 #[test]
-fn c2_nonlinear_frame3d_udl_documents_double_count() {
+fn c2_nonlinear_frame3d_udl_matches_equivalent_nodal_loads() {
     let (n, l, qz) = (4usize, 2.0f64, -1000.0f64);
 
     let model_u = cantilever3d(n, l, Some((0.0, qz)), None);
@@ -347,14 +376,26 @@ fn c2_nonlinear_frame3d_udl_documents_double_count() {
     let w1 = r1.displacements[tip];
     let w2 = r2.displacements[tip];
     let ratio = w1 / w2;
+    // ✅ 修复后：udl 的等效节点荷载在残差里只出现一次 ⇒ ratio = 1.0。
+    let rel = assert_rel(w1, w2, 1e-9, "[C2] 非线性 frame3d udl vs 等效节点力");
     println!(
-        "[C2] 非线性 frame3d: w_udl={w1:.9e}  w_equiv={w2:.9e}  ratio={ratio:.12}"
+        "[C2] 非线性 frame3d: w_udl={w1:.9e}  w_equiv={w2:.9e}  ratio={ratio:.12}  rel={rel:.3e}"
     );
 
-    // ⚠️ 当前缺陷：udl 也走 `equivalent_nodal_loads` ⇒ 同样 2 倍。
-    assert!(
-        (ratio - 2.0).abs() < 1e-6,
-        "[C2] 预期当前缺陷给出 ratio ≈ 2.0，实际 {ratio:.12}"
+    // 线性解交叉校核：udl 的等效节点力与 `with_udl` 线性口径一致（1e-9）。
+    let r_lin_u = solve_linear(&model_u, &Loads::new()).unwrap();
+    let r_lin_e = solve_linear(&model_e, &loads).unwrap();
+    assert_rel(
+        r_lin_u.displacements[tip],
+        r_lin_e.displacements[tip],
+        1e-9,
+        "[C2] 线性 udl vs 等效节点力",
+    );
+    assert_rel(
+        w1,
+        r_lin_u.displacements[tip],
+        1e-9,
+        "[C2] 非线性 udl vs 线性 udl（本算例小挠度）",
     );
 }
 
@@ -401,13 +442,14 @@ fn d_self_weight_is_lost_in_nonlinear_path() {
 }
 
 // ===========================================================================
-// E.（附带发现）温度荷载也走 `f_equiv`，因此同样被重复计数。
+// E.（附带发现）温度荷载也走 `f_equiv`；修复后同样只计一次。
 //
 // `Shell4::equivalent_load_global` / `Frame3D::local_equivalent_load` 把
-// 温度约束应变折成 `f_th` 并进 `f_equiv`，所以 pressure 的机制对温度同样成立。
+// 温度约束应变折成 `f_th` 并进 `f_equiv`；修复前温度自由膨胀被算成
+// 2·α·ΔT·L，修复后与解析解 α·ΔT·L 一致。
 // ===========================================================================
 #[test]
-fn e_nonlinear_frame3d_temperature_documents_double_count() {
+fn e_nonlinear_frame3d_temperature_matches_free_expansion() {
     let (l, alpha, dt) = (2.0f64, 1.2e-5f64, 50.0f64);
 
     let build = |with_temperature: bool| {
@@ -448,16 +490,115 @@ fn e_nonlinear_frame3d_temperature_documents_double_count() {
     // 非线性 + 温度（方式 1） vs 非线性 + 温度等效节点力（方式 2）
     let r_nl_t = solve_static_nonlinear(&model_t, &Loads::new(), &nl_opts()).unwrap();
     let r_nl_e = solve_static_nonlinear(&model_e, &loads, &nl_opts()).unwrap();
-    let ratio = r_nl_t.displacements[tip_u] / r_nl_e.displacements[tip_u];
+    let u_t = r_nl_t.displacements[tip_u];
+    let u_e = r_nl_e.displacements[tip_u];
+    let ratio = u_t / u_e;
     println!(
-        "[E] 非线性温度: u_temperature={:.9e}  u_equiv={:.9e}  ratio={ratio:.12}（解析 α·ΔT·L={u_exact:.9e}）",
-        r_nl_t.displacements[tip_u],
-        r_nl_e.displacements[tip_u],
+        "[E] 非线性温度: u_temperature={u_t:.9e}  u_equiv={u_e:.9e}  ratio={ratio:.12}（解析 α·ΔT·L={u_exact:.9e}）"
     );
 
-    // ⚠️ 当前缺陷：温度同样 2×（修复后应改为 ratio ≈ 1.0）。
+    // ✅ 修复后：温度只计一次 ⇒ 与解析自由膨胀一致（1e-9），ratio = 1.0。
+    let rel = assert_rel(u_t, u_exact, 1e-9, "[E] 非线性温度自由膨胀 α·ΔT·L");
+    assert_rel(u_t, u_e, 1e-9, "[E] 非线性温度 vs 温度等效节点力");
     assert!(
-        (ratio - 2.0).abs() < 1e-6,
-        "[E] 预期当前缺陷给出 ratio ≈ 2.0，实际 {ratio:.12}"
+        (ratio - 1.0).abs() < 1e-9,
+        "[E] 修复后 ratio 应为 1.0，实际 {ratio:.12}"
     );
+    println!("[E] rel = {rel:.3e}");
+}
+
+// ===========================================================================
+// F. 弧长法 + 压力（修复回归，验收 §4）：
+//
+// 线性弹性壳在比例荷载下必须满足 `u(λ) = λ·u_lin`。修复前 `f_equiv` 在残差里
+// 被算两次（净系数 λ+1），弧长路径上的每个点都会给出 `u ≈ 2λ·u_lin`。
+// 修复后：
+//   1. **整条路径**逐点 `u_k = λ_k·u_lin`（1e-9）—— 载荷因子不被 2× 扭曲；
+//   2. 末态与"同 λ 下的非线性 + 压力"一致（1e-9）。
+// ===========================================================================
+fn arc_opts() -> ArcLengthOptions {    ArcLengthOptions {
+        max_steps: 12,
+        max_iter: 30,
+        tol: 1e-10,
+        // 首步 Δλ = psi；12 步 ≈ λ = 1.2（自适应关闭 ⇒ 步长可预测）
+        psi: 0.1,
+        adaptive: false,
+    }
+}
+
+#[test]
+fn f_arc_length_pressure_path_is_not_doubled() {
+    let (n, l, t, p) = (2usize, 1.0f64, 0.01f64, -10.0f64);
+
+    // 参考：线性解（= 单位 λ 的正确解）。
+    let model = ss_plate(n, l, t, Some(p));
+    let r_lin = solve_linear(&model, &Loads::new()).unwrap();
+    let u_scale = r_lin
+        .displacements
+        .iter()
+        .fold(0.0f64, |a, &v| a.max(v.abs()));
+
+    let r = solve_arc_length(&model, &Loads::new(), &arc_opts()).unwrap();
+    assert!(r.failure.is_none(), "弧长法失败：{:?}", r.failure);
+    assert!(r.path.len() >= 5, "路径点过少：{}", r.path.len());
+
+    let c = plate_center(&model);
+    let w_lin = r_lin.displacements[c];
+
+    // ---- 1. 整条路径：u_k = λ_k·u_lin（1e-9），即载荷因子未被 2× 扭曲 ----
+    let mut worst = 0.0f64;
+    for pt in &r.path[1..] {
+        for i in 0..model.n_dofs() {
+            let expect = pt.load_factor * r_lin.displacements[i];
+            worst = worst.max((pt.displacements[i] - expect).abs());
+        }
+        // 显式排除"2 倍路径"（修复前每个点都会命中这条）
+        let doubled = (pt.displacements[c] - 2.0 * pt.load_factor * w_lin).abs();
+        assert!(
+            doubled > 0.5 * pt.load_factor.abs() * w_lin.abs().max(1e-300),
+            "[F] 弧长路径第 λ={:.6} 点位移像 2× 路径（w={:.6e}）",
+            pt.load_factor,
+            pt.displacements[c]
+        );
+    }
+    let rel_path = worst / u_scale.max(1e-300);
+    assert!(
+        rel_path <= 1e-9,
+        "[F] 弧长路径偏离 u = λ·u_lin：max|Δ| = {worst:.3e}（相对 {rel_path:.3e}）"
+    );
+    println!(
+        "[F] 弧长 + 压力：{} 个路径点全部满足 u = λ·u_lin（max|Δ|/|u| = {rel_path:.3e}），\
+         λ 末 = {:.9}",
+        r.path.len() - 1,
+        r.path.last().unwrap().load_factor
+    );
+
+    // ---- 2. 末态 vs "同 λ 下非线性 + 压力"（1e-9） ----
+    let last = r.path.last().unwrap();
+    let lam = last.load_factor;
+    assert!(lam > 0.5, "末态 λ 太小（{lam:.6}），无法做同 λ 对拍");
+    let model_lam = ss_plate(n, l, t, Some(p * lam));
+    let r_nl = solve_static_nonlinear(&model_lam, &Loads::new(), &nl_opts()).unwrap();
+    let nl_scale = r_nl
+        .displacements
+        .iter()
+        .fold(0.0f64, |a, &v| a.max(v.abs()));
+    let mut max_d = 0.0f64;
+    for i in 0..model.n_dofs() {
+        max_d = max_d.max((last.displacements[i] - r_nl.displacements[i]).abs());
+    }
+    let rel_lam = max_d / nl_scale.max(1e-300);
+    assert!(
+        rel_lam <= 1e-9,
+        "[F] 弧长末态 vs 同 λ 非线性+压力：max|Δ| = {max_d:.3e}（相对 {rel_lam:.3e}）"
+    );
+    println!(
+        "[F] 末态 vs 同 λ 非线性+压力（λ = {lam:.9}）：max|Δ| = {max_d:.3e}，相对 {rel_lam:.3e}"
+    );
+
+    // 注：**中间点反力**不做 ΣR = −λ·p·A 断言。f_equiv 是单元的"死荷载"、
+    // 不随 λ 缩放，而单元 tangent 给出的是 `K·u − f_equiv`；按验收指定的
+    // 口径（`R = f_int − λ·f_applied`，与线性路径一致）在 λ ≠ 1 时，
+    // 约束自由度上会残留 `(λ−1)·f_equiv`。λ = 1 时该项为零（B2/D 已逐位验证），
+    // 这是既有口径（不缩放 f_equiv）的已知限制，见报告 §7.5。
 }

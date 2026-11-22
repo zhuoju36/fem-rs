@@ -283,7 +283,8 @@ pub struct ArcLengthPoint {
     pub load_factor: f64,
     /// 总自由度位移向量（长度 = `Model::n_dofs()`；被约束分量为 0）
     pub displacements: Vec<f64>,
-    /// 反力（仅被约束自由度非零；`R = f_int − λ·F_ext`）
+    /// 反力（仅被约束自由度非零；`R = f_int − λ·f_applied`，与线性路径同口径：
+    /// `f_int` 含 `−f_equiv`，等效节点荷载不参与反力平衡）
     pub reactions: Vec<f64>,
     /// **弹簧力** `k·u`（长度 = 总自由度数；仅弹簧支座自由度非零，口径同
     /// [`crate::nonlinear::NonlinearResult::spring_forces`]：与位移同号 =
@@ -357,7 +358,8 @@ pub struct ArcLengthResult {
 /// 一次试探装配的结果（自由自由度上的 K_t、f_int，可选的全量内力/端力）。
 struct Assembled {
     k: CooAssembler,
-    /// 自由自由度上的内力 `f_int`
+    /// 自由自由度上的**装配内力 K·u**（已把单元 tangent 扣掉的 `f_equiv` 加回；
+    /// 见 [`assemble`] 的注释）。残差 `R = λ·F_ref − fint` 用它。
     fint: Vec<f64>,
     /// 机器精度下可分辨的最小力（口径同 [`crate::nonlinear`] 的 `TrialSystem::noise`）
     noise: f64,
@@ -403,6 +405,19 @@ fn assemble(
         };
         el.set_trial(&ctx)?;
         let (kl, fl) = el.tangent(&ctx)?;
+        // ⚠️ 装配内力 = **K·u**：把单元 `tangent()` 扣掉的等效节点荷载加回来。
+        //
+        // `Element::tangent` 按 trait 约定返回 `f_int = K·u − f_equiv`（线性路径
+        // 靠它恢复端力/反力），而弧长残差是
+        //     R = λ·F_ref − f_int_assembled，F_ref = f_applied + f_equiv。
+        // 若直接用 `fl`，同一份 `f_equiv` 在 R 中出现两次（净系数 λ+1，λ=1 时
+        // pressure / udl / 温度被算两遍，路径与极限点都被扭曲）。这里补回
+        // `f_equiv`，使 `fint == K·u`；见
+        // `docs/audit-nonlinear-load-double-counting.md`。
+        //
+        // ⚠️ 只补给**残差**：`fint_all` 与逐单元端力保持 `K·u − f_equiv`，
+        // 反力/端力才与线性路径（analysis.rs）同口径。
+        let f_equiv = el.equivalent_nodal_loads(&ctx)?;
         let m = dof_index.len();
         // 单元自身尺度：几何尺寸 L_e 与位移幅值（噪声地板，见 nonlinear.rs）
         let mut l_e = 0.0f64;
@@ -428,9 +443,15 @@ fn assemble(
         for a in 0..m {
             let fa = free_of[dof_index[a]];
             if fa != usize::MAX {
-                fint[fa] += fl[a];
+                // 无等效荷载（`f_equiv[a] == 0.0`）时跳过加法 ⇒ 逐位一致。
+                if f_equiv[a] != 0.0 {
+                    fint[fa] += fl[a] + f_equiv[a];
+                } else {
+                    fint[fa] += fl[a];
+                }
             }
             if let Some(all) = fint_all.as_mut() {
+                // 反力口径：保持 `K·u − f_equiv`（**不**加回 f_equiv）。
                 all[dof_index[a]] += fl[a];
             }
             for b in 0..m {
@@ -554,10 +575,10 @@ struct Ctx<'a> {
     model: &'a Model,
     free: &'a [usize],
     free_of: &'a [usize],
-    /// 自由自由度上的参考荷载 `F_ref`
+    /// 自由自由度上的参考荷载 `F_ref = f_applied + f_equiv`
     f_ref: &'a [f64],
-    /// 全自由度上的参考荷载（反力用）
-    f_ext_all: &'a [f64],
+    /// 全自由度上的**真实外力** `f_applied`（反力用；不含等效节点荷载）
+    f_applied_all: &'a [f64],
     f_ref_norm: f64,
     /// 载荷因子尺度 ψ
     psi: f64,
@@ -695,6 +716,9 @@ fn attempt_step(
     let mut converged = false;
     for it in 0..opts.max_iter {
         let sys = cx.assemble(&u, false)?;
+        // 残差 R = λ·F_ref − f_int_assembled（`F_ref = f_applied + f_equiv`；
+        // `sys.fint` 是装配内力 **K·u**，`assemble` 已把单元 tangent 扣掉的
+        // `f_equiv` 加回，故 `f_equiv` 净系数为 λ 而不是 λ+1）。
         let mut r = vec![0.0f64; nf];
         for i in 0..nf {
             r[i] = lam * cx.f_ref[i] - sys.fint[i];
@@ -826,7 +850,10 @@ fn attempt_step(
         for c in 0..cx.model.ndf {
             let d = cx.model.dof_index(pos, c);
             if cx.model.constraint_value(pos, c).is_some() {
-                reactions[d] = fint_all[d] - lam * cx.f_ext_all[d];
+                // 与线性路径（analysis.rs:183）同口径：反力只减**真实外力**
+                // `λ·f_applied`；`fint_all` 为 `K·u − f_equiv`，等效节点荷载
+                // 不参与反力平衡。
+                reactions[d] = fint_all[d] - lam * cx.f_applied_all[d];
             } else if cx.model.has_spring(pos, c) {
                 // R = −k·u（与线性路径同口径）
                 reactions[d] = -spring_forces_v[d];
@@ -977,7 +1004,11 @@ pub fn solve_arc_length(
     }
 
     // ---------- 参考荷载与初始切向（定 ψ） ----------
-    let f_ext_all = external_load(model, loads)?;
+    //
+    // `F_ref` 是残差 RHS 的**总外荷载** `f_applied + f_equiv`（按 λ 缩放）；
+    // 反力只减真实外力 `f_applied`（`Ctx::f_applied_all`），与线性路径同口径。
+    let ext = external_load(model, loads)?;
+    let f_ext_all = ext.total();
     let f_ref: Vec<f64> = free.iter().map(|&g| f_ext_all[g]).collect();
     let f_ref_norm = norm(&f_ref);
     if !(f_ref_norm.is_finite() && f_ref_norm > 0.0) {
@@ -1017,7 +1048,7 @@ pub fn solve_arc_length(
         free: &free,
         free_of: &free_of,
         f_ref: &f_ref,
-        f_ext_all: &f_ext_all,
+        f_applied_all: &ext.applied,
         f_ref_norm,
         psi,
         nf,
