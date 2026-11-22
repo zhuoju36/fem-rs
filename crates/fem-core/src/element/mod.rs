@@ -152,6 +152,26 @@ pub trait Element: std::fmt::Debug {
         Err(FemError::NotImplemented("该单元不支持温度荷载"))
     }
 
+    /// 设置单元的**均匀初始（无应力）应变** `ε0`（无量纲），即**预应力**。
+    ///
+    /// 语义与各单元 builder（如
+    /// [`crate::element::frame3d::Frame3D::with_initial_strain`]）完全相同：
+    /// `ε0` 是无应力应变，与温度应变力学等价（`ε0 ↔ α·Δt`），但**不经过材料
+    /// 线膨胀系数**，因此量纲正确（无量纲），且预应力工况与温度工况在模型上
+    /// 可区分（`α` 可以保持 0）；两者可**共存**，等效节点荷载相加。
+    ///
+    /// 支持：`Frame2D` / `Frame3D` / `Truss` / `Cable`（均匀、沿杆长常数；
+    /// 沿截面的梯度不是初始应变而是曲率，不提供）。默认实现显式返回
+    /// `NOT_IMPLEMENTED`（不静默忽略）。
+    ///
+    /// 建模层入口：wasm `setElementInitialStrain(id, eps0)`（按单元类型分派）。
+    fn set_initial_strain(&mut self, _eps0: f64) -> Result<()> {
+        Err(FemError::NotImplemented(
+            "该单元不支持初始应变（预应力）：只有 Frame2D / Frame3D / Truss / Cable \
+             支持均匀初始应变",
+        ))
+    }
+
     /// 设置单元的**局部面内均布牵引** `(q1, q2)`（力/面积，沿局部 `e1`/`e2`
     /// 正向为正；符号与积分见 `Shell4` 模块文档"面内荷载（膜荷载）"）。
     ///

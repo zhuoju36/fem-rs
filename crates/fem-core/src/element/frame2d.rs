@@ -87,6 +87,23 @@
 //!
 //! `α == 0` 或 `Δt == ΔT_g == 0` 时**整条热荷载分支被跳过**，不产生任何浮点运算，
 //! 与改造前的实现逐位一致（`tests/thermal_analytic.rs` 的 `to_bits` 对拍）。
+//!
+//! # 初始应变（预应力）
+//!
+//! [`Frame2D::with_initial_strain`] 给出**均匀初始（无应力）应变** `ε0`
+//! （无量纲），与均匀温度分量力学等价（`ε0 ↔ α·Δt`）但**不经过线膨胀系数**
+//! （无量纲；`α` 可保持 0），因此预应力工况与温度工况可区分、可共存
+//! （`ε_eff = α·Δt + ε0`，等效节点荷载相加）。
+//!
+//! ```text
+//!   f_pres = EA·ε0·[−1, 0, 0, +1, 0, 0]      （u1, u2）
+//!   f_int  = K·u − f_th − f_pres
+//! ```
+//!
+//! 两端固定、`u = 0` 时轴力 `N = −local[0] = −EA·ε0`；`ε0 < 0` = **预张**
+//! （`N > 0`），`ε0 > 0` = 预压。只支持沿杆长常数；沿截面高度的梯度是曲率，
+//! 仍由温度梯度分支处理。已知局限同 [`crate::element::frame3d::Frame3D`]：
+//! 无锚固滑移、无粘结、无初始曲率/初始弯矩，分段常数初始应变请拆成多个单元。
 
 use super::condense::condense;
 use super::{ElemCtx, Element};
@@ -165,6 +182,15 @@ pub struct Frame2D {
     /// 仅在温度梯度 ≠ 0 时使用；矩形截面用 [`Self::with_section_depth`] 显式给出
     /// 最稳妥（对非矩形截面，`sqrt(12·I/A)` 只是等效高度）。
     pub section_depth: Option<f64>,
+    /// **均匀初始（无应力）应变** `ε0`（无量纲），即轴向预应力；缺省 `0`。
+    ///
+    /// 与均匀温度应变 `α·Δt` 力学等价，但**不经过线膨胀系数**（无量纲、`α`
+    /// 可保持 0），因此预应力工况与温度工况可区分、可共存
+    /// （`ε_eff = α·Δt + ε0`，等效节点荷载相加）。只支持沿杆长常数的均匀值。
+    ///
+    /// 符号：`ε0 < 0` = **预张**（无应力长度更短，轴力 `N > 0`）；
+    /// `ε0 > 0` = **预压**。两端固定、`u = 0` 时 `N = −EA·ε0`。
+    pub eps0: f64,
     /// **最近一次自重装配**装入的一致节点荷载（全局分量，长度 6；空 = 无自重）。
     ///
     /// 装配层把 [`Element::self_weight`] 的返回值当作**真实外力**累加进 `f_applied`，
@@ -194,6 +220,7 @@ impl Frame2D {
             dt_uniform: 0.0,
             dt_gradient: 0.0,
             section_depth: None,
+            eps0: 0.0,
             self_weight_applied: std::cell::RefCell::new(Vec::new()),
         }
     }
@@ -274,6 +301,39 @@ impl Frame2D {
         self
     }
 
+    /// 设置**均匀初始（无应力）应变** `ε0`（无量纲），即轴向预应力。
+    ///
+    /// 与 [`Self::with_temperature`] 的均匀分量力学等价（`ε0 ↔ α·Δt`），但
+    /// **不经过线膨胀系数**（无量纲；`α` 可保持 0），因此预应力工况与温度工况
+    /// 可区分，且可**共存**（`ε_eff = α·Δt + ε0`，等效节点荷载相加）。
+    ///
+    /// 符号：`ε0 < 0` = **预张**（无应力长度更短，轴力 `N > 0`）；
+    /// `ε0 > 0` = **预压**。两端固定、`u = 0` 时 `N = −EA·ε0`。
+    ///
+    /// 只支持沿杆长常数的均匀值；沿截面高度的梯度是曲率，不是轴向初应变。
+    /// 完整说明与已知局限见模块文档"初始应变（预应力）"。
+    pub fn with_initial_strain(mut self, eps0: f64) -> Self {
+        self.eps0 = eps0;
+        self
+    }
+
+    /// 初始应变是否**生效**（`ε0 != 0`）；`false` 时预应力分支被完全跳过，
+    /// 保证与改造前**逐位一致**。
+    pub fn initial_strain_active(&self) -> bool {
+        self.eps0 != 0.0
+    }
+
+    /// 校验初始应变是有限值。
+    fn check_initial_strain(&self) -> Result<()> {
+        if !self.eps0.is_finite() {
+            return Err(FemError::Invalid(format!(
+                "frame2d {} 的初始应变 eps0 必须是有限值，实际 {}",
+                self.id, self.eps0
+            )));
+        }
+        Ok(())
+    }
+
     /// 温度荷载是否**生效**（α 与温度都非零）。
     ///
     /// 用于"零温度逐位一致"：`false` 时整条热荷载分支被跳过。
@@ -345,6 +405,23 @@ impl Frame2D {
             f[2] = -ei * k0;
             f[5] = ei * k0;
         }
+        Ok(f)
+    }
+
+    /// 初始应变（预应力）的**局部等效节点荷载**（6 分量）。
+    ///
+    /// 均匀初始应变只进轴向：`f_pres = EA·ε0·[−1, 0, 0, +1, 0, 0]`
+    /// （自由度 `u1, u2`）。于是 `f_int = K·u − f_th − f_pres`，受约束时
+    /// 产生轴力 `N = −EA·ε0`。未生效时返回全零且**不执行任何浮点运算**。
+    fn local_initial_strain_load(&self) -> Result<[f64; 6]> {
+        let mut f = [0.0; 6];
+        if !self.initial_strain_active() {
+            return Ok(f);
+        }
+        self.check_initial_strain()?;
+        let n0 = self.e * self.a * self.eps0;
+        f[0] = -n0;
+        f[3] = n0;
         Ok(f)
     }
 
@@ -498,9 +575,10 @@ impl Frame2D {
         f
     }
 
-    /// 局部横向分布荷载 + 温度的等效节点荷载（6 个分量）。
+    /// 局部横向分布荷载 + 温度 + 初始应变（预应力）的等效节点荷载（6 个分量）。
     ///
-    /// 温度分支未生效时**原样返回**分布荷载结果（不执行任何额外浮点运算 ⇒ 逐位一致）。
+    /// 各分支未生效时**原样返回**上一级结果（不执行任何额外浮点运算 ⇒ 逐位一致）。
+    /// 温度与初始应变可共存：都进轴向，等效荷载线性相加。
     fn local_equivalent_load(&self, l: f64) -> Result<Vec<f64>> {
         // 局部 +y 方向的分布荷载：q1（节点 1）→ q2（节点 2）线性变化
         let mut f = Self::local_consistent_load(0.0, self.udl.unwrap_or((0.0, 0.0)), l).to_vec();
@@ -508,6 +586,12 @@ impl Frame2D {
             let th = self.local_thermal_load(l)?;
             for (fi, ti) in f.iter_mut().zip(th.iter()) {
                 *fi += ti;
+            }
+        }
+        if self.initial_strain_active() {
+            let pr = self.local_initial_strain_load()?;
+            for (fi, pi) in f.iter_mut().zip(pr.iter()) {
+                *fi += pi;
             }
         }
         Ok(f)
@@ -695,7 +779,12 @@ impl Element for Frame2D {
         let p1 = ctx.coords[0];
         let p2 = ctx.coords[1];
         let l = ((p2[0] - p1[0]).powi(2) + (p2[1] - p1[1]).powi(2)).sqrt();
-        let force = self.e * self.a * (ul[3] - ul[0]) / l; // 拉正
+        // 轴力 N = EA·(ε_mech − ε0)（拉正）；ε0 = 0 时与原实现逐位一致。
+        let mut force = self.e * self.a * (ul[3] - ul[0]) / l;
+        if self.initial_strain_active() {
+            self.check_initial_strain()?;
+            force -= self.e * self.a * self.eps0;
+        }
         let f = force / (30.0 * l);
         let l2 = l * l;
         let idx = [1usize, 2, 4, 5];
@@ -814,6 +903,20 @@ impl Element for Frame2D {
         }
         self.dt_uniform = dt_uniform;
         self.dt_gradient = dt_gradient;
+        Ok(())
+    }
+
+    /// 在单元添加**之后**设置均匀初始应变（预应力），供建模层
+    /// （wasm `setElementInitialStrain`）使用。语义与 builder
+    /// [`Frame2D::with_initial_strain`] 完全相同；非有限值显式报 `INVALID_MODEL`。
+    fn set_initial_strain(&mut self, eps0: f64) -> Result<()> {
+        if !eps0.is_finite() {
+            return Err(FemError::Invalid(format!(
+                "frame2d {} 的初始应变 eps0 必须是有限值，实际 {eps0}",
+                self.id
+            )));
+        }
+        self.eps0 = eps0;
         Ok(())
     }
 }

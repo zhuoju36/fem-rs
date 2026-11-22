@@ -43,6 +43,27 @@
 //!
 //! 因此 2D 框架模型请用 [`crate::model::Model::new_with_dim`]`(3, 2)`（wasm：
 //! `newWithDim(3, 2)`）显式声明几何维数。详见 [`crate::model::Model`] 的维数文档。
+//!
+//! # 初始应变（预应力）
+//!
+//! [`Truss::with_initial_strain`] 给出**均匀初始（无应力）应变** `ε0`（无量纲）。
+//! 它走"约束应变"机制（与温度同一数学形式，但**不经过线膨胀系数**）：
+//!
+//! ```text
+//!   f_eq = ∫ Bᵀ·D·ε0 dV = EA·ε0·[−c; +c]      （c = 杆轴方向余弦）
+//!   f_int = K·u − f_eq
+//!   N = EA·(ε_mech − ε0),   ε_mech = (u₂−u₁)·c/L
+//! ```
+//!
+//! 符号约定：`ε0 < 0` = **预张**（无应力长度 `L(1+ε0)` 比几何长度短，杆件受拉，
+//! `N > 0`）；`ε0 > 0` = **预压**（`N < 0`）。两端固定、`u = 0` 时的轴力为
+//! `N = −EA·ε0`（故 `ε0 = −0.001` ⇒ `N = +EA·0.001`，受拉）。
+//!
+//! 与温度**可共存**：`ε_eff = α·Δt + ε0`，等效节点荷载线性相加；两者物理来源
+//! 与参数（`α` 及 1/K 量纲 vs 无量纲 `ε0`）不同，模型上可区分。
+//! 只支持**沿杆长常数**的初始应变；沿截面的梯度属于曲率，由框架单元处理。
+//! 已知局限：本单元**不**模拟锚固滑移、无粘结、索自重垂度；需要"只受拉"的
+//! 索请用 [`crate::element::cable::Cable`]。
 
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
@@ -62,6 +83,20 @@ pub struct Truss {
     pub comps: Vec<usize>,
     /// 材料密度（kg/m³），>0 时参与自重与质量计算
     pub density: f64,
+    /// **均匀初始（无应力）应变** `ε0`（无量纲），即预应力；缺省 `0`。
+    ///
+    /// `ε0` 是**无应力应变**：若杆件不受约束，其长度会变成 `L·(1+ε0)`。
+    /// 受约束时产生轴力 `N = EA·(ε_mech − ε0)`（拉正），其中
+    /// `ε_mech = (u₂−u₁)·c/L` 是当前构形的机械（总）应变。于是
+    ///
+    /// * `ε0 < 0` ⇒ **预张**（无应力长度比几何长度短，杆件被拉紧）；
+    /// * `ε0 > 0` ⇒ **预压**（无应力长度更长，杆件被顶紧）。
+    ///
+    /// 与温度应变的区别：温度应变是 `α·Δt`，要乘材料线膨胀系数（1/K）；
+    /// 本字段直接就是应变（无量纲），**不经过 α**，因此可以单独做预应力工况，
+    /// 也可以与温度共存（两者等效荷载相加，`ε_total = α·Δt + ε0`）。
+    /// 只支持**沿杆长常数**的均匀初始应变（梯度是曲率，另属弯曲单元）。
+    pub eps0: f64,
 }
 
 impl Truss {
@@ -129,6 +164,7 @@ impl Truss {
             a,
             comps: (0..ndim).collect(),
             density: 0.0,
+            eps0: 0.0,
         }
     }
 
@@ -164,6 +200,82 @@ impl Truss {
     pub fn with_density(mut self, density: f64) -> Self {
         self.density = density;
         self
+    }
+
+    /// 设置**均匀初始（无应力）应变** `ε0`（无量纲），即预应力。
+    ///
+    /// `ε0 < 0` = **预张**（无应力长度 `L(1+ε0)` 比几何长度短，杆件受拉）；
+    /// `ε0 > 0` = **预压**。完整语义、与温度的区别见字段 [`Truss::eps0`] 的文档。
+    ///
+    /// 数值上等价于"均匀升温 `Δt` 且 `α·Δt = ε0`"，但**不经过线膨胀系数**，
+    /// 因此与温度工况可区分、可叠加。非法（非有限）值在 [`Element::tangent`] /
+    /// [`Element::equivalent_nodal_loads`] 处返回 `INVALID_MODEL`，不静默忽略。
+    ///
+    /// ```
+    /// # use fem_core::element::truss::Truss;
+    /// # use fem_core::model::Model;
+    /// let mut m = Model::new(2);
+    /// m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    /// m.add_node(2, [1.0, 0.0, 0.0]).unwrap();
+    /// // 预张：无应力长度比几何长度短 0.1%
+    /// m.add_element(Box::new(Truss::new(1, [1, 2], 2.1e11, 1e-3, 2).with_initial_strain(-1e-3)))
+    ///     .unwrap();
+    /// ```
+    pub fn with_initial_strain(mut self, eps0: f64) -> Self {
+        self.eps0 = eps0;
+        self
+    }
+
+    /// 初始应变是否**生效**（`ε0 != 0`）；`false` 时整条预应力分支被跳过，
+    /// 保证与改造前**逐位一致**。
+    pub fn initial_strain_active(&self) -> bool {
+        self.eps0 != 0.0
+    }
+
+    /// 校验初始应变是有限值。
+    fn check_initial_strain(&self) -> Result<()> {
+        if !self.eps0.is_finite() {
+            return Err(FemError::Invalid(format!(
+                "truss {} 的初始应变 eps0 必须是有限值，实际 {}",
+                self.id, self.eps0
+            )));
+        }
+        Ok(())
+    }
+
+    /// 初始应变产生的**局部等效节点荷载**（全局分量，长度 `2·ndim`）。
+    ///
+    /// 由 `f_eq = ∫BᵀDε0 dV`：`B = [−1/L, +1/L]`（轴向），故
+    /// `f_eq = EA·ε0·[−c; +c]`（沿杆轴方向余弦 `c`）。
+    /// 未生效时返回全零，且**不执行任何浮点运算**。
+    fn local_initial_strain_load(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        let nc = self.comps.len();
+        let mut f = vec![0.0; 2 * nc];
+        if !self.initial_strain_active() {
+            return Ok(f);
+        }
+        self.check_initial_strain()?;
+        self.validate()?;
+        let p1 = ctx.coords[0];
+        let p2 = ctx.coords[1];
+        let mut dx = [0.0f64; 3];
+        for i in 0..nc {
+            dx[i] = p2[i] - p1[i];
+        }
+        let l: f64 = (0..nc).map(|i| dx[i] * dx[i]).sum::<f64>().sqrt();
+        if l <= f64::EPSILON {
+            return Err(FemError::DegenerateElement(format!(
+                "truss {} has zero length",
+                self.id
+            )));
+        }
+        let n0 = self.e * self.a * self.eps0;
+        for i in 0..nc {
+            let c = dx[i] / l;
+            f[i] = -n0 * c;
+            f[nc + i] = n0 * c;
+        }
+        Ok(f)
     }
 }
 
@@ -205,7 +317,12 @@ impl Element for Truss {
         // 局部自由度顺序：节点1 的 nc 个分量，然后节点2 的 nc 个分量
         let ul = ctx.local_u();
         let elong: f64 = (0..nc).map(|i| c[i] * (ul[nc + i] - ul[i])).sum();
-        let f_ax = k_ax * elong;
+        // 轴力 N = EA·(ε_mech − ε0)，ε_mech = elong/L（本单元小应变线性）
+        let mut f_ax = k_ax * elong;
+        if self.initial_strain_active() {
+            self.check_initial_strain()?;
+            f_ax -= self.e * self.a * self.eps0;
+        }
 
         // 局部刚度：k_ax * (c ⊗ c) 的 2×2 分块展开
         let n = 2 * nc;
@@ -230,9 +347,26 @@ impl Element for Truss {
         Ok((k, f))
     }
 
+    fn equivalent_nodal_loads(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        // 初始应变 = 约束应变：等效节点荷载进入 RHS，由 `f_int = K·u − f_eq`
+        // 在受约束时产生预应力内力。未生效时**不执行任何浮点运算**。
+        self.local_initial_strain_load(ctx)
+    }
+
+    fn set_initial_strain(&mut self, eps0: f64) -> Result<()> {
+        if !eps0.is_finite() {
+            return Err(FemError::Invalid(format!(
+                "truss {} 的初始应变 eps0 必须是有限值，实际 {eps0}",
+                self.id
+            )));
+        }
+        self.eps0 = eps0;
+        Ok(())
+    }
+
     fn geometric_stiffness(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
         self.validate()?;
-        // 轴力 N = E·A·ε（拉正）；K_g = (N/L)·(I − n⊗n) 作用在两个节点上
+        // 轴力 N = E·A·(ε − ε0)（拉正）；K_g = (N/L)·(I − n⊗n) 作用在两个节点上
         let nc = self.comps.len();
         let p0 = ctx.coords[0];
         let p1 = ctx.coords[1];
@@ -256,7 +390,12 @@ impl Element for Truss {
         }
         let l0 = d0.iter().map(|v| v * v).sum::<f64>().sqrt();
         let eps = (l - l0) / l0.max(1e-300);
-        let force = self.e * self.a * eps;
+        let mut force = self.e * self.a * eps;
+        if self.initial_strain_active() {
+            // 屈曲分析用的轴力必须含预应力（否则预张杆的几何刚度会少一项）
+            self.check_initial_strain()?;
+            force -= self.e * self.a * self.eps0;
+        }
         let a = force / l; // N/L
         let n_dof = 2 * nc;
         let mut kg = vec![0.0f64; n_dof * n_dof];
@@ -456,5 +595,72 @@ mod tests {
         let t = Truss::new(1, [1, 2], 200e9, 0.01, 3);
         assert_eq!(t.comps(), &[0, 1, 2]);
         assert!(t.validate().is_ok());
+    }
+
+    /// 初始应变（预应力）的等效节点荷载与内力的符号：
+    /// `ε0 < 0`（预张）⇒ 节点1 受 +x（拉向节点2）、节点2 受 −x，轴力 N = −EA·ε0 > 0。
+    #[test]
+    fn initial_strain_load_and_force_signs() {
+        let ea = 200e9 * 0.01;
+        let eps0 = -1e-3;
+        let t = Truss::new(1, [1, 2], 200e9, 0.01, 1).with_initial_strain(eps0);
+        let ctx = ctx_with_u(vec![0.0, 0.0]);
+        let f_eq = t.equivalent_nodal_loads(&ctx).unwrap();
+        // f_eq = EA·ε0·[−1, +1]：ε0<0 ⇒ f_eq[0] > 0（节点1 被拉向 +x）
+        assert!((f_eq[0] - (-ea * eps0)).abs() / (ea * -eps0) < 1e-15);
+        assert!((f_eq[1] - (ea * eps0)).abs() / (ea * -eps0) < 1e-15);
+        // 两端固定（u = 0）：f_int = −f_eq ⇒ N = +EA·0.001（拉）
+        let (_, f_int) = t.tangent(&ctx).unwrap();
+        let n = -f_int[0]; // f_int[0] = −N（节点1、c=+1）
+        assert!((n - (-ea * eps0)).abs() / (ea * -eps0) < 1e-15);
+        assert!((f_int[0] + f_int[1]).abs() < 1e-9 * ea);
+    }
+
+    /// 零初始应变逐位不变（`with_initial_strain(0.0)` 与不调用等价）。
+    #[test]
+    fn zero_initial_strain_is_bit_identical() {
+        let a = Truss::new(1, [1, 2], 200e9, 0.01, 1);
+        let b = Truss::new(1, [1, 2], 200e9, 0.01, 1).with_initial_strain(0.0);
+        let ctx = ctx_with_u(vec![0.3, -0.7]);
+        let (ka, fa) = a.tangent(&ctx).unwrap();
+        let (kb, fb) = b.tangent(&ctx).unwrap();
+        assert_eq!(
+            ka.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            kb.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            fa.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            fb.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        let ea: Vec<u64> = a
+            .equivalent_nodal_loads(&ctx)
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        let eb: Vec<u64> = b
+            .equivalent_nodal_loads(&ctx)
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        assert_eq!(ea, eb);
+    }
+
+    /// 非有限初始应变显式报 INVALID_MODEL，不静默接受。
+    #[test]
+    fn non_finite_initial_strain_is_an_explicit_error() {
+        let mut t = Truss::new(1, [1, 2], 200e9, 0.01, 1);
+        assert!(matches!(
+            t.set_initial_strain(f64::NAN),
+            Err(FemError::Invalid(_))
+        ));
+        let bad = Truss::new(1, [1, 2], 200e9, 0.01, 1).with_initial_strain(f64::INFINITY);
+        let ctx = ctx_with_u(vec![0.0, 0.0]);
+        assert!(matches!(bad.tangent(&ctx), Err(FemError::Invalid(_))));
+        assert!(matches!(
+            bad.equivalent_nodal_loads(&ctx),
+            Err(FemError::Invalid(_))
+        ));
     }
 }

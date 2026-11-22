@@ -1296,6 +1296,60 @@ impl FemModel {
         self.set_element_temperature(id, dt_uniform, dt_gradient, alpha)
     }
 
+    /// 设置单元的**均匀初始（无应力）应变** `ε0`（无量纲），即**预应力**。
+    ///
+    /// 语义与温度荷载的均匀分量力学等价（`ε0 ↔ α·Δt`），但**不经过线膨胀
+    /// 系数**：`α` 可以保持 0，因此"预应力工况"与"温度工况"在模型层可区分，
+    /// 且量纲正确（应变无量纲，不是温度）。两者可**共存**，等效节点荷载相加。
+    ///
+    /// * `id` —— 单元号（`addFrame2D` / `addFrame3D` / `addTruss` / `addCable`
+    ///   的第一个参数）；
+    /// * `eps0` —— 无应力应变（无量纲）。`ε0 < 0` = **预张**（无应力长度更短，
+    ///   轴力 `N > 0`）；`ε0 > 0` = **预压**。两端固定、`u = 0` 时 `N = −EA·ε0`。
+    ///
+    /// 只支持**沿杆长常数**的均匀初始应变（梯度是曲率，不属于初应变）。
+    /// 内核按单元类型分派（Frame2D / Frame3D / Truss / Cable 支持；其它单元
+    /// 显式报 `NOT_IMPLEMENTED`，不静默忽略）。重复调用**覆盖**。
+    ///
+    /// 错误：单元不存在 → `UNKNOWN_ELEMENT`；参数非有限 → `INVALID_MODEL`；
+    /// 单元类型不支持 → `NOT_IMPLEMENTED`。
+    #[wasm_bindgen(js_name = setElementInitialStrain)]
+    pub fn set_element_initial_strain(
+        &mut self,
+        id: u32,
+        eps0: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        if !eps0.is_finite() {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[INVALID_MODEL] setElementInitialStrain: eps0 必须是有限值，实际 {eps0}"
+            )));
+        }
+        let el = self
+            .inner
+            .elements
+            .iter_mut()
+            .find(|e| e.id() == id)
+            .ok_or_else(|| {
+                wasm_bindgen::JsError::new(&format!(
+                    "[UNKNOWN_ELEMENT] setElementInitialStrain: 未知单元 {id}"
+                ))
+            })?;
+        el.set_initial_strain(eps0).map_err(to_js_error)
+    }
+
+    /// [`Self::set_element_initial_strain`] 的**桁架/索专用别名**（语义完全相同）。
+    ///
+    /// 提供它是为了让建模层按单元类型写出自解释的调用（预应力筋/索的初应变）；
+    /// 内核仍按单元类型分派，不会因为别名而放宽校验。
+    #[wasm_bindgen(js_name = addTrussStrain)]
+    pub fn add_truss_strain(
+        &mut self,
+        id: u32,
+        eps0: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        self.set_element_initial_strain(id, eps0)
+    }
+
     /// 设置 **`addShell4` 单元的面内（膜）均布牵引** `(q1, q2)`（N/m²）。
     ///
     /// 与 [`Self::add_shell4`] 的法向压力 `pressure` **相互独立**：两者可同时
