@@ -81,7 +81,7 @@ fn eq_loads(model: &Model, el: &dyn Element) -> Vec<f64> {
 }
 
 /// 水平简支梁（2 单元，外端铰接、中节点固结），返回 (模型, 反力...)
-fn simply_supported_2d(l: f64, q1: f64, q2: f64) -> (Model, f64, f64) {
+fn simply_supported_2d(l: f64, q1: f64, q2: f64) -> Model {
     // 每半跨的线性集度：左半 [q1, qm]、右半 [qm, q2]，qm 为跨中集度
     let qm = 0.5 * (q1 + q2);
     let mut model = Model::new(3);
@@ -104,7 +104,7 @@ fn simply_supported_2d(l: f64, q1: f64, q2: f64) -> (Model, f64, f64) {
         .unwrap();
     model.fix(1, &[0, 1]).unwrap();
     model.fix(3, &[0, 1]).unwrap();
-    (model, q1, q2)
+    model
 }
 
 // ---------------------------------------------------------------------------
@@ -281,7 +281,7 @@ fn uniform_degenerates_to_udl_bitwise_3d() {
 #[test]
 fn triangular_simply_supported_matches_analytic() {
     let (l, q0) = (10.0, 10.0e3);
-    let (model, _, _) = simply_supported_2d(l, 0.0, -q0);
+    let model = simply_supported_2d(l, 0.0, -q0);
     let r = solve_linear(&model, &Loads::new()).unwrap();
 
     // 反力 1:2
@@ -373,7 +373,7 @@ fn trapezoid_fixed_end_moments_match_force_method() {
 fn end_forces_sum_to_total_load_and_node_equilibrium() {
     let l = 8.0;
     let (a, b) = (30.0e3, 4.0e3); // 向下为正
-    let (model, _, _) = simply_supported_2d(l, -a, -b);
+    let model = simply_supported_2d(l, -a, -b);
     let r = solve_linear(&model, &Loads::new()).unwrap();
     let f1 = local_of(&r, 1);
     let f2 = local_of(&r, 2);
