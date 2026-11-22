@@ -1,9 +1,21 @@
 //! 模型：节点、自由度、单元、约束。
+//!
+//! ## 两类约束
+//!
+//! 1. **逐自由度值约束**（[`Model::fix`] / [`Model::set_constraint`]）：`u_d = v`，
+//!    用于固定支座与指定位移（沉降/强制位移）；
+//! 2. **自由度之间的线性约束**（MPC，[`Model::add_mpc`] / [`Model::add_rigid_diaphragm`]）：
+//!    `u[slave] = Σ coef·u[master] + rhs`，用于刚性楼板、刚性连杆、主从节点。
+//!    实现与公式见 [`crate::mpc`]。
+//!
+//! 两类约束**不能作用于同一个自由度**（从自由度要被消元，再钉一个值就过约束）：
+//! 两个添加方向都会显式报 `INVALID_MODEL`。
 
 use std::collections::HashMap;
 
 use crate::element::Element;
 use crate::error::{FemError, Result};
+use crate::mpc::MultiPointConstraint;
 
 /// 节点（全局坐标，3 分量；1D/2D 模型只用前若干分量）。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -17,6 +29,13 @@ pub struct Node {
 pub struct DofRef {
     pub node: u32,
     pub comp: usize,
+}
+
+impl DofRef {
+    /// 构造一个自由度引用（`节点号 + 分量`）。
+    pub fn new(node: u32, comp: usize) -> Self {
+        Self { node, comp }
+    }
 }
 
 /// 节点自由度的状态。
@@ -56,6 +75,12 @@ pub struct Model {
     /// `spring[node_position][comp]`：该自由度到地面（支座）的弹簧刚度
     /// （平动 N/m，转动 N·m/rad）；`0` = 无弹簧。同一自由度多次添加按**并联**累加。
     spring: Vec<Vec<f64>>,
+    /// **线性多点约束**（MPC）：`u[slave] = Σ coef·u[master] + rhs`。
+    ///
+    /// 保存的是**用户原始输入**（主自由度可以还是另一条约束的从自由度）；
+    /// 传递闭包 / 环检测 / 装配消元由 [`crate::mpc::build_reduction`] 完成。
+    /// 请用 [`Model::add_mpc`] 添加（它做冲突与成环校验），不要直接 push。
+    pub mpcs: Vec<MultiPointConstraint>,
 }
 
 impl Model {
@@ -69,6 +94,7 @@ impl Model {
             nodal_mass: Vec::new(),
             constraint: Vec::new(),
             spring: Vec::new(),
+            mpcs: Vec::new(),
         }
     }
 
@@ -168,6 +194,10 @@ impl Model {
     ///
     /// 与弹簧的冲突：同一自由度上不允许同时有约束和弹簧（物理上矛盾），
     /// 这里会显式报 `INVALID_MODEL`。
+    ///
+    /// 与 MPC 的冲突：同一自由度不允许既是**指定位移**又是**MPC 从自由度**
+    /// （从自由度已被消元，再钉一个值就过约束），同样报 `INVALID_MODEL`；
+    /// 反方向（先约束后 `add_mpc`）由 [`Model::add_mpc`] 拦住。
     pub fn set_constraint(&mut self, node: u32, comp: usize, value: f64) -> Result<()> {
         let pos = self.node_pos(node)?;
         if comp >= self.ndf {
@@ -179,6 +209,13 @@ impl Model {
         if !value.is_finite() {
             return Err(FemError::Invalid(format!(
                 "节点 {node} 分量 {comp} 的指定位移不是有限值：{value}"
+            )));
+        }
+        let d = self.dof_index(pos, comp);
+        if self.mpcs.iter().any(|c| c.slave == d) {
+            return Err(FemError::Invalid(format!(
+                "节点 {node} 的分量 {comp} 是某条 MPC 的从自由度（已被消元），\
+                 不能再指定位移：请改为约束主自由度或去掉该 MPC"
             )));
         }
         let k = self.spring[pos][comp];
@@ -220,6 +257,11 @@ impl Model {
     /// 弹簧只增加刚度（装配时加到该自由度的对角），**不影响质量**；
     /// 它也不是单元，不产生 `f_int` —— 见 `LinearResult::reactions` /
     /// `LinearResult::spring_forces` 的符号说明。
+    ///
+    /// 与 **MPC** 的关系：允许同一自由度既挂弹簧又是 MPC 从自由度。消元时
+    /// 弹簧刚度随该自由度一起被凝聚到主自由度（`TᵀKT` 里本来就有这一项），
+    /// 弹簧力仍按**从自由度的实际位移** `k·u_slave` 给出
+    /// （见 [`crate::mpc`] 文档 §3.3）。
     ///
     /// ⚠️ **兼容范围**：弹簧参与 `analysis::assemble` 的全部路径（静力/自重/
     /// 模态/时程/屈曲）。`nonlinear::solve_static_nonlinear` 的 Newton 装配

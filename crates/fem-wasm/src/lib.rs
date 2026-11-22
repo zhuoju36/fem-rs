@@ -1353,6 +1353,7 @@ impl FemModel {
             displacements: Float64Array::from(&r.displacements[..]),
             reactions: Float64Array::from(&r.reactions[..]),
             spring_forces: Float64Array::from(&r.spring_forces[..]),
+            mpc_forces: Float64Array::from(&r.mpc_forces[..]),
             element_forces: Float64Array::from(&flat[..]),
             element_force_offsets: Uint32Array::from(&offsets[..]),
             element_ids: Uint32Array::from(&ids[..]),
@@ -1430,6 +1431,114 @@ impl FemModel {
     ) -> Result<(), wasm_bindgen::JsError> {
         self.inner
             .set_constraint(node, comp as usize, value)
+            .map_err(to_js_error)
+    }
+
+    /// 添加一条**线性多点约束（MPC）**：`u[slave] = Σ coef_k·u[master_k] + rhs`。
+    ///
+    /// ## 参数（三个数组等长，第 `k` 项构成一个主自由度）
+    ///
+    /// * `slaveNode` / `slaveComp` —— 被消去的自由度（节点号 + 分量）；
+    /// * `masterNodes[k]` / `masterComps[k]` / `coefs[k]` —— 主自由度与系数；
+    ///   同一主自由度重复出现会**合并系数**，合并后为 0 的项被丢弃；
+    /// * `rhs` —— 常数项（位移量纲）。
+    ///
+    /// ## 语义与实现
+    ///
+    /// 内核用**从自由度消元**（静力凝聚）实现，不引入拉格朗日乘子：
+    /// `K' = TᵀKT`、`f' = Tᵀ(f − K·rhs)`，方程组维数减小、仍对称正定，
+    /// 直接法 / LDLᵀ / 默认 AMG 都可用。从自由度的位移在求解后按
+    /// `u_s = Σc·u_m + rhs` 回代，约束力写入 `solveStatic().mpcForces`。
+    ///
+    /// ## 支持范围（**只在静力线性里支持**）
+    ///
+    /// * ✅ `solveStatic` / `solveStaticWithGravity`；
+    /// * ❌ `solveModal` / `solveTransient` / `solveBuckling` / `solvePDelta`
+    ///   （集中对角质量矩阵承载不了 `TᵀMT`）、`solveNonlinear` / `solveArcLength`
+    ///   （自建装配路径）、`NodalBlock` 块 AMG —— 一律显式抛 `NOT_IMPLEMENTED`，
+    ///   **绝不静默忽略约束**。
+    ///
+    /// ## 错误（`INVALID_MODEL` 等）
+    ///
+    /// 从自由度已被 `fixNode` / `setConstraint`（或反方向）、已被另一条 MPC 消元、
+    /// 主自由度为自身、系数/`rhs` 非有限、合并后无主自由度、
+    /// **成环**（`A→B→A`，含更长的环）全部显式报错。
+    ///
+    /// 便利接口 `addRigidDiaphragm` 会在内部按"每节点 3 条"调用本函数。
+    #[wasm_bindgen(js_name = addMPC)]
+    pub fn add_mpc(
+        &mut self,
+        slave_node: u32,
+        slave_comp: u32,
+        master_nodes: &[u32],
+        master_comps: &[u32],
+        coefs: &[f64],
+        rhs: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        if master_nodes.len() != master_comps.len() || master_nodes.len() != coefs.len() {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[DIMENSION_MISMATCH] addMPC：masterNodes({}) / masterComps({}) / coefs({}) \
+                 长度必须相同",
+                master_nodes.len(),
+                master_comps.len(),
+                coefs.len()
+            )));
+        }
+        let masters: Vec<(fem_core::model::DofRef, f64)> = master_nodes
+            .iter()
+            .zip(master_comps.iter())
+            .zip(coefs.iter())
+            .map(|((&n, &c), &k)| (fem_core::model::DofRef::new(n, c as usize), k))
+            .collect();
+        self.inner
+            .add_mpc(
+                fem_core::model::DofRef::new(slave_node, slave_comp as usize),
+                &masters,
+                rhs,
+            )
+            .map_err(to_js_error)
+    }
+
+    /// **刚性楼板**便利接口：把同平面节点的**面内平动 + 面外转动**绑到 3 个主自由度。
+    ///
+    /// ```text
+    ///   u_a,i = T_a + coef_a·θ·(r_b)      θ_i = θ
+    ///   u_b,i = T_b + coef_b·θ·(r_a)
+    /// ```
+    ///
+    /// * `nodes` —— 参与刚性楼板的节点号（至少 1 个；重复项自动去重）；
+    /// * `plane` —— `"XY"`（水平板，法向 +Z，面内转角 θ_z）、`"XZ"`（法向 +Y，θ_y）、
+    ///   `"YZ"`（法向 +X，θ_x）；要求模型每节点 ≥ 6 自由度（含转角）；
+    /// * `centerNode` —— 楼板控制节点（3 个主自由度所在节点）：
+    ///   - **省略** → 内核在楼板节点**形心自动新建**一个节点当控制节点，并**返回它的节点号**。
+    ///     代价：`nDofs` 增加 6（`displacements` / `reactions` / `mpcForces` 等数组
+    ///     长度也随之 +6），新节点号 = 当前最大节点号 + 1；后续 `addNode` 请避开它。
+    ///     **楼板水平支承就钉在这个控制节点上**（`fixNode(返回的节点号, [面内两个平动])`），
+    ///     不要再去 fix 楼板从节点 —— 那会与消元冲突（`INVALID_MODEL`）。
+    ///   - **给出** → 用该节点当控制节点（必须与楼板共面，坐标即转动中心）；
+    ///     若它也在 `nodes` 里，它自身不加约束（它就是主自由度），返回该节点号。
+    ///
+    /// ## 不受约束的自由度
+    ///
+    /// 平面法向平动与两个**面内转角不受约束**：刚性楼板只管面内刚性，
+    /// 不管板的面外弯曲/扭转（那是柔性楼板或壳单元的事）。
+    ///
+    /// ## 支持范围 / 错误
+    ///
+    /// 与 [`Self::add_mpc`] 相同（只有静力线性支持；模态/瞬态/屈曲/P-Δ/非线性/
+    /// 弧长法抛 `NOT_IMPLEMENTED`）。`nodes` 为空、节点不存在、与所选平面不共面
+    /// （容差 `1e-6 ×` 包围盒对角线）、2D/纯平动模型 → 显式报错。
+    #[wasm_bindgen(js_name = addRigidDiaphragm)]
+    pub fn add_rigid_diaphragm(
+        &mut self,
+        nodes: &[u32],
+        plane: &str,
+        center_node: Option<u32>,
+    ) -> Result<u32, wasm_bindgen::JsError> {
+        use fem_core::mpc::DiaphragmPlane;
+        let plane = DiaphragmPlane::parse(plane).map_err(to_js_error)?;
+        self.inner
+            .add_rigid_diaphragm(nodes, plane, center_node)
             .map_err(to_js_error)
     }
 
@@ -1602,6 +1711,8 @@ pub struct StaticResult {
     reactions: Float64Array,
     /// 弹簧支座反力（结构作用于地面，仅弹簧自由度非零）；与 reactions 反号。
     spring_forces: Float64Array,
+    /// MPC 约束力（仅从自由度非零）；见内核 `LinearResult::mpc_forces`。
+    mpc_forces: Float64Array,
     element_forces: Float64Array,
     element_force_offsets: Uint32Array,
     element_ids: Uint32Array,
@@ -1682,6 +1793,24 @@ impl StaticResult {
     #[wasm_bindgen(getter, js_name = springForces)]
     pub fn spring_forces(&self) -> Float64Array {
         self.spring_forces.clone()
+    }
+
+    /// **MPC 约束力**（长度 = `nDofs`；仅**从自由度**非零，无 MPC 时全零）。
+    ///
+    /// 从自由度被消元，它的节点平衡由约束力维持：
+    ///
+    /// ```text
+    ///   Q_s = Σ f_int[s] + k_s·u_s − F_applied[s]
+    /// ```
+    ///
+    /// 符号：**约束作用在从自由度节点上的力**，沿该自由度正方向为正
+    /// （与 `springForces` 同口径）。它是**内力**，不要和 `reactions`（支座反力）
+    /// 一起求和核对整体平衡 —— 只有支座反力之和才等于 `−ΣF`。
+    ///
+    /// 详细推导见内核 `fem_core::mpc` 模块文档 §3。
+    #[wasm_bindgen(getter, js_name = mpcForces)]
+    pub fn mpc_forces(&self) -> Float64Array {
+        self.mpc_forces.clone()
     }
 }
 

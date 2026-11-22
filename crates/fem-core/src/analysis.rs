@@ -11,6 +11,7 @@ use crate::assembly::CooAssembler;
 use crate::element::ElemCtx;
 use crate::error::{FemError, Result};
 use crate::model::{DofState, Model};
+use crate::mpc::MpcReduction;
 
 /// 荷载集合：`(节点号, 自由度分量) -> 荷载值`。
 pub type Loads = HashMap<(u32, usize), f64>;
@@ -154,21 +155,28 @@ pub fn recover_element_forces(
     Ok((f_internal, element_forces))
 }
 
-/// 由位移恢复**反力、弹簧力与逐单元端力**（三条求解路径共用）。
+/// 由位移恢复**反力、弹簧力、MPC 约束力与逐单元端力**（三条求解路径共用）。
 ///
 /// * `reactions[d] = Σ f_int − F_applied`，对**约束**与**弹簧支座**自由度计算；
 ///   弹簧自由度上该值等于 `−k·u`（地面经弹簧作用在结构上的力）；
 /// * `spring_forces[d] = k·u`（仅弹簧自由度非零，结构作用在地面上的力）；
+/// * `mpc_forces[s]` = MPC 作用在**从自由度** `s` 上的约束力
+///   `Q_s = f_int[s] + k_s·u_s − F_applied[s]`（见 [`crate::mpc`] §3.1）；
+/// * 若某条 MPC 的主自由度是**支座**（固定或弹簧），从自由度的不平衡力会经
+///   约束传递到该支座：`R_m += Σ coef_{s,m}·Q_s`（见 [`crate::mpc`] §3.2）。
+///   **只对支座主自由度**加，自由主自由度的平衡已隐含在凝聚后的方程组里；
 /// * `element_forces` 与 [`recover_element_forces`] 同口径。
 fn recover_results(
     model: &Model,
     assembly: &Assembly,
     solution: &[f64],
-) -> Result<(Vec<f64>, Vec<f64>, Vec<ElementForces>)> {
+) -> Result<(Vec<f64>, Vec<f64>, Vec<ElementForces>, Vec<f64>)> {
     let (f_internal, element_forces) = recover_element_forces(model, solution)?;
     let n = assembly.n;
     let mut reactions = vec![0.0f64; n];
     let mut spring_forces = vec![0.0f64; n];
+    let mut mpc_forces = vec![0.0f64; n];
+    let mpc = assembly.mpc.as_ref();
     for d in 0..n {
         let k = assembly.spring_k[d];
         if assembly.fixed[d] {
@@ -177,10 +185,31 @@ fn recover_results(
             // 弹簧自由度的节点平衡：F_applied − Σf_int + (−k·u) = 0
             // ⇒ 反力 R = Σf_int − F_applied = −k·u，弹簧力（结构→地面）= +k·u。
             spring_forces[d] = k * solution[d];
-            reactions[d] = f_internal[d] - assembly.f_applied[d];
+            reactions[d] = if mpc.map(|m| m.is_slave(d)).unwrap_or(false) {
+                // 从自由度上还有 MPC 约束力参与平衡，`Σf_int − F` 不再等于 −k·u；
+                // 弹簧支座反力恒为 `−k·u`，独立于约束。
+                -k * solution[d]
+            } else {
+                f_internal[d] - assembly.f_applied[d]
+            };
         }
     }
-    Ok((reactions, spring_forces, element_forces))
+    if let Some(red) = mpc {
+        for row in &red.slaves {
+            let s = row.slave;
+            let ks = assembly.spring_k[s];
+            // 从自由度平衡：F + Q − Σf_int − k·u = 0
+            let q = f_internal[s] + ks * solution[s] - assembly.f_applied[s];
+            mpc_forces[s] = q;
+            // 支座（固定 / 弹簧）主自由度承担经约束传来的力
+            for &(m, c) in &row.masters {
+                if assembly.fixed[m] || assembly.spring_k[m] != 0.0 {
+                    reactions[m] += c * q;
+                }
+            }
+        }
+    }
+    Ok((reactions, spring_forces, element_forces, mpc_forces))
 }
 
 /// 校验"弹簧支座"与"位移约束"不在同一自由度上（求解入口的**防御性断言**）。
@@ -192,7 +221,13 @@ fn recover_results(
 /// 若将来建模 API 变化或有人绕过 `Model` 的校验，弹簧会被静默地叠到约束
 /// 自由度上（物理上矛盾，且弹簧力永远无法平衡）。这里显式报
 /// `INVALID_MODEL` 而不是静默忽略。
+///
+/// **同时**承担 MPC 的能力边界断言：非线性静力 / 弧长法**自建装配**、不做
+/// 从自由度消元（它们只调用本函数与 [`add_spring_terms`]）。模型含 MPC 时在
+/// 入口处显式报 `NOT_IMPLEMENTED`（见 `crate::mpc::ensure_no_mpc`），
+/// 绝不静默忽略约束 —— 那会给出"约束看起来存在、结果却是错的"的假象。
 pub(crate) fn check_spring_constraint_conflicts(model: &Model) -> Result<()> {
+    crate::mpc::ensure_no_mpc(model)?;
     for pos in 0..model.n_nodes() {
         for c in 0..model.ndf {
             if model.has_spring(pos, c) && model.is_fixed(pos, c) {
@@ -302,7 +337,36 @@ pub struct LinearResult {
     /// `−k·u_d` 一项，故 `Σ f_int − F_applied = −k·u_d` —— 弹簧支座"反力"
     /// 自动由同一公式给出。**"弹簧力 `k·u`" 是它的相反数**（结构对地面），
     /// 见 [`LinearResult::spring_forces`]。
+    ///
+    /// ## MPC（多点约束）的传递修正
+    ///
+    /// MPC 是**结构内部**的约束，它不提供外部支撑。若一条 MPC 的**主自由度**
+    /// 本身是支座（固定或弹簧），从自由度上的不平衡力会经约束传到该支座：
+    ///
+    /// ```text
+    ///   R_m = Σf_int[m] − F_applied[m] + Σ_{s: m∈masters(s)} coef_{s,m}·Q_s
+    /// ```
+    ///
+    /// 其中 `Q_s` 是从自由度的约束力（见 [`LinearResult::mpc_forces`]）。
+    /// **自由**主自由度不加这项（它的平衡已隐含在凝聚后的方程组里）。
+    /// 于是"所有**支座**反力之和 = `−ΣF_applied`"这条整体平衡在含 MPC 的
+    /// 模型上仍然成立；`mpc_forces` 是内力，**不要**一起求和。
     pub reactions: Vec<f64>,
+    /// **MPC 约束力**（长度 = 总自由度数；仅**从自由度**非零）。
+    ///
+    /// 从自由度被消元，它的节点平衡由约束力维持：
+    ///
+    /// ```text
+    ///   F_applied[s] + Q_s − Σf_int[s] − k_s·u_s = 0
+    ///   ⇒  Q_s = Σf_int[s] + k_s·u_s − F_applied[s]
+    /// ```
+    ///
+    /// 符号：**约束作用在从自由度节点上的力**，沿该自由度正方向为正
+    /// （与 [`LinearResult::spring_forces`] 同一套"作用在结构上"的口径）。
+    /// 对纯弹簧支座的从自由度 `Q_s ≡ 0`（弹簧自己平衡）。
+    ///
+    /// 无 MPC 时全零。公式与推导见 [`crate::mpc`] §3。
+    pub mpc_forces: Vec<f64>,
     /// **弹簧力** `k·u`（长度 = 总自由度数；仅弹簧支座自由度非零）。
     ///
     /// 符号：**与位移同号**，即**结构作用在弹簧/地面上**的力
@@ -436,6 +500,28 @@ struct Assembly {
     ns: usize,
     /// 装配耗时
     assembly_ms: f64,
+    /// **MPC 凝聚后的右端荷载**（全局自由度下标）。
+    ///
+    /// 有 MPC 时它就是 `f' = Tᵀ(f − K·g)`（**已包含**原荷载与"约束位移引起的
+    /// 等效荷载"），因此求解时**不能**再加 `f_applied + f_equiv`；
+    /// 无 MPC 时全零、不参与计算（见 [`Assembly::rhs_load`]）。
+    f_mpc: Vec<f64>,
+    /// MPC 消元表（`None` = 模型没有 MPC，走与旧版**逐位相同**的代码路径）
+    mpc: Option<MpcReduction>,
+}
+
+impl Assembly {
+    /// 求解右端项里的"荷载"部分（不含指定位移）。
+    ///
+    /// * 无 MPC：`f_applied + f_equiv`（与旧版逐位一致，**不**加 `f_mpc`）；
+    /// * 有 MPC：只用 `f_mpc`（它已经把 `Tᵀ(f − K·g)` 凝聚到保留自由度上，
+    ///   再加原荷载会重复计数）。
+    fn rhs_load(&self, gi: usize) -> f64 {
+        match &self.mpc {
+            Some(_) => self.f_mpc[gi],
+            None => self.f_applied[gi] + self.f_equiv[gi],
+        }
+    }
 }
 
 /// 装配：遍历单元，累加刚度、等效节点荷载、自重与集中质量。
@@ -446,15 +532,23 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
 
     // ---- 0. 系统自由度映射：被端部释放或无人使用的自由度不进入方程组
     //
-    // 例外：**挂了弹簧支座**的自由度即使没有单元使用，也必须进入方程组 ——
+    // 例外 1：**挂了弹簧支座**的自由度即使没有单元使用，也必须进入方程组 ——
     // 弹簧本身就是它的刚度来源（典型场景：只有弹簧支撑的节点、半刚性连接的
     // 铰接端转动自由度）。
+    //
+    // 例外 2：**MPC 涉及的自由度**（从 + 主）也必须进方程组 —— 主自由度可能
+    // 没有任何单元（例如 `add_rigid_diaphragm` 自动创建的楼板控制节点，
+    // 它的刚度完全由从自由度凝聚而来）；从自由度即使 Unused，也可能带荷载
+    // （要经 Tᵀ 凝聚到主自由度上），或需要有"实际位移"来算弹簧力。
+    // 没有 MPC 时这个条件恒假，装配路径与旧版**逐位相同**。
+    let mpc = crate::mpc::build_reduction(model)?;
     let mut sys_of_dof = vec![usize::MAX; n];
     let mut sys_to_dof: Vec<usize> = Vec::new();
     for pos in 0..model.n_nodes() {
         for c in 0..model.ndf {
             let d = model.dof_index(pos, c);
-            if states[pos][c] == DofState::Active || model.has_spring(pos, c) {
+            let in_mpc = mpc.as_ref().map(|m| m.is_mpc_dof(d)).unwrap_or(false);
+            if states[pos][c] == DofState::Active || model.has_spring(pos, c) || in_mpc {
                 sys_of_dof[d] = sys_to_dof.len();
                 sys_to_dof.push(d);
             }
@@ -604,6 +698,22 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
     // 允许 ns == n_fixed（全部自由度都被约束/指定）：此时方程组是单位阵，
     // 解严格等于指定位移，反力仍有意义 —— 纯支座沉降问题就是这种形态。
 
+    // 从自由度不能同时是指定位移（`Model::add_mpc` / `set_constraint` 已双向
+    // 拒绝；这里兜底，防止绕过 API 直接改 `Model::mpcs`）。
+    if let Some(red) = &mpc {
+        for row in &red.slaves {
+            if fixed[row.slave] {
+                let ndf = model.ndf;
+                return Err(FemError::Invalid(format!(
+                    "节点 {} 的自由度 {} 既是 MPC 从自由度又是指定位移：\
+                     从自由度已被消元，不能再钉一个值（过约束）",
+                    model.node(row.slave / ndf).id,
+                    row.slave % ndf
+                )));
+            }
+        }
+    }
+
     // 用户指定的节点集中质量
     for pos in 0..model.n_nodes() {
         for c in 0..model.ndf {
@@ -624,6 +734,102 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
         }
     }
 
+    // ---- 4. MPC：从自由度消元（静力凝聚）
+    //
+    //   K' = Tᵀ K T ,  f' = Tᵀ (f − K·g) ,  u = T·q + g
+    //
+    // 放在"装配完 / 约束集合建好之后、各求解器施加指定位移之前"，这样
+    // 「非零指定位移把耦合项移到右端」与「约束行换单位行」的既有逻辑原样
+    // 作用在**凝聚后**的保留自由度系统上（推导见 `crate::mpc` 文档 §2）。
+    let mut f_mpc = vec![0.0f64; n];
+    let (asm, sys_to_dof, ns) = match &mpc {
+        None => (asm, sys_to_dof, ns),
+        Some(red) => {
+            // 4a. 保留（非从）系统自由度：凝聚后方程组的未知量
+            let mut red_of_sys = vec![usize::MAX; ns];
+            let mut red_to_dof: Vec<usize> = Vec::with_capacity(ns);
+            for (si, &gi) in sys_to_dof.iter().enumerate() {
+                if !red.is_slave(gi) {
+                    red_of_sys[si] = red_to_dof.len();
+                    red_to_dof.push(gi);
+                }
+            }
+            let nr = red_to_dof.len();
+            if nr == 0 {
+                return Err(FemError::Invalid(
+                    "MPC 消元后没有剩余自由度：所有未知量都被消去".into(),
+                ));
+            }
+
+            // 4b. 变换矩阵 T 的行：系统自由度 → [(保留自由度, 系数)]
+            //
+            // 非从自由度：`T[i][i] = 1`（单元素行）；
+            // 从自由度：展开后的主自由度系数（传递闭包已保证主自由度是保留的）。
+            let mut rows: Vec<Vec<(usize, f64)>> = Vec::with_capacity(ns);
+            for si in 0..ns {
+                let gi = sys_to_dof[si];
+                match red.row(gi) {
+                    None => rows.push(vec![(red_of_sys[si], 1.0)]),
+                    Some(r) => {
+                        let mut row = Vec::with_capacity(r.masters.len());
+                        for &(m, c) in &r.masters {
+                            let msi = sys_of_dof[m];
+                            if msi == usize::MAX || red_of_sys[msi] == usize::MAX {
+                                return Err(FemError::Invalid(format!(
+                                    "MPC 从自由度 {} 的主自由度 {m} 不在方程组里（内部错误）",
+                                    gi
+                                )));
+                            }
+                            row.push((red_of_sys[msi], c));
+                        }
+                        rows.push(row);
+                    }
+                }
+            }
+
+            // 4c. 对称展开（下三角 → 完整），用于 K·g 与 TᵀKT
+            let full = expand_symmetric(&asm);
+
+            // 4d. g：从自由度的常数项偏移（非从自由度恒 0）
+            let g: Vec<f64> = sys_to_dof
+                .iter()
+                .map(|&gi| red.row(gi).map(|r| r.rhs).unwrap_or(0.0))
+                .collect();
+            let mut kg = vec![0.0f64; ns];
+            for &(i, j, v) in &full.entries {
+                kg[i] += v * g[j];
+            }
+
+            // 4e. f' = Tᵀ (f − K·g)
+            for si in 0..ns {
+                let gi = sys_to_dof[si];
+                let f = f_applied[gi] + f_equiv[gi] - kg[si];
+                for &(m, c) in &rows[si] {
+                    f_mpc[red_to_dof[m]] += c * f;
+                }
+            }
+
+            // 4f. K' = Tᵀ K T（只装下三角；T 的行就是 rows）
+            //
+            // 遍历**对称展开后**的 K：条目 (i,j) 对 (a,b) ∈ rows[i]×rows[j]
+            // 贡献 `K_ij·ca·cb`；只保留 a ≥ b 即下三角。条目 (j,i) 会把
+            // 转置位置的贡献补齐，所以不会漏也不会重。
+            let mut reduced = CooAssembler::new(nr);
+            for &(i, j, v) in &full.entries {
+                for &(a, ca) in &rows[i] {
+                    for &(b, cb) in &rows[j] {
+                        if a < b {
+                            continue;
+                        }
+                        reduced.add(a, b, v * ca * cb);
+                    }
+                }
+            }
+
+            (reduced, red_to_dof, nr)
+        }
+    };
+
     Ok(Assembly {
         asm,
         prescribed,
@@ -636,6 +842,8 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
         n,
         ns,
         assembly_ms,
+        f_mpc,
+        mpc,
     })
 }
 
@@ -660,15 +868,17 @@ fn solve_with_ldlt(model: &Model, assembly: &Assembly) -> Result<LinearResult> {
         asm,
         sys_to_dof,
         fixed,
-        f_applied,
-        f_equiv,
+        f_applied: _,
+        f_equiv: _,
         mass,
         n,
         ns,
         assembly_ms,
         prescribed,
-        // 弹簧刚度统一由 `recover_results` 通过 `assembly` 读取
+        // 弹簧刚度 / MPC 消元表统一由 `recover_results` 通过 `assembly` 读取
         spring_k: _,
+        f_mpc: _,
+        mpc: _,
     } = assembly;
     let (n, ns) = (*n, *ns);
     let t_total = Instant::now();
@@ -699,7 +909,7 @@ fn solve_with_ldlt(model: &Model, assembly: &Assembly) -> Result<LinearResult> {
         // 约束自由度：RHS = 指定位移值（0 即普通固定）
         rhs[si] = match prescribed[gi] {
             Some(v) => v,
-            None => f_applied[gi] + f_equiv[gi],
+            None => assembly.rhs_load(gi),
         };
     }
     // ⚠️ 指定位移（非零约束）必须把耦合项移到右端项：
@@ -741,14 +951,20 @@ fn solve_with_ldlt(model: &Model, assembly: &Assembly) -> Result<LinearResult> {
     for (si, &gi) in sys_to_dof.iter().enumerate() {
         solution[gi] = sol[si];
     }
+    // MPC 从自由度回代：u_s = Σ coef·u_master + rhs
+    if let Some(red) = &assembly.mpc {
+        red.expand(&mut solution);
+    }
 
-    // 反力 / 弹簧力 / 逐单元端力（统一口径，见 recover_results）
-    let (reactions, spring_forces, element_forces) = recover_results(model, assembly, &solution)?;
+    // 反力 / 弹簧力 / MPC 约束力 / 逐单元端力（统一口径，见 recover_results）
+    let (reactions, spring_forces, element_forces, mpc_forces) =
+        recover_results(model, assembly, &solution)?;
 
     Ok(LinearResult {
         displacements: solution,
         reactions,
         spring_forces,
+        mpc_forces,
         element_forces,
         mass: mass.clone(),
         n_dofs: n,
@@ -779,19 +995,30 @@ fn solve_with_block_amg(
     opts: IterativeOptions,
 ) -> Result<LinearResult> {
     let ndf = model.ndf;
+    // 块 AMG 依赖"系统自由度 = 节点数 × ndf"的块结构（固定自由度用 λ·I 投影），
+    // MPC 消元会打乱这个结构 ⇒ 显式拒绝，绝不静默忽略约束。
+    if assembly.mpc.is_some() {
+        return Err(FemError::NotImplemented(
+            "块 AMG（NodalBlock）不支持 MPC：它依赖\"系统自由度 = 节点数 × ndf\"\
+             的块结构，而 MPC 消元会改变自由度个数。请改用默认 AMG（RS/SA/聚合）\
+             或直接法。",
+        ));
+    }
     let Assembly {
         asm,
         sys_to_dof,
         fixed,
-        f_applied,
-        f_equiv,
+        f_applied: _,
+        f_equiv: _,
         mass,
         n,
         ns,
         assembly_ms,
         prescribed,
-        // 弹簧刚度统一由 `recover_results` 通过 `assembly` 读取
+        // 弹簧刚度 / MPC 消元表统一由 `recover_results` 通过 `assembly` 读取
         spring_k: _,
+        f_mpc: _,
+        mpc: _,
     } = assembly;
     let (n, ns) = (*n, *ns);
     let t_total = Instant::now();
@@ -841,7 +1068,7 @@ fn solve_with_block_amg(
                 }
                 0.0
             }
-            None => f_applied[gi] + f_equiv[gi],
+            None => assembly.rhs_load(gi),
         };
     }
 
@@ -879,13 +1106,15 @@ fn solve_with_block_amg(
         solution[gi] = x[si];
     }
 
-    // 反力 / 弹簧力 / 逐单元端力：与直接法完全一致
-    let (reactions, spring_forces, element_forces) = recover_results(model, assembly, &solution)?;
+    // 反力 / 弹簧力 / MPC 约束力 / 逐单元端力：与直接法完全一致
+    let (reactions, spring_forces, element_forces, mpc_forces) =
+        recover_results(model, assembly, &solution)?;
 
     Ok(LinearResult {
         displacements: solution,
         reactions,
         spring_forces,
+        mpc_forces,
         element_forces,
         mass: mass.clone(),
         n_dofs: n,
@@ -906,7 +1135,14 @@ fn solve_with_block_amg(
 }
 
 /// 模态分析用的装配（自由自由度上的 K、M 对角与排序）。
+///
+/// 模态 / 瞬态 / 屈曲 / P-Δ 全走这里。**不支持 MPC**：这些分析的质量矩阵是
+/// **集中对角阵**，而 MPC 消元会给出 `M' = Tᵀ M T`（主自由度的转动惯量耦合项
+/// 使 `M'` 不再对角），当前 `ModalAssembly` / Newmark 的存储形态接不住；
+/// 消元后的 `K'` 还改变了自由度个数，模态振型回代也需要额外展开。
+/// 因此模型含 MPC 时显式报 `NOT_IMPLEMENTED`，而不是静默忽略约束。
 pub fn assemble_for_modal(model: &Model) -> Result<crate::modal::ModalAssembly> {
+    crate::mpc::ensure_no_mpc(model)?;
     let asm = assemble(model, &Loads::new(), 0.0)?;
     let Assembly {
         asm: coo,
@@ -980,15 +1216,17 @@ fn solve_with_assembly(
         asm,
         sys_to_dof,
         fixed,
-        f_applied,
-        f_equiv,
+        f_applied: _,
+        f_equiv: _,
         mass,
         n,
         ns,
         assembly_ms,
         prescribed,
-        // 弹簧刚度统一由 `recover_results` 通过 `assembly` 读取
+        // 弹簧刚度 / MPC 消元表统一由 `recover_results` 通过 `assembly` 读取
         spring_k: _,
+        f_mpc: _,
+        mpc: _,
     } = assembly;
     let n = *n;
     let ns = *ns;
@@ -1000,7 +1238,7 @@ fn solve_with_assembly(
         // 约束自由度：RHS = 指定位移值（0 即普通固定）
         rhs[si] = match prescribed[gi] {
             Some(v) => v,
-            None => f_applied[gi] + f_equiv[gi],
+            None => assembly.rhs_load(gi),
         };
     }
     // ⚠️ 指定位移（非零约束）必须把耦合项移到右端项：
@@ -1158,13 +1396,20 @@ fn solve_with_assembly(
         }
     }
 
-    // ---- 6. 反力 / 弹簧力 / 逐单元端力（统一口径，见 recover_results）
-    let (reactions, spring_forces, element_forces) = recover_results(model, assembly, &solution)?;
+    // MPC 从自由度回代：u_s = Σ coef·u_master + rhs（直接法/迭代法/块 AMG 统一在此）
+    if let Some(red) = &assembly.mpc {
+        red.expand(&mut solution);
+    }
+
+    // ---- 6. 反力 / 弹簧力 / MPC 约束力 / 逐单元端力（统一口径，见 recover_results）
+    let (reactions, spring_forces, element_forces, mpc_forces) =
+        recover_results(model, assembly, &solution)?;
 
     Ok(LinearResult {
         displacements: solution,
         reactions,
         spring_forces,
+        mpc_forces,
         element_forces,
         mass: mass.clone(),
         n_dofs: n,
