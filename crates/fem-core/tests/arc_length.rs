@@ -443,12 +443,15 @@ fn williams_toggle_arc_length_full_path() {
 
 #[test]
 fn williams_toggle_arc_length_matches_displacement_control_3d() {
-    // 3D 粗网格的位移控制参考（2D/3D 交叉验证沿用基准做法）
+    // 3D 粗网格的位移控制参考：**一次** 40 步的位移加载（λ 与指定位移同步缓升），
+    // 逐收敛步恢复"所需外荷载 = 该自由度内力"。3D 共旋单元在 debug 构建下每次
+    // 装配 ~10 ms，所以不做 500 步扫法；但必须**缓升**——从 0 一步跳到目标位移
+    // 的 Newton 会在极限点后落到远分支，扫不出真实的 P_first（实测会低估 34%）。
     let mut t = build_toggle_3d(2);
-    t.model.prescribe(t.apex, 1, -0.20).unwrap();
-    let r = solve_static_nonlinear(&t.model, &Loads::new(), &nl_opts(200, 40)).unwrap();
+    t.model.prescribe(t.apex, 1, -0.07).unwrap();
+    let rr = solve_static_nonlinear(&t.model, &Loads::new(), &nl_opts(40, 40)).unwrap();
     let dof = t.apex_dof;
-    let sweep: Vec<(f64, f64)> = r
+    let sweep: Vec<(f64, f64)> = rr
         .step_history
         .iter()
         .map(|s| {
@@ -463,9 +466,9 @@ fn williams_toggle_arc_length_matches_displacement_control_3d() {
     let t2 = build_toggle_3d(2);
     let mut loads = Loads::new();
     loads.insert((t2.apex, 1), -p3);
-    let o = arc_opts(120, 50, 0.05);
+    let o = arc_opts(60, 50, 0.05);
     let a = solve_arc_length(&t2.model, &loads, &o).unwrap();
-    print_path("Williams 3D 弧长", &a, &t2.model, t2.apex, 1, -1.0, 10);
+    print_path("Williams 3D 弧长", &a, &t2.model, t2.apex, 1, -1.0, 6);
     let path = pt_path(&a, &t2.model, t2.apex, 1, -1.0);
     let (l_max, _u_max, idx) = first_lambda_max(&path);
     println!("3D：位移控制 P_first={p3:.6e}，弧长法 λ_max={l_max:.6}（P={:.4e}）", l_max * p3);
@@ -727,6 +730,8 @@ fn build_lee_2d(n: usize) -> LeeFrame {
 
 #[test]
 fn lee_frame_arc_length_full_path() {
+    // 2D 共旋 n=20：极限荷载 18.580（NAFEMS 18.552，0.15%）。n=10 只有
+    // 18.660（0.58%），超出 0.5% 容差，故用 n=20。
     let n = 20;
     let lee = build_lee_2d(n);
     let mut loads = Loads::new();
@@ -738,11 +743,12 @@ fn lee_frame_arc_length_full_path() {
     let path = pt_path(&r, &lee.model, lee.load_node, 1, -1.0);
 
     assert!(r.converged, "应完成 200 步：{:?}", r.failure);
-    let (l_max, u_lim, idx) = first_lambda_max(&path);
+    let (l_disc, _u_disc, idx) = first_lambda_max(&path);
+    let (l_max, u_lim) = limit_point_quadratic(&path, idx);
     let load_n = l_max; // 参考荷载就是 P_ref
     println!(
-        "  Lee 极限点：P_lim={:.4} N（归一化 {load_n:.4}），u_y/L={:.5}",
-        l_max * LEE_P_REF,
+        "  Lee 极限点：离散 λ_max={l_disc:.4} @ u/L={:.5}；插值 λ*={load_n:.4} @ u_y/L={:.5}",
+        _u_disc / LEE_L,
         u_lim / LEE_L
     );
     println!("  NAFEMS 参考：归一化 {LEE_REF_LIMIT_LOAD:.3}，u_y/L={LEE_REF_LIMIT_DISP:.3}");
@@ -827,6 +833,40 @@ fn lee_frame_arc_length_full_path() {
     );
     assert_rel(u_interp, 0.784, 3e-2, "Lee 第二参考点 u/L 插值");
     check_continuity("Lee", &r, lee.load_dof);
+}
+
+#[test]
+fn arch_non_adaptive_keeps_radius_and_defaults() {
+    // 缺省值约定
+    let d = ArcLengthOptions::default();
+    assert_eq!(d.max_steps, 100);
+    assert_eq!(d.max_iter, 50);
+    assert_eq!(d.tol, 1e-8);
+    assert!(d.adaptive);
+    assert!(d.psi > 0.0);
+
+    // adaptive = false：半径恒定（前几步远离极限点，必然收敛）
+    let (p_cr, _) = arch_critical();
+    let a = build_arch(false);
+    let mut loads = Loads::new();
+    loads.insert((a.apex, 1), -p_cr);
+    let mut o = arc_opts(5, 40, 0.02);
+    o.adaptive = false;
+    let r = solve_arc_length(&a.model, &loads, &o).unwrap();
+    assert!(r.converged, "{:?}", r.failure);
+    assert_eq!(r.steps, 5);
+    for (k, &ds) in r.arc_lengths.iter().enumerate() {
+        assert!(
+            (ds - r.initial_radius).abs() <= 1e-14 * r.initial_radius,
+            "非自适应第 {} 步半径 {ds:.6e} ≠ 初始 {:.6e}",
+            k + 1,
+            r.initial_radius
+        );
+    }
+    println!(
+        "\n非自适应：{} 步半径恒为 {:.6e}（λ={:.6}→{:.6}）",
+        r.steps, r.initial_radius, r.path[0].load_factor, r.path[r.steps].load_factor
+    );
 }
 
 // ===========================================================================
