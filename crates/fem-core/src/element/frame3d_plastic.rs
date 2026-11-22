@@ -477,7 +477,7 @@ impl Frame3DPlastic {
         let mut h = [0.0f64; 4];
         for (a, &dof) in HINGE_DOF.iter().enumerate() {
             let diag = k_local[dof * 12 + dof];
-            if self.capacities[a] > 0.0 && !(diag > 0.0) {
+            if self.capacities[a] > 0.0 && (diag <= 0.0 || !diag.is_finite()) {
                 return Err(FemError::DegenerateElement(format!(
                     "frame3d_plastic {}: 铰 {a} 的弹性转动刚度 {} 非正，\
                      无法定义塑性铰参考刚度（检查 Iy/Iz 与截面）",
