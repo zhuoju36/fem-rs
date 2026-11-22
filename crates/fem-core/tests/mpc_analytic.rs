@@ -125,6 +125,22 @@ fn mpc_single_rigid_link_matches_hand_calc() {
     // 整体平衡：只有节点 1 是支座 ⇒ ΣR = −P
     assert_rel(r.reactions[0], -p, 1e-12, "整体平衡 ΣR = −ΣF");
 
+    // ---- 荷载加在**从自由度**上：经 Tᵀ 凝聚到主自由度，结果完全相同 ----
+    //
+    // 验证 `f' = Tᵀ(f − K·g)` 里的荷载凝聚（真实集中荷载与单元等效节点荷载
+    // 走同一条路径；分布荷载的 `f_equiv` 在装配里同数组相加）。
+    let mut loads_slave = Loads::new();
+    loads_slave.insert((3, 0), p);
+    let rs = solve_linear(&build(true), &loads_slave).unwrap();
+    assert_rel(rs.displacements[1], u, 1e-14, "荷载在从节点：u₂ 不变");
+    assert_rel(rs.displacements[2], u, 1e-14, "荷载在从节点：u₃ 不变");
+    assert_rel(rs.reactions[0], -p, 1e-14, "荷载在从节点：固定端反力不变");
+    // 荷载移到从节点后，约束力把荷载直接平衡掉：Q₃ = f_int[3] − P = P/2 − P
+    assert_rel(rs.mpc_forces[2], -p / 2.0, 1e-14, "荷载在从节点：Q₃ = P/2 − P");
+    // 两根杆仍然各 P/2（刚性连杆把力传给主节点）
+    assert_rel(rs.element_forces[0].local[1], p / 2.0, 1e-13, "荷载在从节点：杆 1 轴力");
+    assert_rel(rs.element_forces[1].local[1], p / 2.0, 1e-13, "荷载在从节点：杆 2 轴力");
+
     // 无 MPC 模型（同样荷载）：u₂ = PL/EA、u₃ = 0，杆 1 承担全部荷载
     let r0 = solve_linear(&build(false), &loads).unwrap();
     assert_rel(r0.displacements[1], p * l / (e * a), 1e-12, "无 MPC 时 u₂");

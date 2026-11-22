@@ -224,7 +224,7 @@ fn recover_results(
 ///
 /// **同时**承担 MPC 的能力边界断言：非线性静力 / 弧长法**自建装配**、不做
 /// 从自由度消元（它们只调用本函数与 [`add_spring_terms`]）。模型含 MPC 时在
-/// 入口处显式报 `NOT_IMPLEMENTED`（见 [`crate::mpc::ensure_no_mpc`]），
+/// 入口处显式报 `NOT_IMPLEMENTED`（见 `crate::mpc::ensure_no_mpc`），
 /// 绝不静默忽略约束 —— 那会给出"约束看起来存在、结果却是错的"的假象。
 pub(crate) fn check_spring_constraint_conflicts(model: &Model) -> Result<()> {
     crate::mpc::ensure_no_mpc(model)?;
