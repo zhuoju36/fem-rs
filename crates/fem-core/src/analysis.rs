@@ -183,6 +183,94 @@ fn recover_results(
     Ok((reactions, spring_forces, element_forces))
 }
 
+/// 校验"弹簧支座"与"位移约束"不在同一自由度上（求解入口的**防御性断言**）。
+///
+/// `Model::add_spring` / `Model::set_constraint` 已双向拒绝这种组合，因此正常
+/// 建模路径下本函数不会报错。它存在的原因是：**每个**求解入口（非线性/弧长/
+/// P-Δ/模态/时程/屈曲）在装配前都重新分类自由度，若将来建模 API 变化或有人
+/// 绕过 `Model` 的校验，弹簧会被静默地叠到约束自由度上（物理上矛盾，
+/// 且弹簧力永远无法平衡）。这里显式报 `INVALID_MODEL` 而不是静默忽略。
+pub(crate) fn check_spring_constraint_conflicts(model: &Model) -> Result<()> {
+    for pos in 0..model.n_nodes() {
+        for c in 0..model.ndf {
+            if model.has_spring(pos, c) && model.is_fixed(pos, c) {
+                return Err(FemError::Invalid(format!(
+                    "节点 {} 的自由度 {c} 同时有弹簧支座（k = {:.6e}）与位移约束（{:.6e}）：\
+                     约束自由度上加弹簧在物理上矛盾，请二选一",
+                    model.node(pos).id,
+                    model.spring_stiffness(pos, c),
+                    model.constraint_value(pos, c).unwrap_or(0.0),
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 把**弹簧支座**对自由自由度方程组的贡献叠加进一次试探装配。
+///
+/// 弹簧不是单元，不产生 `f_int`、不贡献质量；它对该自由度方程的作用是：
+///
+/// ```text
+///   f_int[d] += k·u[d]      （弹簧内力，结构作用在地面上的力的相反数）
+///   K[d][d]  += k           （切线刚度对角）
+/// ```
+///
+/// 于是残差为 `R = λF − (Σ_单元 f_int + K_s·u)`，与线性路径 `K u = F` 中把
+/// `k` 加到对角完全等价（线性单元 + Newton 时两者逐位一致）。
+///
+/// **仅叠自由自由度**：`free_of[d] == usize::MAX`（被约束/指定位移/被剔除）
+/// 的自由度不叠加。约束 + 弹簧的组合已由 [`check_spring_constraint_conflicts`]
+/// 拦成 `INVALID_MODEL`，这里的 `debug_assert` 守住"分类必须把弹簧自由度纳入
+/// 自由集"这一不变量。
+pub(crate) fn add_spring_terms(
+    model: &Model,
+    u: &[f64],
+    free_of: &[usize],
+    fint: &mut [f64],
+    k: &mut CooAssembler,
+) {
+    for pos in 0..model.n_nodes() {
+        for c in 0..model.ndf {
+            let ks = model.spring_stiffness(pos, c);
+            if ks == 0.0 {
+                continue;
+            }
+            let d = model.dof_index(pos, c);
+            let fd = free_of[d];
+            debug_assert!(
+                fd != usize::MAX,
+                "弹簧自由度 d={d} 不在自由自由度集合里（被约束或剔除）：\
+                 分类逻辑必须把 `has_spring` 的自由度纳入方程组"
+            );
+            if fd == usize::MAX {
+                continue;
+            }
+            fint[fd] += ks * u[d];
+            k.add(fd, fd, ks);
+        }
+    }
+}
+
+/// 弹簧力 `k·u`（长度 = 总自由度数；仅弹簧支座自由度非零）。
+///
+/// 符号：**与位移同号**（结构作用在弹簧/地面上的力），与
+/// [`LinearResult::spring_forces`] 完全同口径；对应反力为 `−k·u`。
+/// 弹簧不是单元，因此该向量**不**包含在 `element_forces` 里。
+pub(crate) fn spring_forces(model: &Model, u: &[f64]) -> Vec<f64> {
+    let n = model.n_dofs();
+    let mut out = vec![0.0f64; n];
+    for pos in 0..model.n_nodes() {
+        for c in 0..model.ndf {
+            let ks = model.spring_stiffness(pos, c);
+            if ks != 0.0 {
+                out[model.dof_index(pos, c)] = ks * u[model.dof_index(pos, c)];
+            }
+        }
+    }
+    out
+}
+
 /// 线性静力分析结果。
 #[derive(Debug, Clone)]
 pub struct LinearResult {
