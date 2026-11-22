@@ -487,10 +487,93 @@ fn displacement_norm(u: &[f64]) -> f64 {
 }
 
 /// 非线性静力分析（Newton–Raphson + 载荷增量 + 自动折半）。
-#[allow(clippy::too_many_lines)]
+///
+/// 从**未变形构形**（`u = 0`）出发，载荷因子 `λ` 从 0 单调加到 1。指定位移
+/// 也按同一条 `λ` 路径从 0 加到给定值。
+///
+/// 需要**往复/循环加载**（地震滞回、先推后拉）时用
+/// [`solve_static_nonlinear_from`] 从上一收敛构形**暖启动**——本函数每次调用
+/// 都从 `u = 0` 重新开始，对有状态单元（塑性铰）而言 `u = 0` 与已提交的塑性
+/// 转角不构成物理构形，反复调用会得到错误的加载路径。
 pub fn solve_static_nonlinear(
     model: &Model,
     loads: &crate::analysis::Loads,
+    opts: &NonlinearOptions,
+) -> Result<NonlinearResult> {
+    solve_static_nonlinear_impl(model, loads, None, opts)
+}
+
+/// **增量（暖启动）非线性静力分析**：从给定位移构形 `u_initial` 出发加载到
+/// `λ = 1`。
+///
+/// 与 [`solve_static_nonlinear`] 的唯一区别是**起点**：位移从 `u_initial`
+/// 出发，指定位移沿 `λ` 从 `u_initial[d]` **线性过渡**到目标值；
+/// `u_initial = 0` 时与 [`solve_static_nonlinear`] **逐位等价**。
+///
+/// ## 为什么需要它（往复加载的状态一致性）
+///
+/// 有状态单元（[`crate::element::frame3d_plastic::Frame3DPlastic`] 的塑性铰）
+/// 的内变量只按 `(已提交状态, 当前位移)` 的**增量**演化。若每次循环都从
+/// `u = 0` 重新开始，求解器会把"从零位移到目标位移"当作本次增量：`u = 0`
+/// 配上已存储的塑性转角并不是任何物理加载路径上的构形，返回映射会在零位移处
+/// 产生虚假的反向塑性流动，滞回环面积/耗能随之错误。
+///
+/// 暖启动把上一收敛构形的**全部位移**作为起点，于是每次调用只推进
+/// `u_initial → u_target` 这一段，与真实加载历史一致。典型用法：
+///
+/// ```text
+///   let mut u = vec![0.0; model.n_dofs()];
+///   for target in [0.1, 0.2, 0.1, 0.0, -0.1, 0.0, 0.1] {   // 三角波
+///       model.prescribe(node, comp, target)?;
+///       let r = solve_static_nonlinear_from(&model, &loads, &u, &opts)?;
+///       u = r.displacements;                              // 下一段起点
+///       // 记录 r.reactions / 单元端力 → 滞回环
+///   }
+/// ```
+///
+/// ## 语义
+///
+/// * 指定位移：第 k 个载荷步取 `u0[d] + λ_k·(v − u0[d])`（`λ` 从 0 到 1），
+///   因此 `λ = 0` 时构形就是 `u_initial`、`λ = 1` 时恰好等于目标值；
+/// * 外荷载：仍按 `λ` 从 0 加到 1（**不是**从上一荷载增量）。纯位移控制的
+///   循环加载应把 `loads` 置空；力控制的往复加载请改用指定位移控制，或
+///   对每个分支单独建模；
+/// * 其余（载荷步、自动折半、收敛判据、稳定性诊断、`commit`/`revert`）与
+///   [`solve_static_nonlinear`] 完全一致。
+///
+/// ## 错误
+///
+/// `u_initial.len()` 必须等于 `model.n_dofs()`。
+pub fn solve_static_nonlinear_from(
+    model: &Model,
+    loads: &crate::analysis::Loads,
+    u_initial: &[f64],
+    opts: &NonlinearOptions,
+) -> Result<NonlinearResult> {
+    let n = model.n_dofs();
+    if u_initial.len() != n {
+        return Err(FemError::Dimension(format!(
+            "增量非线性静力：初始位移长度 {} ≠ 总自由度数 {n}。\
+             请传入上一收敛构形的完整位移向量（NonlinearResult::displacements）",
+            u_initial.len()
+        )));
+    }
+    if u_initial.iter().any(|v| !v.is_finite()) {
+        return Err(FemError::Invalid(
+            "增量非线性静力：初始位移含非有限值（NaN/Inf）".into(),
+        ));
+    }
+    solve_static_nonlinear_impl(model, loads, Some(u_initial), opts)
+}
+
+/// [`solve_static_nonlinear`] / [`solve_static_nonlinear_from`] 的公共实现。
+///
+/// `u_initial = None` 等价于全零初始位移（即旧入口的语义，逐位一致）。
+#[allow(clippy::too_many_lines)]
+fn solve_static_nonlinear_impl(
+    model: &Model,
+    loads: &crate::analysis::Loads,
+    u_initial: Option<&[f64]>,
     opts: &NonlinearOptions,
 ) -> Result<NonlinearResult> {
     let t0 = Instant::now();
@@ -603,7 +686,14 @@ pub fn solve_static_nonlinear(
         .fold(0.0f64, |a, v| a.max(v.abs()))
         .max(1e-30);
 
-    let mut u = vec![0.0f64; n];
+    // 起点：旧入口从零位移开始；暖启动入口从上一收敛构形开始（见
+    // `solve_static_nonlinear_from` 的文档）。`u_initial = None` 时与旧实现
+    // **逐位一致**。
+    let mut u = match u_initial {
+        Some(u0) => u0.to_vec(),
+        None => vec![0.0f64; n],
+    };
+    let u_start: Option<Vec<f64>> = u_initial.map(<[f64]>::to_vec);
     let mut applied = 0.0f64;
     let dlam0 = 1.0 / opts.load_steps.max(1) as f64;
     let mut dlam = dlam0;
@@ -638,9 +728,15 @@ pub fn solve_static_nonlinear(
     while applied < 1.0 - 1e-12 {
         let target = (applied + dlam).min(1.0);
         let u_saved = u.clone();
-        // 指定位移按同一条 λ 路径加载（λ=0 时未变形，路径连续）
+        // 指定位移按同一条 λ 路径加载：
+        // * 旧入口（u_start = None）：`u[d] = λ·v`（λ=0 未变形，路径连续）；
+        // * 暖启动入口：`u[d] = u0[d] + λ·(v − u0[d])`（λ=0 即上一构形）。
+        //   逐位比较时 `None` 分支与旧实现完全相同。
         for &(d, v) in &prescribed {
-            u[d] = target * v;
+            u[d] = match &u_start {
+                Some(u0) => u0[d] + target * (v - u0[d]),
+                None => target * v,
+            };
         }
         let mut converged = false;
         let mut step_iters = 0usize;
