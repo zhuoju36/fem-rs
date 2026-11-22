@@ -94,9 +94,10 @@
 //!
 //! 每个铰保存 `{ θ_p, max|M| }`（[`HingeState`]）：
 //!
-//! * `θ_p` —— **塑性转角**（广义转角，与 [`Frame3D`] 的局部自由度同号；注意
-//!   `Frame3D` 的约定是物理绕 y 转角 `θ_y = −ry`，因此 `ry` 方向的塑性转角
-//!   带一个符号，但"`θ_p × 力臂`"给出的横向位移贡献方向仍与力同向，见
+//! * `θ_p` —— **构件侧塑性转角**：铰把节点转角与构件端面转角之差全部吸收，
+//!   即 `q_member = q_node + B·θ_p`。`θ_p > 0` 表示构件端面相对节点朝
+//!   正广义转角方向多转了 `θ_p`。因此对**柱脚固定**的悬臂柱，柱顶横向残余
+//!   位移就是 `θ_p × 力臂`（符号与加载方向一致，见
 //!   `tests/frame3d_plastic.rs` 的卸载验收）；
 //! * `max|M|` —— 历史最大铰弯矩绝对值（诊断/报告用，不参与本构）。
 //!
@@ -110,9 +111,12 @@
 //! # 3. 一致切线的推导
 //!
 //! 把 4 个塑性转角记为内部自由度 `θ_p ∈ R⁴`，`B` 是 12×4 的选择矩阵
-//! （`B` 的第 `a` 列在自由度 `HINGE_DOF[a]` 处为 1）。构件侧的"力学转角"
-//! 是 `q_m = q − B·θ_p`（节点转角减去塑性转角）。弹性梁的内力 `f = K·q_m`
-//! （`K` 为 12×12 局部弹性刚度），铰的弯矩就是 `M_a = (Bᵀf)_a`。
+//! （`B` 的第 `a` 列在自由度 `HINGE_DOF[a]` 处为 1）。铰的**构件侧**转角是
+//! `q_m = q + B·θ_p`（节点转角 + 塑性转角）。弹性梁的内力 `f = K·q_m`
+//! （`K` 为 12×12 局部弹性刚度）。铰的广义弯矩定义为与 `θ_p` **共轭**的
+//! `M_a = −(Bᵀf)_a`，这样塑性功 `M_a·dθ_p,a > 0` 与骨架
+//! `M = s·My + H·θ_p` 同号。（取负号是因为构件侧塑性转角与广义力在能量上
+//! 反号：`fᵀq_m = fᵀq + (Bᵀf)ᵀθ_p`，塑性耗散必须为正。）
 //!
 //! 对活动铰集 `A`，随动硬化的返回映射给出增量关系
 //!
@@ -121,7 +125,7 @@
 //! ```
 //!
 //! 其中 `K_AA = BᵀK B`（铰自由度子矩阵），`H_A = diag(α·K_e)`，`M_tr` 是用
-//! 已提交 `θ_p` 做的弹性预测弯矩。由 `f = K(q − Bθ_p(θ_p(q)))` 对 `q` 求导：
+//! 已提交 `θ_p` 做的弹性预测弯矩。由 `f = K(q + Bθ_p(θ_p(q)))` 对 `q` 求导：
 //!
 //! ```text
 //!   K_t = K − K·B_A·(K_AA + H_A)⁻¹·B_Aᵀ·K
@@ -195,7 +199,7 @@ const YIELD_TOL: f64 = 1.0e-12;
 /// 单个塑性铰的状态量。
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct HingeState {
-    /// **塑性转角**（广义转角，`rad`；与局部自由度同号）。
+    /// **构件侧塑性转角**（`rad`；`q_member = q_node + θ_p`，见模块文档 §2.1）。
     pub theta_p: f64,
     /// **历史最大铰弯矩绝对值**（`N·m`，诊断用，不参与本构）。
     pub max_abs_m: f64,
@@ -341,9 +345,11 @@ impl Frame3DPlastic {
     // 诊断访问器
     // ------------------------------------------------------------------
 
-    /// 当前（试探）**塑性转角**，顺序 `[rz_i, ry_i, rz_j, ry_j]`（`rad`）。
+    /// 当前（试探）**构件侧塑性转角**，顺序 `[rz_i, ry_i, rz_j, ry_j]`（`rad`）。
     ///
-    /// 注意 `ry` 分量的符号约定：`Frame3D` 的物理绕 y 转角 `θ_y = −ry`。
+    /// 定义见模块文档 §2.1：`q_member = q_node + B·θ_p`。对柱脚固定的悬臂柱，
+    /// 柱顶横向残余位移 = `θ_p × 力臂`（符号与加载方向一致）。注意 `ry`
+    /// 分量沿用 [`Frame3D`] 的广义转角约定（物理绕 y 转角 `θ_y = −ry`）。
     pub fn plastic_rotations(&self) -> [f64; 4] {
         self.state.borrow().trial.hinges.map(|h| h.theta_p)
     }
@@ -500,10 +506,11 @@ impl Frame3DPlastic {
         // 弹性预测：保持已提交的 θ_p，算出铰弯矩
         let mut qm = q_local.to_vec();
         for a in 0..4 {
-            qm[HINGE_DOF[a]] -= theta[a];
+            qm[HINGE_DOF[a]] += theta[a];
         }
         let f_tr = mat_vec(k_local, &qm);
-        let m_tr = [f_tr[5], f_tr[4], f_tr[11], f_tr[10]];
+        // 铰的广义弯矩与构件侧塑性转角共轭：M = −(Bᵀf)
+        let m_tr = [-f_tr[5], -f_tr[4], -f_tr[11], -f_tr[10]];
 
         // 初选活动集：考虑随动硬化背应力 β = H·θ_p
         let mut active = [false; 4];
@@ -564,13 +571,17 @@ impl Frame3DPlastic {
                 continue;
             }
 
-            // 施加增量，检查是否有非活动铰被推过屈服面
+            // 施加增量，检查是否有非活动铰被推过屈服面。
+            // q_m = q + B·(θ_committed + Δθ_active)
             let mut qm_new = q_local.to_vec();
+            for a in 0..4 {
+                qm_new[HINGE_DOF[a]] += theta[a];
+            }
             for (i, &a) in idx.iter().enumerate() {
-                qm_new[HINGE_DOF[a]] -= d[i];
+                qm_new[HINGE_DOF[a]] += d[i];
             }
             let f_new = mat_vec(k_local, &qm_new);
-            let m_new = [f_new[5], f_new[4], f_new[11], f_new[10]];
+            let m_new = [-f_new[5], -f_new[4], -f_new[11], -f_new[10]];
             let mut added = false;
             for a in 0..4 {
                 if active[a] || self.capacities[a] <= 0.0 {
@@ -663,7 +674,7 @@ impl Frame3DPlastic {
         if pristine {
             let (k_g, f_g) = self.elastic.tangent(ctx)?;
             let f_l = self.elastic.local_end_forces(ctx, &f_g)?;
-            let moments = [f_l[5], f_l[4], f_l[11], f_l[10]];
+            let moments = [-f_l[5], -f_l[4], -f_l[11], -f_l[10]];
             let yields = (0..4).any(|a| {
                 self.capacities[a] > 0.0
                     && moments[a].abs() > self.capacities[a] * (1.0 + YIELD_TOL)
@@ -699,7 +710,7 @@ impl Frame3DPlastic {
 
         let mut qm = q_local;
         for a in 0..4 {
-            qm[HINGE_DOF[a]] -= theta[a];
+            qm[HINGE_DOF[a]] += theta[a];
         }
         let f_local = mat_vec(&k_local, &qm);
         let kt = self.condensed_tangent(&k_local, &active, &h)?;
@@ -806,7 +817,7 @@ impl Element for Frame3DPlastic {
 
     fn local_end_forces(&self, ctx: &ElemCtx, f_global: &[f64]) -> Result<Vec<f64>> {
         // 未屈服（无塑性历史、当前也不屈服）时与 Frame3D 逐位一致；
-        // 有塑性历史时直接返回评估出的局部内力（f = K·(q − B·θ_p)）。
+        // 有塑性历史时直接返回评估出的局部内力（f = K·(q + B·θ_p)）。
         let ev = self.evaluate(ctx)?;
         if ev.exact_global.is_some() {
             self.elastic.local_end_forces(ctx, f_global)
