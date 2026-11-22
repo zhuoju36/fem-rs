@@ -13,6 +13,26 @@
 //!
 //! 第一项是**材料刚度**（沿杆轴），第二项是**几何刚度**（横向，拉力时为正 ⇒ 张力刚化）。
 //! 拉力下杆件横向变刚（弦/索的"张力刚化"），压力下变软直至失稳 —— 这正是几何非线性的本质。
+//!
+//! ## 空间维数 ≠ 模型 `ndf`
+//!
+//! 与线性 [`crate::element::truss::Truss`] 同口径：构造参数 `ndim` 是
+//! **空间维数**（`1` / `2` / `3`），不是模型的 `ndf`。本单元没有转角自由度，
+//! 恒取每节点前 `ndim` 个**平动**分量 `comps = 0..ndim`：
+//!
+//! ```text
+//!   Model::new(6) + TrussCorotational::new(…, ndim = 3)   // 6 自由度框架里加支撑
+//!   → comps = [0,1,2]（u/v/w），转角分量 3..5 与本单元无关
+//! ```
+//!
+//! 非法 `ndim`（`0` 或 `> 3`）在 [`TrussCorotational::validate`] 和所有使用
+//! 坐标/位移的入口（[`Element::tangent`] / [`Element::self_weight`] /
+//! [`Element::lumped_mass`] / [`TrussCorotational::axial_strain`]）显式返回
+//! `INVALID_MODEL`，**不会 panic**（旧版 `ndim = 6` 时 `p1[i]` 在 `i = 3`
+//! 处越界 panic）。
+//!
+//! 注意：本单元**未实现** [`Element::geometric_stiffness`]（线性特征值屈曲），
+//! 调用它返回 `NOT_IMPLEMENTED`，与"非法 ndim"是两类不同错误。
 
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
@@ -24,25 +44,71 @@ pub struct TrussCorotational {
     nodes: Vec<u32>,
     pub e: f64,
     pub area: f64,
-    ncomp: usize,
+    /// 空间维数 `1/2/3`（**不是**模型 `ndf`）。
+    ndim: usize,
+    /// 每节点使用的全局自由度分量，恒为 `0..ndim`。
     comps: Vec<usize>,
 }
 
 impl TrussCorotational {
-    pub fn new(id: u32, nodes: [u32; 2], e: f64, area: f64, ncomp: usize) -> Self {
+    /// 新建共旋桁架。
+    ///
+    /// * `ndim` —— **空间维数**，只能取 `1` / `2` / `3`；**不是模型的 `ndf`**。
+    ///   它决定几何计算用几个坐标分量（`x` / `x,y` / `x,y,z`），也决定本单元
+    ///   使用每节点前 `ndim` 个**平动**全局自由度分量 `comps = 0..ndim`。
+    ///
+    /// 在 `ndf > 3` 的模型（如 6 自由度的 frame3d 体系）里建支撑请传
+    /// `ndim = 3`（只取平动 `u/v/w`），不要把模型 `ndf` 传进来。
+    ///
+    /// 非法输入不在构造器报错（与其它单元一致，便于先建后校），由
+    /// [`TrussCorotational::validate`] / 各装配入口返回 `INVALID_MODEL`。
+    pub fn new(id: u32, nodes: [u32; 2], e: f64, area: f64, ndim: usize) -> Self {
         Self {
             id,
             nodes: nodes.to_vec(),
             e,
             area,
-            ncomp,
-            comps: (0..ncomp).collect(),
+            ndim,
+            comps: (0..ndim).collect(),
         }
+    }
+
+    /// 校验空间维数 `ndim`（由 `comps.len()` 体现）：必须在 `1..=3`，且
+    /// `comps == 0..len`。
+    ///
+    /// 返回 [`FemError::Invalid`]（错误码 `INVALID_MODEL`），消息里说明
+    /// "ndim 是空间维数、不是模型 ndf"。
+    pub fn validate(&self) -> Result<()> {
+        let ndim = self.comps.len();
+        if !(1..=3).contains(&ndim) {
+            return Err(FemError::Invalid(format!(
+                "truss_corot {} 的空间维数 ndim 必须为 1/2/3，实际为 {ndim}。\
+                 注意 ndim 是空间维数、不是模型 ndf：在 ndf>3 的模型里建共旋桁架请传 \
+                 ndim=3（只取每节点前 3 个平动分量 0..2），不要把模型 ndf 传进来",
+                self.id
+            )));
+        }
+        for (i, &c) in self.comps.iter().enumerate() {
+            if c != i {
+                return Err(FemError::Invalid(format!(
+                    "truss_corot {} 的自由度分量必须为 0..{ndim}（平动 u/v/w）且升序，\
+                     实际为 {:?}；请用 TrussCorotational::new 按空间维数构造",
+                    self.id, self.comps
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// 空间维数（`1/2/3`）。
+    pub fn ndim(&self) -> usize {
+        self.ndim
     }
 
     /// 当前构形：参考长度、当前长度、方向余弦、轴向应变、轴力。
     fn kinematics(&self, ctx: &ElemCtx) -> Result<(f64, f64, Vec<f64>, f64, f64)> {
-        let nc = self.ncomp;
+        self.validate()?;
+        let nc = self.ndim;
         let p0 = ctx.coords[0];
         let p1 = ctx.coords[1];
         let u = ctx.local_u();
@@ -66,7 +132,7 @@ impl TrussCorotational {
         Ok((l0, l, n, eps, force))
     }
 
-    /// 当前轴向应变（诊断用）。
+    /// 当前轴向应变（诊断用）。非法 `ndim` → `INVALID_MODEL`。
     pub fn axial_strain(&self, ctx: &ElemCtx) -> Result<f64> {
         Ok(self.kinematics(ctx)?.3)
     }
@@ -86,8 +152,9 @@ impl Element for TrussCorotational {
     }
 
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
+        self.validate()?;
         let (l0, l, n, _eps, force) = self.kinematics(ctx)?;
-        let nc = self.ncomp;
+        let nc = self.ndim;
         let n_dof = 2 * nc;
         // A = (EA/L₀)·n⊗n + (N/l)·(I − n⊗n)
         let ea = self.e * self.area / l0;
@@ -121,12 +188,14 @@ impl Element for TrussCorotational {
     }
 
     fn self_weight(&self, ctx: &ElemCtx, g: f64) -> Result<Vec<f64>> {
+        self.validate()?;
         let _ = (ctx, g);
-        Ok(vec![0.0; 2 * self.ncomp])
+        Ok(vec![0.0; 2 * self.ndim])
     }
 
     fn lumped_mass(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        self.validate()?;
         let _ = ctx;
-        Ok(vec![0.0; 2 * self.ncomp])
+        Ok(vec![0.0; 2 * self.ndim])
     }
 }

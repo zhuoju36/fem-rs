@@ -1,12 +1,36 @@
 //! **弹塑性桁架单元**：轴向本构由一维材料（[`Material1D`]）给出。
 //!
-//! 与线性 [`Truss`] 的区别：
+//! 与线性 [`crate::element::truss::Truss`] 的区别：
 //! * `set_trial(ctx)` 由当前位移算出轴向应变，调用材料返回 `(σ, E_t)`；
 //! * `tangent(ctx)` 返回**一致切线刚度** `E_t·A/L` 与内力 `σ·A`；
 //! * `commit()/revert()` 委托给材料（载荷步收敛/失败时由 Newton 框架调用）。
 //!
 //! 状态放在 `RefCell` 里以保持 `Element::tangent(&self, …)` 的签名不变
 //! （wasm 单线程，`RefCell` 无额外代价）。
+//!
+//! ## 空间维数 ≠ 模型 `ndf`
+//!
+//! 与 `Truss` / `TrussCorotational` 同口径：构造参数 `ndim` 是**空间维数**
+//! （`1` / `2` / `3`），**不是模型的 `ndf`**。本单元没有转角自由度，恒取每节点
+//! 前 `ndim` 个**平动**分量 `comps = 0..ndim`：
+//!
+//! * 长度与方向余弦只由**前 `ndim` 个全局坐标分量**计算（1D 只取 `x`、2D 取
+//!   `x,y`、3D 取 `x,y,z`），与 [`crate::element::truss::Truss`] 逐项一致。
+//!   旧版无论 `ncomp` 是多少都按 3D 坐标算长度/方向：2D 模型里两根节点如果
+//!   `z` 不同（例如从 3D 几何裁剪出来的平面模型），`ncomp = 2` 的杆会得到
+//!   3D 长度与 3D 方向余弦的 x/y 分量，与该杆实际能变形的 2D 自由度不自洽，
+//!   结果与同几何的 `Truss(ndim = 2)` **不一致**（静默偏差）。现已修正为按空间
+//!   维数计算。
+//! * 在 `ndf > 3` 的模型（如 6 自由度 frame3d 体系）里建支撑请传 `ndim = 3`
+//!   （只取平动 `u/v/w`），不要把模型 `ndf` 传进来。
+//!
+//! ## 非法输入
+//!
+//! 构造器不校验（与其它单元一致，便于先建后校）。非法 `ndim`（`0` 或 `> 3`）
+//! 在 [`TrussPlastic::validate`] 与所有使用坐标/位移的入口
+//! （[`Element::set_trial`] / [`Element::tangent`] / [`Element::self_weight`] /
+//! [`Element::lumped_mass`]）返回 `INVALID_MODEL`，不会 panic。注意本单元
+//! **未实现** [`Element::geometric_stiffness`]，调用它返回 `NOT_IMPLEMENTED`。
 
 use std::cell::RefCell;
 
@@ -21,9 +45,9 @@ pub struct TrussPlastic {
     nodes: Vec<u32>,
     /// 截面积
     pub area: f64,
-    /// 组件数（与模型 ndf 一致：1/2/3 维）
-    ncomp: usize,
-    /// 该单元使用的分量（`0..ncomp`）
+    /// 空间维数 `1/2/3`（**不是**模型 `ndf`）。
+    ndim: usize,
+    /// 该单元使用的分量，恒为 `0..ndim`。
     comps: Vec<usize>,
     material: RefCell<Box<dyn Material1D>>,
     /// 试探状态：`(应力, 切线模量)`
@@ -33,23 +57,57 @@ pub struct TrussPlastic {
 }
 
 impl TrussPlastic {
+    /// 新建弹塑性桁架。
+    ///
+    /// * `ndim` —— **空间维数**，只能取 `1` / `2` / `3`；**不是模型的 `ndf`**。
+    ///   它决定长度/方向用几个坐标分量，并决定 `comps = 0..ndim`。
     pub fn new(
         id: u32,
         nodes: [u32; 2],
         area: f64,
         material: Box<dyn Material1D>,
-        ncomp: usize,
+        ndim: usize,
     ) -> Self {
         Self {
             id,
             nodes: nodes.to_vec(),
             area,
-            ncomp,
-            comps: (0..ncomp).collect(),
+            ndim,
+            comps: (0..ndim).collect(),
             material: RefCell::new(material),
             state: RefCell::new((0.0, 0.0)),
             strain: RefCell::new(0.0),
         }
+    }
+
+    /// 校验空间维数 `ndim`：必须在 `1..=3`，且 `comps == 0..len`。
+    ///
+    /// 返回 [`FemError::Invalid`]（错误码 `INVALID_MODEL`）。
+    pub fn validate(&self) -> Result<()> {
+        let ndim = self.comps.len();
+        if !(1..=3).contains(&ndim) {
+            return Err(FemError::Invalid(format!(
+                "truss_plastic {} 的空间维数 ndim 必须为 1/2/3，实际为 {ndim}。\
+                 注意 ndim 是空间维数、不是模型 ndf：在 ndf>3 的模型里建弹塑性桁架请传 \
+                 ndim=3（只取每节点前 3 个平动分量 0..2），不要把模型 ndf 传进来",
+                self.id
+            )));
+        }
+        for (i, &c) in self.comps.iter().enumerate() {
+            if c != i {
+                return Err(FemError::Invalid(format!(
+                    "truss_plastic {} 的自由度分量必须为 0..{ndim}（平动 u/v/w）且升序，\
+                     实际为 {:?}；请用 TrussPlastic::new 按空间维数构造",
+                    self.id, self.comps
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// 空间维数（`1/2/3`）。
+    pub fn ndim(&self) -> usize {
+        self.ndim
     }
 
     /// 当前轴向应力。
@@ -63,11 +121,18 @@ impl TrussPlastic {
     }
 
     /// 长度与方向余弦。
+    ///
+    /// 只使用**前 `ndim` 个全局坐标分量**（1D → `x`、2D → `x,y`、3D → `x,y,z`），
+    /// 与 `Truss` 的空间维数语义一致；未使用的分量在方向向量里保持 `0`。
     fn geometry(&self, ctx: &ElemCtx) -> Result<(f64, [f64; 3])> {
+        let ndim = self.ndim;
         let p0 = ctx.coords[0];
         let p1 = ctx.coords[1];
-        let d = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
-        let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        let mut d = [0.0f64; 3];
+        for i in 0..ndim {
+            d[i] = p1[i] - p0[i];
+        }
+        let l = d.iter().take(ndim).map(|v| v * v).sum::<f64>().sqrt();
         if l < 1e-300 {
             return Err(FemError::DegenerateElement(format!(
                 "truss_plastic {} 长度为零",
@@ -92,9 +157,10 @@ impl Element for TrussPlastic {
     }
 
     fn set_trial(&self, ctx: &ElemCtx) -> Result<()> {
+        self.validate()?;
         let (l, c) = self.geometry(ctx)?;
         let u = ctx.local_u();
-        let nc = self.ncomp;
+        let nc = self.ndim;
         let mut elong = 0.0;
         for i in 0..nc {
             elong += (u[nc + i] - u[i]) * c[i];
@@ -107,9 +173,10 @@ impl Element for TrussPlastic {
     }
 
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
+        self.validate()?;
         let (l, c) = self.geometry(ctx)?;
         let (sigma, et) = *self.state.borrow();
-        let nc = self.ncomp;
+        let nc = self.ndim;
         let n = 2 * nc;
         // 几何矩阵 B：ε = (u2 − u1)·c / L
         let mut b = vec![0.0f64; n];
@@ -151,20 +218,15 @@ impl Element for TrussPlastic {
     }
 
     fn self_weight(&self, ctx: &ElemCtx, g: f64) -> Result<Vec<f64>> {
+        self.validate()?;
         // 弹塑性桁架不参与自重（质量由其他单元/节点质量提供）
         let _ = (ctx, g);
-        Ok(vec![0.0; 2 * self.ncomp])
+        Ok(vec![0.0; 2 * self.ndim])
     }
 
     fn lumped_mass(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        self.validate()?;
         let _ = ctx;
-        Ok(vec![0.0; 2 * self.ncomp])
-    }
-}
-
-/// 组件数被 `comps()` 固定为 3；若模型 ndf 较小由装配层裁剪。
-impl TrussPlastic {
-    pub fn ncomp(&self) -> usize {
-        self.ncomp
+        Ok(vec![0.0; 2 * self.ndim])
     }
 }

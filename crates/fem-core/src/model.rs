@@ -144,6 +144,12 @@ impl Model {
                 )));
             }
         }
+        // 单元对模型 ndf 的语义要求（例如 2D 框架必须 ndf == 3）。
+        //
+        // 上面的分量检查只保证"不越界"；2D 框架的 comps = [0,1,2] 是 (u,v,θz)，
+        // 放进 ndf = 6 的模型时分量 2 是平动 w 而不是转角，不会越界却会静默算错。
+        // 由单元自己声明这类要求（`Element::validate_model`），在这里早失败。
+        element.validate_model(self.ndf)?;
         self.elements.push(element);
         Ok(())
     }

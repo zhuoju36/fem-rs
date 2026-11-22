@@ -74,6 +74,11 @@ impl Element for Frame2DCorotational {
         &[0, 1, 2]
     }
 
+    /// 平面框架要求模型 `ndf == 3`（`comps` 的 `θz` 只在 3 自由度模型里是转角）。
+    fn validate_model(&self, ndf: usize) -> Result<()> {
+        super::frame2d::check_plane_frame_ndf("frame2d_corot", self.id, ndf)
+    }
+
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
         let f0 = self.corotational_force(ctx)?;
         // 数值一致切线（中心差分）。
