@@ -203,7 +203,9 @@
 
 use web_time::Instant;
 
-use crate::analysis::{ElementForces, Loads};
+use crate::analysis::{
+    add_spring_terms, check_spring_constraint_conflicts, spring_forces, ElementForces, Loads,
+};
 use crate::assembly::CooAssembler;
 use crate::element::ElemCtx;
 use crate::error::{FemError, Result};
@@ -283,6 +285,10 @@ pub struct ArcLengthPoint {
     pub displacements: Vec<f64>,
     /// 反力（仅被约束自由度非零；`R = f_int − λ·F_ext`）
     pub reactions: Vec<f64>,
+    /// **弹簧力** `k·u`（长度 = 总自由度数；仅弹簧支座自由度非零，口径同
+    /// [`crate::nonlinear::NonlinearResult::spring_forces`]：与位移同号 =
+    /// 结构作用在地面上的力）。
+    pub spring_forces: Vec<f64>,
     /// 该构形下的逐单元局部端力（口径同 [`ElementForces`]）
     pub element_forces: Vec<ElementForces>,
     /// 该增量步的 Newton 迭代次数
@@ -323,6 +329,12 @@ pub struct ArcLengthResult {
     pub residual_history: Vec<Vec<f64>>,
     /// 是否检测到失稳：负主元数在路径上增加过（跨过极限点的切线判据）
     pub instability_detected: bool,
+    /// **末态弹簧力** `k·u`（长度 = 总自由度数；口径同
+    /// [`crate::nonlinear::NonlinearResult::spring_forces`]）。
+    ///
+    /// 恒等于 `path.last().spring_forces`；逐点弹簧力见
+    /// [`ArcLengthPoint::spring_forces`]。
+    pub final_spring_forces: Vec<f64>,
     /// 路径上的**载荷极限点**在 `path` 里的下标（`λ` 的局部极大）。
     ///
     /// 含反向后的极小（`λ` 的局部极小）**不**列入；判断下降段/二次上升请看
@@ -435,6 +447,8 @@ fn assemble(
             });
         }
     }
+    // 节点弹簧：残差加 `k·u`、切线对角加 `k`（仅自由自由度）
+    add_spring_terms(model, u, free_of, &mut fint, &mut k);
     Ok(Assembled {
         k,
         fint,
@@ -568,6 +582,7 @@ struct StepData {
     /// `None` = 收敛构形的切线奇异到不可分解（稳定性边界）
     negative_pivots: Option<usize>,
     reactions: Vec<f64>,
+    spring_forces: Vec<f64>,
     element_forces: Vec<ElementForces>,
 }
 
@@ -805,12 +820,16 @@ fn attempt_step(
     let full = cx.assemble(&u, true)?;
     let np = tangent_negative_pivots(&full.k, nf);
     let fint_all = full.fint_all.expect("want_forces 应给出全量内力");
+    let spring_forces_v = spring_forces(cx.model, &u);
     let mut reactions = vec![0.0f64; n];
     for pos in 0..cx.model.n_nodes() {
         for c in 0..cx.model.ndf {
+            let d = cx.model.dof_index(pos, c);
             if cx.model.constraint_value(pos, c).is_some() {
-                let d = cx.model.dof_index(pos, c);
                 reactions[d] = fint_all[d] - lam * cx.f_ext_all[d];
+            } else if cx.model.has_spring(pos, c) {
+                // R = −k·u（与线性路径同口径）
+                reactions[d] = -spring_forces_v[d];
             }
         }
     }
@@ -827,6 +846,7 @@ fn attempt_step(
         achieved_radius,
         negative_pivots: np,
         reactions,
+        spring_forces: spring_forces_v,
         element_forces: full.forces.expect("want_forces 应给出端力"),
     }))
 }
@@ -885,6 +905,9 @@ pub fn solve_arc_length(
     let t0 = Instant::now();
     let n = model.n_dofs();
 
+    // 弹簧支座 + 位移约束的防御性断言（Model API 已双向拒绝）
+    check_spring_constraint_conflicts(model)?;
+
     // ---------- 参数校验 ----------
     if !(opts.psi.is_finite() && opts.psi > 0.0) {
         return Err(FemError::Invalid(format!(
@@ -926,7 +949,8 @@ pub fn solve_arc_length(
                     }
                 }
                 None => {
-                    if *st == DofState::Active {
+                    // 与线性/非线性路径同口径：挂了弹簧的自由度必须进入方程组
+                    if *st == DofState::Active || model.has_spring(pos, c) {
                         free_of[d] = free.len();
                         free.push(d);
                     }
@@ -1017,6 +1041,7 @@ pub fn solve_arc_length(
             load_factor: 0.0,
             displacements: u0.clone(),
             reactions,
+            spring_forces: spring_forces(model, &u0),
             element_forces: sys.forces.expect("want_forces"),
             iterations: 0,
             negative_pivots: np,
@@ -1082,6 +1107,7 @@ pub fn solve_arc_length(
                         load_factor: data.lam,
                         displacements: data.u.clone(),
                         reactions: data.reactions,
+                        spring_forces: data.spring_forces,
                         element_forces: data.element_forces,
                         iterations: data.iters,
                         negative_pivots: np,
@@ -1176,6 +1202,11 @@ pub fn solve_arc_length(
 
     Ok(ArcLengthResult {
         converged: failure.is_none() && steps == opts.max_steps,
+        // 末态弹簧力 = 最后一个路径点的弹簧力（path 至少含初始点）
+        final_spring_forces: path
+            .last()
+            .map(|p| p.spring_forces.clone())
+            .unwrap_or_else(|| vec![0.0f64; n]),
         path,
         steps,
         total_iterations: total_iters,
