@@ -2,6 +2,21 @@
 //!
 //! 线性弹性、仅承受轴力；2D/3D 情形按方向余弦投影到全局坐标系。
 //! 后续 Phase 4 将在此基础上增加**共旋（co-rotational）几何非线性**分支。
+//!
+//! ## 空间维数 ≠ 模型 `ndf`
+//!
+//! 桁架每节点只有**平动**自由度，所以它使用的分量恒为 `comps = [0, 1, …, ndim−1]`
+//! （`ndim ∈ {1,2,3}` 是**空间维数**），与模型的 `ndf`（每节点总自由度个数，如
+//! 3D 框架为 6）是两个独立概念。内核装配层支持"不同单元使用不同自由度子集"：
+//!
+//! ```text
+//!   Model::new(6) + Truss::new(…, ndim = 3)   // 6 自由度框架体系里加支撑
+//!   → comps = [0,1,2]（平动 u/v/w），转角分量 3..5 与本单元无关
+//! ```
+//!
+//! **不要**把模型 `ndf` 传给 `ndim`：`ndim = 6` 会让本单元把转角当成空间坐标
+//! （旧版直接在 `tangent` 里越界 panic）。非法 `ndim`（0 或 >3）在
+//! [`Truss::validate`] / `tangent` 处显式返回 `INVALID_MODEL`，不会 panic。
 
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
@@ -15,14 +30,53 @@ pub struct Truss {
     pub e: f64,
     /// 截面面积
     pub a: f64,
-    /// 每节点使用的全局自由度分量（1D=[0]，2D=[0,1]，3D=[0,1,2]）
+    /// 每节点使用的全局自由度分量：`[0]`（1D）、`[0,1]`（2D）、`[0,1,2]`（3D）。
+    ///
+    /// 由构造器按**空间维数**生成，恒为 `0..ndim`；请勿修改。
     pub comps: Vec<usize>,
     /// 材料密度（kg/m³），>0 时参与自重与质量计算
     pub density: f64,
 }
 
 impl Truss {
-    /// `ndim` = 1 / 2 / 3，决定每节点自由度分量数。
+    /// 新建轴向杆。
+    ///
+    /// # 参数
+    ///
+    /// * `id` / `nodes` —— 单元编号与两个节点号；
+    /// * `e` —— 弹性模量（Pa）；
+    /// * `a` —— 截面面积（m²）；
+    /// * `ndim` —— **空间维数**，只能取 `1` / `2` / `3`；**不是模型的 `ndf`**。
+    ///   它决定几何计算用几个坐标分量（`x` / `x,y` / `x,y,z`），也决定本单元使用
+    ///   每节点前 `ndim` 个**平动**全局自由度分量 `comps = 0..ndim`。
+    ///
+    /// # 在 `ndf > 3` 的模型里怎么用
+    ///
+    /// 传 `ndim = 3` 即可。例如 6 自由度（frame3d 体系：`u,v,w,θx,θy,θz`）模型：
+    ///
+    /// ```
+    /// # use fem_core::element::truss::Truss;
+    /// # use fem_core::model::Model;
+    /// let mut m = Model::new(6);
+    /// m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    /// m.add_node(2, [1.0, 0.0, 0.0]).unwrap();
+    /// // 桁架只取平动分量 [0,1,2]；转角 3..5 留给相邻框架单元
+    /// m.add_element(Box::new(Truss::new(1, [1, 2], 2.1e11, 1e-4, 3)))
+    ///     .unwrap();
+    /// ```
+    ///
+    /// 装配层按 [`Element::dofs`] 生成该单元的 `2·ndim` 个自由度，与模型 `ndf`
+    /// 无关：`ndf = 6` 时每节点只用 3 个平动（其余分量在纯桁架节点上是 `Unused`，
+    /// 自动从方程组剔除；若相邻框架单元使用它们则不剔除）。因此桁架不会给转角
+    /// 自由度贡献刚度，也不会产生轴力以外的端弯矩。
+    ///
+    /// # 非法输入
+    ///
+    /// `ndim = 0` 或 `ndim > 3` 时构造器**不立即报错**（与其它单元构造器一致，
+    /// 便于批量建模时先建后校），而是在 [`Truss::validate`] 以及
+    /// [`Element::tangent`] / [`Element::geometric_stiffness`] /
+    /// [`Element::self_weight`] / [`Element::lumped_mass`] 里返回
+    /// `INVALID_MODEL`，**不会 panic**。
     pub fn new(id: u32, nodes: [u32; 2], e: f64, a: f64, ndim: usize) -> Self {
         Self {
             id,
@@ -32,6 +86,34 @@ impl Truss {
             comps: (0..ndim).collect(),
             density: 0.0,
         }
+    }
+
+    /// 校验 `ndim`（由 `comps.len()` 体现）：必须在 `1..=3`，且 `comps == 0..len`。
+    ///
+    /// 在 [`Element::tangent`] 等入口自动调用；建模层（如 wasm 的 `addTruss`）
+    /// 也可以提前调用，获得"添加时就报错"的早失败。
+    ///
+    /// 返回 [`FemError::Invalid`]（错误码 `INVALID_MODEL`），消息里给出正确用法。
+    pub fn validate(&self) -> Result<()> {
+        let ndim = self.comps.len();
+        if !(1..=3).contains(&ndim) {
+            return Err(FemError::Invalid(format!(
+                "truss {} 的空间维数 ndim 必须为 1/2/3，实际为 {ndim}。\
+                 注意 ndim 是空间维数、不是模型 ndf：在 ndf>3 的模型里建桁架请传 \
+                 ndim=3（只取每节点前 3 个平动分量 0..2），不要把模型 ndf 传进来",
+                self.id
+            )));
+        }
+        for (i, &c) in self.comps.iter().enumerate() {
+            if c != i {
+                return Err(FemError::Invalid(format!(
+                    "truss {} 的自由度分量必须为 0..{ndim}（平动 u/v/w）且升序，\
+                     实际为 {:?}；请用 Truss::new 按空间维数构造",
+                    self.id, self.comps
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// 设置材料密度。
@@ -55,6 +137,7 @@ impl Element for Truss {
     }
 
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
+        self.validate()?;
         let nc = self.comps.len();
         let p1 = ctx.coords[0];
         let p2 = ctx.coords[1];
@@ -104,6 +187,7 @@ impl Element for Truss {
     }
 
     fn geometric_stiffness(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        self.validate()?;
         // 轴力 N = E·A·ε（拉正）；K_g = (N/L)·(I − n⊗n) 作用在两个节点上
         let nc = self.comps.len();
         let p0 = ctx.coords[0];
@@ -146,6 +230,7 @@ impl Element for Truss {
     }
 
     fn self_weight(&self, ctx: &ElemCtx, g: f64) -> Result<Vec<f64>> {
+        self.validate()?;
         let nc = self.comps.len();
         let mut f = vec![0.0; ctx.dof_index.len()];
         if nc < 2 || self.density <= 0.0 || g == 0.0 {
@@ -169,6 +254,7 @@ impl Element for Truss {
     }
 
     fn lumped_mass(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        self.validate()?;
         let mut m = vec![0.0; ctx.dof_index.len()];
         if self.density <= 0.0 {
             return Ok(m);
@@ -185,11 +271,10 @@ impl Element for Truss {
             .sqrt();
         let half = 0.5 * self.density * self.a * l;
         let nc = self.comps.len();
+        // comps 恒为平动分量 0..2（validate 已保证），质量平均分到两节点各平动自由度
         for i in 0..nc {
-            if self.comps[i] < 3 {
-                m[i] += half;
-                m[nc + i] += half;
-            }
+            m[i] += half;
+            m[nc + i] += half;
         }
         Ok(m)
     }
@@ -291,5 +376,41 @@ mod tests {
         assert!((f[1] + half).abs() / half < 1e-12, "节点1 y");
         assert!((f[3] + half).abs() / half < 1e-12, "节点2 y");
         assert!(f[0].abs() < 1e-12 && f[2].abs() < 1e-12);
+    }
+
+    /// 非法空间维数（0 / >3）→ 显式 INVALID_MODEL，而不是越界 panic。
+    #[test]
+    fn invalid_spatial_dim_is_an_explicit_error() {
+        for ndim in [0usize, 4, 6] {
+            let t = Truss::new(1, [1, 2], 200e9, 0.01, ndim);
+            match t.validate() {
+                Err(FemError::Invalid(msg)) => {
+                    assert!(msg.contains("ndim"), "错误消息应说明 ndim 语义：{msg}");
+                    assert_eq!(FemError::Invalid(msg).code(), "INVALID_MODEL");
+                }
+                other => panic!("ndim={ndim} 应返回 INVALID_MODEL，实际 {other:?}"),
+            }
+
+            // tangent 也必须先校验（旧版在这里 dx[3] 越界 panic）
+            let coords: &'static [[f64; 3]] =
+                Box::leak(Box::new([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]));
+            let u: &'static [f64] = Box::leak(Box::new(vec![0.0; 2 * ndim.max(1)]));
+            let dofs: &'static [usize] =
+                Box::leak(Box::new((0..2 * ndim.max(1)).collect::<Vec<usize>>()));
+            let ctx = ElemCtx {
+                coords,
+                u,
+                dof_index: dofs,
+            };
+            assert!(matches!(t.tangent(&ctx), Err(FemError::Invalid(_))));
+        }
+    }
+
+    /// 6 自由度模型的平动分量只有 0..2；ndim=3 的桁架不碰转角分量。
+    #[test]
+    fn ndim3_uses_only_translations_in_6dof_model() {
+        let t = Truss::new(1, [1, 2], 200e9, 0.01, 3);
+        assert_eq!(t.comps(), &[0, 1, 2]);
+        assert!(t.validate().is_ok());
     }
 }
