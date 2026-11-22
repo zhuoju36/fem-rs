@@ -36,10 +36,17 @@
 //!
 //! ## 线性单元与几何非线性单元**可以混用**
 //!
-//! 装配的是**同一个残差** `R = λF_ext − Σf_int`：线性单元贡献 `f_int = K·u − f_equiv`
-//! （常数 K），共旋 / 塑性单元贡献当前构形下的内力。两者都是各自势能对位移的导数，
-//! 因此混合模型的平衡方程仍然自洽，Newton 收敛到同一个势能驻点。这也是
-//! **P-Delta** 建模的常用手法（近处构件用共旋、远处构件用线性）。
+//! 装配的是**同一个残差** `R = λ·F_ext − Σf_int`：线性单元贡献
+//! `f_int = K·u − f_equiv`（常数 K），共旋 / 塑性单元贡献当前构形下的内力。
+//! 两者都是各自势能对位移的导数，因此混合模型的平衡方程仍然自洽，Newton 收敛到
+//! 同一个势能驻点。这也是 **P-Delta** 建模的常用手法（近处构件用共旋、远处构件用线性）。
+//!
+//! ⚠️ **等效节点荷载 `f_equiv` 只在 RHS**：`Element::tangent` 按 trait 约定返回
+//! `K·u − f_equiv`（线性路径靠它恢复端力/反力），但非线性装配器
+//! [`assemble_trial`] 会把同一份 `f_equiv` **加回**内部力，使参与残差的是
+//! `K·u`。于是 `R = λ·(f_applied + f_equiv) − K·u`，`f_equiv` 净系数为 λ。
+//! 若装配时漏加（或反过来从 [`external_load`] 删掉 `f_equiv`），pressure / udl /
+//! 温度会被算两遍或破坏荷载路径，见 `docs/audit-nonlinear-load-double-counting.md`。
 //!
 //! ## 指定位移（`Model::prescribe`）
 //!
@@ -181,7 +188,10 @@ pub struct NonlinearResult {
     pub displacements: Vec<f64>,
     /// 反力（被约束自由度与**弹簧支座**自由度非零；其余为 0）
     ///
-    /// * 被约束自由度：`R = Σ f_int(单元) − λ·F_applied`；
+    /// * 被约束自由度：`R = Σ f_int(单元) − λ·F_applied`，其中 `F_applied` 是
+    ///   **真实外力**（集中荷载），**不含**单元分布荷载的等效节点荷载
+    ///   `f_equiv`；`f_int(单元) = K·u − f_equiv`，因此与线性路径
+    ///   [`crate::analysis::LinearResult::reactions`] 同口径；
     /// * 弹簧支座自由度：同一公式，由节点平衡化简为 `R = −k·u`
     ///   （地面通过弹簧作用在结构上的力），与线性路径 [`crate::analysis::LinearResult::reactions`]
     ///   同口径。
@@ -294,10 +304,46 @@ pub struct NonlinearResult {
     pub total_ms: f64,
 }
 
-/// 载荷向量构建（集中荷载 + 分布荷载等效节点力）。
-pub(crate) fn external_load(model: &Model, loads: &crate::analysis::Loads) -> Result<Vec<f64>> {
+/// **拆分后的外荷载**（全局自由度坐标）。
+///
+/// 单元分布荷载（pressure / 膜荷载 / udl / 温度）在 trait 约定里折成等效节点
+/// 荷载 `f_equiv`，它与真实节点外力 `f_applied` 的口径不同：
+///
+/// * [`Self::applied`] —— **真实外力**（集中荷载）：参与反力平衡
+///   （`reactions = Σ f_int − λ·f_applied`）；
+/// * [`Self::equiv`] —— 单元分布荷载的**等效节点荷载**：只是离散化手段，进入
+///   残差 RHS `λ·(f_applied + f_equiv)`，**不**参与反力平衡。
+///
+/// 这两支必须分开：残差需要两支之和，反力只能减 `applied`。早期版本把
+/// `f_equiv` 混进"外荷载"并在残差装配里再被单元 `tangent` 扣一次，导致
+/// pressure / udl / 温度在非线性与弧长路径上被算两遍（见
+/// `docs/audit-nonlinear-load-double-counting.md`）。
+pub(crate) struct ExternalLoad {
+    /// 真实外力（集中荷载）
+    pub applied: Vec<f64>,
+    /// 单元分布荷载的等效节点荷载
+    pub equiv: Vec<f64>,
+}
+
+impl ExternalLoad {
+    /// 残差 RHS 的外荷载 `f_applied + f_equiv`（进入 `R = λ·F − f_int`）。
+    pub fn total(&self) -> Vec<f64> {
+        let mut f = self.applied.clone();
+        for (a, b) in f.iter_mut().zip(self.equiv.iter()) {
+            *a += b;
+        }
+        f
+    }
+}
+
+/// 载荷向量构建：**分别**给出真实外力（集中荷载）与单元分布荷载等效节点力。
+pub(crate) fn external_load(
+    model: &Model,
+    loads: &crate::analysis::Loads,
+) -> Result<ExternalLoad> {
     let n = model.n_dofs();
-    let mut f = vec![0.0f64; n];
+    let mut applied = vec![0.0f64; n];
+    let mut equiv = vec![0.0f64; n];
     for (&(node, comp), &v) in loads.iter() {
         let pos = model.node_pos(node)?;
         if comp >= model.ndf {
@@ -306,7 +352,7 @@ pub(crate) fn external_load(model: &Model, loads: &crate::analysis::Loads) -> Re
                 model.ndf
             )));
         }
-        f[model.dof_index(pos, comp)] += v;
+        applied[model.dof_index(pos, comp)] += v;
     }
     // 分布荷载的等效节点力（与位移无关，常数）
     let zero_u = vec![0.0f64; n];
@@ -320,10 +366,10 @@ pub(crate) fn external_load(model: &Model, loads: &crate::analysis::Loads) -> Re
         };
         let fe = el.equivalent_nodal_loads(&ctx)?;
         for (a, &d) in dof_index.iter().enumerate() {
-            f[d] += fe[a];
+            equiv[d] += fe[a];
         }
     }
-    Ok(f)
+    Ok(ExternalLoad { applied, equiv })
 }
 
 /// 一次试探组装：返回（自由自由度上的 K_t、f_int）。
@@ -358,6 +404,19 @@ fn assemble_trial(
         };
         el.set_trial(&ctx)?;
         let (kl, fl) = el.tangent(&ctx)?;
+        // ⚠️ 装配内力 = **K·u**：把单元 `tangent()` 扣掉的等效节点荷载加回来。
+        //
+        // trait 约定（`element/mod.rs`）：`tangent()` 返回 `f_int = K·u − f_equiv`，
+        // 使线性路径能恢复正确的端力/反力。而非线性残差是
+        //     R = λ·(f_applied + f_equiv) − f_int_assembled，
+        // 若直接拿 `fl` 当内力，同一份 `f_equiv` 会在 R 里出现两次
+        // （净系数 λ+1；λ=1 时 pressure/udl/温度被算成 2 倍）。
+        // 所以这里补回同一份 `f_equiv`，令 `fint == K·u`。
+        //
+        // **`f_equiv` 只允许出现在 RHS**：既不能在这里漏加，也不能从
+        // [`external_load`] 里删掉（删掉会让分布荷载在第一个增量步就全额施加、
+        // 破坏荷载路径）。详见 `docs/audit-nonlinear-load-double-counting.md`。
+        let f_equiv = el.equivalent_nodal_loads(&ctx)?;
         let m = dof_index.len();
         // 单元自身尺度：几何尺寸 L_e 与位移幅值
         let mut l_e = 0.0f64;
@@ -383,7 +442,13 @@ fn assemble_trial(
         for a in 0..m {
             let fa = free_of[dof_index[a]];
             if fa != usize::MAX {
-                fint[fa] += fl[a];
+                // 无等效荷载（`f_equiv[a] == 0.0`，绝大多数单元）时跳过加法，
+                // 保证 f_equiv = 0 的模型与旧实现**逐位一致**。
+                if f_equiv[a] != 0.0 {
+                    fint[fa] += fl[a] + f_equiv[a];
+                } else {
+                    fint[fa] += fl[a];
+                }
             }
             for b in 0..m {
                 let fb = free_of[dof_index[b]];
@@ -472,7 +537,11 @@ pub fn solve_static_nonlinear(
         }
     }
     let nf = free.len();
-    let f_ext_all = external_load(model, loads)?;
+    let ext = external_load(model, loads)?;
+    // `f_ext_all` = 残差 RHS 用的总外荷载 `f_applied + f_equiv`（按 λ 缩放）；
+    // `f_applied_all` = **真实外力**，只用于反力（`R = Σf_int − λ·f_applied`）。
+    let f_ext_all = ext.total();
+    let f_applied_all = &ext.applied;
 
     // ---------- 无自由自由度：全约束/全指定构形，直接求该构形下的内力 ----------
     if nf == 0 {
@@ -493,7 +562,9 @@ pub fn solve_static_nonlinear(
             for c in 0..model.ndf {
                 if model.constraint_value(pos, c).is_some() {
                     let d = model.dof_index(pos, c);
-                    reactions[d] = f_int_all[d] - f_ext_all[d];
+                    // 与线性路径 analysis.rs:183 同口径：反力只减**真实外力**
+                    // （λ = 1）；单元等效节点荷载不参与反力平衡。
+                    reactions[d] = f_int_all[d] - f_applied_all[d];
                 }
             }
         }
@@ -577,7 +648,11 @@ pub fn solve_static_nonlinear(
 
         for _iter in 0..opts.max_iter {
             let sys = assemble_trial(model, &u, &free, &free_of)?;
-            // 残差 R = λF − f_int
+            // 残差 R = λ·(f_applied + f_equiv) − f_int_assembled
+            //
+            // ⚠️ `sys.fint` 是**装配内力 K·u**（`assemble_trial` 已把单元
+            // `tangent()` 扣掉的 `f_equiv` 加回），不是单元返回值 `K·u − f_equiv`。
+            // `f_equiv` 的净系数因此是 λ（正确），而不是修复前的 λ+1。
             let mut r = vec![0.0f64; nf];
             for i in 0..nf {
                 r[i] = target * f_ext[i] - sys.fint[i];
@@ -779,7 +854,14 @@ pub fn solve_static_nonlinear(
         None
     };
 
-    // 反力：R = f_int(单元) − λF（约束自由度）；顺带恢复逐单元局部端力。
+    // 反力：R = f_int(单元) − λ·F_applied（约束自由度）；顺带恢复逐单元局部端力。
+    //
+    // 与线性路径（analysis.rs:183）**同口径**：
+    // * `f_int_all` 来自 `recover_element_forces` → `K·u − f_equiv`；
+    // * 只减**真实外力** `λ·f_applied`，**不**减等效节点荷载 `f_equiv`
+    //   （那只是离散化手段，已在 `f_int_all` 里扣过一次）。
+    // 若这里减的是 `f_applied + f_equiv`，反力会少一份 f_equiv（修复前因位移
+    // 已是 2 倍而恰好"看起来自洽"，见审计报告 §2 的 B2）。
     //
     // 弹簧自由度：同一公式由节点平衡化简为 `−k·u`（弹簧力 `k·u` 的相反数）；
     // 弹簧内力不进入 `element_forces`（弹簧不是单元）。
@@ -790,7 +872,8 @@ pub fn solve_static_nonlinear(
         for c in 0..model.ndf {
             let d = model.dof_index(pos, c);
             if model.constraint_value(pos, c).is_some() {
-                reactions[d] = f_int_all[d] - 1.0 * f_ext_all[d];
+                // 最终 λ 已达到 1；`applied` 在此为 1.0（逐位乘以 1.0 不变）。
+                reactions[d] = f_int_all[d] - applied * f_applied_all[d];
             } else if model.has_spring(pos, c) {
                 // 节点平衡给出 R = Σf_int − λF = −k·u；直接取 −k·u，
                 // 与线性路径口径一致，且不把收敛残差混进弹簧反力。
