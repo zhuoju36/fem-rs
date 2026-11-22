@@ -122,6 +122,31 @@ impl Model {
         Ok(())
     }
 
+    /// 设置指定单元的**局部线性分布荷载**（两端集度 `q1 → q2`）。
+    ///
+    /// 建模层用它实现"先添加单元、再设荷载"（如 wasm 的 `setFrameLoad`），
+    /// 避免把梯形荷载堆进 `addFrame*` 的位置参数。语义见
+    /// [`Element::set_local_distributed_load`]：`comp` 为局部平动方向
+    /// （框架 `1 = y`、`2 = z`；2D 只有 `1`），`q1` 在节点 1（`s = 0`）、
+    /// `q2` 在节点 2（`s = L`），沿该局部正向。
+    ///
+    /// 单元不存在 → `UNKNOWN_ELEMENT`；单元类型不支持 → `NOT_IMPLEMENTED`；
+    /// 方向/集度非法 → `INVALID_MODEL`（不静默忽略）。
+    pub fn set_element_local_distributed_load(
+        &mut self,
+        id: u32,
+        comp: usize,
+        q1: f64,
+        q2: f64,
+    ) -> Result<()> {
+        let el = self
+            .elements
+            .iter_mut()
+            .find(|e| e.id() == id)
+            .ok_or(FemError::UnknownElement(id))?;
+        el.set_local_distributed_load(comp, q1, q2)
+    }
+
     /// 施加位移约束（约束值为 0）。`comps` 为该节点要约束的自由度分量。
     ///
     /// 等价于对每个分量调用 [`Model::set_constraint`]`(node, c, 0.0)`。

@@ -65,8 +65,12 @@ pub struct Frame2D {
     pub shear: Option<(f64, f64)>,
     /// 两端释放（节点 1、节点 2）
     pub releases: [Releases2D; 2],
-    /// 局部 y 方向均布荷载（力/长度）
-    pub udl: Option<f64>,
+    /// 局部 y 方向**分布荷载的两端集度** `(q1, q2)`（力/长度，沿局部 +y）。
+    ///
+    /// `q1` 在节点 1（`s = 0`）、`q2` 在节点 2（`s = L`），中间按
+    /// `q(s) = q1 + (q2 − q1)·s/L` 线性变化。`q1 == q2` 即**均布**荷载
+    /// （与改造前的 `udl` 逐位一致）。
+    pub udl: Option<(f64, f64)>,
     /// 材料密度（kg/m³）
     pub density: f64,
     /// **最近一次自重装配**装入的一致节点荷载（全局分量，长度 6；空 = 无自重）。
@@ -114,9 +118,23 @@ impl Frame2D {
         self
     }
 
-    /// 设置局部 y 方向均布荷载。
+    /// 设置局部 y 方向的**均布**荷载（力/长度）。
+    ///
+    /// 等价于 [`Self::with_trap`]`(w, w)`；需要三角形/梯形荷载时改用
+    /// [`Self::with_trap`]。
     pub fn with_udl(mut self, w: f64) -> Self {
-        self.udl = Some(w);
+        self.udl = Some((w, w));
+        self
+    }
+
+    /// 设置局部 y 方向**线性分布荷载**：两端集度 `q1`（节点 1）、`q2`（节点 2）。
+    ///
+    /// 集度沿局部 **+y**，中间按 `q(s) = q1 + (q2 − q1)·s/L` 线性变化；
+    /// `q1 == q2` 退化为均布（与 [`Self::with_udl`] **逐位一致**）。
+    /// 一致节点荷载闭式与符号约定见 `frame3d` 模块文档
+    /// "分布荷载的形函数与符号约定"（2D 的 `θz` 与 3D 的 `rz` 同号）。
+    pub fn with_trap(mut self, q1: f64, q2: f64) -> Self {
+        self.udl = Some((q1, q2));
         self
     }
 
@@ -241,27 +259,45 @@ impl Frame2D {
         Ok(t)
     }
 
-    /// **局部一致节点荷载**（6 分量）：局部轴向 `qx` + 局部横向 `qy` 均布线荷载。
+    /// **局部一致节点荷载**（6 分量）：局部轴向均布 `qx` +
+    /// 局部横向线性分布 `qy = (q1, q2)`。
     ///
     /// * 轴向均布：两端各 `qx·L/2`（无端弯矩）；
-    /// * 横向均布：两端剪力 `qy·L/2` + 端弯矩 `+qy·L²/12`（左）/ `−qy·L²/12`（右）。
-    fn local_consistent_load(qx: f64, qy: f64, l: f64) -> [f64; 6] {
+    /// * 横向分布：Hermite 一致荷载闭式（见 `frame3d::Frame3D::trapezoid_hermite`）
+    ///
+    ///   ```text
+    ///     f_v1 = L(7q1 + 3q2)/20      f_θ1 = +L²(3q1 + 2q2)/60
+    ///     f_v2 = L(3q1 + 7q2)/20      f_θ2 = −L²(2q1 + 3q2)/60
+    ///   ```
+    ///
+    ///   `θ = dv/ds` 与本单元 `θz` 同号，故力矩分量**不取反**。
+    ///   `q1 == q2` 时走均布分支，与改造前**逐位一致**。
+    fn local_consistent_load(qx: f64, qy: (f64, f64), l: f64) -> [f64; 6] {
         let mut f = [0.0; 6];
         // 轴向
         f[0] = qx * l / 2.0;
         f[3] = qx * l / 2.0;
-        // 横向（绕 z 弯曲）
-        f[1] = qy * l / 2.0;
-        f[2] = qy * l * l / 12.0;
-        f[4] = qy * l / 2.0;
-        f[5] = -qy * l * l / 12.0;
+        // 横向（绕 z 弯曲）：θz = dv/ds
+        if qy.0 == qy.1 {
+            let q = qy.0;
+            f[1] = q * l / 2.0;
+            f[2] = q * l * l / 12.0;
+            f[4] = q * l / 2.0;
+            f[5] = -q * l * l / 12.0;
+        } else {
+            let (q1, q2) = qy;
+            f[1] = l * (7.0 * q1 + 3.0 * q2) / 20.0;
+            f[2] = l * l * (3.0 * q1 + 2.0 * q2) / 60.0;
+            f[4] = l * (3.0 * q1 + 7.0 * q2) / 20.0;
+            f[5] = -l * l * (2.0 * q1 + 3.0 * q2) / 60.0;
+        }
         f
     }
 
-    /// 局部均布荷载的等效节点荷载（6 个分量）。
+    /// 局部横向分布荷载的等效节点荷载（6 个分量）。
     fn local_equivalent_load(&self, l: f64) -> Vec<f64> {
-        // 局部 +y 方向的均布荷载：v1 = wL/2, θ1 = +wL²/12, v2 = wL/2, θ2 = -wL²/12
-        Self::local_consistent_load(0.0, self.udl.unwrap_or(0.0), l).to_vec()
+        // 局部 +y 方向的分布荷载：q1（节点 1）→ q2（节点 2）线性变化
+        Self::local_consistent_load(0.0, self.udl.unwrap_or((0.0, 0.0)), l).to_vec()
     }
 
     /// 自重的一致节点荷载（局部坐标，6 分量）。
@@ -272,7 +308,7 @@ impl Frame2D {
         let w = self.density * self.a * g;
         let qx = -w * t[0][1];
         let qy = -w * t[1][1];
-        Self::local_consistent_load(qx, qy, l).to_vec()
+        Self::local_consistent_load(qx, (qy, qy), l).to_vec()
     }
 }
 
@@ -467,6 +503,25 @@ impl Element for Frame2D {
             v[r] = true;
         }
         v
+    }
+
+    fn set_local_distributed_load(&mut self, comp: usize, q1: f64, q2: f64) -> Result<()> {
+        if !q1.is_finite() || !q2.is_finite() {
+            return Err(FemError::Invalid(format!(
+                "frame2d {} 的分布荷载集度必须是有限值：q1 = {q1}, q2 = {q2}",
+                self.id
+            )));
+        }
+        match comp {
+            1 => self.udl = Some((q1, q2)),
+            other => {
+                return Err(FemError::Invalid(format!(
+                    "frame2d {} 的局部分布荷载方向只能是 1（局部 y），实际 {other}",
+                    self.id
+                )))
+            }
+        }
+        Ok(())
     }
 }
 

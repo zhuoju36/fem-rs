@@ -307,6 +307,10 @@ impl FemModel {
     /// `κ = 5/6`，见 `fem_core::element::frame3d::SHEAR_FACTOR_RECT`），
     /// 剪切模量 `G = E/(2(1+ν))`；**扭转刚度 `GJ` 也用同一个 `G`**。
     ///
+    /// * `udl_y` / `udl_z` —— 局部 y / z 方向**均布**荷载（力/长度）。这里只收均布；
+    ///   需要三角形/梯形（线性变化）分布荷载时，添加单元后调用
+    ///   [`Self::set_frame_load`]`(id, "y"|"z", q1, q2)`。
+    /// * `density` —— 材料密度（kg/m³，可选；>0 时参与自重与质量）
     /// * `nu` —— 泊松比。`None` → **0.3**。⚠️ 0.3 只是**本 wasm 绑定层**的缺省，
     ///   内核 `Frame3D::new` 要求调用方必填 ν（不再写死 0.3）。
     /// * `as_y` / `as_z` —— 局部 y / z 向剪切面积。`None` → `κ·A`。
@@ -755,6 +759,46 @@ impl FemModel {
     pub fn add_load(&mut self, node: u32, comp: u32, value: f64) -> Result<(), wasm_bindgen::JsError> {
         self.loads.insert((node, comp as usize), value);
         Ok(())
+    }
+
+    /// 设置框架单元的**局部线性分布荷载**（三角形 / 梯形）。
+    ///
+    /// 与 [`Self::add_load`]（节点集中荷载）平行：本接口把分布荷载直接设在
+    /// **单元**上，在 `addFrame2D` / `addFrame3D` 之后按单元号调用。
+    ///
+    /// * `id` —— 单元号（`addFrame*` 的第一个参数）；
+    /// * `comp` —— 局部平动方向：`"y"` 或 `"z"`（2D 框架只有 `"y"`）；
+    /// * `q1` / `q2` —— 两端集度（N/m，沿局部 **+y / +z**）：`q1` 在节点 1
+    ///   （`s = 0`）、`q2` 在节点 2（`s = L`），中间按
+    ///   `q(s) = q1 + (q2 − q1)·s/L` 线性变化。三角形荷载取 `q1 = 0`（或 `q2 = 0`）；
+    ///   `q1 == q2` 即均布，与 `addFrame*` 的 `udl_*` 路径**逐位一致**。
+    ///
+    /// 一致节点荷载闭式（剪力 + 端弯矩）与符号约定见内核 `frame3d` 模块文档
+    /// "分布荷载的形函数与符号约定"。重复调用**覆盖**该方向此前的设置
+    /// （含 `addFrame*` 的 `udl_*`）；只覆盖被点名的方向。
+    ///
+    /// 错误：单元不存在 → `UNKNOWN_ELEMENT`；方向非法 → `INVALID_MODEL`；
+    /// 单元类型不支持分布荷载 → `NOT_IMPLEMENTED`（不静默忽略）。
+    #[wasm_bindgen(js_name = setFrameLoad)]
+    pub fn set_frame_load(
+        &mut self,
+        id: u32,
+        comp: &str,
+        q1: f64,
+        q2: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        let c = match comp {
+            "y" => 1usize,
+            "z" => 2usize,
+            other => {
+                return Err(wasm_bindgen::JsError::new(&format!(
+                    "[INVALID_MODEL] setFrameLoad 的 comp 只能是 \"y\" 或 \"z\"，实际 \"{other}\""
+                )))
+            }
+        };
+        self.inner
+            .set_element_local_distributed_load(id, c, q1, q2)
+            .map_err(to_js_error)
     }
 
     /// 总自由度数。
