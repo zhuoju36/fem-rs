@@ -496,3 +496,158 @@ fn shell_normal_follows_corner_order() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// 约定 3：两端固定梁的固端弯矩「等值同号」
+// ---------------------------------------------------------------------------
+
+fn local_end_forces_zero_displacement(
+    el: &dyn Element,
+    coords: &[[f64; 3]],
+    n: usize,
+) -> Vec<f64> {
+    let u = vec![0.0f64; n];
+    let dofs: Vec<usize> = (0..n).collect();
+    let ctx = ElemCtx {
+        coords,
+        u: &u,
+        dof_index: &dofs,
+    };
+    let (_, f_int) = el.tangent(&ctx).expect("tangent 不应失败");
+    el.local_end_forces(&ctx, &f_int)
+        .expect("local_end_forces 不应失败")
+}
+
+/// **约定 3**：满跨均布 `w`、两端固接时，i 端与 j 端的固端弯矩等值同号。
+///
+/// 端力与截面内力的换算（ADR-0021 §二.3）：
+/// `M_y(i) = −local[4]`、`M_y(j) = +local[10]`；`M_z(i) = −local[5]`、
+/// `M_z(j) = +local[11]`；frame2d 为 `M_z(i) = −local[2]`、`M_z(j) = +local[5]`。
+///
+/// 实测（`w > 0` 表示沿局部 `−e3` / 二维 `−y` 的均布荷载，`L = 6`）：
+/// * `local[4] = −wL²/12`、`local[10] = +wL²/12` ⇒ `M_y(i) = M_y(j) = +wL²/12`；
+/// * `local[5] = +wL²/12`、`local[11] = −wL²/12` ⇒ `M_z(i) = M_z(j) = −wL²/12`。
+///   两者相差的整体符号来自 `ry = −dw/ds` 与 `rz = dv/ds` 的转角约定不同
+///   （见 `frame3d::local_consistent_load` 的文档）；**「等值同号」这一定性
+///   结论两者都成立**，具体整体符号由本测试钉住。
+///
+/// ⚠️ ADR-0021 §三.2 的正文写「内核给 `local[4] = +wL²/12`、`local[10] = −wL²/12`，
+/// 两端都等于 `−wL²/12`」，与内核实测**整体反号**；ADR 自己也注明「到底取哪个
+/// 符号必须由测试钉住，以测试为准」。本测试以内核实测为准，不改实现。
+///
+/// **破坏方式 → 变红**：把 j 端端力的符号约定改掉（例如 `local[10]` 与
+/// `local[4]` 同号），第一段 `local[10] ≈ −local[4]` 立即红；只改 `w` 的方向则
+/// 数值断言红。
+#[test]
+fn fixed_end_moments_are_equal_and_same_sign() {
+    let l = 6.0;
+    let w = 20.0; // 沿局部 −z（向下）的均布荷载大小
+    let expected = w * l * l / 12.0;
+    let coords = [[0.0f64, 0.0, 0.0], [l, 0.0, 0.0]];
+
+    // ---- frame3d：Euler–Bernoulli 与 Timoshenko 两种 ----
+    for euler in [false, true] {
+        let kind = if euler {
+            "Timoshenko（默认）"
+        } else {
+            "Euler–Bernoulli"
+        };
+
+        // 局部 z 向均布（绕 y 弯曲）：My
+        let mut el = Frame3D::new(1, [1, 2], E, NU, A, IY, IZ, J).with_udl(0.0, -w);
+        if !euler {
+            el = el.with_euler_bernoulli();
+        }
+        let local = local_end_forces_zero_displacement(&el, &coords, 12);
+        let tol = 1e-12 * expected;
+        assert!(
+            (local[4] + expected).abs() < tol,
+            "frame3d {kind} My：local[4] = {:.16e}，实测应为 −wL²/12 = {:.16e}",
+            local[4],
+            -expected
+        );
+        assert!(
+            (local[10] - expected).abs() < tol,
+            "frame3d {kind} My：local[10] = {:.16e}，实测应为 +wL²/12 = {:.16e}",
+            local[10],
+            expected
+        );
+        assert!(
+            (local[10] + local[4]).abs() < tol,
+            "frame3d {kind} My：local[10] = {:.16e} 与 local[4] = {:.16e} 不是等值反号\
+             （端力约定被改，两端截面内力会异号）",
+            local[10],
+            local[4]
+        );
+        let my_i = -local[4];
+        let my_j = local[10];
+        assert!(
+            (my_i - my_j).abs() < tol && (my_i - expected).abs() < tol,
+            "frame3d {kind} My：截面内力 i 端 M = −local[4] = {my_i:.16e}，\
+             j 端 M = +local[10] = {my_j:.16e}，应等值同号且 = +wL²/12 = {expected:.16e}"
+        );
+
+        // 局部 y 向均布（绕 z 弯曲）：Mz
+        let mut el = Frame3D::new(1, [1, 2], E, NU, A, IY, IZ, J).with_udl(-w, 0.0);
+        if !euler {
+            el = el.with_euler_bernoulli();
+        }
+        let local = local_end_forces_zero_displacement(&el, &coords, 12);
+        assert!(
+            (local[5] - expected).abs() < tol,
+            "frame3d {kind} Mz：local[5] = {:.16e}，实测应为 +wL²/12 = {:.16e}",
+            local[5],
+            expected
+        );
+        assert!(
+            (local[11] + expected).abs() < tol,
+            "frame3d {kind} Mz：local[11] = {:.16e}，实测应为 −wL²/12 = {:.16e}",
+            local[11],
+            -expected
+        );
+        assert!(
+            (local[11] + local[5]).abs() < tol,
+            "frame3d {kind} Mz：local[11] = {:.16e} 与 local[5] = {:.16e} 不是等值反号",
+            local[11],
+            local[5]
+        );
+        let mz_i = -local[5];
+        let mz_j = local[11];
+        assert!(
+            (mz_i - mz_j).abs() < tol && (mz_i + expected).abs() < tol,
+            "frame3d {kind} Mz：i 端 M = −local[5] = {mz_i:.16e}，\
+             j 端 M = +local[11] = {mz_j:.16e}，应等值同号且 = −wL²/12 = {:.16e}",
+            -expected
+        );
+    }
+
+    // ---- frame2d ----
+    let el = Frame2D::new(1, [1, 2], E, A, IZ).with_udl(-w);
+    let local = local_end_forces_zero_displacement(&el, &coords, 6);
+    let tol = 1e-12 * expected;
+    assert!(
+        (local[2] - expected).abs() < tol,
+        "frame2d Mz：local[2] = {:.16e}，实测应为 +wL²/12 = {expected:.16e}",
+        local[2]
+    );
+    assert!(
+        (local[5] + expected).abs() < tol,
+        "frame2d Mz：local[5] = {:.16e}，实测应为 −wL²/12 = {:.16e}",
+        local[5],
+        -expected
+    );
+    assert!(
+        (local[5] + local[2]).abs() < tol,
+        "frame2d Mz：local[5] = {:.16e} 与 local[2] = {:.16e} 不是等值反号",
+        local[5],
+        local[2]
+    );
+    let mz_i = -local[2];
+    let mz_j = local[5];
+    assert!(
+        (mz_i - mz_j).abs() < tol && (mz_i + expected).abs() < tol,
+        "frame2d Mz：i 端 M = −local[2] = {mz_i:.16e}，j 端 M = +local[5] = {mz_j:.16e}，\
+         应等值同号且 = −wL²/12 = {:.16e}",
+        -expected
+    );
+}
