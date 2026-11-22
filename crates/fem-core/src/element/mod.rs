@@ -127,6 +127,23 @@ pub trait Element: std::fmt::Debug {
         Err(FemError::NotImplemented("该单元不支持温度荷载"))
     }
 
+    /// 设置单元温度梯度换算用的**截面高度** `h`（m，沿温度梯度方向）。
+    ///
+    /// 温度梯度 `ΔT_g` 要通过自由曲率 `κ0 = α·ΔT_g/h` 换成约束应变，所以需要
+    /// 截面高度。本方法供建模层（wasm 的 `setFrameSectionDepth`）在单元添加
+    /// **之后**给出**真实**高度（H 型钢/箱形等非矩形截面必须给）；不调用它时
+    /// 框架单元按**矩形等效** `h = sqrt(12·I/A)` 反算（只对矩形精确）。
+    ///
+    /// 默认实现显式返回 `NOT_IMPLEMENTED`（不静默忽略）：只有 `Frame3D` 覆盖它。
+    /// * **壳**（`Shell4`）不需要：温度梯度沿**板厚**，板厚已在 `addShell4` 里给出；
+    /// * **桁架 / 2D 框架 / 其它**：没有本入口对应的"沿局部 z 的弯曲温度梯度"。
+    fn set_section_depth(&mut self, _depth: f64) -> Result<()> {
+        Err(FemError::NotImplemented(
+            "该单元不支持设置截面高度：只有 Frame3D 的弯曲温度梯度需要 h。\
+             壳的温度梯度沿板厚，板厚已在 addShell4 给出，无需此入口",
+        ))
+    }
+
     /// 把**全局端力** `f_global` 变换为单元**局部端力**（局部坐标/局部自由度顺序）。
     ///
     /// `f_global` 必须是同一个 `ctx`（同一状态）下 [`Element::tangent`] 返回的内力向量

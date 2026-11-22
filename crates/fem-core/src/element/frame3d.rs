@@ -417,6 +417,10 @@
 //! 未给出时按**矩形等效** `h_z = sqrt(12·Iy/A)` 反算（对矩形精确，对其它截面是
 //! 等效高度）。梯度 ≠ 0 且无法反算时显式报错（不静默假设）。
 //!
+//! 单元**添加之后**要改高度时用 [`Element::set_section_depth`]（与 builder 同语义），
+//! 这是建模层（wasm `setFrameSectionDepth`）的入口；**不要**在调用方缩放
+//! `ΔT_g` 去抵消错误的 `h_z`。
+//!
 //! ## 与外荷载的区别
 //!
 //! `f_th` 与 `udl_*` 的等效节点荷载一样进入 `f_equiv`，**不参与反力平衡**；
@@ -1638,6 +1642,23 @@ impl Element for Frame3D {
         }
         self.dt_uniform = dt_uniform;
         self.dt_gradient = dt_gradient;
+        Ok(())
+    }
+
+    /// 在单元添加**之后**设置截面高度，供建模层（wasm `setFrameSectionDepth`）使用。
+    ///
+    /// 语义与 builder [`Frame3D::with_section_depth`] **完全相同**（复用同一构造，
+    /// 不改温度实现）：只写 `section_depth` 字段，温度梯度下一次装配时生效。
+    /// `depth` 必须是**正的有限值**，否则显式报 `INVALID_MODEL`（不静默接受）。
+    fn set_section_depth(&mut self, depth: f64) -> Result<()> {
+        if !depth.is_finite() || depth <= 0.0 {
+            return Err(FemError::Invalid(format!(
+                "frame3d {} 的截面高度必须是正的有限值，实际 {depth}",
+                self.id
+            )));
+        }
+        // 复用 builder，保证与构造期 `with_section_depth` 逐位同一语义
+        *self = self.clone().with_section_depth(depth);
         Ok(())
     }
 }
