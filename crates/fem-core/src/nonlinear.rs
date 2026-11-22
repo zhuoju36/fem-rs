@@ -18,9 +18,11 @@
 //!
 //! ## 稳定性诊断（负主元 / 跳支）
 //!
-//! 载荷控制下若给定荷载超过结构的极限荷载，主平衡路径上**不存在**解。本求解器
-//! 没有弧长法，Newton 可能静默收敛到**跳跃后**的另一条平衡分支（`Ok`、λ=1、
-//! 残差小，但路径错误）。为让这种"能算但算错"在结果里可见：
+//! 载荷控制下若给定荷载超过结构的极限荷载，主平衡路径上**不存在**解。本入口是
+//! **载荷控制**（λ 是给定的），Newton 可能静默收敛到**跳跃后**的另一条平衡分支
+//! （`Ok`、λ=1、残差小，但路径错误）。要**连续**跟踪越过极限点的路径请改用
+//! 弧长法 [`crate::arclength::solve_arc_length`]（λ 变未知量、可下降/反号）。
+//! 为让"能算但算错"在载荷控制的结果里可见：
 //!
 //! * 每个成功增量步收敛后，对切线刚度 `K_t` 做 `LDL^T` 分解，统计 `D` 的
 //!   负主元数（= 负特征值个数）→ [`NonlinearResult::negative_pivots`]；
@@ -134,9 +136,10 @@ pub const SNAP_JUMP_REL_FLOOR: f64 = 1e-6;
 /// ## 稳定性诊断（只读输出，不改变求解算法）
 ///
 /// 载荷控制下，若用户给定的荷载超过结构极限荷载，主路径上**不存在**平衡解。
-/// 本求解器没有弧长法，Newton 可能"收敛"到跳跃后的另一条平衡分支并返回
-/// `Ok`——结果位移有限、残差很小，但荷载-位移路径是错的。为了不让这种错误
-/// 静默通过，结果里附带四个诊断字段：
+/// 本入口是载荷控制，Newton 可能"收敛"到跳跃后的另一条平衡分支并返回
+/// `Ok`——结果位移有限、残差很小，但荷载-位移路径是错的。需要真实路径时改用
+/// 弧长法 [`crate::arclength::solve_arc_length`]。为了不让这种错误静默通过，
+/// 结果里附带四个诊断字段：
 ///
 /// * [`Self::negative_pivots`]：逐增量步的切线刚度负主元数；
 /// * [`Self::instability_detected`]：负主元数是否在加载过程中增加过；
@@ -151,7 +154,8 @@ pub const SNAP_JUMP_REL_FLOOR: f64 = 1e-6;
 /// 1. 对静力设计结果，把 `snap_through_suspected == true` 判为**不可用**，
 ///    向用户给出明确提示（而不是展示位移云图）；
 /// 2. 需要越过极限点的真实路径时，改用**指定位移控制**（位移单调的情形）
-///    或弧长法（本仓库尚未实现）；
+///    或弧长法 [`crate::arclength::solve_arc_length`]（λ 可下降，能追踪
+///    snap-through / snap-back 的完整路径）；
 /// 3. 对 `warning.is_some()` 的结果，至少同时检查
 ///    [`Self::step_history`] 的载荷-位移路径是否非单调。
 #[derive(Debug, Clone)]
@@ -259,7 +263,7 @@ pub struct NonlinearResult {
 }
 
 /// 载荷向量构建（集中荷载 + 分布荷载等效节点力）。
-fn external_load(model: &Model, loads: &crate::analysis::Loads) -> Result<Vec<f64>> {
+pub(crate) fn external_load(model: &Model, loads: &crate::analysis::Loads) -> Result<Vec<f64>> {
     let n = model.n_dofs();
     let mut f = vec![0.0f64; n];
     for (&(node, comp), &v) in loads.iter() {
@@ -372,7 +376,7 @@ fn assemble_trial(
 ///
 /// 返回 `None` = 分解失败（零主元/非有限值 ⇒ 切线奇异到不可分解）。调用方应
 /// 把它视为稳定性边界，而不是"0 个负主元"。
-fn tangent_negative_pivots(k: &CooAssembler, nf: usize) -> Option<usize> {
+pub(crate) fn tangent_negative_pivots(k: &CooAssembler, nf: usize) -> Option<usize> {
     let (col_ptr, row_idx, values) = k.to_csc();
     let factors = fem_linalg::ldlt::Ldlt::factorize(nf, &col_ptr, &row_idx, &values, None).ok()?;
     Some(factors.diagonal().iter().filter(|&&d| d < 0.0).count())
@@ -687,7 +691,8 @@ pub fn solve_static_nonlinear(
             // 极限点（snap-back），与载荷控制越过极限荷载的成因不同。
             let hint = if prescribed.is_empty() {
                 "常见原因：载荷已超过极限荷载、结构接近机构、或增量步长过大。\
-                 可减小载荷步重试；要跟踪越过极限点的完整路径需要弧长法（尚未实现），\
+                 可减小载荷步重试；要跟踪越过极限点的完整路径请改用弧长法 \
+                 （fem-core `solve_arc_length`，wasm `solveArcLength`），\
                  或改用指定位移控制。"
             } else {
                 "当前工况含指定位移（位移控制）：位移控制在该自由度上已不可行，\
