@@ -92,6 +92,10 @@ pub struct FemModel {
     inner: Model,
     loads: Loads,
     patterns: Vec<LoadPattern>,
+    /// 上一次 `solveNonlinear` / `solveNonlinearIncremental` 收敛构形的**完整
+    /// 位移向量**（长度 = 总自由度数）。供 `solveNonlinearIncremental` 暖启动，
+    /// 使往复/循环加载沿真实路径推进（见该方法文档）。
+    last_displacements: Vec<f64>,
 }
 
 #[wasm_bindgen]
@@ -116,6 +120,7 @@ impl FemModel {
             inner: Model::new(ndf as usize),
             loads: Loads::new(),
             patterns: Vec::new(),
+            last_displacements: Vec::new(),
         }
     }
 
@@ -146,6 +151,7 @@ impl FemModel {
             inner,
             loads: Loads::new(),
             patterns: Vec::new(),
+            last_displacements: Vec::new(),
         })
     }
 
@@ -602,8 +608,10 @@ impl FemModel {
     ///
     /// * **必须**用 [`Self::solve_nonlinear`] 做非线性分析；`solveStatic` 里它退化为
     ///   纯弹性（不屈服时与 `addFrame3D` **逐位一致**，可用来验证建模）。
-    /// * 骨架：`|M| ≤ My` 时铰刚性（`θ_p = 0`）；屈服后 `M = s·My + α·K_e·θ_p`
-    ///   （随动硬化）。状态量每端每轴 `{ θ_p, max|M| }`。
+    /// * 骨架：`|M| ≤ My` 时铰刚性（`θ_p = 0`）；屈服后 `M = s·My + H·θ_p`
+    ///   （**线性随动硬化**，`H = α·K_e`）。状态量每端每轴
+    ///   `{ θ_p（塑性转角）, β = H·θ_p（背应力）, W_p（累计耗散能）, max|M| }`；
+    ///   弹性区间的上下屈服面为 `β ± My`。
     /// * 一致切线由**静力凝聚**给出：`K_t = K − K·B·(BᵀK B + H)⁻¹·BᵀK`，
     ///   Newton 收敛为超线性（实测阶数 ≈ 1.9）。
     /// * **显式不支持**（不静默忽略）：
@@ -615,7 +623,16 @@ impl FemModel {
     ///   - 分布荷载 / 自重 / 质量 —— 本单元返回零，请用等效节点力或其它单元承担；
     ///   - 共旋 / 大位移 / P-Δ —— 本单元是**小位移**材料非线性；几何非线性请用
     ///     [`Self::add_frame3d_corotational`]（但目前没有塑性铰）。
-    /// * **不适合**：循环滞回（无捏拢/退化/断裂）、局部屈曲、节点核心区/剪切破坏。
+    /// * **往复/循环加载（滞回）**：支持！卸载沿弹性刚度回弹、反向在
+    ///   `β − My` 处提前屈服（**包辛格效应**），等幅循环给出稳定滞回环
+    ///   （环面积 = `4·My·θ_p,max`）。请用
+    ///   [`Self::solve_nonlinear_incremental`] 从上一构形**暖启动**逐点驱动；
+    ///   **不要**反复调用从零位移开始的 `solveNonlinear`（会得到错误的滞回环）。
+    ///   **没有**捏拢（pinching）、强度/刚度退化、低周疲劳断裂。
+    /// * 动力时程 `solveTransient` 不能直接用于塑性单元：该路径是**线性**的
+    ///   （`K` 只装配一次）且本单元质量为零；抗震滞回请用位移控制的增量
+    ///   静力分析。
+    /// * **不适合**：局部屈曲、节点核心区/剪切破坏。
     ///
     /// ## 输出
     ///
@@ -867,6 +884,12 @@ impl FemModel {
     /// * 荷载**方向**在加载过程中不变（死荷载，非随动）；力矩同理；
     /// * 荷载=0 的工况（纯指定位移，如刚体旋转验收）只需求给定构形下的内力，
     ///   此时 `steps` = 1、`iterations` = 0。
+    ///
+    /// ## 往复/循环加载
+    ///
+    /// 本方法每次都从**未变形构形**开始，只适合单调加载。要做循环滞回（先推
+    /// 后拉、等幅三角波），请改用 [`Self::solve_nonlinear_incremental`]：
+    /// 它从上一收敛构形暖启动，才能保持塑性铰状态的加载历史一致。
     #[wasm_bindgen(js_name = solveNonlinear)]
     pub fn solve_nonlinear(
         &mut self,
@@ -884,48 +907,70 @@ impl FemModel {
             max_cutbacks: 8,
         };
         let r = solve_static_nonlinear(&self.inner, &self.loads, &opts).map_err(to_js_error)?;
-        // 端力：扁平 values + offsets + ids（与 StaticResult 同口径）
-        let mut flat: Vec<f64> = Vec::new();
-        let mut offsets: Vec<u32> = Vec::with_capacity(r.element_forces.len() + 1);
-        let mut ids: Vec<u32> = Vec::with_capacity(r.element_forces.len());
-        offsets.push(0);
-        for ef in &r.element_forces {
-            flat.extend_from_slice(&ef.local);
-            offsets.push(flat.len() as u32);
-            ids.push(ef.element_id);
-        }
-        // 残差历史：同样用 CSR 压成两个数组
-        let mut hist: Vec<f64> = Vec::new();
-        let mut hist_off: Vec<u32> = Vec::with_capacity(r.residual_history.len() + 1);
-        hist_off.push(0);
-        for step in &r.residual_history {
-            hist.extend_from_slice(step);
-            hist_off.push(hist.len() as u32);
-        }
-        Ok(NonlinearResultJs {
-            displacements: Float64Array::from(&r.displacements[..]),
-            reactions: Float64Array::from(&r.reactions[..]),
-            spring_forces: Float64Array::from(&r.spring_forces[..]),
-            element_forces: Float64Array::from(&flat[..]),
-            element_force_offsets: Uint32Array::from(&offsets[..]),
-            element_ids: Uint32Array::from(&ids[..]),
-            step_iterations: Uint32Array::from(&r.step_iterations.iter().map(|&n| n as u32).collect::<Vec<u32>>()[..]),
-            residual_history: Float64Array::from(&hist[..]),
-            residual_offsets: Uint32Array::from(&hist_off[..]),
-            negative_pivots: Uint32Array::from(
-                &r.negative_pivots
-                    .iter()
-                    .map(|&n| u32::try_from(n).unwrap_or(u32::MAX))
-                    .collect::<Vec<u32>>()[..],
-            ),
-            instability_detected: r.instability_detected,
-            snap_through_suspected: r.snap_through_suspected,
-            warning: r.warning.clone(),
-            iterations: r.total_iterations as u32,
-            steps: r.steps as u32,
-            load_factor: r.load_factor,
-            converged: r.converged,
-        })
+        self.last_displacements.clone_from(&r.displacements);
+        Ok(nonlinear_to_js(r))
+    }
+
+    /// **增量（暖启动）非线性静力分析**：从**上一次** `solveNonlinear` /
+    /// `solveNonlinearIncremental` 的收敛构形出发，把当前 `prescribeNode`
+    /// 指定位移加载到目标值。
+    ///
+    /// ## 用途：往复 / 循环加载（滞回）
+    ///
+    /// `solveNonlinear` 每次都从**未变形构形**（`u = 0`）开始。对塑性铰单元
+    /// 这种有状态单元而言，`u = 0` 配上已存储的塑性转角不构成任何物理加载
+    /// 路径上的构形，反复调用会在零位移处产生虚假的反向塑性流动，**滞回环
+    /// 面积与逐循环峰值力都是错的**。本方法保留上一次的收敛位移作为起点，
+    /// 于是每次调用只推进 `上一构形 → 新目标` 这一段：
+    ///
+    /// ```js
+    /// m.addFrame3DPlastic(1, 1, 2, e, a, iy, iz, j, nu, 1e12, my, 1e12, 1e12, 0.02);
+    /// m.fixNode(1, [0, 1, 2, 3, 4, 5]);
+    /// m.prescribeNode(2, 0, 0.0);
+    /// let u = [0, 0.3, 0.6, 0.3, 0, -0.3, -0.6, -0.3, 0]; // 三角波
+    /// let path = [];
+    /// for (const d of u) {
+    ///   m.prescribeNode(2, 0, d);
+    ///   const r = m.solveNonlinearIncremental(4, 60, 1e-10);
+    ///   path.push([d, r.reactions[6]]);   // (位移, 侧向力) → 滞回环
+    /// }
+    /// ```
+    ///
+    /// ## 语义
+    ///
+    /// * 指定位移沿载荷因子 `λ` 从**上一构形值**线性过渡到新目标；
+    /// * 外荷载（`addLoad`）仍按 `λ` 从 0 加到 1——纯位移控制的循环加载请
+    ///   不要 `addLoad`；
+    /// * 若模型在两次调用之间被修改（自由度总数变化），自动退化为从零位移
+    ///   开始（等价于 `solveNonlinear`），并仍返回结果；
+    /// * 返回结构与 `solveNonlinear` **完全一致**。
+    #[wasm_bindgen(js_name = solveNonlinearIncremental)]
+    pub fn solve_nonlinear_incremental(
+        &mut self,
+        load_steps: u32,
+        max_iter: u32,
+        tolerance: f64,
+    ) -> Result<NonlinearResultJs, wasm_bindgen::JsError> {
+        use fem_core::nonlinear::{solve_static_nonlinear, solve_static_nonlinear_from, NonlinearOptions};
+        let opts = NonlinearOptions {
+            max_iter: if max_iter == 0 { 50 } else { max_iter as usize },
+            tol: if tolerance > 0.0 { tolerance } else { 1e-8 },
+            energy_tol: 0.0,
+            load_steps: if load_steps == 0 { 10 } else { load_steps as usize },
+            max_cutbacks: 8,
+        };
+        let n = self.inner.n_dofs();
+        let r = if self.last_displacements.len() == n {
+            // 取出后无论求解成功与否都放回（错误时也保留上一收敛构形，便于重试）
+            let u0 = std::mem::take(&mut self.last_displacements);
+            let res = solve_static_nonlinear_from(&self.inner, &self.loads, &u0, &opts);
+            self.last_displacements = u0;
+            res.map_err(to_js_error)?
+        } else {
+            solve_static_nonlinear(&self.inner, &self.loads, &opts).map_err(to_js_error)?
+        };
+        self.last_displacements.clone_from(&r.displacements);
+        Ok(nonlinear_to_js(r))
     }
 
     /// **弧长法静力分析**（Crisfield 球面弧长）：跟踪越过极限点的**完整**平衡路径。
@@ -1437,6 +1482,11 @@ impl FemModel {
     }
 
     /// **瞬态动力分析**（Newmark-β 平均加速度法 + Rayleigh 阻尼）。
+    ///
+    /// ⚠️ 本路径是**线性**的：刚度 `K` 只在 `t = 0` 装配一次。**不能**用于
+    /// 弹塑性时程——`addFrame3DPlastic` 单元的质量为零、刚度随塑性状态变化，
+    /// 放进时会按常刚度处理（滞回耗能被静默丢弃）。抗震滞回请改用位移控制的
+    /// 增量静力 [`Self::solve_nonlinear_incremental`]。
     #[wasm_bindgen(js_name = solveTransient)]
     pub fn solve_transient_js(
         &self,
@@ -3063,6 +3113,61 @@ impl ArcLengthResultJs {
 ///   可用来定位失稳发生在哪一步；
 /// * [`Self::warning`] —— 当载荷因子达到 1 且检测到失稳时给出的可操作文案
 ///   （`undefined` = 无警告）。
+/// 把内核 [`fem_core::nonlinear::NonlinearResult`] 转成 JS 结构。
+///
+/// 端力与残差历史都用 CSR（扁平 values + offsets）跨 wasm 边界，避免
+/// `Float64Array[]` 的小数组 GC 压力；`solveNonlinear` 与
+/// `solveNonlinearIncremental` 共用这一转换，保证两个入口的返回结构一致。
+fn nonlinear_to_js(r: fem_core::nonlinear::NonlinearResult) -> NonlinearResultJs {
+    // 端力：扁平 values + offsets + ids（与 StaticResult 同口径）
+    let mut flat: Vec<f64> = Vec::new();
+    let mut offsets: Vec<u32> = Vec::with_capacity(r.element_forces.len() + 1);
+    let mut ids: Vec<u32> = Vec::with_capacity(r.element_forces.len());
+    offsets.push(0);
+    for ef in &r.element_forces {
+        flat.extend_from_slice(&ef.local);
+        offsets.push(flat.len() as u32);
+        ids.push(ef.element_id);
+    }
+    // 残差历史：同样用 CSR 压成两个数组
+    let mut hist: Vec<f64> = Vec::new();
+    let mut hist_off: Vec<u32> = Vec::with_capacity(r.residual_history.len() + 1);
+    hist_off.push(0);
+    for step in &r.residual_history {
+        hist.extend_from_slice(step);
+        hist_off.push(hist.len() as u32);
+    }
+    NonlinearResultJs {
+        displacements: Float64Array::from(&r.displacements[..]),
+        reactions: Float64Array::from(&r.reactions[..]),
+        spring_forces: Float64Array::from(&r.spring_forces[..]),
+        element_forces: Float64Array::from(&flat[..]),
+        element_force_offsets: Uint32Array::from(&offsets[..]),
+        element_ids: Uint32Array::from(&ids[..]),
+        step_iterations: Uint32Array::from(
+            &r.step_iterations
+                .iter()
+                .map(|&n| n as u32)
+                .collect::<Vec<u32>>()[..],
+        ),
+        residual_history: Float64Array::from(&hist[..]),
+        residual_offsets: Uint32Array::from(&hist_off[..]),
+        negative_pivots: Uint32Array::from(
+            &r.negative_pivots
+                .iter()
+                .map(|&n| u32::try_from(n).unwrap_or(u32::MAX))
+                .collect::<Vec<u32>>()[..],
+        ),
+        instability_detected: r.instability_detected,
+        snap_through_suspected: r.snap_through_suspected,
+        warning: r.warning.clone(),
+        iterations: r.total_iterations as u32,
+        steps: r.steps as u32,
+        load_factor: r.load_factor,
+        converged: r.converged,
+    }
+}
+
 #[wasm_bindgen]
 pub struct NonlinearResultJs {
     displacements: Float64Array,
