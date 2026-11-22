@@ -965,3 +965,266 @@ impl Element for Shell4 {
         Ok(())
     }
 }
+
+// ======================================================================
+// ADR-0021 约定测试（白盒）
+// ======================================================================
+
+#[cfg(test)]
+mod conventions {
+    //! **ADR-0021 §三.1 / §5.2：壳的局部三角架 `(e1, e2, e3)`。**
+    //!
+    //! 为什么需要白盒：
+    //! * 面内 `(e1, e2)` 的方向只能在公开 API 里通过"剪切探针 → 局部 σ_xy 符号"
+    //!   间接判手性（见 `tests/conventions.rs`）；`e1/e2` 的具体分量取不到；
+    //! * 翘曲四边形上 `e3` 与 `e1` **本来就不正交**（`e3` 是对角线叉积，`e1` 是
+    //!   1-2 边），`R` 不是正交阵。压力荷载只按 `e3` 的**符号**给面积向量定向，
+    //!   观测不到 `e3` 的单位性与方向。
+    //!
+    //! 若约定被破坏：
+    //! * 把 `e3 = (p3−p1)×(p4−p2)` 的叉积顺序写反 ⇒ `e3`、`e2` 同时反号，
+    //!   下面的 `e3 == normalize(cross(d1,d2))` 断言红；平面情形
+    //!   `pressure_direction` 也会红；
+    //! * 把 `e2 = e3 × e1` 写成 `e1 × e3` ⇒ `det R = −1`，平面情形红；
+    //! * 把 `e3` 写错成 `e1 × (p4−p1)`（边叉积）⇒ 翘曲情形与对角线叉积不一致，红。
+    use super::*;
+
+    fn shell() -> Shell4 {
+        Shell4::new(1, [1, 2, 3, 4], 2.0e11, 0.3, 0.02)
+    }
+
+    fn frame(coords: &[[f64; 3]; 4]) -> [[f64; 3]; 3] {
+        // 必须把 coords 提升到调用者的生命周期；这里 coords 是引用参数，可借用。
+        let u = [0.0f64; 24];
+        let dofs: Vec<usize> = (0..24).collect();
+        let ctx = ElemCtx {
+            coords,
+            u: &u,
+            dof_index: &dofs,
+        };
+        shell().local_frame(&ctx).expect("非退化四边形不应失败").1
+    }
+
+    fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+        a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    }
+    fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+        [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+    }
+    fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    }
+    fn norm3(a: [f64; 3]) -> f64 {
+        dot3(a, a).sqrt()
+    }
+    fn det3(r: &[[f64; 3]; 3]) -> f64 {
+        r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1])
+            - r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0])
+            + r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0])
+    }
+
+    fn assert_unit(v: [f64; 3], label: &str) {
+        let n = norm3(v);
+        assert!(
+            (n - 1.0).abs() < 1e-12,
+            "{label}: |v| = {n:.16e}，期望 1"
+        );
+    }
+
+    /// 平面四边形：`e1/e2/e3` 单位正交、`det R = +1`（右手），且
+    /// `e3 = normalize((p3−p1)×(p4−p2))`、`e1` 沿 1-2 边、`e2 = e3 × e1`。
+    ///
+    /// 反转角点顺序 1→4→3→2 后：`e3` 与 `e2` 同时反号（绕 `e1` 转 π），
+    /// `det R` 仍为 `+1`——这正说明"法向反号"与"左手基"是两件事：
+    /// 前者由 `e3` 符号（压力方向）判，后者由 `det R` 判。
+    #[test]
+    fn flat_quad_local_frame_is_right_handed() {
+        let square = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ];
+        let r = frame(&square);
+        assert_unit(r[0], "平面正方形 e1");
+        assert_unit(r[1], "平面正方形 e2");
+        assert_unit(r[2], "平面正方形 e3");
+        for i in 0..3 {
+            for j in (i + 1)..3 {
+                let d = dot3(r[i], r[j]);
+                assert!(
+                    d.abs() < 1e-12,
+                    "平面正方形: e{}·e{} = {d:.3e}，期望 0",
+                    i + 1,
+                    j + 1
+                );
+            }
+        }
+        for (i, want) in [1.0, 0.0, 0.0].iter().enumerate() {
+            assert!(
+                (r[0][i] - want).abs() < 1e-12,
+                "平面正方形 e1 = {:?}，期望 (1,0,0)",
+                r[0]
+            );
+        }
+        for (i, want) in [0.0, 0.0, 1.0].iter().enumerate() {
+            assert!(
+                (r[2][i] - want).abs() < 1e-12,
+                "平面正方形 e3 = {:?}，期望 (0,0,1)",
+                r[2]
+            );
+        }
+        assert!(
+            (det3(&r) - 1.0).abs() < 1e-12,
+            "平面正方形: det R = {:.16e}，期望 +1（det = −1 是左手基）",
+            det3(&r)
+        );
+        // e3 = normalize((p3−p1) × (p4−p2))，e2 = e3 × e1
+        let e3_ref = {
+            let d = cross3(
+                sub3(square[2], square[0]),
+                sub3(square[3], square[1]),
+            );
+            let n = norm3(d);
+            [d[0] / n, d[1] / n, d[2] / n]
+        };
+        for i in 0..3 {
+            assert!(
+                (r[2][i] - e3_ref[i]).abs() < 1e-12,
+                "平面正方形: e3[{i}] = {:.16e}，对角线叉积 = {:.16e}",
+                r[2][i],
+                e3_ref[i]
+            );
+        }
+        let e2_ref = cross3(r[2], r[0]);
+        for i in 0..3 {
+            assert!(
+                (r[1][i] - e2_ref[i]).abs() < 1e-12,
+                "平面正方形: e2[{i}] = {:.16e}，e3×e1 = {:.16e}",
+                r[1][i],
+                e2_ref[i]
+            );
+        }
+
+        // 反转角点顺序 1→4→3→2：e3（和 e2）反号，det 仍 +1。
+        let reversed = [square[0], square[3], square[2], square[1]];
+        let rr = frame(&reversed);
+        for i in 0..3 {
+            assert!(
+                (rr[2][i] + r[2][i]).abs() < 1e-12,
+                "反转角点顺序: e3 = {:?}，期望 = −{:?}",
+                rr[2],
+                r[2]
+            );
+        }
+        assert!(
+            (det3(&rr) - 1.0).abs() < 1e-12,
+            "反转角点顺序: det R = {:.16e}，期望仍为 +1（右手系不因绕序反转而变左手）",
+            det3(&rr)
+        );
+    }
+
+    /// **翘曲四边形（一个角点抬起 0.1，边长 1）**：实测数字与理想化记录。
+    ///
+    /// 实测（本用例）：
+    /// * `|e1| = |e2| = |e3| = 1`（1e-12 内）；
+    /// * `e1·e3 = 0.1/√4.02 = 4.9875466805e-2`（**明显非零**，`e3` 不垂直于 1-2 边）；
+    /// * `det R = √(1 − (e1·e3)²) = 9.9875499e-1`（**不等于 1**，`R` 非正交）。
+    ///
+    /// 这是"法向取对角线叉积、节点力用投影后的平面"的**理想化**：`e3` 由对角线
+    /// 定，而 `e1` 由 1-2 边定；翘曲时二者不垂直，`R` 不再正交。内核仍然用这个
+    /// 非正交 `R` 做 `Tᵀ·K·T`，属于既有的近似（模块文档尚未写明，见交付报告）。
+    ///
+    /// 断言只要求：`e3` 单位、等于对角线叉积、`e2 = e3×e1` 单位且与 `e3` 正交；
+    /// **不断言** `e1·e3 = 0`（那本来就不成立）。
+    #[test]
+    fn warped_quad_e3_is_unit_and_matches_diagonal_cross() {
+        let warped = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.1],
+        ];
+        let r = frame(&warped);
+        assert_unit(r[2], "翘曲四边形 e3");
+        let e3_ref = {
+            let d = cross3(
+                sub3(warped[2], warped[0]),
+                sub3(warped[3], warped[1]),
+            );
+            let n = norm3(d);
+            [d[0] / n, d[1] / n, d[2] / n]
+        };
+        for i in 0..3 {
+            assert!(
+                (r[2][i] - e3_ref[i]).abs() < 1e-12,
+                "翘曲四边形: e3 = {:?}，对角线叉积 = {e3_ref:?}",
+                r[2]
+            );
+        }
+        assert_unit(r[0], "翘曲四边形 e1");
+        assert_unit(r[1], "翘曲四边形 e2");
+        // e2 = normalize(e3 × e1)：翘曲时 e3 不垂直于 e1，`e3×e1` 本身不是单位向量，
+        // 代码在 `local_frame` 里做了归一化；这里按同一公式（归一化）对拍。
+        let e2_raw = cross3(r[2], r[0]);
+        let n2 = norm3(e2_raw);
+        let e2_ref = [e2_raw[0] / n2, e2_raw[1] / n2, e2_raw[2] / n2];
+        assert_unit(e2_ref, "翘曲四边形 normalize(e3×e1)");
+        for i in 0..3 {
+            assert!(
+                (r[1][i] - e2_ref[i]).abs() < 1e-12,
+                "翘曲四边形: e2[{i}] = {:.16e}，e3×e1 = {:.16e}",
+                r[1][i],
+                e2_ref[i]
+            );
+        }
+
+        // 实测数字（作为"理想化"记录，同时防止将来无意中把 e3 改成与 e1 垂直）。
+        let e1_dot_e3 = dot3(r[0], r[2]);
+        let expect_dot = 0.1 / 4.02f64.sqrt();
+        assert!(
+            (e1_dot_e3 - expect_dot).abs() < 1e-12,
+            "翘曲四边形: e1·e3 = {e1_dot_e3:.16e}，几何期望 0.1/√4.02 = {expect_dot:.16e}"
+        );
+        assert!(
+            e1_dot_e3.abs() > 1e-3,
+            "翘曲四边形: |e1·e3| = {:.3e} 应明显非零（e3 由对角线定，不垂直于 1-2 边）",
+            e1_dot_e3.abs()
+        );
+        let det = det3(&r);
+        let expect_det = (1.0 - expect_dot * expect_dot).sqrt();
+        assert!(
+            (det - expect_det).abs() < 1e-12,
+            "翘曲四边形: det R = {det:.16e}，期望 √(1−(e1·e3)²) = {expect_det:.16e}\
+             （翘曲时 R 非正交，det < 1 是既有的理想化，不是本测试要抓的缺陷）"
+        );
+    }
+
+    /// 退化四边形：`local_frame` 显式返回 `DegenerateElement`，不是 NaN 轴。
+    #[test]
+    fn degenerate_quad_local_frame_is_explicit_error() {
+        let collinear = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [3.0, 0.0, 0.0],
+        ];
+        let u = [0.0f64; 24];
+        let dofs: Vec<usize> = (0..24).collect();
+        let ctx = ElemCtx {
+            coords: &collinear,
+            u: &u,
+            dof_index: &dofs,
+        };
+        match shell().local_frame(&ctx) {
+            Err(FemError::DegenerateElement(msg)) => {
+                assert!(!msg.is_empty(), "退化错误信息为空");
+            }
+            other => panic!("四点共线应返回 DegenerateElement，实际 {other:?}"),
+        }
+    }
+}

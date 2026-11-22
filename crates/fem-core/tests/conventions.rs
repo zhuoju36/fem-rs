@@ -1,0 +1,361 @@
+//! **ADR-0021 符号约定验收（内核侧）**：每条约定配一个「被破坏时一定变红」的测试。
+//!
+//! 本文件只放**公开 API 能观测**的部分：
+//!
+//! * `frame2d` / `frame3d` / `frame3d_plastic` 的 3×3 局部轴块 `R`；
+//! * 壳 `shell4` 的平面法向 / 节点绕序 / 退化输入；
+//! * 两端固定梁的固端弯矩；
+//! * `frame3d` 12 元组端力/位移的自由度位置语义。
+//!
+//! 两个**公开 API 不可观测**的不变量（共旋三角架的 `det R = +1`、翘曲壳 `e3` 的
+//! 单位性与方向）放在各自源文件的 `#[cfg(test)] mod conventions` 里：
+//!
+//! * `element/frame3d_corotational.rs`：应变能 ½·θ̄ᵀ·C·θ̄ 对任一局部轴符号翻转
+//!   不变（`C` 对角），所以 `tangent` / `local_end_forces` 无法分辨 `det = +1` 与
+//!   `det = −1`——**这正是它危险的地方**，只能白盒钉住；
+//! * `element/shell4.rs`：压力荷载只能观测到 `e3` 的**符号**（每个 Gauss 点的
+//!   面积向量按 `e3` 定向），观测不到 `e3` 的单位性/方向；翘曲时 `e3` 与 `e1`
+//!   本来就**不正交**（`R` 非正交），公开 API 更取不到 `e3` 的方向。
+//!
+//! ## 若约定被破坏，本文件会怎样失败
+//!
+//! 1. `local_axes_are_unit_orthonormal_right_handed`
+//!    —— 若 `e3 = e2 × e1`（左手基），从 `local_end_forces` 取出的 `R` 行列式
+//!    变成 `−1`，断言 `|det − 1| < 1e-12` 立刻红；若某根轴未归一化，`|e_i| = 1`
+//!    红；若两轴不垂直，点积断言红。若 `T` 不再是「4 个相同的 3×3 `R` 块」，
+//!    块结构断言红。
+//!    壳的公开部分：压力等效节点力给出 `e3 = F/(qA)`；若法向反号（叉积顺序
+//!    写反），`e3` 将等于 `−e3_ref`，平面内剪切探针恢复的 `σ_xy` 也反号，红。
+//! 2. `shell_normal_follows_corner_order`
+//!    —— 平面方形的 `e3` 必须恰为 `(0,0,1)`；把节点顺序改成 1→4→3→2 后 `e3`
+//!    必须反号、压力等效节点力整体反号。若叉积顺序写成 `(p4−p2)×(p3−p1)`，
+//!    第一段就红；翘曲四边形用独立几何积分 `∫ r,ξ×r,η = 4·(r,ξ(0,0)×r,η(0,0))`
+//!    对拍总压力，法向定向错了红；退化四边形必须返回 `DEGENERATE_ELEMENT`
+//!    而不是 `NaN`。
+//! 3. `fixed_end_moments_are_equal_and_same_sign`
+//!    —— 满跨均布、两端固接时 `local[10] ≈ −local[4]`、`local[11] ≈ −local[5]`
+//!    （frame2d：`local[5] ≈ −local[2]`），换算成截面内力后两端**等值同号**。
+//!    若 j 端端力符号约定被改（把 `local[10]` 写成 `+local[4]` 同号），断言红。
+//! 4. `twelve_tuple_dof_positions_have_fixed_meaning`
+//!    —— 逐一指定位移 12 元组的每个局部自由度，断言它只激起表格里列出的
+//!    局部端力分量；例如 i 端 `+u`（下标 0）只应产生 `local[0]`/`local[6]`
+//!    轴力。若把 `u` 与 `v` 的位置交换，`+u` 探针会激起 `local[1]/[5]/[7]/[11]`
+//!    而不是 `local[0]/[6]`，第一条断言就红。
+//!
+//! **取 `R` 的方法**（公开 API）：`Element::local_end_forces(ctx, f_global)` 在零
+//! 刚臂、零自重时就是 `T·f_global`（`frame3d` 的 `T` 是 4 个 3×3 `R` 块对角）。
+//! 对 12 个单位基向量各调一次，得到的 12×12 矩阵就是 `T`，其对角 3×3 块即 `R`。
+//! 这比在测试里重写轴构造公式更强：它直接检验内核**实际使用**的变换矩阵。
+
+#![allow(dead_code)] // 分条提交时早期版本只含部分测试，共用 helper 暂未全部使用
+
+use fem_core::element::frame2d::Frame2D;
+use fem_core::element::frame3d::Frame3D;
+use fem_core::element::frame3d_plastic::Frame3DPlastic;
+use fem_core::element::shell4::Shell4;
+use fem_core::element::{ElemCtx, Element};
+use fem_core::error::FemError;
+
+// 与内核单元测试同量级的截面参数（量级不影响正交/手性断言）。
+const E: f64 = 2.0e11;
+const NU: f64 = 0.3;
+const A: f64 = 0.01;
+const IY: f64 = 1.0e-4;
+const IZ: f64 = 2.0e-4;
+const J: f64 = 1.0e-4;
+
+// ---------------------------------------------------------------------------
+// 通用小工具
+// ---------------------------------------------------------------------------
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn norm3(a: [f64; 3]) -> f64 {
+    dot3(a, a).sqrt()
+}
+
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn normalize3(a: [f64; 3]) -> [f64; 3] {
+    let n = norm3(a);
+    [a[0] / n, a[1] / n, a[2] / n]
+}
+
+fn det3(r: &[[f64; 3]; 3]) -> f64 {
+    r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1])
+        - r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0])
+        + r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0])
+}
+
+/// 断言 `R` 的三行（= 三个局部轴在全局中的方向）是单位、两两正交、右手系。
+///
+/// 容差 `1e-12` 是 ADR-0021 §三.1 的要求。**`det = −1` 是左手基，必须判错**。
+fn assert_right_handed_orthonormal(r: &[[f64; 3]; 3], label: &str) {
+    for i in 0..3 {
+        let n = norm3(r[i]);
+        assert!(
+            (n - 1.0).abs() < 1e-12,
+            "{label}: |e{}| = {n:.16e}，期望 1（轴未归一化）",
+            i + 1
+        );
+    }
+    for i in 0..3 {
+        for j in (i + 1)..3 {
+            let d = dot3(r[i], r[j]);
+            assert!(
+                d.abs() < 1e-12,
+                "{label}: e{}·e{} = {d:.3e}，期望 |·| < 1e-12（轴不垂直）",
+                i + 1,
+                j + 1
+            );
+        }
+    }
+    let det = det3(r);
+    assert!(
+        (det - 1.0).abs() < 1e-12,
+        "{label}: det R = {det:.16e}，期望 +1 —— det = −1 是左手基（把 e3 = e1×e2 写成 e2×e1 就会这样失败）"
+    );
+    // 右手系交叉关系，与 det = +1 等价（再独立写一遍，报错信息更直白）。
+    let c = cross3(r[0], r[1]);
+    let err = norm3(sub3(c, r[2]));
+    assert!(
+        err < 1e-12,
+        "{label}: e1×e2 与 e3 相差 {err:.3e}，右手系要求二者相等"
+    );
+}
+
+/// 用 `local_end_forces` 探 12（或 6）个单位基向量，得到完整变换矩阵 `T`。
+///
+/// `local_end_forces(ctx, e_j)` 返回 `T·e_j`，即 `T` 的第 `j` 列；逐列拼起来
+/// 就是内核**实际使用**的 `T`（前提：零刚臂、零自重——测试恰好如此）。
+fn transform_from_end_forces(el: &dyn Element, coords: &[[f64; 3]], n: usize) -> Vec<f64> {
+    let u = vec![0.0f64; n];
+    let dofs: Vec<usize> = (0..n).collect();
+    let ctx = ElemCtx {
+        coords,
+        u: &u,
+        dof_index: &dofs,
+    };
+    let mut t = vec![0.0f64; n * n];
+    for j in 0..n {
+        let mut f = vec![0.0f64; n];
+        f[j] = 1.0;
+        let col = el
+            .local_end_forces(&ctx, &f)
+            .unwrap_or_else(|e| panic!("local_end_forces 对基向量 e{j} 失败: {e}"));
+        for i in 0..n {
+            t[i * n + j] = col[i];
+        }
+    }
+    t
+}
+
+/// 校验 `T` 是 `n_blocks` 个相同的 3×3 `R` 块对角阵，返回 `R`。
+///
+/// frame2d：`n = 6`，2 块；frame3d / frame3d_plastic：`n = 12`，4 块。
+fn assert_block_diag_rotation(t: &[f64], n_blocks: usize, label: &str) -> [[f64; 3]; 3] {
+    let n = n_blocks * 3;
+    let mut r = [[0.0f64; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            r[i][j] = t[i * n + j];
+        }
+    }
+    for bi in 0..n_blocks {
+        for bj in 0..n_blocks {
+            for i in 0..3 {
+                for j in 0..3 {
+                    let got = t[(bi * 3 + i) * n + (bj * 3 + j)];
+                    if bi == bj {
+                        assert!(
+                            (got - r[i][j]).abs() < 1e-12,
+                            "{label}: 第 {bi}/{bj} 个对角块不是同一个 R：T[{}][{}] = {got:.16e} vs R[{i}][{j}] = {:.16e}",
+                            bi * 3 + i,
+                            bj * 3 + j,
+                            r[i][j]
+                        );
+                    } else {
+                        assert!(
+                            got.abs() < 1e-12,
+                            "{label}: T[{}][{}] = {got:.3e}，块对角阵的非对角块应为 0",
+                            bi * 3 + i,
+                            bj * 3 + j
+                        );
+                    }
+                }
+            }
+        }
+    }
+    r
+}
+
+/// 单位正方形（XY 平面，角点 1→2→3→4 逆时针 ⇒ 法向 +Z）。
+fn square_coords() -> [[f64; 3]; 4] {
+    [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+    ]
+}
+
+fn shell_elem() -> Shell4 {
+    Shell4::new(1, [1, 2, 3, 4], E, NU, 0.02)
+}
+
+/// 压力等效节点荷载的**总平移力** `Σ_i f_i`（全局分量）。
+fn shell_pressure_total(q: f64, coords: &[[f64; 3]; 4]) -> [f64; 3] {
+    let el = shell_elem().with_pressure(q);
+    let dofs: Vec<usize> = (0..24).collect();
+    let u = vec![0.0f64; 24];
+    let ctx = ElemCtx {
+        coords,
+        u: &u,
+        dof_index: &dofs,
+    };
+    let f = el
+        .equivalent_nodal_loads(&ctx)
+        .expect("平面四边形的压力荷载不应失败");
+    let mut total = [0.0f64; 3];
+    for node in 0..4 {
+        for c in 0..3 {
+            total[c] += f[6 * node + c];
+        }
+    }
+    total
+}
+
+/// 独立几何量：`∫_{[-1,1]²} r,ξ × r,η dξdη`（2×2 Gauss 恰好精确）。
+///
+/// 对双线性四边形，被积函数 `r,ξ×r,η` 是 `(ξ,η)` 的双线性函数，交叉项在
+/// 对称区间上积分为零，所以积分恰为 `4·(r,ξ(0,0) × r,η(0,0))`。这是**纯几何**
+/// 参考值，与内核如何取向 `e3` 无关——内核把每个 Gauss 点的面积向量按 `e3`
+/// 定向（同号），因此 `Σ f_i = q·(±1)·该积分`，符号即 `e3` 的方向。
+fn quad_area_vector(coords: &[[f64; 3]; 4]) -> [f64; 3] {
+    let p1 = coords[0];
+    let p2 = coords[1];
+    let p3 = coords[2];
+    let p4 = coords[3];
+    let mut p0 = [0.0f64; 3];
+    let mut q0 = [0.0f64; 3];
+    for c in 0..3 {
+        p0[c] = 0.25 * (-p1[c] + p2[c] + p3[c] - p4[c]); // r,ξ(0,0)
+        q0[c] = 0.25 * (-p1[c] - p2[c] + p3[c] + p4[c]); // r,η(0,0)
+    }
+    let a = cross3(p0, q0);
+    [4.0 * a[0], 4.0 * a[1], 4.0 * a[2]]
+}
+
+/// 位移场 `u` 下第一个 Gauss 点的局部膜应力 `σ_xy`。
+fn shell_sigma_xy(coords: &[[f64; 3]; 4], u: &[f64]) -> f64 {
+    let dofs: Vec<usize> = (0..24).collect();
+    let ctx = ElemCtx {
+        coords,
+        u,
+        dof_index: &dofs,
+    };
+    shell_elem()
+        .membrane_stress(&ctx)
+        .expect("膜应力恢复不应失败")[0][2]
+}
+
+// ---------------------------------------------------------------------------
+// 约定 1：所有单元类型的局部变换矩阵都是单位正交右手阵（det = +1）
+// ---------------------------------------------------------------------------
+
+/// **约定 1**：`frame2d` / `frame3d` / `frame3d_plastic` 的 3×3 局部轴块 `R`
+/// 单位、两两正交、`det = +1`，且 `T` 是相同的 `R` 块对角阵。
+///
+/// 覆盖退化与特殊方向：沿 ±X/±Y/±Z、3-4-5 斜杆、任意斜向 (1,2,3)，以及
+/// **向下竖直杆**（`e1 = −Z`；历史上出过左手基）。
+///
+/// **破坏方式 → 变红**：把 `e3 = e1 × e2` 改成 `e2 × e1`，`R` 的第三行反号，
+/// `det = −1`，`assert_right_handed_orthonormal` 的 det 断言红。
+#[test]
+fn local_axes_are_unit_orthonormal_right_handed() {
+    let cases_3d: [([f64; 3], [f64; 3], &str); 9] = [
+        ([0.0, 0.0, 0.0], [4.0, 0.0, 0.0], "沿 +X"),
+        ([0.0, 0.0, 0.0], [-4.0, 0.0, 0.0], "沿 −X"),
+        ([0.0, 0.0, 0.0], [0.0, 4.0, 0.0], "沿 +Y"),
+        ([0.0, 0.0, 0.0], [0.0, -4.0, 0.0], "沿 −Y"),
+        ([0.0, 0.0, 0.0], [0.0, 0.0, 4.0], "沿 +Z"),
+        ([0.0, 0.0, 0.0], [0.0, 0.0, -4.0], "向下竖直杆（−Z，历史左手基）"),
+        ([0.0, 0.0, 0.0], [3.0, 0.0, 4.0], "3-4-5 斜杆"),
+        ([0.0, 0.0, 0.0], [1.0, 2.0, 3.0], "任意斜向 (1,2,3)"),
+        ([1.0, -2.0, 0.5], [1.0, 2.0, 3.5], "任意位置斜杆"),
+    ];
+    for (p1, p2, label) in cases_3d {
+        let coords = [p1, p2];
+        let frame = Frame3D::new(1, [1, 2], E, NU, A, IY, IZ, J);
+        let t = transform_from_end_forces(&frame, &coords, 12);
+        let r = assert_block_diag_rotation(&t, 4, &format!("frame3d {label}"));
+        assert_right_handed_orthonormal(&r, &format!("frame3d {label}"));
+
+        let plastic = Frame3DPlastic::new(1, [1, 2], E, NU, A, IY, IZ, J);
+        let t = transform_from_end_forces(&plastic, &coords, 12);
+        let r = assert_block_diag_rotation(&t, 4, &format!("frame3d_plastic {label}"));
+        assert_right_handed_orthonormal(&r, &format!("frame3d_plastic {label}"));
+    }
+
+    let cases_2d: [([f64; 3], [f64; 3], &str); 6] = [
+        ([0.0, 0.0, 0.0], [4.0, 0.0, 0.0], "沿 +X"),
+        ([0.0, 0.0, 0.0], [-4.0, 0.0, 0.0], "沿 −X"),
+        ([0.0, 0.0, 0.0], [0.0, 4.0, 0.0], "沿 +Y"),
+        ([0.0, 0.0, 0.0], [0.0, -4.0, 0.0], "向下竖直杆（−Y）"),
+        ([0.0, 0.0, 0.0], [3.0, 4.0, 0.0], "3-4-5 斜杆"),
+        ([0.0, 0.0, 0.0], [1.0, 2.0, 0.0], "任意斜向 (1,2)"),
+    ];
+    for (p1, p2, label) in cases_2d {
+        let coords = [p1, p2];
+        let frame = Frame2D::new(1, [1, 2], E, A, IZ);
+        let t = transform_from_end_forces(&frame, &coords, 6);
+        let r = assert_block_diag_rotation(&t, 2, &format!("frame2d {label}"));
+        assert_right_handed_orthonormal(&r, &format!("frame2d {label}"));
+    }
+
+    // ---- 壳（平面）：公开 API 可观测的部分 ----
+    let coords = square_coords();
+    let q = 2.5;
+    let total = shell_pressure_total(q, &coords);
+    let area = 1.0; // 单位正方形
+    let e3 = [total[0] / (q * area), total[1] / (q * area), total[2] / (q * area)];
+    assert!(
+        (norm3(e3) - 1.0).abs() < 1e-12,
+        "shell4: 由压力荷载反算的 e3 = {e3:?} 不是单位向量（|e3| = {:.16e}）",
+        norm3(e3)
+    );
+    assert!(
+        (e3[0]).abs() < 1e-12 && (e3[1]).abs() < 1e-12 && (e3[2] - 1.0).abs() < 1e-12,
+        "shell4（平面正方形，角点 1→2→3→4）：e3 = {e3:?}，期望 (0,0,1)"
+    );
+    let e1 = normalize3(sub3(coords[1], coords[0]));
+    assert!(
+        dot3(e1, e3).abs() < 1e-12,
+        "shell4: 平面情形 e3 必须垂直于 e1（e1·e3 = {:.3e}）",
+        dot3(e1, e3)
+    );
+    // 面内 (e1, e2) 相对 e3 的手性：参考右手系取 e2_ref = e3 × e1，构造一个
+    // 参考系下 γ_xy > 0 的全局剪切位移，恢复的局部 σ_xy 必须 > 0。
+    // 若实现把 e2 写成 e1 × e3（det R = −1），局部 γ_xy 反号 ⇒ σ_xy 反号 ⇒ 红。
+    let mut u = vec![0.0f64; 24];
+    u[12] = 1.0e-6; // 节点 3（y = 1）沿全局 +X
+    u[18] = 1.0e-6; // 节点 4（y = 1）沿全局 +X
+    let sigma_xy = shell_sigma_xy(&coords, &u);
+    assert!(
+        sigma_xy > 0.0,
+        "shell4: 参考右手系下 γ_xy > 0 的剪切位移恢复出 σ_xy = {sigma_xy:.6e} ≤ 0；\
+         说明实现的面内 (e1,e2) 相对 e3 是左手系（det R = −1）"
+    );
+}
