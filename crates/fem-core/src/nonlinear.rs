@@ -52,13 +52,30 @@
 //!
 //! ## 自由度筛选
 //!
-//! 进入方程组的自由自由度 = `DofState::Active` ∧ 未被约束。`Unused`（无单元使用，
-//! 如 3-DOF 模型里纯桁架节点的转角）与 `Released`（端部铰释放）自由度被**剔除**：
+//! 进入方程组的自由自由度 = `DofState::Active` ∧ 未被约束，**或挂了节点弹簧**
+//! （`Model::add_spring`：弹簧本身就是该自由度的刚度来源，即使没有单元使用它，
+//! 例如半刚性连接的铰接端转动自由度）。`Unused`（无单元使用，如 3-DOF 模型里
+//! 纯桁架节点的转角）与 `Released`（端部铰释放）且**没有弹簧**的自由度被剔除：
 //! 前者方程恒为 0，后者内力恒为 0 —— 与线性路径的 `dof_states` 处理一致。
+//!
+//! ## 节点弹簧（弹性支座）
+//!
+//! 弹簧**不是单元**，但在非线性装配里与单元同等地进入平衡方程：
+//!
+//! ```text
+//!   R = λF − (Σ_单元 f_int + K_s·u) ,   (K_s·u)[d] = k_d·u[d]
+//!   K_t[d][d] += k_d
+//! ```
+//!
+//! 只有**自由自由度**叠加弹簧；被约束/指定位移的自由度不叠加（`set_constraint`
+//! 与 `add_spring` 双向拒绝"同自由度约束 + 弹簧"，求解入口另有防御性断言
+//! [`crate::analysis::check_spring_constraint_conflicts`]）。
+//! 弹簧力 `k·u`（结构作用在地面上）与反力 `−k·u` 的口径与线性路径一致，
+//! 见 [`NonlinearResult::spring_forces`]。
 
 use web_time::Instant;
 
-use crate::analysis::ElementForces;
+use crate::analysis::{add_spring_terms, check_spring_constraint_conflicts, spring_forces, ElementForces};
 use crate::assembly::CooAssembler;
 use crate::element::ElemCtx;
 use crate::error::{FemError, Result};
@@ -162,8 +179,23 @@ pub const SNAP_JUMP_REL_FLOOR: f64 = 1e-6;
 pub struct NonlinearResult {
     /// 位移（总自由度）
     pub displacements: Vec<f64>,
-    /// 反力（仅被约束自由度非零）
+    /// 反力（被约束自由度与**弹簧支座**自由度非零；其余为 0）
+    ///
+    /// * 被约束自由度：`R = Σ f_int(单元) − λ·F_applied`；
+    /// * 弹簧支座自由度：同一公式，由节点平衡化简为 `R = −k·u`
+    ///   （地面通过弹簧作用在结构上的力），与线性路径 [`crate::analysis::LinearResult::reactions`]
+    ///   同口径。
     pub reactions: Vec<f64>,
+    /// **弹簧力** `k·u`（长度 = 总自由度数；仅弹簧支座自由度非零）。
+    ///
+    /// 符号：**与位移同号**，即**结构作用在弹簧/地面上**的力；与
+    /// [`crate::analysis::LinearResult::spring_forces`] 同口径，
+    /// 弹簧自由度上 `spring_forces[d] = −reactions[d]`。
+    ///
+    /// 弹簧不是单元，因此不出现在 [`Self::element_forces`] 里；该向量在
+    /// **弹簧被真正纳入非线性装配**后才有意义（此前非线性路径静默忽略弹簧，
+    /// 恒为零）。单位：平动 N、转动 N·m。
+    pub spring_forces: Vec<f64>,
     /// **逐单元局部端力**（顺序 = `Model::elements`）
     ///
     /// 与线性路径同口径（见 [`ElementForces`]）；对**共旋/其它非线性单元**，
@@ -361,6 +393,8 @@ fn assemble_trial(
             }
         }
     }
+    // 节点弹簧：残差加 `k·u`、切线对角加 `k`（仅自由自由度；无弹簧时零作用）
+    add_spring_terms(model, u, free_of, &mut fint, &mut k);
     Ok(TrialSystem {
         k,
         fint,
@@ -397,6 +431,9 @@ pub fn solve_static_nonlinear(
     let t0 = Instant::now();
     let n = model.n_dofs();
 
+    // 弹簧支座 + 位移约束的防御性断言（Model API 已双向拒绝，这里守住求解入口）
+    check_spring_constraint_conflicts(model)?;
+
     // ---------- 自由度分类 ----------
     let states = model.dof_states()?;
     for (pos, row) in states.iter().enumerate() {
@@ -424,8 +461,9 @@ pub fn solve_static_nonlinear(
                     }
                 }
                 None => {
-                    // Unused / Released 自由度不进入方程组（与线性路径的 dof_states 一致）
-                    if *st == DofState::Active {
+                    // Unused / Released 自由度不进入方程组（与线性路径的 dof_states 一致）；
+                    // 例外：挂了弹簧的自由度必须进入 —— 弹簧本身就是它的刚度来源。
+                    if *st == DofState::Active || model.has_spring(pos, c) {
                         free_of[d] = free.len();
                         free.push(d);
                     }
@@ -459,9 +497,13 @@ pub fn solve_static_nonlinear(
                 }
             }
         }
+        // 没有自由自由度 ⇒ 所有自由度都被约束，弹簧不可能存在（约束+弹簧冲突），
+        // 这里仍按统一口径给出（全零）向量。
+        let spring_forces_v = spring_forces(model, &u);
         return Ok(NonlinearResult {
             displacements: u.clone(),
             reactions,
+            spring_forces: spring_forces_v,
             element_forces,
             load_factor: 1.0,
             steps: 1,
@@ -737,14 +779,22 @@ pub fn solve_static_nonlinear(
         None
     };
 
-    // 反力：R = f_int − λF（约束自由度）；顺带恢复逐单元局部端力
+    // 反力：R = f_int(单元) − λF（约束自由度）；顺带恢复逐单元局部端力。
+    //
+    // 弹簧自由度：同一公式由节点平衡化简为 `−k·u`（弹簧力 `k·u` 的相反数）；
+    // 弹簧内力不进入 `element_forces`（弹簧不是单元）。
     let (f_int_all, element_forces) = crate::analysis::recover_element_forces(model, &u)?;
+    let spring_forces_v = spring_forces(model, &u);
     let mut reactions = vec![0.0f64; n];
     for pos in 0..model.n_nodes() {
         for c in 0..model.ndf {
+            let d = model.dof_index(pos, c);
             if model.constraint_value(pos, c).is_some() {
-                let d = model.dof_index(pos, c);
                 reactions[d] = f_int_all[d] - 1.0 * f_ext_all[d];
+            } else if model.has_spring(pos, c) {
+                // 节点平衡给出 R = Σf_int − λF = −k·u；直接取 −k·u，
+                // 与线性路径口径一致，且不把收敛残差混进弹簧反力。
+                reactions[d] = -spring_forces_v[d];
             }
         }
     }
@@ -752,6 +802,7 @@ pub fn solve_static_nonlinear(
     Ok(NonlinearResult {
         displacements: u,
         reactions,
+        spring_forces: spring_forces_v,
         element_forces,
         load_factor: applied,
         steps,

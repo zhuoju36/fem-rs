@@ -678,7 +678,8 @@ impl FemModel {
     ///
     /// ## 返回
     ///
-    /// [`NonlinearResultJs`]：位移、端力（CSR 三件套）、反力、每步迭代数与
+    /// [`NonlinearResultJs`]：位移、端力（CSR 三件套）、反力、**弹簧力**
+    /// （`springForces = k·u`，节点弹簧已纳入 Newton 装配）、每步迭代数与
     /// 残差历史、是否收敛、最终载荷因子，以及**稳定性诊断**
     /// （`negativePivots` / `instabilityDetected` / `snapThroughSuspected` /
     /// `warning`）。
@@ -732,6 +733,7 @@ impl FemModel {
         Ok(NonlinearResultJs {
             displacements: Float64Array::from(&r.displacements[..]),
             reactions: Float64Array::from(&r.reactions[..]),
+            spring_forces: Float64Array::from(&r.spring_forces[..]),
             element_forces: Float64Array::from(&flat[..]),
             element_force_offsets: Uint32Array::from(&offsets[..]),
             element_ids: Uint32Array::from(&ids[..]),
@@ -857,6 +859,7 @@ impl FemModel {
             ),
             final_displacements: Float64Array::from(&last.displacements[..]),
             final_reactions: Float64Array::from(&last.reactions[..]),
+            final_spring_forces: Float64Array::from(&r.final_spring_forces[..]),
             final_element_forces: Float64Array::from(&ef[..]),
             final_element_force_offsets: Uint32Array::from(&ef_off[..]),
             final_element_ids: Uint32Array::from(&ef_ids[..]),
@@ -1088,6 +1091,7 @@ impl FemModel {
             displacements: to_arr(&r.displacements),
             velocities: to_arr(&r.velocities),
             accelerations: to_arr(&r.accelerations),
+            spring_forces: to_arr(&r.spring_forces),
             energy: Float64Array::from(&r.energy[..]),
         })
     }
@@ -1244,12 +1248,13 @@ impl FemModel {
     ///   （bio 的 `Restraint.springs` / `Support.springs`）可以直接逐分量循环传入；
     /// * 同一自由度多次调用按**并联**累加（`k_total = Σk`）。
     ///
-    /// 弹簧只把 `k` 加到该自由度的对角：**增加刚度、不影响质量**，
-    /// 静力（含自重）/模态/时程/屈曲都会自动包含它。它不是单元、不产生 `f_int`。
+    /// 弹簧只把 `k` 加到该自由度的对角：**增加刚度、不影响质量**，静力（含自重）/
+    /// 模态/时程/屈曲/**非线性静力**都会自动包含它。它不是单元、不产生 `f_int`
+    /// （但非线性残差与切线会显式叠加 `k·u` 与 `k`）。
     ///
-    /// ⚠️ `solveStaticNonlinear`（Newton 非线性静力）的装配只遍历单元，
-    /// **不包含**节点弹簧：在含弹簧的模型上做非线性静力会静默忽略弹簧。
-    /// 需要弹簧参与非线性时，请改用 `addLink` 把它建成单元。
+    /// 弹簧力 `k·u` 可从 `solveStatic` / `solveNonlinear` / `solvePDelta` 的
+    /// `springForces` 读取；弧长法末态读 `solveArcLength().finalSpringForces`，
+    /// 时程读 `solveTransient().springForces`（逐步历程）。
     ///
     /// ## 反力口径
     ///
@@ -1792,6 +1797,7 @@ pub struct TransientResultJs {
     displacements: js_sys::Array,
     velocities: js_sys::Array,
     accelerations: js_sys::Array,
+    spring_forces: js_sys::Array,
     energy: Float64Array,
 }
 
@@ -1816,6 +1822,12 @@ impl TransientResultJs {
     #[wasm_bindgen(getter)]
     pub fn accelerations(&self) -> js_sys::Array {
         self.accelerations.clone()
+    }
+    /// **弹簧力历程** `k·u(t)`：`Array<Float64Array>`，每步长度 = 总自由度。
+    /// 口径同 `solveStatic().springForces`（与位移同号 = 结构作用在地面上）。
+    #[wasm_bindgen(getter, js_name = springForces)]
+    pub fn spring_forces(&self) -> js_sys::Array {
+        self.spring_forces.clone()
     }
     /// 总能量（无阻尼时用于守恒检查）
     #[wasm_bindgen(getter)]
@@ -1888,6 +1900,7 @@ pub struct ArcLengthResultJs {
     limit_points: Uint32Array,
     final_displacements: Float64Array,
     final_reactions: Float64Array,
+    final_spring_forces: Float64Array,
     final_element_forces: Float64Array,
     final_element_force_offsets: Uint32Array,
     final_element_ids: Uint32Array,
@@ -1987,6 +2000,14 @@ impl ArcLengthResultJs {
         self.final_reactions.clone()
     }
 
+    /// 末态**弹簧力** `k·u`（长度 = 总自由度；仅 `addSpring` 自由度非零）。
+    /// 口径同 `solveStatic().springForces`：与位移同号 = 结构作用在地面上的力。
+    /// 逐点弹簧力在核心 `ArcLengthPoint::spring_forces`（wasm 只暴露末态）。
+    #[wasm_bindgen(getter, js_name = finalSpringForces)]
+    pub fn final_spring_forces(&self) -> Float64Array {
+        self.final_spring_forces.clone()
+    }
+
     /// 末态逐单元端力（CSR values，与 `elementIds` 一一对应）。
     #[wasm_bindgen(getter, js_name = elementForces)]
     pub fn final_element_forces(&self) -> Float64Array {
@@ -2080,6 +2101,7 @@ impl ArcLengthResultJs {
 pub struct NonlinearResultJs {
     displacements: Float64Array,
     reactions: Float64Array,
+    spring_forces: Float64Array,
     element_forces: Float64Array,
     element_force_offsets: Uint32Array,
     element_ids: Uint32Array,
@@ -2111,6 +2133,20 @@ impl NonlinearResultJs {
     #[wasm_bindgen(getter)]
     pub fn reactions(&self) -> Float64Array {
         self.reactions.clone()
+    }
+
+    /// **弹簧力** `k·u`（长度 = 总自由度；仅 `addSpring` 的自由度非零）。
+    ///
+    /// 符号：**与位移同号** —— **结构作用在弹簧/地面上**的力（工程设计里
+    /// "弹簧反力"的惯用口径：向下压弹簧为正）。对应支座反力
+    /// `reactions[d] = −springForces[d]`（弹簧自由度上），与 `solveStatic().springForces`
+    /// 完全同口径。
+    ///
+    /// 弹簧已经**纳入非线性装配**（残差加 `k·u`、切线对角加 `k`）：这里的值就是
+    /// 收敛构形下的 `k·u`，不是事后线性估算。
+    #[wasm_bindgen(getter, js_name = springForces)]
+    pub fn spring_forces(&self) -> Float64Array {
+        self.spring_forces.clone()
     }
 
     /// **最终构形下的逐单元端力**（CSR values，与 `elementIds` 一一对应）。

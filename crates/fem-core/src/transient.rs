@@ -4,6 +4,9 @@
 //!
 //! * `M` 为集中质量（对角；来自自重密度与节点集中质量）
 //! * `C = α M + β_R K`（Rayleigh 阻尼）
+//! * `K` 由 `analysis::assemble_for_modal` 装配 —— **包含节点弹簧支座**
+//!   （`Model::add_spring`）的刚度，因此弹簧同时提供恢复力与刚度阻尼力；
+//!   弹簧力 `k·u(t)` 逐时间步记录在 [`TransientResult::spring_forces`]
 //! * 积分格式：Newmark-β，`β = 1/4, γ = 1/2` 即**平均加速度法**，无条件稳定
 //!
 //! ## 算法
@@ -21,6 +24,7 @@
 
 use web_time::Instant;
 
+use crate::analysis::spring_forces as spring_force_vector;
 use crate::assembly::CooAssembler;
 use crate::error::{FemError, Result};
 use crate::model::Model;
@@ -100,6 +104,14 @@ pub struct TransientResult {
     pub velocities: Vec<Vec<f64>>,
     /// 加速度历程
     pub accelerations: Vec<Vec<f64>>,
+    /// **弹簧力历程** `k·u(t)`：`spring_forces[step]` 长度 = 总自由度数，
+    /// 仅弹簧支座自由度非零，口径同 [`crate::analysis::LinearResult::spring_forces`]
+    /// （与位移同号 = 结构作用在地面上的力）。
+    ///
+    /// 刚度阻尼 `C = αM + β_R K` 中的 `K` **包含**节点弹簧刚度
+    /// （`analysis::assemble_for_modal` 装配，见 [`solve_transient`] 模块文档），
+    /// 因此弹簧不仅提供静力刚度，也参与阻尼力。
+    pub spring_forces: Vec<Vec<f64>>,
     /// 每步总能量 `½u̇ᵀMu̇ + ½uᵀKu`（无阻尼时用于能量守恒检查）
     pub energy: Vec<f64>,
     /// 分析耗时（ms）
@@ -181,6 +193,7 @@ pub fn solve_transient(
     let mut hist_u = Vec::with_capacity(opts.steps + 1);
     let mut hist_v = Vec::with_capacity(opts.steps + 1);
     let mut hist_a = Vec::with_capacity(opts.steps + 1);
+    let mut hist_spring = Vec::with_capacity(opts.steps + 1);
     let mut energy = Vec::with_capacity(opts.steps + 1);
 
     let to_global = |local: &[f64]| -> Vec<f64> {
@@ -208,6 +221,7 @@ pub fn solve_transient(
     hist_u.push(to_global(&u));
     hist_v.push(to_global(&v));
     hist_a.push(to_global(&a));
+    hist_spring.push(spring_force_vector(model, &to_global(&u)));
     energy.push(energy_of(&u, &v));
 
     let c1 = 1.0 / (beta * dt * dt);
@@ -257,6 +271,7 @@ pub fn solve_transient(
         hist_u.push(to_global(&u));
         hist_v.push(to_global(&v));
         hist_a.push(to_global(&a));
+        hist_spring.push(spring_force_vector(model, &to_global(&u)));
     }
 
     Ok(TransientResult {
@@ -264,6 +279,7 @@ pub fn solve_transient(
         displacements: hist_u,
         velocities: hist_v,
         accelerations: hist_a,
+        spring_forces: hist_spring,
         energy,
         total_ms: t0.elapsed().as_secs_f64() * 1e3,
     })
