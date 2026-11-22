@@ -333,6 +333,97 @@
 //! **独立分支**：完全不经过新增的 2×2 / 刚臂运算，因此与改造前的实现
 //! **逐位一致**（`assert_eq!` 级别的测试：`zero_iyz_is_bit_identical_to_legacy`、
 //! `zero_offset_is_bit_identical_to_legacy`）。
+//!
+//! # 温度荷载
+//!
+//! 温度产生的是**约束应变（初应变）**，不是外力。受约束时才有内力，自由时
+//! **内力为零**。实现与分布荷载同一机制（等效节点荷载）：
+//!
+//! ```text
+//!   f_th = ∫ Bᵀ·D·ε0 dV        （热荷载向量，进入 RHS 的 f_equiv）
+//!   f_int = K·u − f_th          （受约束时非零）
+//!   R = Σ f_int − F_applied     （反力，热应力已含在 f_int 里）
+//! ```
+//!
+//! `α` 是**线膨胀系数**（1/K），由调用方按材料给出（`with_thermal_expansion(α)`；
+//! 内核**不查表**、也不要求 `Material` 结构体带 α）。温度状态由
+//! `with_temperature(Δt, ΔT_g)` 给出。
+//!
+//! ## 均匀升温 `Δt`（沿截面常数）
+//!
+//! 自由轴向应变 `ε0 = α·Δt`，B 矩阵轴向分量为 `[−1/L, +1/L]`：
+//!
+//! ```text
+//!   f_th = EA·α·Δt·[−1, +1]   （自由度 u1, u2）
+//! ```
+//!
+//! 两端固定时 `f_int = −f_th`，轴力 `N = −local[0] = −EA·α·Δt`（**压**）；
+//! 一端固定一端自由时 `u₂ = α·Δt·L`、`f_int ≡ 0`。
+//!
+//! ## 温度梯度 `ΔT_g`（沿局部 **+z**，即截面高度方向）
+//!
+//! 定义 `ΔT_g = T(+h_z/2) − T(−h_z/2)`（**+z 侧更热为正**），`h_z` 为截面沿
+//! 局部 z 的高度。截面内自由应变 `ε0(z) = α·ΔT_g·z/h_z`。按本单元运动学
+//! `ε_x = u′ − κ_y·z − κ_z·y`（`κ_y = ψ_y′ = w″`），令机械应变为零得**自由曲率**
+//!
+//! ```text
+//!   κ_y0 = −α·ΔT_g/h_z          （绕 y 弯曲，即 x–z 平面内挠曲）
+//!   κ_z0 = 0
+//! ```
+//!
+//! 即 +z 侧更热时构件向 **−z 侧拱起**（水平梁"上热下冷"时向上拱）。
+//! 热弯矩矢量（`κ0′ = (κ_z0, κ_y0)`，`C′ = E·[[Iz,Iyz],[Iyz,Iy]]` 同耦合弯曲）：
+//!
+//! ```text
+//!   m0 = C′·κ0′ = E·(Iyz·κ_y0, Iy·κ_y0)     （分量 M_z, M_y）
+//! ```
+//!
+//! 一致热荷载在 8 个弯曲自由度 `[rz1,ry1, v1,w1, rz2,ry2, v2,w2]` 上为
+//! （`SGN = [1,−1]` 是 `M_y ↔ −f_ry` 的符号约定，与刚度矩阵同一套）：
+//!
+//! ```text
+//!   f_th(node 1) = −SGN·[M_z, M_y] ,   f_th(node 2) = +SGN·[M_z, M_y]
+//!                ⇒ f_rz1 = −M_z = −E·Iyz·κ_y0
+//!                  f_ry1 = +M_y = +E·Iy·κ_y0
+//!                  f_rz2 = +M_z ,  f_ry2 = −M_y        （v、w 分量为 0）
+//! ```
+//!
+//! 两端固定（`u = 0`）时 `f_int = −f_th`，于是
+//!
+//! ```text
+//!   local[4]  = f_ry1 = +E·Iy·α·ΔT_g/h_z
+//!   local[10] = f_ry2 = −E·Iy·α·ΔT_g/h_z
+//! ```
+//!
+//! 物理端弯矩（`M_y = −f_ry`，右手定则 +y 为正）为
+//! `M_y = −local[4] = −E·Iy·α·ΔT_g/h_z`；`Iyz ≠ 0` 时还会伴随
+//! `M_z = ±E·Iyz·α·ΔT_g/h_z`（**耦合弯曲下热曲率也产生 M_z**），本实现一并给出
+//! （不是近似：见下面的推导）。
+//!
+//! ### 闭式推导（含 `Iyz`）
+//!
+//! 把模块文档"耦合下的 Timoshenko φ"里的本构换成 `m = C′(ψ′ − κ0′)`，
+//! 重新积分 `∫ψ dx`：`κ0′` 只通过 `Σ = m₀ + m_L` 进入，`s = H⁻¹(B − ½LΔψ′)`
+//! **完全不变**，而 `Σ = 2C′(Δψ′/L − κ0′)`。于是
+//! `m₀ = C′(Δψ′/L − κ0′) + ½Ls`、`m_L = C′(Δψ′/L − κ0′) − ½Ls` ——
+//! 热项就是在两端各叠一个 `∓C′κ0′`。这与 `Iyz = 0` 的经典结果
+//! `f_th = EI·κ0·[0,−1,0,+1]` 一致（见验收测试）。
+//!
+//! ## 截面高度 `h_z`
+//!
+//! 构造参数没有 `h_z`：优先 `with_section_depth(h_z)`（沿局部 **z** 的高度）；
+//! 未给出时按**矩形等效** `h_z = sqrt(12·Iy/A)` 反算（对矩形精确，对其它截面是
+//! 等效高度）。梯度 ≠ 0 且无法反算时显式报错（不静默假设）。
+//!
+//! ## 与外荷载的区别
+//!
+//! `f_th` 与 `udl_*` 的等效节点荷载一样进入 `f_equiv`，**不参与反力平衡**；
+//! 温度不是外力，不能按集中力施加（否则反力与内力都错）。
+//!
+//! ## 逐位兼容
+//!
+//! `α == 0` 或 `Δt == ΔT_g == 0` 时热荷载分支被**完全跳过**，不产生额外
+//! 浮点运算，与改造前逐位一致（`tests/thermal_analytic.rs` 的 `to_bits` 对拍）。
 
 use super::condense::condense;
 use super::{ElemCtx, Element};
@@ -457,6 +548,21 @@ pub struct Frame3D {
     pub udl_z: Option<(f64, f64)>,
     /// 材料密度（kg/m³）
     pub density: f64,
+    /// **线膨胀系数** `α`（1/K）；`0`（缺省）= 不参与温度荷载。
+    ///
+    /// 由调用方按材料给出（[`Self::with_thermal_expansion`]）：内核不查材料表。
+    pub alpha: f64,
+    /// **均匀升温** `Δt`（沿截面常数，K）；缺省 `0`。
+    pub dt_uniform: f64,
+    /// **温度梯度** `ΔT_g = T(+z) − T(−z)`（K）；缺省 `0`。
+    ///
+    /// 沿局部 **+z**（截面高度方向），`+z` 侧更热为正；产生绕 y 的自由曲率
+    /// `κ_y0 = −α·ΔT_g/h_z`（见模块文档"温度荷载"）。
+    pub dt_gradient: f64,
+    /// 截面沿局部 **z** 的高度 `h_z`（m）；`None` → 按 `sqrt(12·Iy/A)` 反算。
+    ///
+    /// 仅温度梯度 ≠ 0 时使用；非矩形截面请用 [`Self::with_section_depth`] 显式给出。
+    pub section_depth: Option<f64>,
     /// **最近一次自重装配**装入的一致节点荷载（全局分量，长度 12；空 = 无自重）。
     ///
     /// 装配层把 [`Element::self_weight`] 的返回值当作**真实外力**累加进 `f_applied`，
@@ -510,6 +616,10 @@ impl Frame3D {
             udl_y: None,
             udl_z: None,
             density: 0.0,
+            alpha: 0.0,
+            dt_uniform: 0.0,
+            dt_gradient: 0.0,
+            section_depth: None,
             self_weight_applied: std::cell::RefCell::new(Vec::new()),
         }
     }
@@ -629,6 +739,113 @@ impl Frame3D {
     pub fn with_density(mut self, density: f64) -> Self {
         self.density = density;
         self
+    }
+
+    /// 设置**线膨胀系数** `α`（1/K），用于温度荷载。
+    ///
+    /// `α` 是**单元级输入**（内核不查材料表，也不改 `Material` 结构体）：
+    /// 需要温度工况时由建模层把材料 α 显式传进来。缺省 `0`（不参与温度荷载）。
+    pub fn with_thermal_expansion(mut self, alpha: f64) -> Self {
+        self.alpha = alpha;
+        self
+    }
+
+    /// 设置**温度荷载状态**：均匀升温 `dt_uniform`（K）与温度梯度 `dt_gradient`（K）。
+    ///
+    /// * `dt_uniform` —— 沿截面常数，产生自由轴向应变 `α·dt_uniform`；
+    /// * `dt_gradient = T(+z) − T(−z)` —— 沿局部 **+z**（截面高度方向），
+    ///   `+z` 侧更热为正，产生绕 y 的自由曲率 `κ_y0 = −α·dt_gradient/h_z`。
+    ///
+    /// 单独的 `dt_gradient ≠ 0` 需要截面高度：优先 [`Self::with_section_depth`]，
+    /// 否则按 `sqrt(12·Iy/A)` 反算（矩形截面精确）。闭式与符号见模块文档"温度荷载"。
+    pub fn with_temperature(mut self, dt_uniform: f64, dt_gradient: f64) -> Self {
+        self.dt_uniform = dt_uniform;
+        self.dt_gradient = dt_gradient;
+        self
+    }
+
+    /// 设置截面沿局部 **z** 的**高度** `h_z`（m），温度梯度用。
+    ///
+    /// 非矩形截面（工字钢等）请显式给出真实高度；不给出时按 `h_z = sqrt(12·Iy/A)`
+    /// 反算（只对矩形精确）。
+    pub fn with_section_depth(mut self, h_z: f64) -> Self {
+        self.section_depth = Some(h_z);
+        self
+    }
+
+    /// 温度荷载是否**生效**（α 与温度都非零）；`false` 时热分支被完全跳过。
+    pub fn thermal_active(&self) -> bool {
+        self.alpha != 0.0 && (self.dt_uniform != 0.0 || self.dt_gradient != 0.0)
+    }
+
+    /// 校验温度参数（有限值；显式截面高度须为正）。
+    fn check_thermal(&self) -> Result<()> {
+        if !self.alpha.is_finite() || !self.dt_uniform.is_finite() || !self.dt_gradient.is_finite()
+        {
+            return Err(FemError::Invalid(format!(
+                "frame3d {} 的温度参数必须是有限值：alpha = {}, dt_uniform = {}, dt_gradient = {}",
+                self.id, self.alpha, self.dt_uniform, self.dt_gradient
+            )));
+        }
+        if let Some(h) = self.section_depth {
+            if !h.is_finite() || h <= 0.0 {
+                return Err(FemError::Invalid(format!(
+                    "frame3d {} 的截面高度必须是正的有限值，实际 {h}",
+                    self.id
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// 温度梯度用的截面高度 `h_z`：显式值优先，否则矩形等效 `sqrt(12·Iy/A)`。
+    fn effective_depth_z(&self) -> Result<f64> {
+        if let Some(h) = self.section_depth {
+            return Ok(h);
+        }
+        if self.a > 0.0 && self.iy > 0.0 {
+            Ok((12.0 * self.iy / self.a).sqrt())
+        } else {
+            Err(FemError::Invalid(format!(
+                "frame3d {} 有温度梯度但无截面高度：请用 with_section_depth(h_z) 显式给出，\
+                 或提供正的 A、Iy 以按矩形等效 h_z = sqrt(12·Iy/A) 反算（A = {}, Iy = {}）",
+                self.id, self.a, self.iy
+            )))
+        }
+    }
+
+    /// 温度荷载的**局部等效节点荷载**（12 分量）。
+    ///
+    /// 闭式与推导见模块文档"温度荷载"：均匀升温只进轴向；
+    /// 梯度沿 +z 产生自由曲率 `κ_y0 = −α·ΔT_g/h_z`，在两端各加
+    /// `∓SGN·C′κ0′`（`C′κ0′ = E·(Iyz, Iy)·κ_y0`）。
+    ///
+    /// 未生效时返回全零，且**不执行任何浮点运算**。
+    fn local_thermal_load(&self, _l: f64) -> Result<[f64; 12]> {
+        let mut f = [0.0; 12];
+        if !self.thermal_active() {
+            return Ok(f);
+        }
+        self.check_thermal()?;
+        // 均匀升温：ε0 = α·Δt
+        let n0 = self.e * self.a * self.alpha * self.dt_uniform;
+        f[0] = -n0;
+        f[6] = n0;
+        if self.dt_gradient != 0.0 {
+            let h = self.effective_depth_z()?;
+            // 自由曲率（绕 y）：κ_y0 = −α·ΔT_g/h_z
+            let k_y0 = -self.alpha * self.dt_gradient / h;
+            // 热弯矩矢量 m0 = C′·κ0′，κ0′ = (κ_z0, κ_y0) = (0, κ_y0)
+            let m_z = self.e * self.iyz * k_y0;
+            let m_y = self.e * self.iy * k_y0;
+            // 节点 1：f = −SGN·[M_z, M_y]，SGN = (1, −1) ⇒ f_rz = −M_z, f_ry = +M_y
+            f[5] = -m_z;
+            f[4] = m_y;
+            // 节点 2：f = +SGN·[M_z, M_y] ⇒ f_rz = +M_z, f_ry = −M_y
+            f[11] = m_z;
+            f[10] = -m_y;
+        }
+        Ok(f)
     }
 
     /// 单元长度。
@@ -987,12 +1204,21 @@ impl Frame3D {
         f
     }
 
-    /// 局部分布荷载的等效节点荷载（12 个分量）。
-    fn local_equivalent_load(&self, l: f64) -> Vec<f64> {
+    /// 局部分布荷载 + 温度的等效节点荷载（12 个分量）。
+    ///
+    /// 温度分支未生效时**原样返回**分布荷载结果（不执行额外浮点运算 ⇒ 逐位一致）。
+    fn local_equivalent_load(&self, l: f64) -> Result<Vec<f64>> {
         // `udl_*` 为 `None` 时对应方向无荷载（取 (0,0) 与原先"不写该分量"等价）
         let qy = self.udl_y.unwrap_or((0.0, 0.0));
         let qz = self.udl_z.unwrap_or((0.0, 0.0));
-        Self::local_consistent_load(0.0, qy, qz, l).to_vec()
+        let mut f = Self::local_consistent_load(0.0, qy, qz, l).to_vec();
+        if self.thermal_active() {
+            let th = self.local_thermal_load(l)?;
+            for (fi, ti) in f.iter_mut().zip(th.iter()) {
+                *fi += ti;
+            }
+        }
+        Ok(f)
     }
 
     /// 自重的一致节点荷载（局部坐标，12 分量）。
@@ -1142,7 +1368,7 @@ impl Element for Frame3D {
         self.check_iyz()?;
         let l = self.length(ctx)?;
         let k_local = self.local_stiffness(l);
-        let f_local = self.local_equivalent_load(l);
+        let f_local = self.local_equivalent_load(l)?;
 
         let released = self.released_local_dofs();
         let (k_cond, f_cond, kept) = condense(&k_local, &f_local, &released)?;
@@ -1191,7 +1417,7 @@ impl Element for Frame3D {
         self.self_weight_applied.borrow_mut().clear();
         self.check_iyz()?;
         let l = self.length(ctx)?;
-        let f_local = self.local_equivalent_load(l);
+        let f_local = self.local_equivalent_load(l)?;
         let released = self.released_local_dofs();
         let (_kc, fc, kept) = condense(&self.local_stiffness(l), &f_local, &released)?;
         let mut f_full = vec![0.0; 12];
@@ -1388,6 +1614,30 @@ impl Element for Frame3D {
         }
         Ok(())
     }
+
+    fn set_thermal_expansion(&mut self, alpha: f64) -> Result<()> {
+        if !alpha.is_finite() {
+            return Err(FemError::Invalid(format!(
+                "frame3d {} 的线膨胀系数必须是有限值，实际 {alpha}",
+                self.id
+            )));
+        }
+        self.alpha = alpha;
+        Ok(())
+    }
+
+    fn set_temperature(&mut self, dt_uniform: f64, dt_gradient: f64) -> Result<()> {
+        if !dt_uniform.is_finite() || !dt_gradient.is_finite() {
+            return Err(FemError::Invalid(format!(
+                "frame3d {} 的温度必须是有限值：dt_uniform = {dt_uniform}, \
+                 dt_gradient = {dt_gradient}",
+                self.id
+            )));
+        }
+        self.dt_uniform = dt_uniform;
+        self.dt_gradient = dt_gradient;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1577,7 +1827,7 @@ mod tests {
     fn legacy_tangent(f: &Frame3D, c: &ElemCtx) -> (Vec<f64>, Vec<f64>) {
         let l = f.length(c).unwrap();
         let k_local = legacy_local_stiffness(f, l);
-        let f_local = f.local_equivalent_load(l);
+        let f_local = f.local_equivalent_load(l).unwrap();
         let released = f.released_local_dofs();
         let (k_cond, f_cond, kept) = condense(&k_local, &f_local, &released).unwrap();
         let m = kept.len();
@@ -1611,7 +1861,7 @@ mod tests {
     fn legacy_equivalent_nodal_loads(f: &Frame3D, c: &ElemCtx) -> Vec<f64> {
         f.self_weight_applied.borrow_mut().clear();
         let l = f.length(c).unwrap();
-        let f_local = f.local_equivalent_load(l);
+        let f_local = f.local_equivalent_load(l).unwrap();
         let released = f.released_local_dofs();
         let (_kc, fc, kept) =
             condense(&legacy_local_stiffness(f, l), &f_local, &released).unwrap();
