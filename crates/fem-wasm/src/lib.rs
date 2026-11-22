@@ -1046,9 +1046,82 @@ impl FemModel {
         })
     }
 
-    /// 添加集中荷载（节点 + 自由度分量）。
+    /// 添加**节点集中荷载**（节点号 + 自由度分量），语义是**累加** `F += value`。
+    ///
+    /// ## 与 [`Self::set_load`] 的区别（务必分清）
+    ///
+    /// * `addLoad` —— **累加**：同一 `(node, comp)` 多次调用，荷载相加，
+    ///   `F_total = Σ value`；
+    /// * `setLoad` —— **覆盖**：同一 `(node, comp)` 只保留最后一次设置的值。
+    ///
+    /// ## 为什么 `addLoad` 必须累加
+    ///
+    /// 内核装配集中荷载时就是 `f_applied[d] += value`
+    /// （`fem_core::analysis::assemble`），"同一自由度上多个来源的荷载相加"
+    /// 是线弹性分析的基本前提：分布荷载折算出的等效节点力会落到同一自由度、
+    /// 荷载组合、逐条施加的工况都依赖它。若 `addLoad` 用 `HashMap::insert`
+    /// 覆盖，第二次数值会**静默替换**第一次，内核与调用方都不报错。
+    ///
+    /// ## 实测教训（bio 侧 4 单元悬臂）
+    ///
+    /// bio 侧把竖向分布荷载逐条折算成节点力、对同一 `(node, comp)` 多次调用
+    /// `addLoad`。旧实现（覆盖）只保留最后一条：**竖向反力从正确的 400 静默
+    /// 变成 250**（位移只有正确值的 70%），既没有错误码也没有警告。改为累加后
+    /// 反力恢复 400。**任何"逐条施加"的调用方都依赖累加语义**；需要重置某条
+    /// 荷载时请显式改用 [`Self::set_load`]。
+    ///
+    /// ## 参数校验（失败抛带稳定错误码的异常）
+    ///
+    /// * `node` 不存在 → `UNKNOWN_NODE`；
+    /// * `comp >= ndf`（每节点自由度数）→ `DIMENSION_MISMATCH`；
+    /// * `value` 非有限（NaN / ±Infinity）→ `INVALID_MODEL`。
+    ///
+    /// 校验发生在**施加荷载时**（而不是拖到 `solveStatic`），越界自由度不会
+    /// 静默插进一个永远用不到的位置；校验失败时**不修改**已有荷载。
+    ///
+    /// ```js
+    /// m.addLoad(2, 1, -100); // F_y(2) = −100
+    /// m.addLoad(2, 1,  -50); // F_y(2) = −150（累加）
+    /// ```
     #[wasm_bindgen(js_name = addLoad)]
-    pub fn add_load(&mut self, node: u32, comp: u32, value: f64) -> Result<(), wasm_bindgen::JsError> {
+    pub fn add_load(
+        &mut self,
+        node: u32,
+        comp: u32,
+        value: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        check_load_dof(&self.inner, node, comp)?;
+        check_load_value(node, comp, value)?;
+        *self.loads.entry((node, comp as usize)).or_insert(0.0) += value;
+        Ok(())
+    }
+
+    /// **覆盖**节点集中荷载：把 `(node, comp)` 的荷载**设为** `value`（不是累加）。
+    ///
+    /// 这是 [`Self::add_load`] 的显式"重置/替换"入口，供需要先清零再施加、
+    /// 或替换某条既有荷载的调用方使用：
+    ///
+    /// ```js
+    /// m.addLoad(2, 1, -100); // F_y(2) = −100
+    /// m.addLoad(2, 1,  -50); // F_y(2) = −150（累加）
+    /// m.setLoad(2, 1, -300); // F_y(2) = −300（覆盖）
+    /// ```
+    ///
+    /// 参数校验与 [`Self::add_load`] 完全一致（未知节点 → `UNKNOWN_NODE`，
+    /// `comp >= ndf` → `DIMENSION_MISMATCH`，非有限值 → `INVALID_MODEL`），
+    /// 校验失败时不修改已有荷载。
+    ///
+    /// 注意：`setLoad(..., 0)` 是把荷载**设为 0**（数值上等价于不施加），
+    /// 不是删除记录；被设为 0 的自由度仍会像 `addLoad(..., 0)` 一样参与装配。
+    #[wasm_bindgen(js_name = setLoad)]
+    pub fn set_load(
+        &mut self,
+        node: u32,
+        comp: u32,
+        value: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        check_load_dof(&self.inner, node, comp)?;
+        check_load_value(node, comp, value)?;
         self.loads.insert((node, comp as usize), value);
         Ok(())
     }
@@ -1978,6 +2051,29 @@ fn to_js_error(e: fem_core::FemError) -> wasm_bindgen::JsError {
     wasm_bindgen::JsError::new(&format!("[{}] {e}", e.code()))
 }
 
+/// 校验集中荷载的作用点：节点必须存在、分量必须 `< ndf`。
+///
+/// 复用内核 [`fem_core::model::Model::dof_ref_index`] 的统一校验口径：
+/// 未知节点 → `UNKNOWN_NODE`；分量越界 → `DIMENSION_MISMATCH`。
+fn check_load_dof(model: &Model, node: u32, comp: u32) -> Result<(), wasm_bindgen::JsError> {
+    model
+        .dof_ref_index(fem_core::model::DofRef::new(node, comp as usize))
+        .map(|_| ())
+        .map_err(to_js_error)
+}
+
+/// 校验集中荷载数值必须有限（NaN / ±Infinity → `INVALID_MODEL`）。
+///
+/// 非有限荷载进了装配只会得到 NaN 结果或误导性的奇异报错；在施加时就拦住。
+fn check_load_value(node: u32, comp: u32, value: f64) -> Result<(), wasm_bindgen::JsError> {
+    if value.is_finite() {
+        return Ok(());
+    }
+    Err(wasm_bindgen::JsError::new(&format!(
+        "[INVALID_MODEL] 节点 {node} 分量 {comp} 的集中荷载必须是有限值，实际 {value}"
+    )))
+}
+
 /// 内核**能力边界**的显式报错（不静默忽略参数）。
 fn unsupported(what: &str, hint: &str) -> wasm_bindgen::JsError {
     wasm_bindgen::JsError::new(&format!("[NOT_IMPLEMENTED] {what}；{hint}"))
@@ -2370,6 +2466,145 @@ mod tests {
             "θz = {}, expected {expected_t}",
             u[5]
         );
+    }
+
+    // ========================================================================
+    // addLoad / setLoad 的插入语义（累加 vs 覆盖）
+    //
+    // 这些是 native 测试：成功路径不构造 `JsError`（wasm-bindgen 导入函数在
+    // native 上不可调用）；错误码路径由 `scripts/smoke-load-semantics.mjs`
+    // 在真实 wasm 产物上验证。
+    // ========================================================================
+
+    /// 2D 桁架（ndf = 2）：节点 1 全固定，节点 2 只放开轴向。
+    ///
+    /// 轴向刚度 `EA/L` ⇒ 节点 2 轴向位移的解析解 `u = F·L/(E·A)`，便于逐位
+    /// 对拍；模型小、无转动自由度，荷载语义的差异不会被别的数值细节掩盖。
+    fn load_semantics_model() -> FemModel {
+        let mut m = FemModel::new(2);
+        m.add_node(1, 0.0, 0.0, 0.0).unwrap();
+        m.add_node(2, 2.0, 0.0, 0.0).unwrap();
+        m.add_truss(1, 1, 2, 200e9, 0.01, None).unwrap();
+        m.fix_node(1, &[0, 1]).unwrap();
+        m.fix_node(2, &[1]).unwrap();
+        m
+    }
+
+    /// 节点 2 轴向自由度的全局索引（ndf = 2 ⇒ 位置 1 × 2 + 分量 0）。
+    const AXIAL_DOF: usize = 2;
+
+    /// 验收 1：同一 `(node, comp)` 两次 `addLoad(..., 100)` ⇒ 荷载 200。
+    #[test]
+    fn add_load_accumulates_on_same_dof() {
+        let mut m = load_semantics_model();
+        m.add_load(2, 0, 100.0).unwrap();
+        m.add_load(2, 0, 100.0).unwrap();
+        let f = *m
+            .loads
+            .get(&(2, 0))
+            .expect("addLoad 后荷载集合里必须有 (2, 0)");
+        assert!(
+            (f - 200.0).abs() <= 1e-12,
+            "两次 addLoad(100) 后该自由度荷载应为 200，实际 {f}"
+        );
+
+        // 位移 = F·L/(E·A) = 200 × 2 / (200e9 × 0.01) = 2e-7
+        let r = fem_core::analysis::solve_linear(&m.inner, &m.loads).unwrap();
+        let expected = 200.0 * 2.0 / (200e9 * 0.01);
+        let got = r.displacements[AXIAL_DOF];
+        let rel = (got - expected).abs() / expected.abs();
+        assert!(
+            rel <= 1e-12,
+            "累加后 u = {got:.12e}，期望 {expected:.12e}，相对误差 {rel:.2e}"
+        );
+    }
+
+    /// 验收 2：`addLoad(100) + addLoad(100)` 与 `addLoad(200)` **逐位相同**。
+    #[test]
+    fn add_load_twice_is_bitwise_equal_to_single_sum() {
+        let mut twice = load_semantics_model();
+        twice.add_load(2, 0, 100.0).unwrap();
+        twice.add_load(2, 0, 100.0).unwrap();
+
+        let mut once = load_semantics_model();
+        once.add_load(2, 0, 200.0).unwrap();
+
+        let ra = fem_core::analysis::solve_linear(&twice.inner, &twice.loads).unwrap();
+        let rb = fem_core::analysis::solve_linear(&once.inner, &once.loads).unwrap();
+        for i in 0..ra.displacements.len() {
+            assert_eq!(
+                ra.displacements[i].to_bits(),
+                rb.displacements[i].to_bits(),
+                "位移自由度 {i} 不是逐位一致"
+            );
+        }
+        for i in 0..ra.reactions.len() {
+            assert_eq!(
+                ra.reactions[i].to_bits(),
+                rb.reactions[i].to_bits(),
+                "反力自由度 {i} 不是逐位一致"
+            );
+        }
+    }
+
+    /// 验收 3：`addLoad(100)` 后 `setLoad(300)` ⇒ 300（显式覆盖，不累加）；
+    /// 覆盖之后 `addLoad` 继续从 300 累加。
+    #[test]
+    fn set_load_overwrites_existing_value() {
+        let mut m = load_semantics_model();
+        m.add_load(2, 0, 100.0).unwrap();
+        m.set_load(2, 0, 300.0).unwrap();
+        assert_eq!(
+            m.loads.get(&(2, 0)).copied(),
+            Some(300.0),
+            "setLoad 必须覆盖而不是累加"
+        );
+
+        let r = fem_core::analysis::solve_linear(&m.inner, &m.loads).unwrap();
+        let expected = 300.0 * 2.0 / (200e9 * 0.01);
+        let rel = (r.displacements[AXIAL_DOF] - expected).abs() / expected.abs();
+        assert!(
+            rel <= 1e-12,
+            "setLoad(300) 后 u = {:.12e}，期望 {expected:.12e}，相对误差 {rel:.2e}",
+            r.displacements[AXIAL_DOF]
+        );
+
+        // 覆盖后再累加：300 + 50 = 350（不是 100 + 50）
+        m.add_load(2, 0, 50.0).unwrap();
+        assert_eq!(
+            m.loads.get(&(2, 0)).copied(),
+            Some(350.0),
+            "setLoad 之后 addLoad 应从新值继续累加"
+        );
+    }
+
+    /// 验收 5（数值不变）：每个 `(node, comp)` 只调一次 `addLoad` 的既有调用
+    /// 与直接 `Loads::insert` 的旧路径**逐位一致**。
+    #[test]
+    fn single_add_load_matches_legacy_loads_map_bitwise() {
+        let mut via_api = load_semantics_model();
+        via_api.add_load(2, 0, 250.0).unwrap();
+
+        let mut legacy_loads = Loads::new();
+        legacy_loads.insert((2, 0), 250.0);
+        let legacy = load_semantics_model();
+
+        let ra = fem_core::analysis::solve_linear(&via_api.inner, &via_api.loads).unwrap();
+        let rb = fem_core::analysis::solve_linear(&legacy.inner, &legacy_loads).unwrap();
+        for i in 0..ra.displacements.len() {
+            assert_eq!(
+                ra.displacements[i].to_bits(),
+                rb.displacements[i].to_bits(),
+                "单次 addLoad 与旧 Loads::insert 路径在自由度 {i} 上不逐位一致"
+            );
+        }
+        for i in 0..ra.reactions.len() {
+            assert_eq!(
+                ra.reactions[i].to_bits(),
+                rb.reactions[i].to_bits(),
+                "单次 addLoad 与旧 Loads::insert 路径的反力在自由度 {i} 上不逐位一致"
+            );
+        }
     }
 }
 

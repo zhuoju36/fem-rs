@@ -14,6 +14,12 @@ use crate::model::{DofState, Model};
 use crate::mpc::MpcReduction;
 
 /// 荷载集合：`(节点号, 自由度分量) -> 荷载值`。
+///
+/// ⚠️ 这是 `HashMap`：`insert` 是**覆盖**。要在同一自由度上表达多个来源的
+/// 荷载之和（内核装配口径就是 `f_applied[d] += value`），必须用
+/// `*loads.entry(key).or_insert(0.0) += v`，不要连续 `insert` 两次。
+/// wasm 绑定层的 `addLoad` 就是累加、`setLoad` 才是覆盖，见
+/// `crates/fem-wasm/src/lib.rs`。
 pub type Loads = HashMap<(u32, usize), f64>;
 
 /// 各阶段耗时（毫秒）。
