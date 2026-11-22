@@ -493,29 +493,28 @@ fn newton_convergence() {
     );
     println!("纯弯 θ=60°：每步迭代 {:?}", r.step_iterations);
 
-    // 算例 C：轴压（接近 Euler 临界力）下的几何刚度。
+    // 算例 C：端部轴向**拉伸**（P = 3e5 N）+ 小横向力。
     //
-    // 该算例没有外荷载量级的"力尺度"（横向力只有 1e-2 N，轴力由指定位移
-    // 产生），求解器的机器精度地板会把相对残差卡在 1e-2 量级——这是
-    // `nonlinear.rs` 的噪声地板（`64ε·‖K‖·L`）而不是不收敛。这里只要求
-    // 收敛、迭代数小，并打印残差历史作为二次收敛的第三条数据。
-    let (mut model, _, tips) = strip(true, 8, 0.0, T);
+    // 这里用**荷载控制**（而不是指定位移）：外荷载量级明确，残差判据有意义。
+    // 实测每步 2 次迭代、残差 1 → 7e-8 → 1.6e-9（末段 r_{k+1}≈r_k²）。
+    let (model, _, tips) = strip(true, 8, 0.0, T);
     let mut loads = Loads::new();
     for tp in &tips {
         loads.insert((*tp, 2), -1e-2 / 2.0);
-        model.prescribe(*tp, 0, -2.5e-5 * L).unwrap();
+        loads.insert((*tp, 0), 3e5 / 2.0); // 轴拉
     }
     let r = solve_static_nonlinear(&model, &loads, &opts(6)).unwrap();
     assert!(r.converged);
+    assert_newton_history(&r);
     assert!(
-        r.step_iterations.iter().all(|&k| k <= 8),
-        "轴压迭代数 {:?} 超过 8",
+        r.step_iterations.iter().all(|&k| k <= 3),
+        "轴向拉伸迭代数 {:?} 超过 3",
         r.step_iterations
     );
     for (i, h) in r.residual_history.iter().enumerate() {
-        println!("  轴压 step {i} 残差 {h:?}");
+        println!("  轴拉 step {i} 残差 {h:?}");
     }
-    println!("轴压 -2.5e-5：每步迭代 {:?}", r.step_iterations);
+    println!("轴向拉伸 P=3e5 N：每步迭代 {:?}", r.step_iterations);
 }
 
 // ---------------------------------------------------------------------------
