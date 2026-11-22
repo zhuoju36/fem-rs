@@ -754,6 +754,123 @@ impl FemModel {
         })
     }
 
+    /// **弧长法静力分析**（Crisfield 球面弧长）：跟踪越过极限点的**完整**平衡路径。
+    ///
+    /// ## 与 `solveNonlinear` 的本质区别
+    ///
+    /// * `solveNonlinear`：**载荷控制**——载荷因子 λ 是给定的，必须走到 1；给定荷载
+    ///   超过极限荷载时主路径上无解，Newton 可能静默跳到"跳跃后"的分支
+    ///   （`snapThroughSuspected === true`），位移/路径都是错的；
+    /// * `solveArcLength`：把 λ 也当未知量，用弧长约束补一个方程。因此 λ 可以
+    ///   **下降、甚至反号**，能连续跟踪极限点、下降段与二次上升段，不会换支。
+    ///
+    /// ## 参数
+    ///
+    /// * `max_steps` —— 最大增量步数（`0` → 缺省 100）；
+    /// * `max_iter` —— 每步最大 Newton 迭代（`0` → 缺省 50）；
+    /// * `tolerance` —— 残差相对容差（`0` → 缺省 1e-8）；
+    /// * `psi` —— **首个增量步的载荷因子**（`≤0` 或非有限 → 缺省 0.1）。
+    ///   初始弧长 `Δs₀ = psi·ψ·√2`（`ψ = ‖K₀⁻¹F_ref‖`），于是首步预测恰好
+    ///   `Δλ = psi`、`‖Δu‖ = psi·ψ`。经验值 `0.05–0.2`。
+    ///
+    /// `addLoad` 给出的是**参考荷载** `F_ref`：路径点上的实际荷载 = `λ·F_ref`。
+    /// `λ = 0` 对应未变形状态（`loadFactors[0] === 0`）。
+    ///
+    /// ## 返回
+    ///
+    /// [`ArcLengthResultJs`]：**扁平化**路径（`displacements` 按点行主序拼接，
+    /// 每点 `dofsPerPoint` 个分量）+ `loadFactors` + `displacementNorms`，
+    /// 以及末态的完整结果（位移/反力/端力 CSR）。
+    ///
+    /// 跨 wasm 边界**不**返回 `Float64Array[]`：100 步 × 数千自由度的
+    /// `Vec<Vec<f64>>` 会变成上百个 `js_sys::Array` 小数组（GC 压力大、
+    /// 每次读取都要跨边界拷贝），扁平 + offset 与端力 CSR 同风格。
+    ///
+    /// ## 错误
+    ///
+    /// 与内核一致：无自由自由度、参考荷载在自由自由度上恒为 0、**非零指定位移**
+    /// （`prescribeNode` 非 0）—— 弧长法要求比例加载的单一参考荷载向量；
+    /// 初始切线奇异（机构）。某步折半重试仍不收敛时**不抛错**，返回
+    /// `converged === false` + 已收敛路径 + `failure` 文案。
+    #[wasm_bindgen(js_name = solveArcLength)]
+    pub fn solve_arc_length(
+        &mut self,
+        max_steps: u32,
+        max_iter: u32,
+        tolerance: f64,
+        psi: f64,
+    ) -> Result<ArcLengthResultJs, wasm_bindgen::JsError> {
+        use fem_core::arclength::{solve_arc_length, ArcLengthOptions};
+        let opts = ArcLengthOptions {
+            max_steps: if max_steps == 0 { 100 } else { max_steps as usize },
+            max_iter: if max_iter == 0 { 50 } else { max_iter as usize },
+            tol: if tolerance > 0.0 { tolerance } else { 1e-8 },
+            psi: if psi.is_finite() && psi > 0.0 { psi } else { 0.1 },
+            adaptive: true,
+        };
+        let r = solve_arc_length(&self.inner, &self.loads, &opts).map_err(to_js_error)?;
+        let ndof = self.inner.n_dofs();
+        // ---- 路径：扁平化（point-major）+ 摘要数组 ----
+        let mut flat: Vec<f64> = Vec::with_capacity(r.path.len() * ndof);
+        let mut lams: Vec<f64> = Vec::with_capacity(r.path.len());
+        let mut norms: Vec<f64> = Vec::with_capacity(r.path.len());
+        let mut point_iters: Vec<u32> = Vec::with_capacity(r.path.len());
+        let mut point_np: Vec<u32> = Vec::with_capacity(r.path.len());
+        for p in &r.path {
+            flat.extend_from_slice(&p.displacements);
+            lams.push(p.load_factor);
+            let mut s = 0.0f64;
+            for v in &p.displacements {
+                s += v * v;
+            }
+            norms.push(s.sqrt());
+            point_iters.push(p.iterations as u32);
+            point_np.push(u32::try_from(p.negative_pivots).unwrap_or(u32::MAX));
+        }
+        // ---- 末态完整结果（位移/反力/端力 CSR）----
+        let last = r.path.last().expect("弧长法路径至少含初始点");
+        let mut ef: Vec<f64> = Vec::new();
+        let mut ef_off: Vec<u32> = Vec::with_capacity(last.element_forces.len() + 1);
+        let mut ef_ids: Vec<u32> = Vec::with_capacity(last.element_forces.len());
+        ef_off.push(0);
+        for e in &last.element_forces {
+            ef.extend_from_slice(&e.local);
+            ef_off.push(ef.len() as u32);
+            ef_ids.push(e.element_id);
+        }
+        Ok(ArcLengthResultJs {
+            point_count: r.path.len() as u32,
+            dofs_per_point: ndof as u32,
+            load_factors: Float64Array::from(&lams[..]),
+            displacements: Float64Array::from(&flat[..]),
+            displacement_norms: Float64Array::from(&norms[..]),
+            point_iterations: Uint32Array::from(&point_iters[..]),
+            negative_pivots: Uint32Array::from(&point_np[..]),
+            arc_lengths: Float64Array::from(&r.arc_lengths[..]),
+            arc_scale: r.arc_scale,
+            initial_radius: r.initial_radius,
+            limit_points: Uint32Array::from(
+                &r.limit_points
+                    .iter()
+                    .map(|&k| u32::try_from(k).unwrap_or(u32::MAX))
+                    .collect::<Vec<u32>>()[..],
+            ),
+            final_displacements: Float64Array::from(&last.displacements[..]),
+            final_reactions: Float64Array::from(&last.reactions[..]),
+            final_element_forces: Float64Array::from(&ef[..]),
+            final_element_force_offsets: Uint32Array::from(&ef_off[..]),
+            final_element_ids: Uint32Array::from(&ef_ids[..]),
+            steps: r.steps as u32,
+            converged: r.converged,
+            instability_detected: r.instability_detected,
+            failed_attempts: r.failed_attempts as u32,
+            retried_steps: r.retried_steps as u32,
+            total_iterations: r.total_iterations as u32,
+            total_ms: r.total_ms,
+            failure: r.failure.clone(),
+        })
+    }
+
     /// 添加集中荷载（节点 + 自由度分量）。
     #[wasm_bindgen(js_name = addLoad)]
     pub fn add_load(&mut self, node: u32, comp: u32, value: f64) -> Result<(), wasm_bindgen::JsError> {
@@ -1659,6 +1776,208 @@ impl BucklingResultJs {
     #[wasm_bindgen(getter)]
     pub fn converged(&self) -> bool {
         self.converged
+    }
+}
+
+/// **弧长法结果**（JS 侧）：扁平化的载荷-位移**路径** + 末态完整结果。
+///
+/// ## 为什么扁平化（而不是 `Float64Array[]`）
+///
+/// 路径点数量 × 自由度数可能上百万个 `f64`。若按 `Vec<Vec<f64>>` 返回，每个点都
+/// 是一个独立的 `js_sys::Array`/`Float64Array` 小对象：100 步 × 数千自由度会产生
+/// 上百个小数组，GC 压力大、每次读取都要跨边界拷贝一次。这里按**点行主序**拼成
+/// 一个 `Float64Array`（`point k` 的分量在
+/// `displacements[k*dofsPerPoint .. (k+1)*dofsPerPoint]`），与端力 CSR 同风格。
+///
+/// 画 `P–u` 曲线只需要 `loadFactors` 与 `displacementNorms`（或从扁平数组按
+/// 观测自由度取列）；要做动画/后处理时再按需切片。
+///
+/// ## 路径约定
+///
+/// * `loadFactors[0] === 0`（未变形状态），`pointCount === steps + 1`；
+/// * `loadFactors` 可以**下降甚至反号**——这是弧长法没有换支的直接证据；
+/// * `limitPoints` 是路径点里**载荷极限点**（λ 局部极大）的下标。
+#[wasm_bindgen]
+pub struct ArcLengthResultJs {
+    point_count: u32,
+    dofs_per_point: u32,
+    load_factors: Float64Array,
+    displacements: Float64Array,
+    displacement_norms: Float64Array,
+    point_iterations: Uint32Array,
+    negative_pivots: Uint32Array,
+    arc_lengths: Float64Array,
+    arc_scale: f64,
+    initial_radius: f64,
+    limit_points: Uint32Array,
+    final_displacements: Float64Array,
+    final_reactions: Float64Array,
+    final_element_forces: Float64Array,
+    final_element_force_offsets: Uint32Array,
+    final_element_ids: Uint32Array,
+    steps: u32,
+    converged: bool,
+    instability_detected: bool,
+    failed_attempts: u32,
+    retried_steps: u32,
+    total_iterations: u32,
+    total_ms: f64,
+    failure: Option<String>,
+}
+
+#[wasm_bindgen]
+impl ArcLengthResultJs {
+    /// 路径点数（= `steps + 1`，含 λ=0 的初始点）。
+    #[wasm_bindgen(getter, js_name = pointCount)]
+    pub fn point_count(&self) -> u32 {
+        self.point_count
+    }
+
+    /// 每个路径点的自由度数（`displacements` 的行宽）。行主序：
+    /// 第 k 个点的分量 = `displacements[k*dofsPerPoint .. (k+1)*dofsPerPoint]`。
+    #[wasm_bindgen(getter, js_name = dofsPerPoint)]
+    pub fn dofs_per_point(&self) -> u32 {
+        self.dofs_per_point
+    }
+
+    /// **路径的载荷因子**（长度 = `pointCount`；首元素 0）。
+    ///
+    /// 实际荷载 = `λ · F_ref`（`addLoad` 给的参考荷载）。越过极限点后 λ 会下降/
+    /// 反号；`limitPoints` 给出局部极大的下标。
+    #[wasm_bindgen(getter, js_name = loadFactors)]
+    pub fn load_factors(&self) -> Float64Array {
+        self.load_factors.clone()
+    }
+
+    /// **扁平化位移路径**（长度 = `pointCount * dofsPerPoint`，点行主序）。
+    #[wasm_bindgen(getter)]
+    pub fn displacements(&self) -> Float64Array {
+        self.displacements.clone()
+    }
+
+    /// 每个路径点的**总自由度位移范数** `‖u_k‖`（长度 = `pointCount`），
+    /// 便于直接画 `λ–‖u‖` 曲线。
+    #[wasm_bindgen(getter, js_name = displacementNorms)]
+    pub fn displacement_norms(&self) -> Float64Array {
+        self.displacement_norms.clone()
+    }
+
+    /// 每个路径点的 Newton 迭代次数（长度 = `pointCount`；初始点为 0）。
+    #[wasm_bindgen(getter, js_name = pointIterations)]
+    pub fn point_iterations(&self) -> Uint32Array {
+        self.point_iterations.clone()
+    }
+
+    /// 每个路径点切线刚度的负主元数（长度 = `pointCount`；口径同
+    /// `solveNonlinear().negativePivots`，0 = 稳定、>0 = 已越过极限点）。
+    #[wasm_bindgen(getter, js_name = negativePivots)]
+    pub fn negative_pivots(&self) -> Uint32Array {
+        self.negative_pivots.clone()
+    }
+
+    /// 每个成功步**实际使用的弧长半径** `Δs_k`（长度 = `steps`，自适应历史）。
+    #[wasm_bindgen(getter, js_name = arcLengths)]
+    pub fn arc_lengths(&self) -> Float64Array {
+        self.arc_lengths.clone()
+    }
+
+    /// 载荷因子尺度 ψ = ‖K₀⁻¹F_ref‖（球面约束里 λ 折算成长度用的尺度）。
+    #[wasm_bindgen(getter, js_name = arcScale)]
+    pub fn arc_scale(&self) -> f64 {
+        self.arc_scale
+    }
+
+    /// 初始弧长半径 `Δs₀ = psi·ψ·√2`。
+    #[wasm_bindgen(getter, js_name = initialRadius)]
+    pub fn initial_radius(&self) -> f64 {
+        self.initial_radius
+    }
+
+    /// 载荷极限点在路径里的下标（λ 的局部极大；长度 = 极限点个数）。
+    #[wasm_bindgen(getter, js_name = limitPoints)]
+    pub fn limit_points(&self) -> Uint32Array {
+        self.limit_points.clone()
+    }
+
+    /// 末态位移（长度 = 总自由度）。
+    #[wasm_bindgen(getter, js_name = finalDisplacements)]
+    pub fn final_displacements(&self) -> Float64Array {
+        self.final_displacements.clone()
+    }
+
+    /// 末态反力（仅被约束自由度非零）。
+    #[wasm_bindgen(getter, js_name = finalReactions)]
+    pub fn final_reactions(&self) -> Float64Array {
+        self.final_reactions.clone()
+    }
+
+    /// 末态逐单元端力（CSR values，与 `elementIds` 一一对应）。
+    #[wasm_bindgen(getter, js_name = elementForces)]
+    pub fn final_element_forces(&self) -> Float64Array {
+        self.final_element_forces.clone()
+    }
+
+    /// 末态端力偏移（长度 = 单元数 + 1，首元素 0）。
+    #[wasm_bindgen(getter, js_name = elementForceOffsets)]
+    pub fn final_element_force_offsets(&self) -> Uint32Array {
+        self.final_element_force_offsets.clone()
+    }
+
+    /// 末态单元编号（顺序 = `Model::elements`）。
+    #[wasm_bindgen(getter, js_name = elementIds)]
+    pub fn final_element_ids(&self) -> Uint32Array {
+        self.final_element_ids.clone()
+    }
+
+    /// 成功完成的增量步数（= `pointCount - 1`）。
+    #[wasm_bindgen(getter)]
+    pub fn steps(&self) -> u32 {
+        self.steps
+    }
+
+    /// 是否完成了请求的 `maxSteps` 步。
+    ///
+    /// **不是**"收敛到 λ=1"：弧长法没有目标载荷因子。`false` 表示某步折半重试
+    /// 仍不收敛而提前结束，此时已收敛的路径仍然有效（原因见 `failure`）。
+    #[wasm_bindgen(getter)]
+    pub fn converged(&self) -> bool {
+        self.converged
+    }
+
+    /// 是否检测到失稳（路径上负主元数增加过 = 跨过极限点/切线奇异）。
+    #[wasm_bindgen(getter, js_name = instabilityDetected)]
+    pub fn instability_detected(&self) -> bool {
+        self.instability_detected
+    }
+
+    /// 失败（未收敛）的尝试步总数（每次失败后弧长折半重试）。
+    #[wasm_bindgen(getter, js_name = failedAttempts)]
+    pub fn failed_attempts(&self) -> u32 {
+        self.failed_attempts
+    }
+
+    /// 至少折半重试过一次的成功步数（极限点附近会明显大于 0）。
+    #[wasm_bindgen(getter, js_name = retriedSteps)]
+    pub fn retried_steps(&self) -> u32 {
+        self.retried_steps
+    }
+
+    /// Newton 迭代总次数（含失败尝试消耗的迭代）。
+    #[wasm_bindgen(getter)]
+    pub fn iterations(&self) -> u32 {
+        self.total_iterations
+    }
+
+    /// 总耗时（ms）。
+    #[wasm_bindgen(getter, js_name = totalMs)]
+    pub fn total_ms(&self) -> f64 {
+        self.total_ms
+    }
+
+    /// 提前结束（`converged === false`）时的可操作原因（`undefined` = 无）。
+    #[wasm_bindgen(getter)]
+    pub fn failure(&self) -> Option<String> {
+        self.failure.clone()
     }
 }
 
