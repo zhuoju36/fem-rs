@@ -367,6 +367,59 @@ impl FemModel {
         self.inner.add_element(Box::new(el)).map_err(to_js_error)
     }
 
+    /// 添加**共旋 MITC4 壳单元**（几何非线性：大位移、大转动、小应变）。
+    ///
+    /// 参数与 [`Self::add_shell4`] **同口径**：`id, nodes, e, nu, thickness,
+    /// density, pressure`。局部单元仍是现有 MITC4 线性壳（膜 Q4 + MITC4 弯曲 +
+    /// 钻孔），外层包一层共旋框架（见 `fem_core::element::shell4_corotational`
+    /// 模块文档）。
+    ///
+    /// ## 用法
+    ///
+    /// * **必须**用 [`Self::solve_nonlinear`]：唯一在**当前构形**上迭代的入口；
+    /// * [`Self::solve_static`] / `solveStaticWithGravity`：在**零构形**取一次
+    ///   切线，等价于线性 MITC4 壳——小位移下与 `addShell4` 一致，大位移下结果
+    ///   无意义（与 `addFrame3DCorotational` 的既有约定相同）；
+    /// * [`Self::solve_modal`]：`density > 0` 时有集中质量；质量与切线取初始构形；
+    /// * [`Self::solve_buckling`]：未实现几何刚度 → `NOT_IMPLEMENTED`
+    ///   （几何刚度已在一致切线里，屈曲请用增量加载 `solveNonlinear`）；
+    /// * **温度**：不支持。`setShellTemperature` / `setElementTemperature` 会显式
+    ///   报 `NOT_IMPLEMENTED`（共旋框架下温度自由曲率的客观性未实现）；
+    /// * **膜荷载**：`setShellMembraneLoad` 支持（与 `addShell4` 同一约定）；
+    /// * **压力**：`pressure` 参数与 `addShell4` 同一符号约定（正沿单元法向，
+    ///   死荷载，按**初始**构形计算）；
+    /// * **端部释放 / 截面偏移 / 塑性 / MPC**：不支持（与线性壳一致；非线性
+    ///   路径对 MPC 仍整体显式拒绝）。
+    ///
+    /// ## 数值约定
+    ///
+    /// * 每节点 6 自由度 `[u,v,w,θx,θy,θz]`，**转动自由度是旋转向量**（弧度）；
+    /// * 内力/切线由"能量精确梯度 + 数值微分几何项"给出（见内核模块文档）；
+    /// * `elementForces` 的 `local` 是**全局节点分量**（共旋单元没有独立局部
+    ///   转角坐标，与 `addFrame3DCorotational` 同口径）。
+    #[wasm_bindgen(js_name = addShell4Corotational)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_shell4_corotational(
+        &mut self,
+        id: u32,
+        nodes: &[u32],
+        e: f64,
+        nu: f64,
+        thickness: f64,
+        density: f64,
+        pressure: Option<f64>,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        use fem_core::element::shell4_corotational::Shell4Corotational;
+        let n: [u32; 4] = nodes.try_into().map_err(|_| {
+            wasm_bindgen::JsError::new("[INVALID_MODEL] addShell4Corotational 需要 4 个节点")
+        })?;
+        let mut el = Shell4Corotational::new(id, n, e, nu, thickness).with_density(density);
+        if let Some(q) = pressure {
+            el = el.with_pressure(q);
+        }
+        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+    }
+
     /// 添加**六面体实体单元**（8 节点，3 自由度/节点）。
     #[wasm_bindgen(js_name = addHex8)]
     pub fn add_hex8(

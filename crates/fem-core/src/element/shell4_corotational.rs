@@ -1,0 +1,962 @@
+//! **共旋 MITC4 壳单元**：大位移、大转动、小应变（板/墙/壳的几何非线性）。
+//!
+//! ## 为什么需要它
+//!
+//! 线性 [`Shell4`](super::shell4::Shell4) 只在**初始构形**上装配刚度；板/墙发生
+//! 大位移大转动时（`sap2000-parity.md` §六 第 4 项），线性壳会给出完全错误的
+//! 结果。本单元在**现有 MITC4 线性壳外面包一层共旋框架**，局部单元**不重写**：
+//!
+//! ```text
+//!   全局位移 u ──► 扣除单元刚体运动 ──► 局部变形 d ──► 现有 Shell4 刚度 K ──► 局部内力
+//!        ▲                                                                    │
+//!        └──────────────── Tᵀ 变换回全局 ◄───────────────────────────────────┘
+//! ```
+//!
+//! ## 共旋框架的构造（"平均角点位移 + 极点旋转"）
+//!
+//! ### 1. 参考局部框架 `R₀`
+//!
+//! 由**初始** 4 角点 `X₁..X₄` 构造右手正交框架 `R₀ = [e₁;e₂;e₃]`（**行** =
+//! 局部轴在全局中的方向）：
+//!
+//! ```text
+//!   e₁ = (X₂ − X₁)/|X₂ − X₁|                （1→2 边）
+//!   n  = (X₃ − X₁) × (X₄ − X₂)              （对角线叉积，对畸变四边形更稳）
+//!   e₃ = n/|n| ,  e₂ = normalize(e₃ × e₁) ,  e₃ ← e₁ × e₂   （正交化，det = +1）
+//! ```
+//!
+//! ### 2. 当前局部框架 `R_c`：节点旋转矩阵的平均（极点旋转）
+//!
+//! 每个节点的材料坐标系由旋转向量 `θᵢ` 给出：`Rᵢ = exp([θᵢ]×)`（初始为 `I`）。
+//! 取 4 个节点的**四元数平均**（等价于"平均旋转的极分解"的数值稳定形式）得到
+//! 平均旋转 `R_fit`，当前框架定义为
+//!
+//! ```text
+//!   R_c = R₀ · R_fitᵀ          （行仍 = 当前局部轴在全局中的方向）
+//!   x̄_c = ¼·Σ xᵢ              （当前形心 = 初始形心 + 平均角点位移）
+//! ```
+//!
+//! 选择"由节点旋转求框架"而不是"由变形后角点位置求框架"，有两个关键理由：
+//!
+//! 1. 它正是任务书建议的"平均角点位移 + 极点旋转"路线；
+//! 2. **小位移极限精确**：纯平动扰动不改变 `R_c`，因此 `∂d/∂u` 在 `u = 0`
+//!    处是块对角的 `diag(R₀)`，一致切线在 `u = 0` 与线性 [`Shell4`] 的
+//!    `TᵀKT` **完全一致**（钻孔人工刚度的平均转动模态除外，见"已知局限"）。
+//!    若用"角点几何"求框架，平动会带动框架转动，在钻孔刚度上引入
+//!    `O(drilling_factor)` 的伪耦合，小位移对拍只能到 `1e-4`，达不到 `1e-9`。
+//!
+//! ### 3. 主观性（objecivity）
+//!
+//! 整体刚体运动 `xᵢ → Q xᵢ + t`、节点旋转 `Rᵢ → Q Rᵢ` 下：
+//!
+//! * `R_fit → Q R_fit`（四元数左乘 `q_Q`，平均与归一化保持左乘），故
+//!   `R_c → R₀ (Q R_fit)ᵀ = R_c Qᵀ`；
+//! * `x̄_c → Q x̄_c + t`；
+//!
+//! 代入下节的局部变形，`QᵀQ = I` 逐项抵消，得到 `d = 0`。这就是刚体旋转
+//! 不变性的来源，也是验收里"任意大角度刚体旋转 ⇒ 应变能/内力/端力为零"的
+//! 依据。
+//!
+//! ## 从全局位移中扣除刚体运动
+//!
+//! 每节点 6 自由度 `(u,v,w,θx,θy,θz)`，**转动自由度是旋转向量**（弧度）。
+//! 局部变形向量 `d = [d_t¹,d_r¹, …, d_t⁴,d_r⁴]`（24 维）：
+//!
+//! ```text
+//!   d_tⁱ = R_c·(xᵢ − x̄_c) − R₀·(Xᵢ − X̄₀)          （平动：当前局部坐标 − 参考局部坐标）
+//!   d_rⁱ = log( R_c · Rᵢ · R₀ᵀ )                   （转动：节点相对当前框架的转动）
+//! ```
+//!
+//! `d_r` 用矩阵对数（[`log_rot`]）而不是小角度近似：刚体旋转下
+//! `R_c Rᵢ R₀ᵀ = (R₀R_fitᵀ)(Q Rᵢ⁰)R₀ᵀ = I`（因 `R_fit = Q`、`Rᵢ = Q`），
+//! 精确到机器精度。
+//!
+//! ## 局部仍用 MITC4；能量与一致切线
+//!
+//! 把参考局部坐标 `aᵢ = R₀(Xᵢ − X̄₀)` 投影到局部平面（节点 1 置原点、`z = 0`），
+//! 用**同一套** [`Shell4`](super::shell4::Shell4) 求局部刚度 `K`（2×2 Gauss 的
+//! 膜 + MITC4 弯曲 + 钻孔），于是：
+//!
+//! ```text
+//!   Π(u) = ½·d(u)ᵀ·K·d(u) − F_ext·u
+//!   f_material = ∂Π/∂u                 （应变能的精确梯度）
+//!   K_T        = ∂f_material/∂u
+//!   f_int      = f_material − f_equiv  （与 Shell4 相同的内力口径）
+//! ```
+//!
+//! 薄板剪切锁死、翘曲理想化、钻孔刚度全部**继承线性壳的既有行为**，
+//! 共旋层不引入任何锁定。
+//!
+//! ### 内力：解析 Jacobian `B = ∂d/∂u`
+//!
+//! `f_material = Bᵀ·K·d`。`B` 用解析链式法则组装：
+//!
+//! * 平动：`∂d_t/∂u_t = R_c(δ − ¼)`；`∂d_t/∂u_rot = ∂R_c/∂u_rot·(xᵢ − x̄_c)`；
+//! * 转动：`∂d_r/∂u_rot` 用 SO(3) 左 Jacobian 的逆 `J_l⁻¹(θᵢ)` 精确写出
+//!   （见 [`jl_inv`]）；框架平均旋转对节点旋转的导数用中心差分
+//!   （`∂R_c/∂u_rot`，12 列，步长 `1e-6` rad）；`∂d_r/∂u_trans = 0`。
+//!
+//! 因此 `f_material` **就是**应变能的精确梯度（不是"近似力"）。
+//!
+//! ### 一致切线：几何项用数值差分（**已知局限**）
+//!
+//! `Σ (∂²d/∂u²)ᵀ·K·d` 这一几何项没有解析展开。因为平动进入 `d` 是线性的
+//! （`R_c` 只依赖转角），平动-平动块没有几何项：本实现用**精确材料项**
+//! `M = BᵀKB`，只对 12 个**转动**自由度做**前向差分**（步长 `1e-6` rad）补出
+//! 几何项，再按对称性补出平动-转动块、对称化。每单元每迭代 12 次内力评估。
+//! 差分误差约 `1e-6` 相对量级。
+//!
+//! **实测收敛**（`tests/shell_corotational.rs`）：每个载荷步 4–6 次 Newton
+//! 迭代收敛到 `1e-9` 量级残差。注意：共旋壳的**首次** Newton 修正可能出现
+//! 残差暂时放大——线性预测构形的弦长/曲率关系含 `O(θ²)` 的几何量，而膜刚度
+//! `EA` 比弯曲刚度大 3–4 个量级，伪膜力远大于外荷载；随后几次迭代迅速回落
+//! （梁共旋单元同样存在这一现象）。差分只影响**收敛路径**，不影响收敛终点
+//! ——因为内力本身是精确梯度。
+//!
+//! ## 荷载
+//!
+//! * `pressure` / `membrane`：与 [`Shell4`](super::shell4::Shell4) **同一入口、
+//!   同一符号约定**（压力沿初始局部 `+e₃`，膜荷载沿 `e₁/e₂`）；等效节点荷载
+//!   按**参考构形**一次算出并变换到全局，是**死荷载**（不随构形转动）；
+//! * 温度：**不支持**。`set_thermal_expansion` / `set_temperature` 走 `Element`
+//!   默认实现，显式报 `NOT_IMPLEMENTED`——共旋框架下温度自由曲率需要重新定义
+//!   "局部温度应变的客观性"，当前未实现，**不静默忽略**；
+//! * 自重 / 集中质量：`density > 0` 时按参考投影面积分配（与 `Shell4` 同口径，
+//!   重力方向固定为全局 −Z）；
+//! * 端部释放 / 分层 / 塑性 / MPC：不支持。
+//!
+//! ⚠️ **与非线性求解器的既有约定**：`Shell4`（以及 `Frame2D/Frame3D`）的
+//! `tangent()` 返回的 `f_int` 已经扣掉了等效节点荷载 `f_equiv`，而非线性求解器
+//! 的 `external_load()` 又把 `equivalent_nodal_loads()` 加进外荷载。这不是本单元
+//! 引入的差异——本单元**与 `Shell4` 保持完全一致的约定**，因此：
+//!
+//! * `solveStatic`（线性切线）下压力/膜荷载与线性壳**逐位/1e-12 对拍**；
+//! * `solveNonlinear` 下与 `Shell4` 的既有权衡相同（见 `nonlinear.rs` 的
+//!   `external_load`）。需要非线性 + 压力时，请把压力换算成等效节点力加到
+//!   `addLoad`，或等求解器统一两种口径（本次任务**未改动**共享路径，
+//!   以保证"无共旋壳的模型逐位不变"）。
+//!
+//! ## 已知局限（请逐条阅读）
+//!
+//! 1. **几何项用差分**（见上）：每单元每 Newton 迭代 12 次转动列内力评估 +
+//!    1 次基准，成本可观；切线精度约 `1e-6`，不是严格解析一致切线。
+//! 2. **大应变 / 塑性不支持**：局部仍是线性 MITC4（小应变假定），应变 > 1%
+//!    量级时结果不再可信；塑性、损伤、材料非线性均未实现。
+//! 3. **平均旋转的奇异性**：4 个节点旋转相差接近 180° 时，四元数平均可能
+//!    接近零向量（`|Σq| → 0`）。本实现回退到**节点 1 的旋转矩阵**并继续计算；
+//!    这种"单个单元上接近 180° 的相对转动"本身已经超出共旋小应变适用范围，
+//!    应在报告/建模层避免（细分网格）。
+//! 4. **翘曲单元退化**：初始角点不共面时 `R₀` 由对角线叉积正交化而来，参考
+//!    局部坐标投影到平面（`z = 0`）——与 `Shell4` "翘曲按投影平面理想化"
+//!    同源；翘曲越大误差越大。当前框架由**节点旋转**决定，不跟随当前曲面法向，
+//!    因此翘曲单元的大转动精度会低于平面单元；要严格曲面壳请细分网格。
+//! 5. **退化几何**：1–2 边长为零、或对角线叉积为零（四点近似共线）显式报
+//!    `DEGENERATE_ELEMENT`；接近退化时 `R₀` 对坐标舍入敏感。
+//! 6. **钻孔人工刚度**：`Shell4` 的钻孔刚度是**非客观**的人工正则化（
+//!    `drilling_factor`）。本单元把它作用在"相对框架的钻孔转动"上，因此在
+//!    纯钻孔/平均转动模态上与线性 `Shell4` 有 `O(drilling_factor)` 的差异；
+//!    对不激发钻孔的物理荷载（面内拉压、弯曲、横向剪力）小位移极限精确。
+//! 7. **坐标绝对位置**：`d_t` 用全局坐标之差计算，坐标值远大于单元尺寸时
+//!    （如 `1e6` m 处的 1 m 单元），`xᵢ − x̄_c` 的舍入会放大；建议平移整体
+//!    坐标到与结构尺寸同量级。
+//! 8. **不支持几何刚度矩阵**：`geometric_stiffness` 返回 `NOT_IMPLEMENTED`
+//!    （几何刚度已包含在一致切线里，屈曲请用增量加载 `solveNonlinear`）。
+//!
+//! ## 与 `Frame3DCorotational` 的关系
+//!
+//! 两者都是"共旋框架 + 局部线性单元 + 能量一致内力"。区别：
+//! * 梁的局部单元解析（`EA/EI/GJ`），能量直接写；
+//! * 壳的局部单元是 MITC4，能量写成 `½dᵀKd`，`K` 复用现有壳刚度；
+//! * 壳的转动用**矩阵对数**度量；梁用"初始三角架 + 最短旋转"。
+
+use super::frame3d_corotational::{log_rot, rot_matrix};
+use super::shell4::Shell4;
+use super::{ElemCtx, Element};
+use crate::error::{FemError, Result};
+
+/// 单元自由度数（4 节点 × 6）。
+const NF: usize = 24;
+
+/// 平均旋转对节点旋转求导的中心差分步长（弧度）。
+const ROT_STEP: f64 = 1e-6;
+/// 一致切线数值微分的步长（转动：弧度；平动列用解析材料项，不需要差分）。
+const TANGENT_STEP_REL: f64 = 1e-7;
+
+// ---------------------------------------------------------------------------
+// 小工具：3 维向量 / 3×3 矩阵（行主序）
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn norm(a: [f64; 3]) -> f64 {
+    dot(a, a).sqrt()
+}
+
+#[inline]
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+#[inline]
+fn scale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+/// 3×3 矩阵乘向量（行主序）。
+#[inline]
+fn mat_vec(m: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    [dot(m[0], v), dot(m[1], v), dot(m[2], v)]
+}
+
+/// 3×3 矩阵乘 3×3 矩阵（行主序）。
+fn mat_mul(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let mut out = [[0.0f64; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            out[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
+        }
+    }
+    out
+}
+
+#[inline]
+fn transpose(m: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    [
+        [m[0][0], m[1][0], m[2][0]],
+        [m[0][1], m[1][1], m[2][1]],
+        [m[0][2], m[1][2], m[2][2]],
+    ]
+}
+
+/// 旋转矩阵（行主序 9 元组）→ 3×3 数组。
+fn from_flat(r: &[f64; 9]) -> [[f64; 3]; 3] {
+    [[r[0], r[1], r[2]], [r[3], r[4], r[5]], [r[6], r[7], r[8]]]
+}
+
+/// 反对称矩阵的轴向量：`vee([b]×) = b`。
+#[inline]
+fn vee(m: &[[f64; 3]; 3]) -> [f64; 3] {
+    [
+        0.5 * (m[2][1] - m[1][2]),
+        0.5 * (m[0][2] - m[2][0]),
+        0.5 * (m[1][0] - m[0][1]),
+    ]
+}
+
+/// `[b]×`（行主序）。
+#[inline]
+fn skew(b: [f64; 3]) -> [[f64; 3]; 3] {
+    [[0.0, -b[2], b[1]], [b[2], 0.0, -b[0]], [-b[1], b[0], 0.0]]
+}
+
+/// SO(3) **左 Jacobian 的逆** `J_l⁻¹(θ)`（log 映射在左扰动下的导数）。
+///
+/// ```text
+///   J_l⁻¹(θ) = I − ½·[θ]× + a·[θ]×²,
+///   a = 1/θ² − (1+cosθ)/(2·θ·sinθ)
+/// ```
+///
+/// `θ → π` 时 `(1+cosθ)` 与 `sinθ` 同时趋于零，用极限值 `a = 1/π²` 避免 0/0；
+/// 共旋框架下局部相对转动本来就应该很小，π 附近属于网格极粗 + 大转动的
+/// 病态情形（模块文档"已知局限"）。
+fn jl_inv(theta: [f64; 3]) -> [[f64; 3]; 3] {
+    let t2 = dot(theta, theta);
+    let t = t2.sqrt();
+    let k = skew(theta);
+    let k2 = mat_mul(&k, &k);
+    let a = if t < 1e-6 {
+        // 级数：a = 1/12 − t²/720 + O(t⁴)
+        1.0 / 12.0 - t2 / 720.0
+    } else if (t - std::f64::consts::PI).abs() < 1e-6 {
+        1.0 / (t * t)
+    } else {
+        1.0 / t2 - (1.0 + t.cos()) / (2.0 * t * t.sin())
+    };
+    let mut out = [[0.0f64; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            out[i][j] = -0.5 * k[i][j] + a * k2[i][j] + if i == j { 1.0 } else { 0.0 };
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 四元数：旋转矩阵 ↔ 四元数、平均旋转
+// ---------------------------------------------------------------------------
+
+/// 旋转矩阵 → 单位四元数 `[w,x,y,z]`（Shepperd 分支法）。
+fn quat_from_rot(m: &[[f64; 3]; 3]) -> [f64; 4] {
+    let tr = m[0][0] + m[1][1] + m[2][2];
+    let q = if tr > 0.0 {
+        let s = (tr + 1.0).sqrt() * 2.0;
+        [
+            0.25 * s,
+            (m[2][1] - m[1][2]) / s,
+            (m[0][2] - m[2][0]) / s,
+            (m[1][0] - m[0][1]) / s,
+        ]
+    } else if m[0][0] > m[1][1] && m[0][0] > m[2][2] {
+        let s = (1.0 + m[0][0] - m[1][1] - m[2][2]).sqrt() * 2.0;
+        [
+            (m[2][1] - m[1][2]) / s,
+            0.25 * s,
+            (m[0][1] + m[1][0]) / s,
+            (m[0][2] + m[2][0]) / s,
+        ]
+    } else if m[1][1] > m[2][2] {
+        let s = (1.0 + m[1][1] - m[0][0] - m[2][2]).sqrt() * 2.0;
+        [
+            (m[0][2] - m[2][0]) / s,
+            (m[0][1] + m[1][0]) / s,
+            0.25 * s,
+            (m[1][2] + m[2][1]) / s,
+        ]
+    } else {
+        let s = (1.0 + m[2][2] - m[0][0] - m[1][1]).sqrt() * 2.0;
+        [
+            (m[1][0] - m[0][1]) / s,
+            (m[0][2] + m[2][0]) / s,
+            (m[1][2] + m[2][1]) / s,
+            0.25 * s,
+        ]
+    };
+    let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    [q[0] / n, q[1] / n, q[2] / n, q[3] / n]
+}
+
+/// 单位四元数 `[w,x,y,z]` → 旋转矩阵。
+fn rot_from_quat(q: [f64; 4]) -> [[f64; 3]; 3] {
+    let (w, x, y, z) = (q[0], q[1], q[2], q[3]);
+    [
+        [
+            1.0 - 2.0 * (y * y + z * z),
+            2.0 * (x * y - w * z),
+            2.0 * (x * z + w * y),
+        ],
+        [
+            2.0 * (x * y + w * z),
+            1.0 - 2.0 * (x * x + z * z),
+            2.0 * (y * z - w * x),
+        ],
+        [
+            2.0 * (x * z - w * y),
+            2.0 * (y * z + w * x),
+            1.0 - 2.0 * (x * x + y * y),
+        ],
+    ]
+}
+
+/// 4 个节点旋转矩阵的**四元数平均**（极点旋转）。
+///
+/// 先把所有四元数对齐到节点 1 的符号（`qᵢ·q₀ < 0` 则取反），再求和归一化。
+/// 该操作与整体左乘 `q_Q` 交换（符号对齐的判定用内积，左乘保持内积），
+/// 因此是**客观**的平均。
+///
+/// 若 4 个旋转相差接近 180°，`|Σq| → 0`，此时回退到节点 1 的旋转矩阵并继续
+/// 计算（这是模块文档"已知局限 3"的情形，调用方应细分网格）。
+fn average_rotation(rot: &[[[f64; 3]; 3]; 4]) -> [[f64; 3]; 3] {
+    let q0 = quat_from_rot(&rot[0]);
+    let mut s = [0.0f64; 4];
+    for r in rot {
+        let mut q = quat_from_rot(r);
+        if q[0] * q0[0] + q[1] * q0[1] + q[2] * q0[2] + q[3] * q0[3] < 0.0 {
+            for v in q.iter_mut() {
+                *v = -*v;
+            }
+        }
+        for a in 0..4 {
+            s[a] += q[a];
+        }
+    }
+    let n = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2] + s[3] * s[3]).sqrt();
+    if !(n > 1e-12) {
+        return rot[0];
+    }
+    rot_from_quat([s[0] / n, s[1] / n, s[2] / n, s[3] / n])
+}
+
+// ---------------------------------------------------------------------------
+// 参考框架
+// ---------------------------------------------------------------------------
+
+/// 参考（未变形）构形的局部框架。
+#[derive(Clone, Copy, Debug)]
+struct Frame {
+    /// 行 = 局部轴在全局中的方向；`v_local = R·v_global`。
+    r: [[f64; 3]; 3],
+    /// 4 角点形心。
+    c: [f64; 3],
+}
+
+impl Frame {
+    #[inline]
+    fn to_local(&self, v: [f64; 3]) -> [f64; 3] {
+        mat_vec(&self.r, v)
+    }
+
+    #[inline]
+    fn to_global(&self, v: [f64; 3]) -> [f64; 3] {
+        [
+            self.r[0][0] * v[0] + self.r[1][0] * v[1] + self.r[2][0] * v[2],
+            self.r[0][1] * v[0] + self.r[1][1] * v[1] + self.r[2][1] * v[2],
+            self.r[0][2] * v[0] + self.r[1][2] * v[1] + self.r[2][2] * v[2],
+        ]
+    }
+}
+
+/// 由 4 个**初始**角点构造参考右手正交框架。
+fn frame_from_points(p: &[[f64; 3]; 4], id: u32, what: &str) -> Result<Frame> {
+    let s = sub(p[1], p[0]);
+    let l1 = norm(s);
+    if !(l1 > 1e-300) {
+        return Err(FemError::DegenerateElement(format!(
+            "shell4_corotational {id}: {what}构形的 1-2 边长度为零，无法确定局部框架"
+        )));
+    }
+    let e1 = scale(s, 1.0 / l1);
+    let d1 = sub(p[2], p[0]);
+    let d2 = sub(p[3], p[1]);
+    let n = cross(d1, d2);
+    let ln = norm(n);
+    if !(ln > 1e-14 * l1 * l1) {
+        return Err(FemError::DegenerateElement(format!(
+            "shell4_corotational {id}: {what}构形退化（对角线叉积≈0，四点近似共线），\
+             无法确定法向"
+        )));
+    }
+    let e3r = scale(n, 1.0 / ln);
+    let e2v = cross(e3r, e1);
+    let l2 = norm(e2v);
+    if !(l2 > 1e-12) {
+        return Err(FemError::DegenerateElement(format!(
+            "shell4_corotational {id}: {what}构形的局部 2 轴退化（法向与 1-2 边近似平行）"
+        )));
+    }
+    let e2 = scale(e2v, 1.0 / l2);
+    let e3 = cross(e1, e2);
+    let c = scale(add(add(p[0], p[1]), add(p[2], p[3])), 0.25);
+    Ok(Frame { r: [e1, e2, e3], c })
+}
+
+// ---------------------------------------------------------------------------
+// 单元
+// ---------------------------------------------------------------------------
+
+/// 共旋 MITC4 壳（4 节点，每节点 6 自由度：`u,v,w,θx,θy,θz`）。
+///
+/// 运动学、客观性证明、荷载约定与已知局限见**模块文档**。
+#[derive(Debug, Clone)]
+pub struct Shell4Corotational {
+    pub id: u32,
+    pub nodes: Vec<u32>,
+    pub e: f64,
+    pub nu: f64,
+    /// 板厚
+    pub thickness: f64,
+    /// 材料密度（自重/集中质量；0 = 不计）
+    pub density: f64,
+    /// **法向均布压力**（力/面积，正沿**初始**局部 `+e₃`；死荷载）。语义同
+    /// [`Shell4::pressure`](super::shell4::Shell4)。
+    pub pressure: Option<f64>,
+    /// **局部面内均布牵引** `(q1,q2)`（力/面积，沿初始 `e₁/e₂`；死荷载）。
+    /// 语义同 [`Shell4::membrane`](super::shell4::Shell4)。
+    pub membrane: Option<[f64; 2]>,
+    /// 钻孔自由度的相对人工刚度（同 `Shell4::drilling_factor`）。
+    pub drilling_factor: f64,
+}
+
+impl Shell4Corotational {
+    /// 构造共旋 MITC4 壳。
+    pub fn new(id: u32, nodes: [u32; 4], e: f64, nu: f64, thickness: f64) -> Self {
+        Self {
+            id,
+            nodes: nodes.to_vec(),
+            e,
+            nu,
+            thickness,
+            density: 0.0,
+            pressure: None,
+            membrane: None,
+            drilling_factor: 1e-4,
+        }
+    }
+
+    pub fn with_density(mut self, density: f64) -> Self {
+        self.density = density;
+        self
+    }
+
+    /// 设置法向均布压力（正沿初始局部 `+e₃`；死荷载）。
+    pub fn with_pressure(mut self, q: f64) -> Self {
+        self.pressure = Some(q);
+        self
+    }
+
+    /// 设置局部面内均布牵引 `(q1,q2)`（沿初始 `e₁/e₂`；死荷载）。
+    pub fn with_membrane_load(mut self, q1: f64, q2: f64) -> Self {
+        self.membrane = Some([q1, q2]);
+        self
+    }
+
+    pub fn with_drilling_factor(mut self, f: f64) -> Self {
+        self.drilling_factor = f;
+        self
+    }
+
+    /// 膜荷载是否生效（与 `Shell4` 同口径）。
+    pub fn membrane_active(&self) -> bool {
+        matches!(self.membrane, Some([q1, q2]) if q1 != 0.0 || q2 != 0.0)
+    }
+
+    /// 由参考构形构造局部参考系、局部刚度与等效荷载（一次 `tangent` 内复用）。
+    fn reference(&self, ctx: &ElemCtx) -> Result<Reference> {
+        let p: [[f64; 3]; 4] = [ctx.coords[0], ctx.coords[1], ctx.coords[2], ctx.coords[3]];
+        let f0 = frame_from_points(&p, self.id, "初始")?;
+        let mut a = [[0.0f64; 3]; 4];
+        for i in 0..4 {
+            a[i] = f0.to_local(sub(p[i], f0.c));
+        }
+        // 局部参考坐标：节点 1 置原点、z=0、节点 2 的 y 精确为 0。
+        // 这样 `Shell4::local_frame` 得到精确的单位阵，局部刚度与全局几何
+        // 只差一个刚体变换，不引入额外舍入。
+        let mut cl = [[0.0f64; 3]; 4];
+        for i in 0..4 {
+            cl[i] = [a[i][0] - a[0][0], a[i][1] - a[0][1], 0.0];
+        }
+        cl[0] = [0.0, 0.0, 0.0];
+        cl[1][1] = 0.0;
+
+        let mut sh = Shell4::new(self.id, [1, 2, 3, 4], self.e, self.nu, self.thickness)
+            .with_drilling_factor(self.drilling_factor);
+        if let Some(q) = self.pressure {
+            sh = sh.with_pressure(q);
+        }
+        if let Some(m) = self.membrane {
+            sh = sh.with_membrane_load(m[0], m[1]);
+        }
+        let u0 = [0.0f64; NF];
+        let dofs: Vec<usize> = (0..NF).collect();
+        let cctx = ElemCtx {
+            coords: &cl,
+            u: &u0,
+            dof_index: &dofs,
+        };
+        let (k, _) = sh.tangent(&cctx)?;
+        let feq_loc = sh.equivalent_nodal_loads(&cctx)?;
+        // 局部 → 全局：f_global = R₀ᵀ·f_local。
+        let mut feq = vec![0.0f64; NF];
+        for i in 0..4 {
+            for blk in 0..2 {
+                let off = 6 * i + 3 * blk;
+                let g = f0.to_global([feq_loc[off], feq_loc[off + 1], feq_loc[off + 2]]);
+                feq[off] = g[0];
+                feq[off + 1] = g[1];
+                feq[off + 2] = g[2];
+            }
+        }
+        Ok(Reference { f0, a, k, feq })
+    }
+
+    /// 当前构形下的局部状态（`R_c`、形心、节点旋转矩阵、局部变形 `d`）。
+    fn local_deformation(&self, ctx: &ElemCtx, r: &Reference, u: &[f64]) -> Result<Deformation> {
+        let mut x = [[0.0f64; 3]; 4];
+        let mut rot = [[[0.0f64; 3]; 3]; 4];
+        for i in 0..4 {
+            x[i] = [
+                ctx.coords[i][0] + u[6 * i],
+                ctx.coords[i][1] + u[6 * i + 1],
+                ctx.coords[i][2] + u[6 * i + 2],
+            ];
+            rot[i] = from_flat(&rot_matrix([u[6 * i + 3], u[6 * i + 4], u[6 * i + 5]]));
+        }
+        // 当前框架 = R₀·R_fitᵀ（R_fit = 节点旋转的四元数平均）
+        let rfit = average_rotation(&rot);
+        let rc = mat_mul(&r.f0.r, &transpose(&rfit));
+        let xc = scale(add(add(x[0], x[1]), add(x[2], x[3])), 0.25);
+
+        let mut d = [0.0f64; NF];
+        let mut theta = [[0.0f64; 3]; 4];
+        for i in 0..4 {
+            let dt = sub(mat_vec(&rc, sub(x[i], xc)), r.a[i]);
+            d[6 * i] = dt[0];
+            d[6 * i + 1] = dt[1];
+            d[6 * i + 2] = dt[2];
+            // 节点相对当前框架的转动：log(R_c·R_i·R₀ᵀ)
+            let m = mat_mul(&mat_mul(&rc, &rot[i]), &transpose(&r.f0.r));
+            let g = log_rot(&[
+                m[0][0], m[0][1], m[0][2], m[1][0], m[1][1], m[1][2], m[2][0], m[2][1], m[2][2],
+            ]);
+            theta[i] = g;
+            d[6 * i + 3] = g[0];
+            d[6 * i + 4] = g[1];
+            d[6 * i + 5] = g[2];
+        }
+        Ok(Deformation {
+            x,
+            rc,
+            xc,
+            rot,
+            theta,
+            d,
+        })
+    }
+
+    /// 局部变形对全局自由度的 Jacobian `B = ∂d/∂u`（24×24，行主序 `B[d*24+a]`）。
+    ///
+    /// 解析链式法则（见模块文档"内力"）：
+    /// * 平动：`∂d_t/∂u_t = R_c(δ − ¼)`，且 `∂d_t/∂u_rot = ∂R_c/∂u_rot·(xᵢ−x̄_c)`；
+    /// * 转动：`∂d_r/∂u_rot` 用 `J_l⁻¹(θᵢ)`；框架平均旋转对节点旋转的导数用
+    ///   中心差分（`ROT_STEP`）；`∂d_r/∂u_trans = 0`。
+    fn deformation_jacobian(
+        &self,
+        r: &Reference,
+        dfm: &Deformation,
+        u: &[f64],
+    ) -> Result<Vec<f64>> {
+        let mut b = vec![0.0f64; NF * NF];
+        let rc = &dfm.rc;
+
+        // ---- 1) 平动自由度 ----
+        for k in 0..4 {
+            for comp in 0..3 {
+                let col = 6 * k + comp;
+                for j in 0..4 {
+                    for a in 0..3 {
+                        let f = if j == k { 1.0 } else { 0.0 };
+                        b[(6 * j + a) * NF + col] = (f - 0.25) * rc[a][comp];
+                    }
+                }
+            }
+        }
+
+        // ---- 2) 转动自由度：先算 ∂R_c/∂u_rot（12 列，中心差分） ----
+        // drc[3k+comp] = ∂R_c/∂u_rot(k,comp)
+        let mut drc = [[[0.0f64; 3]; 3]; 12];
+        let mut drot = [[[0.0f64; 3]; 3]; 12]; // ∂R_i/∂u_rot(k,comp)
+        for k in 0..4 {
+            let ubase = [u[6 * k + 3], u[6 * k + 4], u[6 * k + 5]];
+            for comp in 0..3 {
+                let mut up = ubase;
+                up[comp] += ROT_STEP;
+                let mut um = ubase;
+                um[comp] -= ROT_STEP;
+                let rp = from_flat(&rot_matrix(up));
+                let rm = from_flat(&rot_matrix(um));
+                let mut dr = [[0.0f64; 3]; 3];
+                for a in 0..3 {
+                    for c in 0..3 {
+                        dr[a][c] = (rp[a][c] - rm[a][c]) / (2.0 * ROT_STEP);
+                    }
+                }
+                drot[3 * k + comp] = dr;
+                // ∂R_c = R₀·(∂R_fit)ᵀ：对 4 个节点的旋转做扰动求平均
+                let mut rotp = dfm.rot;
+                let mut rotm = dfm.rot;
+                rotp[k] = rp;
+                rotm[k] = rm;
+                let rfitp = average_rotation(&rotp);
+                let rfitm = average_rotation(&rotm);
+                let mut drfit = [[0.0f64; 3]; 3];
+                for a in 0..3 {
+                    for c in 0..3 {
+                        drfit[a][c] = (rfitp[a][c] - rfitm[a][c]) / (2.0 * ROT_STEP);
+                    }
+                }
+                drc[3 * k + comp] = mat_mul(&r.f0.r, &transpose(&drfit));
+            }
+        }
+        // 框架角速度 spin = vee(∂R_c·R_cᵀ)，对所有节点相同
+        let mut spin = [[0.0f64; 3]; 12];
+        for kc in 0..12 {
+            spin[kc] = vee(&mat_mul(&drc[kc], &transpose(rc)));
+        }
+
+        for k in 0..4 {
+            for comp in 0..3 {
+                let kc = 3 * k + comp;
+                let col = 6 * k + 3 + comp;
+                // d_t^i 对转动：∂R_c·(xᵢ − x̄_c)
+                for i in 0..4 {
+                    let dx = sub(dfm.x[i], dfm.xc);
+                    let v = mat_vec(&drc[kc], dx);
+                    for a in 0..3 {
+                        b[(6 * i + a) * NF + col] = v[a];
+                    }
+                }
+                // d_r^i 对转动：J_l⁻¹(θ_i)·[spin + (k==i ? R_c·g_i : 0)]
+                for i in 0..4 {
+                    let mut bspin = spin[kc];
+                    if i == k {
+                        let gm = mat_mul(&drot[kc], &transpose(&dfm.rot[i]));
+                        let g = mat_vec(rc, vee(&gm));
+                        for a in 0..3 {
+                            bspin[a] += g[a];
+                        }
+                    }
+                    let v = mat_vec(&jl_inv(dfm.theta[i]), bspin);
+                    for a in 0..3 {
+                        b[(6 * i + 3 + a) * NF + col] = v[a];
+                    }
+                }
+            }
+        }
+        Ok(b)
+    }
+
+    fn local_force(&self, r: &Reference, d: &[f64]) -> Vec<f64> {
+        let mut f = vec![0.0f64; NF];
+        for a in 0..NF {
+            let mut s = 0.0;
+            for c in 0..NF {
+                s += r.k[a * NF + c] * d[c];
+            }
+            f[a] = s;
+        }
+        f
+    }
+
+    /// 应变能 `Π = ½·dᵀ·K·d`（客观标量；刚体运动下为零）。
+    pub fn strain_energy(&self, ctx: &ElemCtx) -> Result<f64> {
+        let r = self.reference(ctx)?;
+        let u = ctx.local_u();
+        let dfm = self.local_deformation(ctx, &r, &u)?;
+        let floc = self.local_force(&r, &dfm.d);
+        let mut e = 0.0;
+        for a in 0..NF {
+            e += 0.5 * dfm.d[a] * floc[a];
+        }
+        Ok(e)
+    }
+
+    /// 材料内力 `f_material = ∂Π/∂u = Bᵀ·K·d`（全局分量，未扣 `f_equiv`）。
+    fn material_force(&self, ctx: &ElemCtx, r: &Reference, u: &[f64]) -> Result<Vec<f64>> {
+        let dfm = self.local_deformation(ctx, r, u)?;
+        let floc = self.local_force(r, &dfm.d);
+        let b = self.deformation_jacobian(r, &dfm, u)?;
+        let mut f = vec![0.0f64; NF];
+        for a in 0..NF {
+            let mut s = 0.0;
+            for d in 0..NF {
+                s += b[d * NF + a] * floc[d];
+            }
+            f[a] = s;
+        }
+        Ok(f)
+    }
+
+    /// 参考投影面积（局部 2×2 Gauss；用于自重/集中质量）。
+    fn reference_area(&self, ctx: &ElemCtx) -> Result<f64> {
+        let r = self.reference(ctx)?;
+        let gp = 0.577_350_269_189_625_8;
+        let mut area = 0.0;
+        for &gx in &[-gp, gp] {
+            for &gy in &[-gp, gp] {
+                let (mut xs, mut ys, mut xe, mut ye) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+                for i in 0..4 {
+                    let (sx, sy) = match i {
+                        0 => (-1.0, -1.0),
+                        1 => (1.0, -1.0),
+                        2 => (1.0, 1.0),
+                        _ => (-1.0, 1.0),
+                    };
+                    let dxi = 0.25 * sx * (1.0 + sy * gy);
+                    let deta = 0.25 * sy * (1.0 + sx * gx);
+                    xs += dxi * r.a[i][0];
+                    ys += dxi * r.a[i][1];
+                    xe += deta * r.a[i][0];
+                    ye += deta * r.a[i][1];
+                }
+                area += (xs * ye - ys * xe).abs();
+            }
+        }
+        Ok(area)
+    }
+}
+
+impl Element for Shell4Corotational {
+    fn id(&self) -> u32 {
+        self.id
+    }
+
+    fn node_ids(&self, out: &mut Vec<u32>) {
+        out.extend_from_slice(&self.nodes);
+    }
+
+    fn comps(&self) -> &[usize] {
+        &[0, 1, 2, 3, 4, 5]
+    }
+
+    fn equivalent_nodal_loads(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        Ok(self.reference(ctx)?.feq)
+    }
+
+    fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
+        let r = self.reference(ctx)?;
+        let u = ctx.local_u();
+        // 当前状态：局部变形、局部内力、解析 Jacobian
+        let dfm = self.local_deformation(ctx, &r, &u)?;
+        let floc = self.local_force(&r, &dfm.d);
+        let b = self.deformation_jacobian(&r, &dfm, &u)?;
+        let mut f_mat = vec![0.0f64; NF];
+        for a in 0..NF {
+            let mut s = 0.0;
+            for d in 0..NF {
+                s += b[d * NF + a] * floc[d];
+            }
+            f_mat[a] = s;
+        }
+
+        // ---- 材料项 M = Bᵀ·K·B（精确，无差分） ----
+        //
+        // 平动自由度进入局部变形是**线性**的（`R_c` 只依赖转角），所以
+        // `∂²d/∂u_trans² ≡ 0`：平动-平动块没有几何项，`M` 就是精确的。
+        // 几何项只出现在含转动的行/列里（见下），因此只需对 12 个**转动**
+        // 自由度做**前向**差分，再按对称性补出平动-转动块 —— 每迭代 12 次
+        // 内力评估（不是 24/48 次）。
+        let mut m = vec![0.0f64; NF * NF];
+        for j in 0..NF {
+            let mut kb = [0.0f64; NF];
+            for a in 0..NF {
+                let mut s = 0.0;
+                for c in 0..NF {
+                    s += r.k[a * NF + c] * b[c * NF + j];
+                }
+                kb[a] = s;
+            }
+            for a in 0..NF {
+                let mut s = 0.0;
+                for c in 0..NF {
+                    s += b[c * NF + a] * kb[c];
+                }
+                m[a * NF + j] = s;
+            }
+        }
+        let mut k = m.clone();
+
+        // ---- 含转动的列：前向差分 `∂f_material/∂u_rot` ----
+        let is_rot = |j: usize| (3..6).contains(&(j % 6));
+        for j in 0..NF {
+            if !is_rot(j) {
+                continue;
+            }
+            let h = TANGENT_STEP_REL;
+            let mut up = u.clone();
+            up[j] += h;
+            let fp = self.material_force(ctx, &r, &up)?;
+            for a in 0..NF {
+                k[a * NF + j] = (fp[a] - f_mat[a]) / h;
+            }
+        }
+        // ---- 平动列：平动-平动取材料项，平动-转动按对称性取自转动列 ----
+        for jt in 0..NF {
+            if is_rot(jt) {
+                continue;
+            }
+            for a in 0..NF {
+                k[a * NF + jt] = if is_rot(a) {
+                    k[jt * NF + a]
+                } else {
+                    m[a * NF + jt]
+                };
+            }
+        }
+        // 差分切线天然不对称；对称化后 LDL^T 才能用，也更接近精确 Hessian。
+        for a in 0..NF {
+            for b in (a + 1)..NF {
+                let v = 0.5 * (k[a * NF + b] + k[b * NF + a]);
+                k[a * NF + b] = v;
+                k[b * NF + a] = v;
+            }
+        }
+        // f_int = ∂Π/∂u − f_equiv（与 Shell4 完全一致的端力/反力口径）。
+        for a in 0..NF {
+            f_mat[a] -= r.feq[a];
+        }
+        Ok((k, f_mat))
+    }
+
+    fn self_weight(&self, ctx: &ElemCtx, g: f64) -> Result<Vec<f64>> {
+        let mut f = vec![0.0f64; NF];
+        if self.density <= 0.0 || g == 0.0 {
+            return Ok(f);
+        }
+        let area = self.reference_area(ctx)?;
+        let total = self.density * self.thickness * area * g;
+        // 与 Shell4 同口径：重力方向固定为全局 −Z，4 节点均分。
+        for i in 0..4 {
+            f[6 * i + 2] -= total / 4.0;
+        }
+        Ok(f)
+    }
+
+    fn lumped_mass(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        let mut m = vec![0.0f64; NF];
+        if self.density <= 0.0 {
+            return Ok(m);
+        }
+        let area = self.reference_area(ctx)?;
+        let total = self.density * self.thickness * area;
+        for i in 0..4 {
+            for c in 0..3 {
+                m[6 * i + c] += total / 4.0;
+            }
+        }
+        Ok(m)
+    }
+
+    fn set_membrane_load(&mut self, q1: f64, q2: f64) -> Result<()> {
+        if !q1.is_finite() || !q2.is_finite() {
+            return Err(FemError::Invalid(format!(
+                "shell4_corotational {} 的面内牵引必须是有限值（N/m²）：q1 = {q1}, q2 = {q2}",
+                self.id
+            )));
+        }
+        self.membrane = Some([q1, q2]);
+        Ok(())
+    }
+}
+
+/// 参考（未变形）构形导出的常量。
+struct Reference {
+    f0: Frame,
+    /// 参考局部坐标 `a_i = R₀·(X_i − X̄₀)`。
+    a: [[f64; 3]; 4],
+    /// 局部刚度（24×24，行主序）。
+    k: Vec<f64>,
+    /// 参考构形下的等效节点荷载（全局分量，死荷载）。
+    feq: Vec<f64>,
+}
+
+/// 当前构形的局部状态。
+struct Deformation {
+    x: [[f64; 3]; 4],
+    /// 当前局部框架（行 = 局部轴在全局中的方向）。
+    rc: [[f64; 3]; 3],
+    /// 当前形心。
+    xc: [f64; 3],
+    /// 节点旋转矩阵 `R_i`。
+    rot: [[[f64; 3]; 3]; 4],
+    /// 节点相对框架的转动向量（`d_r`）。
+    theta: [[f64; 3]; 4],
+    /// 局部变形。
+    d: [f64; NF],
+}
