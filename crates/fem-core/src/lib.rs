@@ -17,6 +17,7 @@ pub mod material;
 pub mod buckling;
 pub mod modal;
 pub mod nonlinear;
+pub mod pdelta;
 pub mod transient;
 pub mod model;
 
