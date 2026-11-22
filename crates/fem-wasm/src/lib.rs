@@ -336,6 +336,19 @@ impl FemModel {
     ///   * 自重/`udl` 经同一 `Aᵀ` 变换到节点（会得到附加节点弯矩）；
     ///   * **偏移不缩短构件**：构件弹性长度仍是节点间距。要建真实缩短的构件，
     ///     请在偏移点建节点（此时偏移为 0，模型完全精确）。
+    ///
+    /// ## 温度梯度用的截面高度 `h`（不在本方法参数里）
+    ///
+    /// [`Self::set_element_temperature`] 的温度梯度按 `κ0 = α·ΔT_g/h` 换算成曲率，
+    /// 需要**沿局部 z 的截面高度** `h`。本方法没有 `h` 参数，所以：
+    ///
+    /// * 未显式给出 → 内核按**矩形等效** `h = sqrt(12·Iy/A)` 反算
+    ///   （矩形截面**精确**；H 型钢 / 箱形 / 圆管等**偏**，温度弯矩按比例错）；
+    /// * 非矩形截面请在添加单元后调用
+    ///   [`Self::set_frame_section_depth`]（JS `setFrameSectionDepth`）给出
+    ///   **真实外轮廓高度**；
+    /// * **不要**改用缩放 `ΔTg` 来补偿错误的 `h`（那是本入口缺失时的补丁，
+    ///   数学等价但不是物理输入）。
     #[wasm_bindgen(js_name = addFrame3D)]
     #[allow(clippy::too_many_arguments)]
     pub fn add_frame3d(
@@ -937,9 +950,18 @@ impl FemModel {
     ///   `κ = α·ΔT_g/t`（壳），受约束时产生热弯矩。
     /// * `alpha` —— **线膨胀系数** `α`（1/K），由调用方按材料给出（内核不查表）。
     ///
-    /// 框架单元的梯度需要截面高度：内核未拿到显式高度时按**矩形等效**
-    /// `h = sqrt(12·I/A)` 反算（矩形截面精确；非矩形截面请在内核层用
-    /// `with_section_depth` 显式给出，不要在 JS 侧猜）。
+    /// ## 梯度用的截面高度 `h`（框架）
+    ///
+    /// 温度梯度按 `κ0 = α·ΔT_g/h` 换算成曲率，所以需要**截面高度** `h`：
+    ///
+    /// 1. **优先**用 [`Self::set_frame_section_depth`]（JS `setFrameSectionDepth`）
+    ///    给出**真实**高度——H 型钢/箱形/圆管等非矩形截面**必须**给，
+    ///    因为矩形等效 `h = sqrt(12·I/A)` 只对矩形精确；
+    /// 2. 未给出时内核按**矩形等效** `h = sqrt(12·I/A)` 反算；
+    /// 3. **不要**在 JS 侧缩放 `ΔT_g` 去抵消错误的 `h`：`ΔT_g' = ΔT_g·h/h_real`
+    ///    虽然数学等价，但那是本入口缺失时的补偿补丁，现在不需要了。
+    ///
+    /// 壳的温度梯度沿**板厚**，板厚已在 `addShell4` 里给出，无需此参数。
     ///
     /// 重复调用**覆盖**此前的温度状态（含 α）。
     ///
@@ -995,6 +1017,69 @@ impl FemModel {
         alpha: f64,
     ) -> Result<(), wasm_bindgen::JsError> {
         self.set_element_temperature(id, dt_uniform, dt_gradient, alpha)
+    }
+
+    /// 设置 **`addFrame3D` 单元的截面高度** `h`（米），用于温度梯度换算
+    /// `κ0 = α·ΔTg/h`。
+    ///
+    /// ## 为什么需要它
+    ///
+    /// [`Self::set_element_temperature`] 的 `dtGradient` 要变成曲率
+    /// `κ0 = α·ΔT_g/h`，就必须知道**沿局部 z 的截面高度** `h`。不调用本方法时
+    /// 内核按**矩形等效** `h = sqrt(12·Iy/A)` 反算——这对矩形截面**精确**，
+    /// 但对 H 型钢 / 箱形 / 圆管等截面偏大或偏小（`I/A` 不反映真实外轮廓高度），
+    /// 温度弯矩会按 `h_real/h_eq` 的比例错。
+    ///
+    /// 给出**真实外轮廓高度**后，温度结果不再需要补偿：
+    ///
+    /// ```text
+    ///   旧（无此 API）：ΔTg_kernel = ΔTg_真实 · h_eq / h_真实   ← 下游补丁
+    ///   新（本 API）  ：setFrameSectionDepth(id, h_真实) + ΔTg_真实
+    /// ```
+    ///
+    /// 两者数学等价（`κ0` 相同），但**只有后者是物理输入**；新代码请直接用本入口，
+    /// **不要**再缩放 `ΔTg`。
+    ///
+    /// ## 参数与边界
+    ///
+    /// * `id` —— `addFrame3D` 的单元号；
+    /// * `depth` —— 截面高度 `h`（m），必须**正的有限值**：`≤ 0` / `NaN` /
+    ///   `±Infinity` → `INVALID_MODEL`（不给出可疑数值）。
+    ///
+    /// 只对 **`addFrame3D`** 有效（单元级状态，重复调用覆盖）：
+    /// * 对 `addShell4` 调用 → `NOT_IMPLEMENTED`：壳的温度梯度沿**板厚**，
+    ///   板厚已在 `addShell4` 的参数里给出，不需要也不应该走这个入口；
+    /// * 对 `addTruss` / `addFrame2D` / 其它单元调用 → `NOT_IMPLEMENTED`（同一入口
+    ///   只有 `Frame3D` 的"沿局部 z 的弯曲温度梯度"需要 `h`）；
+    /// * 未知单元 → `UNKNOWN_ELEMENT`。
+    ///
+    /// 语义与内核 builder `Frame3D::with_section_depth` **完全相同**；本方法只写
+    /// 单元状态，**不改**温度实现，因此对 `dtGradient = 0` 的模型结果无影响。
+    #[wasm_bindgen(js_name = setFrameSectionDepth)]
+    pub fn set_frame_section_depth(
+        &mut self,
+        id: u32,
+        depth: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        // 参数边界先于定位：不把可疑数值带进单元状态（对任何单元类型一致）
+        if !depth.is_finite() || depth <= 0.0 {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[INVALID_MODEL] setFrameSectionDepth: 截面高度必须是正的有限值（米），\
+                 实际 {depth}"
+            )));
+        }
+        let el = self
+            .inner
+            .elements
+            .iter_mut()
+            .find(|e| e.id() == id)
+            .ok_or_else(|| {
+                wasm_bindgen::JsError::new(&format!(
+                    "[UNKNOWN_ELEMENT] setFrameSectionDepth: 未知单元 {id}"
+                ))
+            })?;
+        // 非 Frame3D 单元由 Element 的默认实现显式报 NOT_IMPLEMENTED（含壳/桁架说明）
+        el.set_section_depth(depth).map_err(to_js_error)
     }
 
     /// 总自由度数。
