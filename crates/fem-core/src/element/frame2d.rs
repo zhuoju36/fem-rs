@@ -524,6 +524,29 @@ impl Frame2D {
     }
 }
 
+/// 平面框架单元（[`Frame2D`] / `Frame2DCorotational`）对模型 `ndf` 的校验。
+///
+/// 两者的 `comps` 恒为 `[0, 1, 2]`，含义是 `(u, v, θz)`，所以**要求模型
+/// `ndf == 3`**。`ndf > 3` 时分量 2 不再是转角：6 自由度（3D 框架）模型里
+/// 分量 0/1/2 是平动 `u/v/w`、转角 `θz` 在分量 5。此时装配不越界，但
+/// * 2D 框架的"转角"刚度会加到 `w`（平动）上；
+/// * 2D 框架的 `θz` 自由度（分量 2）由 `w` 的位移驱动；
+///
+/// 结果**静默错误**，因此由 `Model::add_element`（[`Element::validate_model`]）
+/// 显式拒绝。`unit` 用于错误消息（`"frame2d"` / `"frame2d_corot"`）。
+pub(crate) fn check_plane_frame_ndf(unit: &str, id: u32, ndf: usize) -> Result<()> {
+    if ndf == 3 {
+        return Ok(());
+    }
+    Err(FemError::Invalid(format!(
+        "{unit} {id} 的自由度是 (u, v, θz)（comps = [0,1,2]），只在模型 ndf = 3 时语义正确；\
+         当前模型 ndf = {ndf}。在 6 自由度（3D）模型里分量 2 是**平动 w**、不是转角 θz\
+         （θz 在分量 5），装配不会越界，但 2D 框架的转角刚度会被加到平动 w 上、\
+         结果静默算错（不报错）。平面问题请用 ndf = 3 的模型；3D 模型请改用 \
+         Frame3D / Frame3DCorotational"
+    )))
+}
+
 impl Element for Frame2D {
     fn id(&self) -> u32 {
         self.id
@@ -535,6 +558,11 @@ impl Element for Frame2D {
 
     fn comps(&self) -> &[usize] {
         &[0, 1, 2]
+    }
+
+    /// 平面框架要求模型 `ndf == 3`（`comps` 的 `θz` 只在 3 自由度模型里是转角）。
+    fn validate_model(&self, ndf: usize) -> Result<()> {
+        check_plane_frame_ndf("frame2d", self.id, ndf)
     }
 
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {

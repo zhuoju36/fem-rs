@@ -58,6 +58,28 @@ pub trait Element: std::fmt::Debug {
     /// 允许不同单元在同一模型里使用不同的自由度集合（模型级 `ndf` 取最大值）。
     fn comps(&self) -> &[usize];
 
+    /// 该单元对**模型每节点自由度个数 `ndf`** 的语义要求（默认：无要求）。
+    ///
+    /// 由 [`crate::model::Model::add_element`] 在添加单元时调用，实现**建模期早失败**。
+    ///
+    /// ## 为什么需要它（`comps` 检查不够）
+    ///
+    /// `Model::add_element` 只能检查 `comps` 的每个分量 `< ndf`（不越界），但
+    /// **分量号相同不代表物理含义相同**。最典型的是平面框架
+    /// [`crate::element::frame2d::Frame2D`]：它的 `comps = [0, 1, 2]` 表示
+    /// `(u, v, θz)`，只有当模型 `ndf == 3` 时分量 2 才是转角；放进 `ndf = 6`
+    /// 的 3D 模型时分量 2 是**平动 `w`**（`θz` 在分量 5），`add_element` 不会
+    /// 越界、求解也可能"成功"，但刚度被加到了错误的自由度上 —— **静默算错**。
+    /// 这类单元应覆盖本方法显式拒绝。
+    ///
+    /// 默认实现返回 `Ok(())`，即"任意 `ndf` 都可装配"，不影响既有单元。
+    ///
+    /// ⚠️ 本方法只在 [`crate::model::Model::add_element`] 调用；把单元直接
+    /// `push` 进 `Model::elements`（公开字段）会绕过校验。
+    fn validate_model(&self, _ndf: usize) -> Result<()> {
+        Ok(())
+    }
+
     /// 该单元的全局自由度引用（默认实现：节点顺序 × 分量顺序）。
     fn dofs(&self) -> Vec<DofRef> {
         let mut ids = Vec::new();

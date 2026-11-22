@@ -149,14 +149,19 @@ impl FemModel {
     ) -> Result<(), wasm_bindgen::JsError> {
         // 桁架是**平动**单元：空间维数最多 3，绝不能把模型 ndf（6 = 3 平动 +
         // 3 转动）当成维数传进内核。与 addTrussCorotational 保持同一口径。
-        let ncomp = self.inner.ndf.min(3);
-        let el = Truss::new(id, [n1, n2], e, a, ncomp);
+        let ndim = self.inner.ndf.min(3);
+        let el = Truss::new(id, [n1, n2], e, a, ndim);
         // 早失败：ndf = 0 等非法维数在 addTruss 时就报 INVALID_MODEL
         el.validate().map_err(to_js_error)?;
         self.inner.add_element(Box::new(el)).map_err(to_js_error)
     }
 
     /// 添加**平面框架单元**（2 节点，每节点 3 自由度 u/v/θz）。
+    ///
+    /// ⚠️ 只适用于 **`ndf = 3`** 的平面模型：本单元 `comps = [0,1,2]` 表示
+    /// `(u, v, θz)`，而 6 自由度（3D）模型里分量 2 是平动 `w`、`θz` 在分量 5。
+    /// 在 `ndf ≠ 3` 的模型里调用本入口会显式失败（`INVALID_MODEL`，消息说明
+    /// θz 的错位），不会静默算错。3D 模型请用 `addFrame3D`。
     ///
     /// * `hinge1` / `hinge2` —— 端部是否铰接（释放弯矩）
     /// * `udl` —— 局部 y 方向均布荷载（力/长度，可选）
@@ -697,10 +702,12 @@ impl FemModel {
                 "非线性求解没有重力项；自重请用 addLoad 施加等效节点力",
             ));
         }
-        let ncomp = self.inner.ndf.min(3);
-        self.inner
-            .add_element(Box::new(TrussCorotational::new(id, [n1, n2], e, a, ncomp)))
-            .map_err(to_js_error)
+        // 与 addTruss 同口径：本单元是**平动**单元，空间维数最多 3。
+        let ndim = self.inner.ndf.min(3);
+        let el = TrussCorotational::new(id, [n1, n2], e, a, ndim);
+        // 早失败：ndf = 0 等非法维数在添加时就报 INVALID_MODEL（与 addTruss 一致）
+        el.validate().map_err(to_js_error)?;
+        self.inner.add_element(Box::new(el)).map_err(to_js_error)
     }
 
     /// **几何非线性静力分析**（Newton–Raphson + 载荷增量 + 自动折半）。
