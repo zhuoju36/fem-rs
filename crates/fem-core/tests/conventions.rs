@@ -359,3 +359,140 @@ fn local_axes_are_unit_orthonormal_right_handed() {
          说明实现的面内 (e1,e2) 相对 e3 是左手系（det R = −1）"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 约定 2：壳的法向与角点顺序
+// ---------------------------------------------------------------------------
+
+/// **约定 2**：`shell4` 的法向 `e3 = normalize((p3−p1) × (p4−p2))` 与节点绕序一致。
+///
+/// * 平面正方形：`e3 = (0,0,1)`、与 `e1/e2` 垂直、右手 `det R = +1`
+///   （`det` 与面内手性由公开 API 的压力/剪切探针钉住）；
+/// * 反转角点顺序 1→4→3→2：`e3` 反号、面荷载等效节点力整体反号；
+/// * 翘曲四边形（一个角点抬起 0.1）：`e3` 仍是单位向量、与对角线叉积一致
+///   （白盒断言在 `shell4.rs` 的 `mod conventions`，这里用纯几何积分对拍压力
+///   总力，钉住法向**符号**）；
+/// * 退化四边形：显式报错，不是 `NaN`。
+///
+/// **破坏方式 → 变红**：把叉积顺序 `(p3−p1)×(p4−p2)` 换成 `(p4−p2)×(p3−p1)`，
+/// 平面方形的 `e3` 变成 `(0,0,−1)`，第一个断言红；翘曲总压力也反号，第二个断言红。
+#[test]
+fn shell_normal_follows_corner_order() {
+    let q = 2.5;
+    let coords = square_coords();
+    let total = shell_pressure_total(q, &coords);
+    // 平面正方形：A = 1，e3 = F/(q·A)
+    let e3 = [total[0] / q, total[1] / q, total[2] / q];
+    assert!(
+        (e3[0]).abs() < 1e-12 && (e3[1]).abs() < 1e-12 && (e3[2] - 1.0).abs() < 1e-12,
+        "平面正方形（1→2→3→4）：e3 = {e3:?}，期望 (0,0,1)"
+    );
+    let e1 = normalize3(sub3(coords[1], coords[0]));
+    let e2_ref = cross3(e3, e1); // 右手系：e3 = e1 × e2 ⇒ e2 = e3 × e1
+    assert!(
+        dot3(e3, e1).abs() < 1e-12,
+        "平面正方形：e3·e1 = {:.3e}，期望 0",
+        dot3(e3, e1)
+    );
+    assert!(
+        dot3(e3, e2_ref).abs() < 1e-12,
+        "平面正方形：e3 与右手参考 e2 不正交（{:.3e}）",
+        dot3(e3, e2_ref)
+    );
+
+    // ---- 反转角点顺序 1→4→3→2 ----
+    let reversed = [coords[0], coords[3], coords[2], coords[1]];
+    let total_rev = shell_pressure_total(q, &reversed);
+    for c in 0..3 {
+        assert!(
+            (total_rev[c] + total[c]).abs() < 1e-12,
+            "反转角点顺序后压力等效节点力未反号：total_rev[{c}] = {:.16e}，total[{c}] = {:.16e}",
+            total_rev[c],
+            total[c]
+        );
+    }
+    let e3_rev = [total_rev[0] / q, total_rev[1] / q, total_rev[2] / q];
+    for c in 0..3 {
+        assert!(
+            (e3_rev[c] + e3[c]).abs() < 1e-12,
+            "反转角点顺序后 e3 未反号：e3_rev = {e3_rev:?}，e3 = {e3:?}"
+        );
+    }
+
+    // ---- 翘曲四边形：一个角点抬起 0.1（相对边长 1）----
+    let warped = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, 0.1],
+    ];
+    let total_w = shell_pressure_total(q, &warped);
+    let expected_w = quad_area_vector(&warped);
+    for c in 0..3 {
+        let want = q * expected_w[c];
+        assert!(
+            (total_w[c] - want).abs() < 1e-12,
+            "翘曲四边形：压力总力[{c}] = {:.16e}，独立几何积分 q·∫r,ξ×r,η = {:.16e}；\
+             法向定向（e3 符号）错了就会整体反号",
+            total_w[c],
+            want
+        );
+    }
+
+    // ---- 退化四边形：显式报错，不是 NaN ----
+    // 注：内核的退化判据是「1-2 边长度为零」与「对角线叉积为零」（见 shell4.rs
+    // 的 `local_frame`）。全共线四点（对角线共线）与零边长都会显式失败。
+    // ⚠️ 现状差异：**恰好三点共线**（例如 1、2、3 共线而 4 不共线）不触发这两个
+    // 判据，内核返回有限刚度而不是报错——见交付报告的「实现/约定不符」。
+    let degenerate_cases: [([[f64; 3]; 4], &str); 2] = [
+        (
+            [
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [3.0, 0.0, 0.0],
+            ],
+            "四点共线（对角线叉积为零）",
+        ),
+        (
+            [
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+            ],
+            "1-2 边长度为零",
+        ),
+    ];
+    for (bad, label) in degenerate_cases {
+        // 带非零压力：否则 `pressure_load_global` 在压力为 0 时会在调用
+        // `local_frame` 之前就提前返回零荷载，测不到退化拒绝。
+        let el = shell_elem().with_pressure(1.0);
+        let dofs: Vec<usize> = (0..24).collect();
+        let u = vec![0.0f64; 24];
+        let ctx = ElemCtx {
+            coords: &bad,
+            u: &u,
+            dof_index: &dofs,
+        };
+        match el.tangent(&ctx) {
+            Err(FemError::DegenerateElement(msg)) => {
+                assert!(
+                    !msg.is_empty(),
+                    "{label}: 退化错误信息为空（应说明退化原因）"
+                );
+            }
+            Err(other) => panic!("{label}: 期望 DegenerateElement，得到 {other:?}"),
+            Ok((k, _)) => panic!(
+                "{label}: 退化四边形应显式报错，实际返回了有限刚度\
+                 （max|k| = {:.6e}）——若变成 NaN，这里同样会红",
+                k.iter().fold(0.0f64, |m, v| m.max(v.abs()))
+            ),
+        }
+        // 压力荷载路径也必须拒绝，而不是给出 NaN 节点力。
+        assert!(
+            el.equivalent_nodal_loads(&ctx).is_err(),
+            "{label}: 退化四边形在压力荷载路径也应显式报错，不能静默给出 NaN/0"
+        );
+    }
+}
