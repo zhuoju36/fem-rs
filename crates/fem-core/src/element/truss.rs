@@ -17,6 +17,32 @@
 //! **不要**把模型 `ndf` 传给 `ndim`：`ndim = 6` 会让本单元把转角当成空间坐标
 //! （旧版直接在 `tangent` 里越界 panic）。非法 `ndim`（0 或 >3）在
 //! [`Truss::validate`] / `tangent` 处显式返回 `INVALID_MODEL`，不会 panic。
+//!
+//! ## 应该传哪个 `ndim`：`min(model.ndf, model.dim())`
+//!
+//! 建模层（wasm `addTruss` 等）应从**模型的几何空间维数**
+//! [`crate::model::Model::dim`] 派生 `ndim`，而不是单独看 `ndf`：
+//!
+//! ```text
+//!   ndim = min(model.ndf, model.dim())
+//! ```
+//!
+//! * `ndf = 6, dim = 3` → `ndim = 3`（3D 框架里的支撑）；
+//! * `ndf = 3, dim = 3` → `ndim = 3`（3D 桁架，旧 `Model::new(3)` 的默认）；
+//! * `ndf = 3, dim = 2` → **`ndim = 2`**（2D 框架 `(u, v, θz)` 里的支撑：
+//!   `comps = [0,1]`，**不碰 `θz`**）；
+//! * `ndf = 6, dim = 2` → `ndim = 2`（2D 几何 + 3D 自由度体系）。
+//!
+//! ⚠️ **2D 框架 + 桁架支撑**是最常见的建模组合之一。若模型没有声明
+//! `dim = 2`（例如旧的 `Model::new(3)`，`dim` 推导为 3），本单元会按 3D 取
+//! `comps = [0,1,2]`，而分量 2 在 2D 框架模型里是 `θz`：
+//!
+//! * 自重会落到 `θz` 上（支反力变成力矩量纲）；
+//! * 集中质量被摊到含 `θz` 的 3 个分量；
+//! * `θz` 被标记为"已使用"而不再 `Unused`，纯桁架节点会 `SingularMatrix`。
+//!
+//! 因此 2D 框架模型请用 [`crate::model::Model::new_with_dim`]`(3, 2)`（wasm：
+//! `newWithDim(3, 2)`）显式声明几何维数。详见 [`crate::model::Model`] 的维数文档。
 
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
@@ -62,6 +88,24 @@ impl Truss {
     /// m.add_node(2, [1.0, 0.0, 0.0]).unwrap();
     /// // 桁架只取平动分量 [0,1,2]；转角 3..5 留给相邻框架单元
     /// m.add_element(Box::new(Truss::new(1, [1, 2], 2.1e11, 1e-4, 3)))
+    ///     .unwrap();
+    /// ```
+    ///
+    /// # 在 2D 框架模型里怎么用（`ndf = 3, dim = 2`）
+    ///
+    /// 2D 框架 `(u, v, θz)` 的分量 2 是**转角**，桁架必须传 `ndim = 2`
+    /// （`comps = [0,1]`），否则自重会落到 `θz`、`θz` 被标"已使用"导致
+    /// `SingularMatrix`。模型几何维数由 [`crate::model::Model::dim`] 给出，
+    /// 建模层应传 `ndim = min(model.ndf, model.dim())`：
+    ///
+    /// ```
+    /// # use fem_core::element::truss::Truss;
+    /// # use fem_core::model::Model;
+    /// let mut m = Model::new_with_dim(3, 2).unwrap(); // 2D 几何 + 3 自由度/节点
+    /// m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    /// m.add_node(2, [1.0, 0.0, 0.0]).unwrap();
+    /// let ndim = m.ndf.min(m.dim()); // = 2：不碰 θz（分量 2）
+    /// m.add_element(Box::new(Truss::new(1, [1, 2], 2.1e11, 1e-4, ndim)))
     ///     .unwrap();
     /// ```
     ///

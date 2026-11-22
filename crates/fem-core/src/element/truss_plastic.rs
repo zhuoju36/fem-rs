@@ -24,6 +24,19 @@
 //! * 在 `ndf > 3` 的模型（如 6 自由度 frame3d 体系）里建支撑请传 `ndim = 3`
 //!   （只取平动 `u/v/w`），不要把模型 `ndf` 传进来。
 //!
+//! ## 应该传哪个 `ndim`：`min(model.ndf, model.dim())`
+//!
+//! 与 [`crate::element::truss::Truss`] 同口径，建模层应从模型的几何空间维数
+//! [`crate::model::Model::dim`] 派生，而不是只看 `ndf`：
+//!
+//! * `ndf = 3, dim = 3` → `ndim = 3`（3D 桁架 / 旧 `Model::new(3)` 的默认）；
+//! * `ndf = 3, dim = 2` → **`ndim = 2`**（2D 框架 `(u,v,θz)` 里的支撑，不碰 `θz`）；
+//! * `ndf = 6, dim = 3` → `ndim = 3`；`ndf = 6, dim = 2` → `ndim = 2`。
+//!
+//! 在 `ndf = 3` 的 2D 框架模型里误传 `ndim = 3` 会把 `θz`（分量 2）当成
+//! 平动 `w` 使用：自重落到转角、`θz` 不再 `Unused` 而导致 `SingularMatrix`。
+//! 2D 框架模型请用 [`crate::model::Model::new_with_dim`]`(3, 2)` 声明几何维数。
+//!
 //! ## 非法输入
 //!
 //! 构造器不校验（与其它单元一致，便于先建后校）。非法 `ndim`（`0` 或 `> 3`）

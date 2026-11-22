@@ -33,6 +33,7 @@
 
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
+use crate::model::Model;
 
 /// 共旋 2D 梁柱（每节点 3 自由度：u, v, θ）。
 #[derive(Debug, Clone)]
@@ -74,9 +75,10 @@ impl Element for Frame2DCorotational {
         &[0, 1, 2]
     }
 
-    /// 平面框架要求模型 `ndf == 3`（`comps` 的 `θz` 只在 3 自由度模型里是转角）。
-    fn validate_model(&self, ndf: usize) -> Result<()> {
-        super::frame2d::check_plane_frame_ndf("frame2d_corot", self.id, ndf)
+    /// 平面框架要求 `ndf == 3` 且模型几何为 2D（`dim = 2`）；与 [`Frame2D`] 同一守卫
+    /// （[`super::frame2d::check_plane_frame_ndf`]，含 `Model::new(3)` 的兼容说明）。
+    fn validate_model(&self, model: &Model) -> Result<()> {
+        super::frame2d::check_plane_frame_ndf("frame2d_corot", self.id, model)
     }
 
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
