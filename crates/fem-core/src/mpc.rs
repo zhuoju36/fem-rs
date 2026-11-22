@@ -335,7 +335,10 @@ fn fmt_dof(model: &Model, dof: usize) -> String {
     let ndf = model.ndf.max(1);
     let (pos, comp) = (dof / ndf, dof % ndf);
     if pos < model.n_nodes() {
-        format!("节点 {} 分量 {comp}（全局自由度 {dof}）", model.node(pos).id)
+        format!(
+            "节点 {} 分量 {comp}（全局自由度 {dof}）",
+            model.node(pos).id
+        )
     } else {
         format!("全局自由度 {dof}")
     }
@@ -783,22 +786,20 @@ impl Model {
             let r_a = xyz[i][a] - center[a];
             let dof_a = DofRef { node: id, comp: a };
             let dof_b = DofRef { node: id, comp: b };
-            let dof_r = DofRef { node: id, comp: rot };
+            let dof_r = DofRef {
+                node: id,
+                comp: rot,
+            };
             let ctr_a = DofRef { node: cid, comp: a };
             let ctr_b = DofRef { node: cid, comp: b };
-            let ctr_r = DofRef { node: cid, comp: rot };
+            let ctr_r = DofRef {
+                node: cid,
+                comp: rot,
+            };
             // u_a = T_a + ca·θ·r_b
-            self.add_mpc(
-                dof_a,
-                &[(ctr_a, 1.0), (ctr_r, ca * r_b)],
-                0.0,
-            )?;
+            self.add_mpc(dof_a, &[(ctr_a, 1.0), (ctr_r, ca * r_b)], 0.0)?;
             // u_b = T_b + cb·θ·r_a
-            self.add_mpc(
-                dof_b,
-                &[(ctr_b, 1.0), (ctr_r, cb * r_a)],
-                0.0,
-            )?;
+            self.add_mpc(dof_b, &[(ctr_b, 1.0), (ctr_r, cb * r_a)], 0.0)?;
             // θ_i = Rz
             self.add_mpc(dof_r, &[(ctr_r, 1.0)], 0.0)?;
         }
@@ -811,8 +812,11 @@ impl Model {
 /// 在插入 `slave → masters` 之前，从每个主自由度沿**既有** `Model::mpcs` 向下追；
 /// 若追到 `slave` 本身，则插入后会形成 `slave → … → slave` 的环 → 拒绝。
 fn check_cycle(model: &Model, slave: usize, masters: &[(usize, f64)]) -> Result<()> {
-    let next: HashMap<usize, &[(usize, f64)]> =
-        model.mpcs.iter().map(|c| (c.slave, c.masters.as_slice())).collect();
+    let next: HashMap<usize, &[(usize, f64)]> = model
+        .mpcs
+        .iter()
+        .map(|c| (c.slave, c.masters.as_slice()))
+        .collect();
     for &(m, _) in masters {
         let mut stack = vec![m];
         let mut path: Vec<usize> = Vec::new();
@@ -1017,10 +1021,7 @@ mod tests {
         assert_eq!(cid, 7);
         // 7 自己不加约束（它就是主自由度）；另外两个各 3 条
         assert_eq!(m.mpcs.len(), 6);
-        assert!(!m
-            .mpcs
-            .iter()
-            .any(|c| c.slave / 6 == m.node_pos(7).unwrap()));
+        assert!(!m.mpcs.iter().any(|c| c.slave / 6 == m.node_pos(7).unwrap()));
         assert_eq!(m.n_nodes(), 3);
     }
 }

@@ -25,7 +25,8 @@
 //! 把杆的 `EA` 取到柱侧移刚度的 `10^6` 倍量级，两者位移差就落到 `1e-6` 以下。
 
 use fem_core::analysis::{
-    solve_linear, solve_linear_iterative, solve_linear_with, CoarseningKind, IterativeOptions, Loads,
+    solve_linear, solve_linear_iterative, solve_linear_with, CoarseningKind, IterativeOptions,
+    Loads,
 };
 use fem_core::element::frame2d::Frame2D;
 use fem_core::element::frame3d::{Frame3D, SHEAR_FACTOR_RECT};
@@ -136,18 +137,43 @@ fn mpc_single_rigid_link_matches_hand_calc() {
     assert_rel(rs.displacements[2], u, 1e-14, "荷载在从节点：u₃ 不变");
     assert_rel(rs.reactions[0], -p, 1e-14, "荷载在从节点：固定端反力不变");
     // 荷载移到从节点后，约束力把荷载直接平衡掉：Q₃ = f_int[3] − P = P/2 − P
-    assert_rel(rs.mpc_forces[2], -p / 2.0, 1e-14, "荷载在从节点：Q₃ = P/2 − P");
+    assert_rel(
+        rs.mpc_forces[2],
+        -p / 2.0,
+        1e-14,
+        "荷载在从节点：Q₃ = P/2 − P",
+    );
     // 两根杆仍然各 P/2（刚性连杆把力传给主节点）
-    assert_rel(rs.element_forces[0].local[1], p / 2.0, 1e-13, "荷载在从节点：杆 1 轴力");
-    assert_rel(rs.element_forces[1].local[1], p / 2.0, 1e-13, "荷载在从节点：杆 2 轴力");
+    assert_rel(
+        rs.element_forces[0].local[1],
+        p / 2.0,
+        1e-13,
+        "荷载在从节点：杆 1 轴力",
+    );
+    assert_rel(
+        rs.element_forces[1].local[1],
+        p / 2.0,
+        1e-13,
+        "荷载在从节点：杆 2 轴力",
+    );
 
     // 无 MPC 模型（同样荷载）：u₂ = PL/EA、u₃ = 0，杆 1 承担全部荷载
     let r0 = solve_linear(&build(false), &loads).unwrap();
     assert_rel(r0.displacements[1], p * l / (e * a), 1e-12, "无 MPC 时 u₂");
     assert_abs(r0.displacements[2], 0.0, 0.0, "无 MPC 时 u₃");
-    assert_rel(r0.element_forces[1].local[1], 0.0, 1e-12, "无 MPC 时杆 2 不受力");
+    assert_rel(
+        r0.element_forces[1].local[1],
+        0.0,
+        1e-12,
+        "无 MPC 时杆 2 不受力",
+    );
     // 加了 MPC 后位移正好减半（两根杆并联）
-    assert_rel(r.displacements[1], r0.displacements[1] / 2.0, 1e-15, "刚性连接位移减半");
+    assert_rel(
+        r.displacements[1],
+        r0.displacements[1] / 2.0,
+        1e-15,
+        "刚性连接位移减半",
+    );
 }
 
 /// 主自由度是**固定**时，从自由度的荷载经 MPC 传到支座：`R_master = −P`。
@@ -218,8 +244,7 @@ impl Column {
     }
     /// 悬臂柱顶侧移柔度：`δ = P·h³/(3EI) + P·h/(G·A_s)`。
     fn flex(&self) -> f64 {
-        self.h.powi(3) / (3.0 * self.e * self.inertia())
-            + self.h / (self.g() * self.shear_area())
+        self.h.powi(3) / (3.0 * self.e * self.inertia()) + self.h / (self.g() * self.shear_area())
     }
     /// 单柱侧移刚度 N/m。
     fn k_lat(&self) -> f64 {
@@ -301,23 +326,33 @@ fn rigid_diaphragm_four_columns_translation() {
     let u = p / (4.0 * c.k_lat());
 
     // 控制节点的 Tx = 刚体平移
-    assert_rel(r.displacements[dof(&m, cid, 0)], u, 1e-9, "控制节点 Tx = P/(4k)");
+    assert_rel(
+        r.displacements[dof(&m, cid, 0)],
+        u,
+        1e-9,
+        "控制节点 Tx = P/(4k)",
+    );
     let u_top0 = r.displacements[dof(&m, tops[0], 0)];
 
     for &t in &tops {
         let base = dof(&m, t, 0);
         assert_rel(r.displacements[base], u, 1e-9, "柱顶 u_x = 刚体平移");
         // 各柱顶之间**相等**：以 1e-12 相对误差比较
-        assert_rel(
-            r.displacements[base],
-            u_top0,
-            1e-12,
-            "各柱顶水平位移相等",
+        assert_rel(r.displacements[base], u_top0, 1e-12, "各柱顶水平位移相等");
+        assert_abs(
+            r.displacements[base + 1],
+            0.0,
+            1e-15 * u,
+            "无扭转 ⇒ u_y = 0",
         );
-        assert_abs(r.displacements[base + 1], 0.0, 1e-15 * u, "无扭转 ⇒ u_y = 0");
         // 面外转动不受约束、无扭矩 ⇒ 数值为 0；面外平动同样自由
         assert_abs(r.displacements[base + 5], 0.0, 1e-14, "无扭矩 ⇒ θ_z = 0");
-        assert_abs(r.displacements[base + 2], 0.0, 1e-14, "u_z 不受约束且无竖向荷载");
+        assert_abs(
+            r.displacements[base + 2],
+            0.0,
+            1e-14,
+            "u_z 不受约束且无竖向荷载",
+        );
     }
 
     // 柱底反力分配：每根 P/4（对称），总和 −P
@@ -416,8 +451,18 @@ fn rigid_diaphragm_only_constrains_in_plane_dofs() {
         let p = tops_xyz[i];
         let ux = tx - rz * (p[1] - center[1]);
         let uy = ty + rz * (p[0] - center[0]);
-        assert_rel(r.displacements[dof(&m, t, 0)], ux, 1e-15, "面内 u_x = 刚体运动");
-        assert_rel(r.displacements[dof(&m, t, 1)], uy, 1e-15, "面内 u_y = 刚体运动");
+        assert_rel(
+            r.displacements[dof(&m, t, 0)],
+            ux,
+            1e-15,
+            "面内 u_x = 刚体运动",
+        );
+        assert_rel(
+            r.displacements[dof(&m, t, 1)],
+            uy,
+            1e-15,
+            "面内 u_y = 刚体运动",
+        );
     }
     let _ = c;
 }
@@ -457,10 +502,25 @@ fn rigid_diaphragm_torsion_is_rigid_rotation() {
 
     let r = solve_linear(&m, &loads).unwrap();
     // 控制节点的 Rz 就是楼板转角
-    assert_rel(r.displacements[dof(&m, cid, 5)], theta, 1e-12, "楼板转角 θ_z");
+    assert_rel(
+        r.displacements[dof(&m, cid, 5)],
+        theta,
+        1e-12,
+        "楼板转角 θ_z",
+    );
     // 面内平动为 0（纯扭矩）
-    assert_abs(r.displacements[dof(&m, cid, 0)], 0.0, 1e-18, "纯扭矩：Tx = 0");
-    assert_abs(r.displacements[dof(&m, cid, 1)], 0.0, 1e-18, "纯扭矩：Ty = 0");
+    assert_abs(
+        r.displacements[dof(&m, cid, 0)],
+        0.0,
+        1e-18,
+        "纯扭矩：Tx = 0",
+    );
+    assert_abs(
+        r.displacements[dof(&m, cid, 1)],
+        0.0,
+        1e-18,
+        "纯扭矩：Ty = 0",
+    );
 
     let coords = [(2.0, 2.0), (2.0, -2.0), (-2.0, -2.0), (-2.0, 2.0)];
     for (i, &t) in tops.iter().enumerate() {
@@ -527,8 +587,18 @@ fn slab_with_hole_node_deforms_freely() {
         1e-13,
         "洞边节点 u = P/k",
     );
-    assert_abs(r.displacements[dof(&m, hole, 1)], 0.0, 0.0, "洞边节点 u_y = 0");
-    assert_abs(r.displacements[dof(&m, hole, 2)], 0.0, 0.0, "洞边节点 u_z = 0");
+    assert_abs(
+        r.displacements[dof(&m, hole, 1)],
+        0.0,
+        0.0,
+        "洞边节点 u_y = 0",
+    );
+    assert_abs(
+        r.displacements[dof(&m, hole, 2)],
+        0.0,
+        0.0,
+        "洞边节点 u_z = 0",
+    );
 
     // 楼板响应与"没有这个节点"的模型一致（两套自由度的系统是解耦的）
     let (mut m0, tops0, _, cid0) = four_columns(true);
@@ -542,7 +612,12 @@ fn slab_with_hole_node_deforms_freely() {
         let b = dof(&m, t, 0);
         let b0 = dof(&m0, t, 0);
         assert_rel(r.displacements[b], u, 1e-12, "带洞楼板柱顶位移不变");
-        assert_rel(r.displacements[b], r0.displacements[b0], 1e-12, "与无洞模型一致");
+        assert_rel(
+            r.displacements[b],
+            r0.displacements[b0],
+            1e-12,
+            "与无洞模型一致",
+        );
     }
     let _ = tops0;
 
@@ -553,13 +628,7 @@ fn slab_with_hole_node_deforms_freely() {
     m_tied.add_spring(11, 0, k_hole).unwrap();
     let cid_tied = m_tied
         .add_rigid_diaphragm(
-            &[
-                tops_tied[0],
-                tops_tied[1],
-                tops_tied[2],
-                tops_tied[3],
-                11,
-            ],
+            &[tops_tied[0], tops_tied[1], tops_tied[2], tops_tied[3], 11],
             DiaphragmPlane::XY,
             None,
         )
@@ -575,8 +644,18 @@ fn slab_with_hole_node_deforms_freely() {
     let rz = r_tied.displacements[dof(&m_tied, cid_tied, 5)];
     let ux = tx - rz * (1.0 - center[1]);
     let uy = ty + rz * (1.0 - center[0]);
-    assert_rel(r_tied.displacements[dof(&m_tied, 11, 0)], ux, 1e-15, "参与楼板后 u_x = 刚体运动");
-    assert_rel(r_tied.displacements[dof(&m_tied, 11, 1)], uy, 1e-15, "参与楼板后 u_y = 刚体运动");
+    assert_rel(
+        r_tied.displacements[dof(&m_tied, 11, 0)],
+        ux,
+        1e-15,
+        "参与楼板后 u_x = 刚体运动",
+    );
+    assert_rel(
+        r_tied.displacements[dof(&m_tied, 11, 1)],
+        uy,
+        1e-15,
+        "参与楼板后 u_y = 刚体运动",
+    );
     // 与"自由节点"情况明显不同：楼板把它绑住了
     assert!(
         (r_tied.displacements[dof(&m_tied, 11, 0)] - p_hole / k_hole).abs() > 1e-9,
@@ -639,14 +718,24 @@ fn mpc_with_springs_matches_manual_condensation() {
     assert_rel(r.displacements[2], u, 1e-12, "从自由度位移");
     // 弹簧力按**从自由度的实际位移**算
     assert_rel(r.spring_forces[1], k_s * u, 1e-12, "节点 2 弹簧力 k_s·u");
-    assert_rel(r.spring_forces[2], k3 * u, 1e-13, "从节点弹簧力 k₃·u（按实际位移）");
+    assert_rel(
+        r.spring_forces[2],
+        k3 * u,
+        1e-13,
+        "从节点弹簧力 k₃·u（按实际位移）",
+    );
     // 支座反力（含弹簧支座）
     assert_rel(r.reactions[0], -ku * u, 1e-12, "固定端反力 −EA/L·u");
     assert_rel(r.reactions[1], -k_s * u, 1e-12, "弹簧支座反力 −k_s·u");
     assert_rel(r.reactions[2], -k3 * u, 1e-13, "从节点弹簧支座反力 −k₃·u");
     let sum = r.reactions[0] + r.reactions[1] + r.reactions[2];
     assert_rel(sum, -p, 1e-12, "整体平衡 ΣR = −P");
-    assert_rel(r.mpc_forces[2], k3 * u - p, 1e-12, "从自由度约束力 = k₃·u − P");
+    assert_rel(
+        r.mpc_forces[2],
+        k3 * u - p,
+        1e-12,
+        "从自由度约束力 = k₃·u − P",
+    );
 
     // ---- 手工凝聚参考模型：把节点 2/3 合并成一个节点 ----
     let mut m2 = Model::new(1);
@@ -659,7 +748,12 @@ fn mpc_with_springs_matches_manual_condensation() {
     let mut loads2 = Loads::new();
     loads2.insert((2, 0), p);
     let r2 = solve_linear(&m2, &loads2).unwrap();
-    assert_rel(r.displacements[1], r2.displacements[1], 1e-14, "与手工凝聚模型一致");
+    assert_rel(
+        r.displacements[1],
+        r2.displacements[1],
+        1e-14,
+        "与手工凝聚模型一致",
+    );
     assert_rel(r.reactions[0], r2.reactions[0], 1e-14, "固定端反力一致");
     assert_rel(
         r.reactions[1] + r.reactions[2],
@@ -699,7 +793,12 @@ fn mpc_with_prescribed_master_and_spring() {
 
     let q3 = k3 * delta - p;
     assert_rel(r.reactions[0], -ku * delta, 1e-12, "固定端反力 −EA/L·δ");
-    assert_rel(r.reactions[1], ku * delta + q3, 1e-12, "指定位移主自由度反力");
+    assert_rel(
+        r.reactions[1],
+        ku * delta + q3,
+        1e-12,
+        "指定位移主自由度反力",
+    );
     assert_rel(r.reactions[2], -k3 * delta, 1e-14, "弹簧支座反力 −k₃·δ");
     let sum = r.reactions[0] + r.reactions[1] + r.reactions[2];
     assert_rel(sum, -p, 1e-12, "整体平衡 ΣR = −P");
@@ -799,9 +898,7 @@ fn no_mpc_model_is_bit_identical() {
         4676180673588749871,
         0,
     ];
-    let ref_sf: [u64; 12] = [
-        0, 0, 0, 0, 13882623414253850508, 0, 0, 0, 0, 0, 0, 0,
-    ];
+    let ref_sf: [u64; 12] = [0, 0, 0, 0, 13882623414253850508, 0, 0, 0, 0, 0, 0, 0];
     let ref_m: [u64; 12] = [
         4641108949586673664,
         4641108949586673664,
@@ -874,8 +971,8 @@ fn other_analyses_reject_mpc() {
     let mut loads = Loads::new();
     loads.insert((cid, 0), 1000.0);
 
-    let err = fem_core::modal::solve_modal(&m, &fem_core::modal::ModalOptions::default())
-        .unwrap_err();
+    let err =
+        fem_core::modal::solve_modal(&m, &fem_core::modal::ModalOptions::default()).unwrap_err();
     assert_eq!(err.code(), "NOT_IMPLEMENTED", "solveModal");
 
     let err = fem_core::transient::solve_transient(
