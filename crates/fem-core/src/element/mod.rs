@@ -103,6 +103,30 @@ pub trait Element: std::fmt::Debug {
         ))
     }
 
+    /// 设置单元的**线膨胀系数** `α`（1/K），供温度荷载使用。
+    ///
+    /// 温度荷载是**单元级输入**：内核不查材料表，`α` 由调用方按材料给出
+    /// （各单元另有 builder `with_thermal_expansion`）。本方法供建模层
+    /// （如 wasm 的 `setElementTemperature`）在单元添加**之后**设置。
+    ///
+    /// 默认实现显式返回 `NOT_IMPLEMENTED`（不静默忽略）：只有真正支持温度荷载的
+    /// 单元（`Frame2D` / `Frame3D` / `Shell4`）覆盖它。
+    fn set_thermal_expansion(&mut self, _alpha: f64) -> Result<()> {
+        Err(FemError::NotImplemented(
+            "该单元不支持温度荷载（线膨胀系数 α）",
+        ))
+    }
+
+    /// 设置单元的**温度荷载状态**：均匀升温 `dt_uniform` 与温度梯度 `dt_gradient`
+    /// （单位 K，几何轴与符号约定见各单元模块文档"温度荷载"）。
+    ///
+    /// 温度产生**约束应变**而非外力：受约束时才有内力，自由时内力为零。
+    /// 与 [`Element::set_local_distributed_load`] 一样，本方法供建模层在单元添加
+    /// 之后设置；默认实现显式返回 `NOT_IMPLEMENTED`。
+    fn set_temperature(&mut self, _dt_uniform: f64, _dt_gradient: f64) -> Result<()> {
+        Err(FemError::NotImplemented("该单元不支持温度荷载"))
+    }
+
     /// 把**全局端力** `f_global` 变换为单元**局部端力**（局部坐标/局部自由度顺序）。
     ///
     /// `f_global` 必须是同一个 `ctx`（同一状态）下 [`Element::tangent`] 返回的内力向量

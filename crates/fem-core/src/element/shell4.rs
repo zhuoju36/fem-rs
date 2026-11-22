@@ -38,6 +38,62 @@
 //! 压力方向：局部 z（单元法向 `e3`）由节点 **1→2→3→4 右手定则**决定；
 //! **正 `q` 沿 +n**。要"向下压"（−全局 Z）就取 `q = −p_z`（单元水平时）。
 //! 一般方向由调用方投影：`q = p_z · n_z`，内核只认沿单元法向的标量。
+//!
+//! ## 温度荷载
+//!
+//! 温度产生**约束应变（初应变）**，不是外力；与面荷载同一机制（等效节点荷载）：
+//!
+//! ```text
+//!   f_th = ∫ Bᵀ·D·ε0 dV ,    f_int = K·u − f_th
+//! ```
+//!
+//! `α` 由调用方按材料给出（`with_thermal_expansion(α)`，内核不查表）。
+//! 温度状态：`with_temperature(Δt, ΔT_g)`。
+//!
+//! ### 均匀升温 `Δt`
+//!
+//! 沿板厚常数 ⇒ 自由**膜**应变 `ε0 = α·Δt·[1,1,0]`（各向同性面内），
+//! 板弯曲无初曲率。等效膜荷载由 Q4 形函数积分：
+//!
+//! ```text
+//!   f_th = t·∫ Bmᵀ·σ0 dA ,   σ0 = D_plane·(α·Δt·[1,1,0])
+//!                                     = E·α·Δt/(1−ν)·[1,1,0]      （平面应力）
+//! ```
+//!
+//! 四边固定（`u ≡ 0`）时总应变 = 0 ⇒ 机械应变 `= −ε0` ⇒
+//!
+//! ```text
+//!   σ = −E·α·Δt/(1−ν)·[1,1,0]     （双向压力；ν 来自平面应力约束）
+//! ```
+//!
+//! 该应力由 [`Shell4::membrane_stress`] 按 Gauss 点恢复（`σ = D(Bm·u − ε0)`）。
+//!
+//! ### 温度梯度 `ΔT_g`（沿板厚方向）
+//!
+//! 定义 `ΔT_g = T(+t/2) − T(−t/2)`（**+法向一侧更热为正**），`t` 为板厚。
+//! 沿厚度 `z` 的自由应变 `ε0(z) = α·Δt + α·ΔT_g·z/t`，即自由**曲率**
+//!
+//! ```text
+//!   κ0 = α·ΔT_g/t · [1,1,0]        （板弯曲曲率，与 Bb 同基）
+//! ```
+//!
+//! 等效弯曲荷载
+//!
+//! ```text
+//!   f_th = ∫ Bbᵀ·M0 dA ,    M0 = Db·κ0 ,   Db = D_plane·t³/12
+//! ```
+//!
+//! 因此 **`+n` 侧更热时板向 `−n` 侧拱起**；等效节点荷载与 `k_b` 完全同源
+//! （同一套 `Bb`、`Db`），两端（固定时）产生等值反向的热弯矩。
+//!
+//! ### 与外荷载的区别
+//!
+//! `f_th` 进入 `f_equiv`（**不参与反力平衡**），温度不是外力；反力仍由
+//! `R = Σf_int − F_applied` 给出，热应力已含在 `f_int` 里。
+//!
+//! ### 逐位兼容
+//!
+//! `α == 0` 或 `Δt == ΔT_g == 0` 时热分支被**完全跳过**，与无温度实现逐位一致。
 
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
@@ -93,6 +149,17 @@ pub struct Shell4 {
     pub pressure: Option<f64>,
     /// 钻孔自由度的相对刚度（相对于膜刚度尺度）
     pub drilling_factor: f64,
+    /// **线膨胀系数** `α`（1/K）；`0`（缺省）= 不参与温度荷载。
+    ///
+    /// 由调用方按材料给出（[`Self::with_thermal_expansion`]）：内核不查材料表。
+    pub alpha: f64,
+    /// **均匀升温** `Δt`（沿板厚常数，K）；缺省 `0`。
+    pub dt_uniform: f64,
+    /// **温度梯度** `ΔT_g = T(+t/2) − T(−t/2)`（K）；缺省 `0`。
+    ///
+    /// 沿板厚（局部法向），`+n` 侧更热为正；产生自由曲率
+    /// `κ0 = α·ΔT_g/t·[1,1,0]`（见模块文档"温度荷载"）。
+    pub dt_gradient: f64,
 }
 
 impl Shell4 {
@@ -106,6 +173,9 @@ impl Shell4 {
             density: 0.0,
             pressure: None,
             drilling_factor: 1e-4,
+            alpha: 0.0,
+            dt_uniform: 0.0,
+            dt_gradient: 0.0,
         }
     }
 
@@ -123,6 +193,189 @@ impl Shell4 {
     pub fn with_drilling_factor(mut self, f: f64) -> Self {
         self.drilling_factor = f;
         self
+    }
+
+    /// 设置**线膨胀系数** `α`（1/K），用于温度荷载。
+    ///
+    /// `α` 是**单元级输入**（内核不查材料表，也不改 `Material` 结构体），
+    /// 缺省 `0`（不参与温度荷载）。板厚的自由曲率按 `h = thickness` 换算。
+    pub fn with_thermal_expansion(mut self, alpha: f64) -> Self {
+        self.alpha = alpha;
+        self
+    }
+
+    /// 设置**温度荷载状态**：均匀升温 `dt_uniform`（K）与沿板厚的温度梯度
+    /// `dt_gradient = T(+t/2) − T(−t/2)`（K，`+n` 侧更热为正）。
+    ///
+    /// 均匀项产生自由膜应变 `α·dt_uniform`；梯度项产生自由曲率
+    /// `κ0 = α·dt_gradient/t`（`t` = 板厚）。见模块文档"温度荷载"。
+    pub fn with_temperature(mut self, dt_uniform: f64, dt_gradient: f64) -> Self {
+        self.dt_uniform = dt_uniform;
+        self.dt_gradient = dt_gradient;
+        self
+    }
+
+    /// 温度荷载是否**生效**（α 与温度都非零）；`false` 时热分支被完全跳过。
+    pub fn thermal_active(&self) -> bool {
+        self.alpha != 0.0 && (self.dt_uniform != 0.0 || self.dt_gradient != 0.0)
+    }
+
+    /// 校验温度参数（有限值）。
+    fn check_thermal(&self) -> Result<()> {
+        if !self.alpha.is_finite() || !self.dt_uniform.is_finite() || !self.dt_gradient.is_finite()
+        {
+            return Err(FemError::Invalid(format!(
+                "shell4 {} 的温度参数必须是有限值：alpha = {}, dt_uniform = {}, dt_gradient = {}",
+                self.id, self.alpha, self.dt_uniform, self.dt_gradient
+            )));
+        }
+        Ok(())
+    }
+
+    /// 板弯曲刚度 `Db = D_plane·t³/12`（3×3，行主序）。
+    fn d_bend(&self) -> [f64; 9] {
+        let dp = self.d_plane();
+        let f3 = self.thickness * self.thickness * self.thickness / 12.0;
+        [
+            dp[0] * f3,
+            dp[1] * f3,
+            0.0,
+            dp[3] * f3,
+            dp[4] * f3,
+            0.0,
+            0.0,
+            0.0,
+            dp[8] * f3,
+        ]
+    }
+
+    /// **温度荷载的一致等效节点荷载**（全局分量，长度 24）。
+    ///
+    /// 膜：`f += t·Bmᵀ·σ0·|J|`，`σ0 = D_plane·(α·Δt·[1,1,0])`；
+    /// 弯曲：`f += Bbᵀ·M0·|J|`，`M0 = Db·(α·ΔT_g/t·[1,1,0])`。
+    /// 2×2 Gauss 积分，与 `local_stiffness` 用同一套 `Bm/Bb/J` 定义。
+    ///
+    /// 未生效时返回全零，且**不执行任何浮点运算**。
+    fn thermal_load_global(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        let mut fl = vec![0.0f64; 24];
+        if !self.thermal_active() {
+            return Ok(fl);
+        }
+        self.check_thermal()?;
+        let (lxy, r) = self.local_xy(ctx)?;
+        let t = self.thickness;
+        let dp = self.d_plane();
+        let db = self.d_bend();
+        // 自由膜应变 ε0 = α·Δt（各向同性，[1,1,0]）与自由曲率 κ0 = α·ΔT_g/t
+        let e0 = self.alpha * self.dt_uniform;
+        let k0 = self.alpha * self.dt_gradient / t;
+        // σ0 = D_plane·[e0,e0,0]、M0 = Db·[k0,k0,0]
+        let mut sig0 = [0.0f64; 3];
+        let mut m0 = [0.0f64; 3];
+        for rr in 0..3 {
+            sig0[rr] = dp[rr * 3] * e0 + dp[rr * 3 + 1] * e0;
+            m0[rr] = db[rr * 3] * k0 + db[rr * 3 + 1] * k0;
+        }
+        let n = 24usize;
+        for &gx in &[-GP, GP] {
+            for &gy in &[-GP, GP] {
+                let (dnx, dny, det) = Self::jac_at(&lxy, gx, gy)?;
+                let wgt = det.abs();
+                // 膜 B（3×24）与弯曲 B（3×24），与 local_stiffness 完全一致
+                let mut bm = vec![0.0f64; 3 * n];
+                let mut bb = vec![0.0f64; 3 * n];
+                for i in 0..4 {
+                    let c = 6 * i;
+                    bm[c] = dnx[i];
+                    bm[n + c + 1] = dny[i];
+                    bm[2 * n + c] = dny[i];
+                    bm[2 * n + c + 1] = dnx[i];
+                    bb[c + 4] = dnx[i];
+                    bb[n + c + 3] = -dny[i];
+                    bb[2 * n + c + 3] = -dnx[i];
+                    bb[2 * n + c + 4] = dny[i];
+                }
+                for a in 0..n {
+                    let mut sm = 0.0f64;
+                    let mut sb = 0.0f64;
+                    for rr in 0..3 {
+                        sm += bm[rr * n + a] * sig0[rr];
+                        sb += bb[rr * n + a] * m0[rr];
+                    }
+                    fl[a] += (t * sm + sb) * wgt;
+                }
+            }
+        }
+        // 局部 → 全局：f_global = Tᵀ·f_local（T 为 4 个 3×3 的 R 块对角）
+        let mut f = vec![0.0f64; 24];
+        for i in 0..4 {
+            for blk in 0..2 {
+                let off = 6 * i + 3 * blk;
+                for a in 0..3 {
+                    let mut s = 0.0f64;
+                    for b in 0..3 {
+                        s += r[b][a] * fl[off + b];
+                    }
+                    f[off + a] = s;
+                }
+            }
+        }
+        Ok(f)
+    }
+
+    /// **面荷载 + 温度**的总等效节点荷载（全局分量，长度 24）。
+    ///
+    /// 温度未生效时**原样返回**面荷载（不执行额外浮点运算 ⇒ 逐位一致）。
+    fn equivalent_load_global(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        let mut f = self.pressure_load_global(ctx)?;
+        if self.thermal_active() {
+            let th = self.thermal_load_global(ctx)?;
+            for (a, b) in f.iter_mut().zip(th.iter()) {
+                *a += b;
+            }
+        }
+        Ok(f)
+    }
+
+    /// **膜应力**（局部板坐标，2×2 Gauss 点，返回 `[σxx, σyy, σxy]`）。
+    ///
+    /// 考虑温度自由应变：`σ = D_plane·(Bm·u − ε0)`，`ε0 = α·dt_uniform·[1,1,0]`
+    /// （均匀升温；梯度只影响板弯曲，不改中面膜应力）。
+    ///
+    /// 用途：温度/面内荷载下的膜应力恢复。顺序为 Gauss 点
+    /// `(−,−), (+,−), (−,+), (+,+)`（与 `local_stiffness` 的遍历顺序一致）。
+    pub fn membrane_stress(&self, ctx: &ElemCtx) -> Result<Vec<[f64; 3]>> {
+        let (lxy, _) = self.local_xy(ctx)?;
+        let dp = self.d_plane();
+        let u = ctx.local_u();
+        let e0 = if self.alpha != 0.0 {
+            self.alpha * self.dt_uniform
+        } else {
+            0.0
+        };
+        let mut out = Vec::with_capacity(4);
+        for &gx in &[-GP, GP] {
+            for &gy in &[-GP, GP] {
+                let (dnx, dny, _det) = Self::jac_at(&lxy, gx, gy)?;
+                let mut eps = [0.0f64; 3];
+                for i in 0..4 {
+                    let c = 6 * i;
+                    eps[0] += dnx[i] * u[c];
+                    eps[1] += dny[i] * u[c + 1];
+                    eps[2] += dny[i] * u[c] + dnx[i] * u[c + 1];
+                }
+                // 机械应变 = 总应变 − 自由热应变
+                let em = [eps[0] - e0, eps[1] - e0, eps[2]];
+                let mut sig = [0.0f64; 3];
+                for rr in 0..3 {
+                    for cc in 0..3 {
+                        sig[rr] += dp[rr * 3 + cc] * em[cc];
+                    }
+                }
+                out.push(sig);
+            }
+        }
+        Ok(out)
     }
 
     /// 局部坐标系：返回（原点, R 的 3 行 = 局部轴在全局中的方向）。
@@ -496,7 +749,7 @@ impl Element for Shell4 {
         // 进入 RHS（`f_equiv`），因此单元内力必须扣掉同一份 `f_equiv`，
         // 否则反力会多算一份面荷载（端力/反力正确、位移也正确的假象）。
         let u = ctx.local_u();
-        let f_equiv = self.pressure_load_global(ctx)?;
+        let f_equiv = self.equivalent_load_global(ctx)?;
         let mut f = vec![0.0f64; 24];
         for a in 0..24 {
             let mut s = 0.0;
@@ -509,7 +762,7 @@ impl Element for Shell4 {
     }
 
     fn equivalent_nodal_loads(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
-        self.pressure_load_global(ctx)
+        self.equivalent_load_global(ctx)
     }
 
     fn geometric_stiffness(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
@@ -686,5 +939,29 @@ impl Element for Shell4 {
             }
         }
         Ok(m)
+    }
+
+    fn set_thermal_expansion(&mut self, alpha: f64) -> Result<()> {
+        if !alpha.is_finite() {
+            return Err(FemError::Invalid(format!(
+                "shell4 {} 的线膨胀系数必须是有限值，实际 {alpha}",
+                self.id
+            )));
+        }
+        self.alpha = alpha;
+        Ok(())
+    }
+
+    fn set_temperature(&mut self, dt_uniform: f64, dt_gradient: f64) -> Result<()> {
+        if !dt_uniform.is_finite() || !dt_gradient.is_finite() {
+            return Err(FemError::Invalid(format!(
+                "shell4 {} 的温度必须是有限值：dt_uniform = {dt_uniform}, \
+                 dt_gradient = {dt_gradient}",
+                self.id
+            )));
+        }
+        self.dt_uniform = dt_uniform;
+        self.dt_gradient = dt_gradient;
+        Ok(())
     }
 }

@@ -918,6 +918,82 @@ impl FemModel {
             .map_err(to_js_error)
     }
 
+    /// 设置单元的**温度荷载状态**：均匀升温、温度梯度与线膨胀系数。
+    ///
+    /// 温度产生的是**约束应变（初应变）**，**不是外力**：受约束时才有内力，
+    /// 自由时内力为零。内核按单元类型分派（`addFrame2D` / `addFrame3D` /
+    /// `addShell4` 支持；其它单元显式报 `NOT_IMPLEMENTED`，不静默忽略）。
+    ///
+    /// * `id` —— 单元号（`addFrame2D` / `addFrame3D` / `addShell4` 的第一个参数）；
+    /// * `dtUniform` —— 均匀升温 `Δt`（K，沿截面 / 板厚常数）；
+    /// * `dtGradient` —— 温度梯度（K）。各单元约定：
+    ///   - `addFrame3D`：`T(+局部 z) − T(−局部 z)`（沿截面高度，绕 y 弯曲）；
+    ///   - `addFrame2D`：`T(+局部 y) − T(−局部 y)`（沿截面高度，绕 z 弯曲）；
+    ///   - `addShell4`：`T(+法向) − T(−法向)`（沿板厚）；
+    ///   **正值 = 正侧更热**。梯度会产生自由曲率：`κ = −α·ΔT_g/h`（框架）/
+    ///   `κ = α·ΔT_g/t`（壳），受约束时产生热弯矩。
+    /// * `alpha` —— **线膨胀系数** `α`（1/K），由调用方按材料给出（内核不查表）。
+    ///
+    /// 框架单元的梯度需要截面高度：内核未拿到显式高度时按**矩形等效**
+    /// `h = sqrt(12·I/A)` 反算（矩形截面精确；非矩形截面请在内核层用
+    /// `with_section_depth` 显式给出，不要在 JS 侧猜）。
+    ///
+    /// 重复调用**覆盖**此前的温度状态（含 α）。
+    ///
+    /// 错误：单元不存在 → `UNKNOWN_ELEMENT`；参数非有限 → `INVALID_MODEL`；
+    /// 单元类型不支持温度 → `NOT_IMPLEMENTED`。
+    #[wasm_bindgen(js_name = setElementTemperature)]
+    pub fn set_element_temperature(
+        &mut self,
+        id: u32,
+        dt_uniform: f64,
+        dt_gradient: f64,
+        alpha: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        let el = self
+            .inner
+            .elements
+            .iter_mut()
+            .find(|e| e.id() == id)
+            .ok_or_else(|| {
+                wasm_bindgen::JsError::new(&format!(
+                    "[UNKNOWN_ELEMENT] setElementTemperature: 未知单元 {id}"
+                ))
+            })?;
+        el.set_thermal_expansion(alpha).map_err(to_js_error)?;
+        el.set_temperature(dt_uniform, dt_gradient)
+            .map_err(to_js_error)
+    }
+
+    /// [`Self::set_element_temperature`] 的**框架专用别名**（语义完全相同）。
+    ///
+    /// 提供它是为了让建模层按单元类型写出自解释的调用；内核仍按单元类型分派，
+    /// 不会因为别名而放宽校验。
+    #[wasm_bindgen(js_name = setFrameTemperature)]
+    pub fn set_frame_temperature(
+        &mut self,
+        id: u32,
+        dt_uniform: f64,
+        dt_gradient: f64,
+        alpha: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        self.set_element_temperature(id, dt_uniform, dt_gradient, alpha)
+    }
+
+    /// [`Self::set_element_temperature`] 的**壳专用别名**（语义完全相同）。
+    ///
+    /// 壳的温度梯度沿板厚 `t`，不需要额外的截面高度参数。
+    #[wasm_bindgen(js_name = setShellTemperature)]
+    pub fn set_shell_temperature(
+        &mut self,
+        id: u32,
+        dt_uniform: f64,
+        dt_gradient: f64,
+        alpha: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        self.set_element_temperature(id, dt_uniform, dt_gradient, alpha)
+    }
+
     /// 总自由度数。
     #[wasm_bindgen(getter, js_name = nDofs)]
     pub fn n_dofs(&self) -> u32 {
