@@ -8,6 +8,7 @@
 //! 4. 第三方数学库只经由 `fem-linalg` 访问。
 
 pub mod analysis;
+pub mod arclength;
 pub mod assembly;
 pub mod bench;
 pub mod element;

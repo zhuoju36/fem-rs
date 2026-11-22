@@ -259,7 +259,7 @@ pub struct NonlinearResult {
 }
 
 /// 载荷向量构建（集中荷载 + 分布荷载等效节点力）。
-fn external_load(model: &Model, loads: &crate::analysis::Loads) -> Result<Vec<f64>> {
+pub(crate) fn external_load(model: &Model, loads: &crate::analysis::Loads) -> Result<Vec<f64>> {
     let n = model.n_dofs();
     let mut f = vec![0.0f64; n];
     for (&(node, comp), &v) in loads.iter() {
@@ -372,7 +372,7 @@ fn assemble_trial(
 ///
 /// 返回 `None` = 分解失败（零主元/非有限值 ⇒ 切线奇异到不可分解）。调用方应
 /// 把它视为稳定性边界，而不是"0 个负主元"。
-fn tangent_negative_pivots(k: &CooAssembler, nf: usize) -> Option<usize> {
+pub(crate) fn tangent_negative_pivots(k: &CooAssembler, nf: usize) -> Option<usize> {
     let (col_ptr, row_idx, values) = k.to_csc();
     let factors = fem_linalg::ldlt::Ldlt::factorize(nf, &col_ptr, &row_idx, &values, None).ok()?;
     Some(factors.diagonal().iter().filter(|&&d| d < 0.0).count())
