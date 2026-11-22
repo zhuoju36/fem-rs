@@ -14,6 +14,7 @@ pub mod frame2d_corotational;
 pub mod frame3d_corotational;
 pub mod frame2d;
 pub mod frame3d;
+pub mod frame3d_plastic;
 pub mod link;
 pub mod truss;
 
