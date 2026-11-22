@@ -4,6 +4,7 @@
 //! 热路径装配阶段可进一步按类型分桶做静态分发（见 ROADMAP §5.1）。
 
 pub mod condense;
+pub mod cable;
 pub mod continuum;
 pub mod truss_plastic;
 pub mod shell4;
@@ -112,6 +113,33 @@ pub trait Element: std::fmt::Debug {
     /// 装配时直接叠加到全局右端项；单元内力则按 `f_int = K·u − f_equiv` 计算。
     fn equivalent_nodal_loads(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
         Ok(vec![0.0; ctx.dof_index.len()])
+    }
+
+    /// **非线性装配**使用的等效节点荷载（默认与
+    /// [`Element::equivalent_nodal_loads`] 相同）。
+    ///
+    /// ## 为什么需要单独一个入口（只/拉索的主动集）
+    ///
+    /// 线性装配把"约束应变"（温度、初始应变）当作**常数等效节点荷载**放进
+    /// RHS：`K·u = F + f_eq`。这对**始终存在**的约束应变是正确的（温度、线性
+    /// 桁架的预应力）。
+    ///
+    /// 但**只受拉索**的预应力会随状态消失：索一旦松弛（`N = 0`），它就不再
+    /// 对结构施加任何力，而常数 `f_eq` 会继续留在 RHS 里（净系数 λ），导致
+    /// 松弛后仍"记住"预应力。索的初应变必须作为**内力**直接进入
+    /// `tangent()` 返回的 `f_int`，非线性装配不能再把同一份 `f_eq` 加回来。
+    ///
+    /// 约定：
+    ///
+    /// * 普通单元不覆盖（默认委托给 `equivalent_nodal_loads`），非线性装配与
+    ///   旧实现**逐位一致**；
+    /// * [`crate::element::cable::Cable`] 覆盖为**零**，并把初应变放进
+    ///   `tangent()` 的内力（见 `Cable` 模块文档"非线性与主动集"）；
+    /// * `analysis.rs` 的**线性**路径**不**调用本方法（仍用
+    ///   `equivalent_nodal_loads`），所以索在 `solve_linear` 里退化为"按
+    ///   `u = 0` 状态线性化的预应力桁架"（不追踪松弛）。
+    fn nonlinear_equivalent_nodal_loads(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        self.equivalent_nodal_loads(ctx)
     }
 
     /// 设置单元的**局部线性分布荷载**（两端集度 `q1 → q2`，`s = 0 → L`）。

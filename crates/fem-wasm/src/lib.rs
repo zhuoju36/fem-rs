@@ -853,6 +853,59 @@ impl FemModel {
         self.inner.add_element(Box::new(el)).map_err(to_js_error)
     }
 
+    /// 添加**只受拉索单元**（几何非线性 + 初始应变/预应力）。
+    ///
+    /// ## 参数
+    ///
+    /// * `id, n1, n2, e, a` —— 单元号、两节点、弹性模量（Pa）、截面面积（m²）；
+    /// * `eps0` —— 可选**均匀初始（无应力）应变**（无量纲）。`eps0 < 0` = 预张
+    ///   （无应力长度更短，索被拉紧）；省略 / `0` = 无预应力。等价于添加后再调
+    ///   `setElementInitialStrain(id, eps0)`；
+    /// * `density` —— 可选材料密度（kg/m³，参与线性路径的自重/集中质量；
+    ///   非线性求解没有重力项，自重请用 `addLoad` 加等效节点力）。
+    ///
+    /// ## 自由度
+    ///
+    /// 索是**平动**单元：空间维数取 `min(ndf, dim)`（≤ 3）。与 `addTruss` 同一
+    /// 口径——**2D 框架模型（`newWithDim(3, 2)`）里只取 `[0,1]`，不碰 `θz`**；
+    /// `dim` 未声明（`new FemModel(3)`）时按 3D 取 `[0,1,2]`。
+    ///
+    /// ## 力学语义（与 `addTruss` 的区别）
+    ///
+    /// * **只受拉**：`εm = (l−L₀)/L₀ − ε0 > 0` 时 `N = EA·εm`；否则**松弛**，
+    ///   `N = 0`、不产生压力；松弛时保留极小的正则刚度避免整体方程奇异；
+    /// * **几何非线性**：张紧切线含几何刚度 `(N/l)(I − n⊗n)`（张力刚化），
+    ///   大位移下与闭式解对拍（见 `scripts/smoke-prestress.mjs`）；
+    /// * **初应变是内力**：松弛时预应力自然消失。因此索的初应变**必须**用
+    ///   非线性求解（`solveNonlinear` / `solveNonlinearFrom`）才能真正追踪
+    ///   张紧-松弛切换；`solveLinear` 只按 `u = 0` 状态线性化（不追踪松弛）。
+    ///
+    /// 错误：参数非有限、`e/a` 非正、`ndim` 非法 → `INVALID_MODEL`（不静默）。
+    #[wasm_bindgen(js_name = addCable)]
+    pub fn add_cable(
+        &mut self,
+        id: u32,
+        n1: u32,
+        n2: u32,
+        e: f64,
+        a: f64,
+        eps0: Option<f64>,
+        density: Option<f64>,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        use fem_core::element::cable::Cable;
+        let ndim = self.inner.ndf.min(self.inner.dim());
+        let mut el = Cable::new(id, [n1, n2], e, a, ndim);
+        if let Some(eps0) = eps0 {
+            el = el.with_initial_strain(eps0);
+        }
+        if let Some(rho) = density {
+            el = el.with_density(rho);
+        }
+        // 早失败：非法 ndim / 非正 E、A / 非有限 eps0 在添加时就报错
+        el.validate().map_err(to_js_error)?;
+        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+    }
+
     /// **几何非线性静力分析**（Newton–Raphson + 载荷增量 + 自动折半）。
     ///
     /// ## 参数
