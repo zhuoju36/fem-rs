@@ -186,10 +186,12 @@ fn recover_results(
 /// 校验"弹簧支座"与"位移约束"不在同一自由度上（求解入口的**防御性断言**）。
 ///
 /// `Model::add_spring` / `Model::set_constraint` 已双向拒绝这种组合，因此正常
-/// 建模路径下本函数不会报错。它存在的原因是：**每个**求解入口（非线性/弧长/
-/// P-Δ/模态/时程/屈曲）在装配前都重新分类自由度，若将来建模 API 变化或有人
-/// 绕过 `Model` 的校验，弹簧会被静默地叠到约束自由度上（物理上矛盾，
-/// 且弹簧力永远无法平衡）。这里显式报 `INVALID_MODEL` 而不是静默忽略。
+/// 建模路径下本函数不会报错。它存在的原因是：**自行装配自由自由度**的入口
+/// （非线性 [`crate::nonlinear::solve_static_nonlinear`] 与弧长
+/// [`crate::arclength::solve_arc_length`]）不经过 `analysis::assemble`，
+/// 若将来建模 API 变化或有人绕过 `Model` 的校验，弹簧会被静默地叠到约束
+/// 自由度上（物理上矛盾，且弹簧力永远无法平衡）。这里显式报
+/// `INVALID_MODEL` 而不是静默忽略。
 pub(crate) fn check_spring_constraint_conflicts(model: &Model) -> Result<()> {
     for pos in 0..model.n_nodes() {
         for c in 0..model.ndf {
