@@ -336,6 +336,21 @@ impl Frame3DPlastic {
         self
     }
 
+    /// 覆盖两个方向的**剪切面积**（转发给内部弹性 [`Frame3D`]）。
+    ///
+    /// `as_y` 用于**绕 z** 弯曲（局部 y 向剪力），`as_z` 用于**绕 y** 弯曲；
+    /// 缺省为矩形截面 `κ·A`（`κ = 5/6`）。非矩形截面（工字钢、圆管）应显式给出。
+    pub fn with_shear_areas(mut self, as_y: f64, as_z: f64) -> Self {
+        self.elastic = self.elastic.with_shear_areas(as_y, as_z);
+        self
+    }
+
+    /// 退化为 **Euler–Bernoulli**（两向 `A_s = ∞` ⇒ 忽略剪切变形），仅用于对拍。
+    pub fn with_euler_bernoulli(mut self) -> Self {
+        self.elastic = self.elastic.with_euler_bernoulli();
+        self
+    }
+
     /// 只读访问内部弹性 [`Frame3D`]（诊断/对拍用）。
     pub fn elastic(&self) -> &Frame3D {
         &self.elastic
@@ -911,6 +926,35 @@ mod tests {
                     &lin.local_end_forces(c, &f0).unwrap(),
                     "local_end_forces",
                 );
+            });
+        }
+        // 剪切面积 / Euler–Bernoulli 覆盖也必须与同配置 Frame3D 逐位一致
+        // （证明弹性刚度——含 Timoshenko 剪切——确实"一处定义、完全复用"）
+        let coords = vec![[0.0, 0.0, 0.0], [2.0, 3.0, 4.0]];
+        let u = vec![
+            1e-4, 2e-4, -3e-4, 1e-5, -2e-5, 3e-5, -1e-4, 2e-4, -3e-4, -1e-5, 2e-5, -3e-5,
+        ];
+        let variants: [(Option<(f64, f64)>, bool); 3] = [
+            (Some((0.02, 0.005)), false),
+            (Some((2.0 * 0.01, 1.0 * 0.01)), false),
+            (None, true), // Euler–Bernoulli（A_s = ∞）
+        ];
+        for (shear, eb) in variants {
+            let lin = Frame3D::new(1, [1, 2], 200e9, 0.3, 0.01, 1e-3, 2e-3, 1e-4);
+            let pl = Frame3DPlastic::new(1, [1, 2], 200e9, 0.3, 0.01, 1e-3, 2e-3, 1e-4)
+                .with_hinges(1e9, 1e9, 1e9, 1e9);
+            let (lin, pl) = match (shear, eb) {
+                (_, true) => (lin.with_euler_bernoulli(), pl.with_euler_bernoulli()),
+                (Some((ay, az)), false) => {
+                    (lin.with_shear_areas(ay, az), pl.with_shear_areas(ay, az))
+                }
+                (None, false) => unreachable!(),
+            };
+            with_ctx(coords.clone(), (0..12).collect(), u.clone(), |c| {
+                let (k0, f0) = lin.tangent(c).unwrap();
+                let (k1, f1) = pl.tangent(c).unwrap();
+                assert_bit_eq(&k1, &k0, "剪切面积覆盖：K");
+                assert_bit_eq(&f1, &f0, "剪切面积覆盖：f_int");
             });
         }
     }
