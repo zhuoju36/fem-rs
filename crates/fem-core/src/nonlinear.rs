@@ -43,9 +43,9 @@
 //!
 //! ⚠️ **等效节点荷载 `f_equiv` 只在 RHS**：`Element::tangent` 按 trait 约定返回
 //! `K·u − f_equiv`（线性路径靠它恢复端力/反力），但非线性装配器
-//! [`assemble_trial`] 会把同一份 `f_equiv` **加回**内部力，使参与残差的是
+//! `assemble_trial` 会把同一份 `f_equiv` **加回**内部力，使参与残差的是
 //! `K·u`。于是 `R = λ·(f_applied + f_equiv) − K·u`，`f_equiv` 净系数为 λ。
-//! 若装配时漏加（或反过来从 [`external_load`] 删掉 `f_equiv`），pressure / udl /
+//! 若装配时漏加（或反过来从 `external_load` 删掉 `f_equiv`），pressure / udl /
 //! 温度会被算两遍或破坏荷载路径，见 `docs/audit-nonlinear-load-double-counting.md`。
 //!
 //! ## 指定位移（`Model::prescribe`）
