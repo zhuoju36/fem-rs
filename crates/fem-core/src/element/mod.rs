@@ -127,6 +127,21 @@ pub trait Element: std::fmt::Debug {
         Err(FemError::NotImplemented("该单元不支持温度荷载"))
     }
 
+    /// 设置单元的**局部面内均布牵引** `(q1, q2)`（力/面积，沿局部 `e1`/`e2`
+    /// 正向为正；符号与积分见 `Shell4` 模块文档"面内荷载（膜荷载）"）。
+    ///
+    /// 与 [`Element::set_local_distributed_load`] 平行：供建模层（wasm 的
+    /// `setShellMembraneLoad`）在单元添加**之后**设置/覆盖。法向压力
+    /// （`Shell4::pressure`）与膜荷载是两个独立字段，可同时存在、等效节点力相加。
+    ///
+    /// 默认实现显式返回 `NOT_IMPLEMENTED`（不静默忽略）：只有 `Shell4` 有面内
+    /// 牵引；重复调用**覆盖**（不是叠加）。
+    fn set_membrane_load(&mut self, _q1: f64, _q2: f64) -> Result<()> {
+        Err(FemError::NotImplemented(
+            "该单元不支持面内（膜）分布荷载：只有 Shell4 有面内牵引入口",
+        ))
+    }
+
     /// 设置单元温度梯度换算用的**截面高度** `h`（m，沿温度梯度方向）。
     ///
     /// 温度梯度 `ΔT_g` 要通过自由曲率 `κ0 = α·ΔT_g/h` 换成约束应变，所以需要

@@ -1019,6 +1019,63 @@ impl FemModel {
         self.set_element_temperature(id, dt_uniform, dt_gradient, alpha)
     }
 
+    /// 设置 **`addShell4` 单元的面内（膜）均布牵引** `(q1, q2)`（N/m²）。
+    ///
+    /// 与 [`Self::add_shell4`] 的法向压力 `pressure` **相互独立**：两者可同时
+    /// 存在，一致节点力相加；膜荷载只影响**面内（膜）**变形，压力只影响面外
+    /// （板弯曲）。重复调用**覆盖**此前的膜荷载（含 `(0,0)` ⇒ 等价于清除）。
+    ///
+    /// ## 方向约定（`q1/q2` 到底沿哪里）
+    ///
+    /// * `q1` 沿局部 **`e1`**：节点 **1→2** 边的方向；
+    /// * `q2` 沿局部 **`e2` = `e3 × e1`**，其中 `e3` 是节点 1→2→3→4 右手定则
+    ///   的法向（与 `addShell4` 的 `pressure` 同一个 `e3`）；
+    /// * **正值沿该局部轴正向**。分量是**局部轴**下的量，不是全局 X/Y：
+    ///   斜板/墙要用全局方向时，调用方先投影到该单元的 `(e1, e2)`：
+    ///   `q1 = p_vec·e1`、`q2 = p_vec·e2`（`p_vec` 为单位面积牵引向量）。
+    ///
+    /// 注意：交换节点顺序（法向反号）时 `e2 = e3×e1` 也反号，因此 `q1` 的物理
+    /// 方向不变、`q2` 反号——面内荷载**不随法向翻转**，这与压力不同。
+    ///
+    /// ## 一致节点力
+    ///
+    /// 4 节点双线性形函数下 `f_i = ∫ N_i·(q1 e1 + q2 e2) dA`；平面矩形退化为
+    /// `f_i = (A/4)(q1 e1 + q2 e2)`，一般四边形用 2×2 Gauss，翘曲单元用**投影
+    /// 面积**（见 `fem_core::element::shell4` 模块文档"面内荷载（膜荷载）"）。
+    ///
+    /// 错误：
+    /// * 参数非有限 → `INVALID_MODEL`（不把可疑数值带进单元状态）；
+    /// * 单元不存在 → `UNKNOWN_ELEMENT`；
+    /// * 单元不是 `shell4` → `NOT_IMPLEMENTED`（不静默忽略）。
+    #[wasm_bindgen(js_name = setShellMembraneLoad)]
+    pub fn set_shell_membrane_load(
+        &mut self,
+        id: u32,
+        q1: f64,
+        q2: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        // 参数边界先于定位：与 setFrameSectionDepth 一致，任何单元类型下
+        // 非有限值都先报 INVALID_MODEL。
+        if !q1.is_finite() || !q2.is_finite() {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[INVALID_MODEL] setShellMembraneLoad: 面内牵引必须是有限值（N/m²），\
+                 实际 q1 = {q1}, q2 = {q2}"
+            )));
+        }
+        let el = self
+            .inner
+            .elements
+            .iter_mut()
+            .find(|e| e.id() == id)
+            .ok_or_else(|| {
+                wasm_bindgen::JsError::new(&format!(
+                    "[UNKNOWN_ELEMENT] setShellMembraneLoad: 未知单元 {id}"
+                ))
+            })?;
+        // 非 Shell4 单元由 Element 的默认实现显式报 NOT_IMPLEMENTED
+        el.set_membrane_load(q1, q2).map_err(to_js_error)
+    }
+
     /// 设置 **`addFrame3D` 单元的截面高度** `h`（米），用于温度梯度换算
     /// `κ0 = α·ΔTg/h`。
     ///
@@ -1799,6 +1856,149 @@ mod tests {
             None, None, None, None, None, None, None, None,
         )
         .unwrap();
+    }
+
+    /// **wasm 侧膜荷载绑定冒烟**（native 也跑）：
+    ///
+    /// 1. `setShellMembraneLoad` 与手工 `addLoad(f = A/4·q)` 的解一致
+    ///    （位移 + 反力，1e-12）——证明绑定把两个分量传对了；
+    /// 2. 重复调用**覆盖**（先设一组、再设另一组，结果 == 直接设第二组）；
+    /// 3. `(0,0)` 与不调用逐位一致（零荷载退化）。
+    ///
+    /// 错误码路径（非 `shell4` → `NOT_IMPLEMENTED`、非有限 → `INVALID_MODEL`、
+    /// 未知单元 → `UNKNOWN_ELEMENT`）会构造 `JsError`，而 wasm-bindgen 导入函数
+    /// 在 native 上不可调用；这些断言在 `scripts/smoke-membrane.mjs`（真实 wasm
+    /// 产物）里执行。
+    ///
+    /// 注意：native 侧不能碰 `solve_static` 的 `Float64Array` getter
+    /// （wasm-bindgen 导入函数只能在 wasm32 调用），这里直接走内核
+    /// `fem_core::analysis::solve_linear`（与既有 native 绑定测试同一做法）。
+    #[test]
+    fn shell_membrane_load_binding() {
+        use fem_core::analysis::solve_linear;
+
+        let (e, nu, t, l) = (200e9, 0.3, 0.02, 1.0);
+        let (q1, q2) = (1200.0, -800.0);
+
+        let solve = |m: &FemModel| solve_linear(&m.inner, &m.loads).unwrap();
+
+        let build = |attribute: Option<(f64, f64)>| {
+            let mut m = FemModel::new(6);
+            m.add_node(1, 0.0, 0.0, 0.0).unwrap();
+            m.add_node(2, l, 0.0, 0.0).unwrap();
+            m.add_node(3, l, l, 0.0).unwrap();
+            m.add_node(4, 0.0, l, 0.0).unwrap();
+            m.add_shell4(1, &[1, 2, 3, 4], e, nu, t, 0.0, None)
+                .unwrap();
+            if let Some((a, b)) = attribute {
+                m.set_shell_membrane_load(1, a, b).unwrap();
+            } else {
+                // 手工一致节点力：A/4 = 0.25
+                for n in 1..=4u32 {
+                    m.add_load(n, 0, q1 * 0.25).unwrap();
+                    m.add_load(n, 1, q2 * 0.25).unwrap();
+                }
+            }
+            // 左边缘（节点 1/4）全固定
+            m.fix_node(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+            m.fix_node(4, &[0, 1, 2, 3, 4, 5]).unwrap();
+            m
+        };
+
+        let ma = build(Some((q1, q2)));
+        let mb = build(None);
+        let ra = solve(&ma);
+        let rb = solve(&mb);
+        let scale = ra
+            .displacements
+            .iter()
+            .fold(0.0f64, |a, &v| a.max(v.abs()))
+            .max(1e-300);
+        for i in 0..ra.displacements.len() {
+            assert!(
+                (ra.displacements[i] - rb.displacements[i]).abs() <= 1e-12 * scale,
+                "setShellMembraneLoad vs 手工节点力：自由度 {i} 位移 {:.12e} vs {:.12e}",
+                ra.displacements[i],
+                rb.displacements[i]
+            );
+        }
+        let rscale = ra
+            .reactions
+            .iter()
+            .fold(0.0f64, |a, &v| a.max(v.abs()))
+            .max(1e-300);
+        for i in 0..ra.reactions.len() {
+            assert!(
+                (ra.reactions[i] - rb.reactions[i]).abs() <= 1e-12 * rscale,
+                "setShellMembraneLoad vs 手工节点力：反力 {i} {:.12e} vs {:.12e}",
+                ra.reactions[i],
+                rb.reactions[i]
+            );
+        }
+        // 反力平衡：ΣR = −q·A（A = 1）
+        let sum_rx: f64 = (0..4).map(|i| ra.reactions[6 * i]).sum();
+        let sum_ry: f64 = (0..4).map(|i| ra.reactions[6 * i + 1]).sum();
+        assert!(
+            (sum_rx + q1).abs() <= 1e-9,
+            "ΣRx 应为 −q1·A = {:.6e}，实际 {sum_rx:.12e}",
+            -q1
+        );
+        assert!(
+            (sum_ry + q2).abs() <= 1e-9,
+            "ΣRy 应为 −q2·A = {:.6e}，实际 {sum_ry:.12e}",
+            -q2
+        );
+
+        // 重复调用覆盖：先设 (999,999)，再设 (q1,q2) → 与直接设 (q1,q2) 逐位一致
+        let mut cover = build(None);
+        cover.set_shell_membrane_load(1, 999.0, 999.0).unwrap();
+        cover.set_shell_membrane_load(1, q1, q2).unwrap();
+        // 手工模型里的 addLoad 仍在；用一个纯属性模型对比
+        let mut attr_only = FemModel::new(6);
+        attr_only.add_node(1, 0.0, 0.0, 0.0).unwrap();
+        attr_only.add_node(2, l, 0.0, 0.0).unwrap();
+        attr_only.add_node(3, l, l, 0.0).unwrap();
+        attr_only.add_node(4, 0.0, l, 0.0).unwrap();
+        attr_only
+            .add_shell4(1, &[1, 2, 3, 4], e, nu, t, 0.0, None)
+            .unwrap();
+        attr_only.set_shell_membrane_load(1, 999.0, 999.0).unwrap();
+        attr_only.set_shell_membrane_load(1, q1, q2).unwrap();
+        attr_only.fix_node(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+        attr_only.fix_node(4, &[0, 1, 2, 3, 4, 5]).unwrap();
+        let rc = solve(&attr_only);
+        for i in 0..ra.displacements.len() {
+            assert_eq!(
+                rc.displacements[i].to_bits(),
+                ra.displacements[i].to_bits(),
+                "重复调用应覆盖：自由度 {i}"
+            );
+        }
+
+        // (0,0) 与不设膜荷载逐位一致（这里不能用 build(None)：那条路径会手工加荷载）
+        let mut mn = FemModel::new(6);
+        mn.add_node(1, 0.0, 0.0, 0.0).unwrap();
+        mn.add_node(2, l, 0.0, 0.0).unwrap();
+        mn.add_node(3, l, l, 0.0).unwrap();
+        mn.add_node(4, 0.0, l, 0.0).unwrap();
+        mn.add_shell4(1, &[1, 2, 3, 4], e, nu, t, 0.0, None)
+            .unwrap();
+        mn.fix_node(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+        mn.fix_node(4, &[0, 1, 2, 3, 4, 5]).unwrap();
+        let mz = build(Some((0.0, 0.0)));
+        let rz = solve(&mz);
+        let rn = solve(&mn);
+        for i in 0..rn.displacements.len() {
+            assert_eq!(
+                rz.displacements[i].to_bits(),
+                rn.displacements[i].to_bits(),
+                "(0,0) 应与不设膜荷载逐位一致：自由度 {i}"
+            );
+        }
+
+        // 错误码路径（非 shell4 / 非有限 / 未知单元）会构造 `JsError`，
+        // 而 wasm-bindgen 导入函数在 native 上不可调用；这些断言放在
+        // `scripts/smoke-membrane.mjs`（真实 wasm 产物）里执行。
     }
 
     /// wasm 侧验证**框架单元**：悬臂梁端部集中力（解析解 δ = PL³/3EI）

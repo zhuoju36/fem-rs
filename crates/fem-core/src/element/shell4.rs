@@ -54,6 +54,80 @@
 //! **正 `q` 沿 +n**。要"向下压"（−全局 Z）就取 `q = −p_z`（单元水平时）。
 //! 一般方向由调用方投影：`q = p_z · n_z`，内核只认沿单元法向的标量。
 //!
+//! ## 面内荷载（膜荷载）
+//!
+//! `Shell4::membrane` 是**局部面内均布牵引** `(q1, q2)`（N/m²），沿局部轴
+//! `e1` / `e2` 的**正向**为正。它与法向压力 `pressure` 是**两个独立字段**，
+//! 可以同时存在（一致节点力相加），不是把压力拆成分量。
+//!
+//! * builder：[`Shell4::with_membrane_load`]；
+//! * 单元添加后设置/覆盖：[`Shell4::set_membrane_load`]、wasm `setShellMembraneLoad`。
+//!
+//! ### 一致节点力（Q4 双线性形函数）
+//!
+//! 均布牵引在 4 节点双线性面下的一致节点力就是
+//!
+//! ```text
+//!   f_i = ∫_A N_i(ξ,η) · (q1·e1 + q2·e2) dA
+//! ```
+//!
+//! 对**平面矩形 / 平行四边形**（`det J` 为常数），`N_i` 满足单位分解
+//! `Σ_i N_i = 1`，且由映射的对称性 `∫_A N_i dA = A/4`，所以
+//!
+//! ```text
+//!   f_i = (A/4)·(q1·e1 + q2·e2)          （A = 单元面内面积）
+//! ```
+//!
+//! 一般**平面四边形**用 2×2 Gauss（与 `local_stiffness` 同一套 `N_i/|J|`）：
+//!
+//! ```text
+//!   f_i = Σ_gp N_i(ξ_gp,η_gp)·(q1,q2)·|det J(ξ_gp,η_gp)|
+//! ```
+//!
+//! 注意 `f_i = (A/4)(q1 e1 + q2 e2)` 只对 **`det J` 为常数**的单元（矩形 /
+//! 平行四边形，即仿射映射）逐点成立。一般四边形的 `det J` 对 `(ξ,η)` 线性，
+//! `∫N_i dA = A/4 + (sx·b + sy·c)/3` 与节点的参数位置有关，节点力**不等**；
+//! 但 2×2 Gauss 对 `N_i·det J`（每个变量次数 ≤ 2）仍然**精确**，合力严格
+//! `Σf_i = q·A`。所以实现必须走 Gauss，不能把矩形闭式硬编码到一般四边形。
+//!
+//! 对**翘曲**四边形，`|det J_2D|` 用局部投影坐标算（见下节），不是三维曲面面积。
+//!
+//! ### 符号
+//!
+//! `+q1` 沿 `e1`（节点 1→2 边的方向）、`+q2` 沿 `e2 = e3 × e1`。
+//! 与压力不同，膜荷载**不随法向翻转**：交换节点顺序（法向反号）只会同时
+//! 翻转 `e2`，因此 `q2` 的物理方向跟着反——调用方应按局部轴给分量，
+//! 不要把它当成"全局 X/Y"。
+//!
+//! ### 翘曲四边形：用投影面积
+//!
+//! 四角点不共面时，单元刚度与内力都按 `local_frame` 的 `(e1,e2,e3)` 理想化到
+//! 局部平面；膜荷载也按**投影面积**积分：`dA = |det J_2D| dξdη`，其中 `J_2D`
+//! 由局部 2D 坐标 `(e1·p, e2·p)` 得到。荷载方向始终是局部 `e1/e2`（不跟随
+//! 曲面法向；面内牵引本来就没有法向分量）。翘曲越大，"投影面积"与真实曲面
+//! 面积的差别越大——与壳本身"翘曲用投影平面"的既有理想化同源（见上节）。
+//!
+//! ### 与 `pressure` 的区别
+//!
+//! | | `pressure` | `membrane` |
+//! |---|---|---|
+//! | 方向 | 单元法向 `e3`（标量 `q`，正沿 +n） | 局部面内 `e1/e2`（二元 `(q1,q2)`） |
+//! | 量纲 | N/m² | N/m² |
+//! | 主要变形 | 板弯曲（w,θ） | 膜（u,v） |
+//! | 积分面积 | 真实曲面面积向量 `r,ξ × r,η` | 局部投影面积 `abs(det J_2D)` |
+//! | 节点顺序反转 | `q` 的物理方向反号 | `q1` 不变、`q2` 反号（`e2 = e3×e1`） |
+//!
+//! ### 端力一致性
+//!
+//! 与压力同一机制：`f_int = K·u − f_equiv`，其中 `f_equiv` 同时扣掉
+//! `pressure`、`membrane` 与热荷载。否则反力/端力会把膜荷载多算一份。
+//! 自重（`density`）走 `self_weight`，与本字段无关。
+//!
+//! ### 逐位兼容
+//!
+//! `membrane == None` 或 `(0,0)` 时膜分支被**完全跳过**（不执行任何浮点运算），
+//! 与没有膜荷载的实现**逐位一致**（`to_bits` 相同）。
+//!
 //! ## 温度荷载
 //!
 //! 温度产生**约束应变（初应变）**，不是外力；与面荷载同一机制（等效节点荷载）：
@@ -162,6 +236,19 @@ pub struct Shell4 {
     /// 向量与 `n` 的点积。内核不做全局→局部投影，因为一个全局方向的面荷载
     /// 投影到翘曲单元后并不是常数分布（见 `pressure_load_global` 文档）。
     pub pressure: Option<f64>,
+    /// **局部面内均布牵引** `(q1, q2)`（力/面积，N/m²），沿局部 `e1` / `e2`
+    /// 的**正向**为正；与 [`Self::pressure`] 相互独立、可同时存在。
+    ///
+    /// 装配时由 [`Element::equivalent_nodal_loads`] 折算为 4 个角点的
+    /// **一致等效节点荷载** `∫ N_i·(q1 e1 + q2 e2) dA`（2×2 Gauss，翘曲时用
+    /// 局部投影面积）。对平面矩形退化为 `f_i = (A/4)(q1 e1 + q2 e2)`。
+    ///
+    /// * `None`（缺省）—— 不受面内荷载，与旧行为**逐位一致**；
+    /// * `Some([q1, q2])` —— 两个分量各自独立；`(0,0)` 与 `None` 逐位等价
+    ///   （膜分支被完全跳过）。
+    ///
+    /// 符号与几何细节见模块文档"面内荷载（膜荷载）"。
+    pub membrane: Option<[f64; 2]>,
     /// 钻孔自由度的相对刚度（相对于膜刚度尺度）
     pub drilling_factor: f64,
     /// **线膨胀系数** `α`（1/K）；`0`（缺省）= 不参与温度荷载。
@@ -187,6 +274,7 @@ impl Shell4 {
             thickness,
             density: 0.0,
             pressure: None,
+            membrane: None,
             drilling_factor: 1e-4,
             alpha: 0.0,
             dt_uniform: 0.0,
@@ -203,6 +291,47 @@ impl Shell4 {
     pub fn with_pressure(mut self, q: f64) -> Self {
         self.pressure = Some(q);
         self
+    }
+
+    /// 设置**局部面内均布牵引** `(q1, q2)`（力/面积，N/m²），沿局部 `e1` / `e2`
+    /// 的**正向**为正。与法向压力 [`Self::with_pressure`] 相互独立、可同时存在。
+    ///
+    /// 一致节点力闭式（平面矩形）：`f_i = (A/4)(q1·e1 + q2·e2)`；一般四边形
+    /// 用 2×2 Gauss、翘曲时用投影面积（见模块文档"面内荷载（膜荷载）"）。
+    pub fn with_membrane_load(mut self, q1: f64, q2: f64) -> Self {
+        self.membrane = Some([q1, q2]);
+        self
+    }
+
+    /// 单元添加**之后**设置/覆盖膜荷载 `(q1, q2)`（wasm `setShellMembraneLoad`）。
+    ///
+    /// 重复调用**覆盖**（不是叠加）；`(0,0)` 等价于清除膜荷载（膜分支被跳过）。
+    /// 非有限值由 [`Element::set_membrane_load`] 入口显式拒绝；本方法只写状态。
+    pub fn set_membrane_load(&mut self, q1: f64, q2: f64) {
+        self.membrane = Some([q1, q2]);
+    }
+
+    /// 清除膜荷载（回到 `None`，与旧行为逐位一致）。
+    pub fn clear_membrane_load(&mut self) {
+        self.membrane = None;
+    }
+
+    /// 膜荷载是否**生效**（两个分量至少一个非零）；`false` 时膜分支被完全跳过。
+    pub fn membrane_active(&self) -> bool {
+        matches!(self.membrane, Some([q1, q2]) if q1 != 0.0 || q2 != 0.0)
+    }
+
+    /// 校验膜荷载参数（有限值）。
+    fn check_membrane(&self) -> Result<()> {
+        if let Some([q1, q2]) = self.membrane {
+            if !q1.is_finite() || !q2.is_finite() {
+                return Err(FemError::Invalid(format!(
+                    "shell4 {} 的面内牵引必须是有限值（N/m²）：q1 = {}, q2 = {}",
+                    self.id, q1, q2
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub fn with_drilling_factor(mut self, f: f64) -> Self {
@@ -338,11 +467,70 @@ impl Shell4 {
         Ok(f)
     }
 
-    /// **面荷载 + 温度**的总等效节点荷载（全局分量，长度 24）。
+    /// **面内（膜）均布牵引的一致等效节点荷载**（全局分量，长度 24）。
     ///
-    /// 温度未生效时**原样返回**面荷载（不执行额外浮点运算 ⇒ 逐位一致）。
+    /// 4 节点双线性形函数下的闭式：
+    ///
+    /// ```text
+    ///   f_i = ∫_A N_i(ξ,η) · (q1·e1 + q2·e2) dA
+    ///       = Σ_gp N_i(ξ_gp,η_gp) · (q1, q2) · |det J_2D(ξ_gp,η_gp)|
+    /// ```
+    ///
+    /// * `J_2D` 是**局部投影坐标** `(e1·p, e2·p)` 的 2×2 雅可比 —— 翘曲四边形
+    ///   用**投影面积**（与壳的"翘曲用投影平面"理想化一致），不做三维曲面面积
+    ///   向量（面内牵引没有法向分量，面积向量在这里没有意义）；
+    /// * 只作用在**平动**自由度 `u,v`（局部 6i、6i+1），转动分量为 0；
+    /// * 局部 → 全局用 `f_global = Rᵀ·f_local`，与温度的变换同一套。
+    ///
+    /// 平面矩形上 `∫N_i dA = A/4`，故 `f_i = (A/4)(q1 e1 + q2 e2)`（逐位验证见
+    /// `tests/shell_membrane.rs`）。`membrane == None` 或 `(0,0)` 时**直接返回
+    /// 全零、不执行任何浮点运算**（逐位兼容）。
+    fn membrane_load_global(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        let mut f = vec![0.0f64; 24];
+        let (q1, q2) = match self.membrane {
+            Some([q1, q2]) if q1 != 0.0 || q2 != 0.0 => (q1, q2),
+            _ => return Ok(f),
+        };
+        self.check_membrane()?;
+        let (lxy, r) = self.local_xy(ctx)?;
+        // 先累积局部平动分量（局部 6i = u、6i+1 = v；法向/转动分量为 0）
+        let mut fl = vec![0.0f64; 24];
+        for &gx in &[-GP, GP] {
+            for &gy in &[-GP, GP] {
+                let (n, _, _) = shape_q4(gx, gy);
+                let (_, _, det) = Self::jac_at(&lxy, gx, gy)?;
+                let wgt = det.abs();
+                for i in 0..4 {
+                    fl[6 * i] += n[i] * q1 * wgt;
+                    fl[6 * i + 1] += n[i] * q2 * wgt;
+                }
+            }
+        }
+        // 局部 → 全局：f_global = Rᵀ·f_local（仅平动；转动分量本来就是 0）
+        for i in 0..4 {
+            for a in 0..3 {
+                let mut s = 0.0f64;
+                for b in 0..3 {
+                    s += r[b][a] * fl[6 * i + b];
+                }
+                f[6 * i + a] = s;
+            }
+        }
+        Ok(f)
+    }
+
+    /// **面荷载 + 膜荷载 + 温度**的总等效节点荷载（全局分量，长度 24）。
+    ///
+    /// 三项相互独立、线性相加；`membrane` / 温度未生效时**逐项跳过**
+    /// （不执行额外浮点运算 ⇒ 与旧实现的 `to_bits` 逐位一致）。
     fn equivalent_load_global(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
         let mut f = self.pressure_load_global(ctx)?;
+        if self.membrane_active() {
+            let m = self.membrane_load_global(ctx)?;
+            for (a, b) in f.iter_mut().zip(m.iter()) {
+                *a += b;
+            }
+        }
         if self.thermal_active() {
             let th = self.thermal_load_global(ctx)?;
             for (a, b) in f.iter_mut().zip(th.iter()) {
@@ -760,9 +948,10 @@ impl Element for Shell4 {
         }
         // 内力：f_int = K_global·u_global − f_equiv_global
         //
-        // 面荷载 `q` 是**单元属性**，不是节点集中力：装配时它的等效节点荷载
-        // 进入 RHS（`f_equiv`），因此单元内力必须扣掉同一份 `f_equiv`，
-        // 否则反力会多算一份面荷载（端力/反力正确、位移也正确的假象）。
+        // 面荷载 `q`（法向压力）与膜荷载 `(q1,q2)` 都是**单元属性**，不是节点
+        // 集中力：装配时它们的等效节点荷载进入 RHS（`f_equiv`），因此单元内力
+        // 必须扣掉同一份 `f_equiv`，否则反力会多算一份面荷载/膜荷载
+        // （端力/反力正确、位移也正确的假象）。
         let u = ctx.local_u();
         let f_equiv = self.equivalent_load_global(ctx)?;
         let mut f = vec![0.0f64; 24];
@@ -977,6 +1166,21 @@ impl Element for Shell4 {
         }
         self.dt_uniform = dt_uniform;
         self.dt_gradient = dt_gradient;
+        Ok(())
+    }
+
+    /// 设置/覆盖**膜荷载** `(q1, q2)`（wasm `setShellMembraneLoad`）。
+    ///
+    /// 非有限值显式报 `INVALID_MODEL`（不把可疑数值带进单元状态）；重复调用
+    /// **覆盖**。与 `pressure` 相互独立（膜荷载不会清掉压力）。
+    fn set_membrane_load(&mut self, q1: f64, q2: f64) -> Result<()> {
+        if !q1.is_finite() || !q2.is_finite() {
+            return Err(FemError::Invalid(format!(
+                "shell4 {} 的面内牵引必须是有限值（N/m²）：q1 = {q1}, q2 = {q2}",
+                self.id
+            )));
+        }
+        self.membrane = Some([q1, q2]);
         Ok(())
     }
 }
