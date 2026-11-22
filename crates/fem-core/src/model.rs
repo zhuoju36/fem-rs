@@ -60,10 +60,67 @@ pub enum DofState {
 ///
 /// 自由度编号规则：`dof_index = node_position * ndf + comp`，
 /// 全局唯一且连续，便于用 `Vec<f64>` 存放位移向量。
+///
+/// ## `ndf`（每节点自由度数）与 `dim`（几何空间维数）是**两个独立概念**
+///
+/// | | 含义 | 取值 | 用途 |
+/// |---|---|---|---|
+/// | `ndf` | 每个节点在全局自由度向量里占几个分量 | 1 / 2 / 3 / 6 … | `dof_index`、装配 |
+/// | `dim` | 结构几何所在的空间维数 | 1 / 2 / 3 | 判断"分量 `i` 是哪个物理量" |
+///
+/// 二者只在 `ndf <= 3` 时恰好相等，`ndf > 3` 时完全不同：
+///
+/// ```text
+///   dim = 2, ndf = 3   2D 框架 (u, v, θz)     ← 最常见的平面框架模型
+///   dim = 2, ndf = 6   2D 几何 + 3D 自由度   (u, v, w, θx, θy, θz)，平面问题取 z 向为 0
+///   dim = 3, ndf = 3   3D 桁架 (u, v, w)
+///   dim = 3, ndf = 6   3D 框架 / 壳 (u, v, w, θx, θy, θz)
+/// ```
+///
+/// **为什么必须区分**：`ndf = 3` 既可能是 **3D 桁架**（分量 `0/1/2` = `u/v/w`），
+/// 也可能是 **2D 框架**（分量 `0/1/2` = `u/v/θz`）。桁架单元
+/// （[`crate::element::truss::Truss`] 及其共旋 / 弹塑性变体）是**平动**单元，
+/// 它只应该占用几何空间内的平动分量 `0..dim`：
+///
+/// * `dim = 2` → `comps = [0, 1]`，**不碰 `θz`**；
+/// * `dim = 3` → `comps = [0, 1, 2]`。
+///
+/// 如果在 `ndf = 3` 的 2D 框架模型里把桁架按 3D 处理（`comps = [0,1,2]`），
+/// 分量 2 实际是 `θz`，会静默错算：
+///
+/// 1. **自重落到转角上**：`Truss::self_weight` 沿 −z 把一半重量放在分量 2
+///    → 支反力变成 `N·m` 量纲的力矩，竖向反力缺失（实测 1925.2125 落在 `θz`）；
+/// 2. **集中质量被摊到 3 个分量**：总质量对，但含 `θz`，转动惯量语义错误；
+/// 3. **`θz` 被标记为"已使用"**：纯桁架节点的 `θz` 不再 `Unused`、不会被剔除，
+///    该自由度无任何刚度 → `SingularMatrix`。
+///
+/// 所以**2D 框架模型里加桁架支撑时必须显式声明 `dim = 2`**（
+/// [`Model::new_with_dim`]，wasm 侧 `newWithDim(3, 2)`），否则桁架按 3D 处理会
+/// 污染 `θz`。这是 `ndf` 一个数无法表达的信息，因此需要 `dim` 元数据。
+///
+/// ## 缺省推导规则
+///
+/// [`Model::new`]`(ndf)` 维持旧行为：`dim = min(ndf, 3)`。
+///
+/// * `ndf = 6` → `dim = 3`（3D 框架 / 壳 / 实体）；
+/// * `ndf = 3` → `dim = 3`（**旧行为：3 自由度默认按 3D 桁架**，与 2D 框架
+///   混用的歧义保持原样）；
+/// * `ndf = 2` → `dim = 2`；`ndf = 1` → `dim = 1`。
+///
+/// 这样既有模型（全部用 [`Model::new`] 构造）在数值上**逐位不变**。要消除
+/// `ndf = 3` 的歧义，调用方显式用 [`Model::new_with_dim`]`(3, 2)` 声明平面几何。
+///
+/// 由 [`Model::new`] 推导出的 `dim` 标记为"未声明"（[`Model::dim_is_declared`]），
+/// 2D 框架单元的守卫据此兼容旧模型；显式声明后守卫才严格按 `dim` 判定。
 #[derive(Debug)]
 pub struct Model {
     /// 每节点自由度个数（3D 实体为 3，2D 框架为 3，2D 桁架为 2，1D 杆为 1）
     pub ndf: usize,
+    /// 几何空间维数（1/2/3），与 [`Model::ndf`] 独立。见类型文档。
+    dim: usize,
+    /// `dim` 是否由 [`Model::new_with_dim`] **显式声明**（`false` = 由
+    /// [`Model::new`] 按 `min(ndf, 3)` 推导，保留旧行为）。
+    dim_declared: bool,
     nodes: Vec<Node>,
     index: HashMap<u32, usize>,
     pub elements: Vec<Box<dyn Element>>,
@@ -84,10 +141,23 @@ pub struct Model {
 }
 
 impl Model {
-    /// 新建模型，`ndf` 为每节点自由度个数。
+    /// 新建模型，`ndf` 为每节点自由度个数（**旧兼容入口**）。
+    ///
+    /// 几何空间维数按 `dim = min(ndf, 3)` **推导**（[`Model::dim`]）：
+    /// `ndf = 1/2/3/6` → `dim = 1/2/3/3`。这是改造前的默认语义，保证既有
+    /// 模型数值逐位不变；`ndf = 3` 的"3D 桁架 / 2D 框架"歧义保持原样。
+    ///
+    /// 在 **2D 框架模型里加桁架支撑**时请改用
+    /// [`Model::new_with_dim`]`(3, 2)` 显式声明平面几何，否则桁架按 3D 处理、
+    /// 把自重落到 `θz` 上（详见 [`Model`] 类型文档）。
+    ///
+    /// `ndf = 0`（非法模型）仍可构造以兼容旧调用（任何单元都会因分量越界被
+    /// 拒绝）；此时推导出的 `dim` 也是 0。
     pub fn new(ndf: usize) -> Self {
         Self {
             ndf,
+            dim: ndf.min(3),
+            dim_declared: false,
             nodes: Vec::new(),
             index: HashMap::new(),
             elements: Vec::new(),
@@ -96,6 +166,85 @@ impl Model {
             spring: Vec::new(),
             mpcs: Vec::new(),
         }
+    }
+
+    /// 新建模型，并**显式声明**几何空间维数 `dim`。
+    ///
+    /// `dim` 表示结构几何所在的空间（1D / 2D / 3D），与 `ndf`（每节点自由度
+    /// 个数）独立。它决定平动类单元（如
+    /// [`crate::element::truss::Truss`]）使用哪些全局分量：
+    /// 桁架取 `min(ndf, dim)` 个平动分量，即 `comps = 0..min(ndf, dim)`。
+    ///
+    /// # 校验（失败返回 `INVALID_MODEL`）
+    ///
+    /// * `dim ∈ {1, 2, 3}`；
+    /// * `dim <= ndf`（1D 模型至少要有 1 个自由度）。
+    ///
+    /// # 典型用法
+    ///
+    /// ```
+    /// # use fem_core::model::Model;
+    /// // 2D 框架 (u, v, θz)：ndf = 3 但几何是 2D → 桁架只用 comps = [0,1]
+    /// let m = Model::new_with_dim(3, 2).unwrap();
+    /// assert_eq!((m.ndf, m.dim()), (3, 2));
+    ///
+    /// // 3D 桁架：(u, v, w)
+    /// let m = Model::new_with_dim(3, 3).unwrap();
+    /// assert_eq!((m.ndf, m.dim()), (3, 3));
+    /// ```
+    ///
+    /// 非法组合示例：
+    ///
+    /// ```
+    /// # use fem_core::model::Model;
+    /// for (ndf, dim) in [(3, 0), (3, 4), (2, 3), (1, 2), (0, 1)] {
+    ///     let e = Model::new_with_dim(ndf, dim).unwrap_err();
+    ///     assert_eq!(e.code(), "INVALID_MODEL", "ndf={ndf}, dim={dim}");
+    /// }
+    /// ```
+    pub fn new_with_dim(ndf: usize, dim: usize) -> Result<Self> {
+        if !(1..=3).contains(&dim) {
+            return Err(FemError::Invalid(format!(
+                "模型几何空间维数 dim 必须为 1/2/3，实际为 {dim}。\
+                 dim 是**几何维数**（1D 杆 / 2D 平面 / 3D 空间），不是每节点自由度个数 ndf；\
+                 ndf = {ndf} 的模型请传 dim ∈ [1, min(ndf, 3)]"
+            )));
+        }
+        if dim > ndf {
+            return Err(FemError::Invalid(format!(
+                "模型几何空间维数 dim = {dim} 大于每节点自由度个数 ndf = {ndf}：\
+                 {dim}D 几何至少需要 {dim} 个自由度。请增大 ndf 或减小 dim"
+            )));
+        }
+        Ok(Self {
+            ndf,
+            dim,
+            dim_declared: true,
+            nodes: Vec::new(),
+            index: HashMap::new(),
+            elements: Vec::new(),
+            nodal_mass: Vec::new(),
+            constraint: Vec::new(),
+            spring: Vec::new(),
+            mpcs: Vec::new(),
+        })
+    }
+
+    /// 几何空间维数（1/2/3）：结构所在的几何空间，不是每节点自由度个数。
+    ///
+    /// 由 [`Model::new_with_dim`] 显式声明，或由 [`Model::new`] 按
+    /// `min(ndf, 3)` 推导。平动单元（桁架等）应按 `min(ndf, dim)` 取分量。
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
+    /// `dim` 是否由 [`Model::new_with_dim`] **显式声明**。
+    ///
+    /// `false` 表示模型来自旧构造器 [`Model::new`]，`dim` 是按 `min(ndf, 3)`
+    /// 推导的：`ndf = 3` 时无法区分 3D 桁架与 2D 框架，2D 框架单元的模型守卫
+    /// 对这类旧模型保持兼容（仍接受），但桁架会按 3D 处理。
+    pub fn dim_is_declared(&self) -> bool {
+        self.dim_declared
     }
 
     /// 添加节点。节点号必须唯一。
@@ -144,12 +293,13 @@ impl Model {
                 )));
             }
         }
-        // 单元对模型 ndf 的语义要求（例如 2D 框架必须 ndf == 3）。
+        // 单元对模型 `ndf` / `dim` 的语义要求（例如 2D 框架必须 ndf == 3 且几何为 2D）。
         //
         // 上面的分量检查只保证"不越界"；2D 框架的 comps = [0,1,2] 是 (u,v,θz)，
         // 放进 ndf = 6 的模型时分量 2 是平动 w 而不是转角，不会越界却会静默算错。
         // 由单元自己声明这类要求（`Element::validate_model`），在这里早失败。
-        element.validate_model(self.ndf)?;
+        // 传入 `&Model` 而非单个 `ndf`，让单元也能看到几何维数 `dim`。
+        element.validate_model(self)?;
         self.elements.push(element);
         Ok(())
     }

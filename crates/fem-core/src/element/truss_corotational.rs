@@ -33,6 +33,19 @@
 //!
 //! 注意：本单元**未实现** [`Element::geometric_stiffness`]（线性特征值屈曲），
 //! 调用它返回 `NOT_IMPLEMENTED`，与"非法 ndim"是两类不同错误。
+//!
+//! ## 应该传哪个 `ndim`：`min(model.ndf, model.dim())`
+//!
+//! 与线性桁架同口径，建模层应从模型的几何空间维数
+//! [`crate::model::Model::dim`] 派生，而不是只看 `ndf`：
+//!
+//! * `ndf = 3, dim = 3` → `ndim = 3`（3D 桁架 / 旧 `Model::new(3)` 的默认）；
+//! * `ndf = 3, dim = 2` → **`ndim = 2`**（2D 框架 `(u,v,θz)` 里的支撑，不碰 `θz`）；
+//! * `ndf = 6, dim = 3` → `ndim = 3`；`ndf = 6, dim = 2` → `ndim = 2`。
+//!
+//! 在 `ndf = 3` 的 2D 框架模型里误传 `ndim = 3` 会把 `θz`（分量 2）当成
+//! 平动 `w` 使用：自重落到转角、`θz` 不再 `Unused` 而导致 `SingularMatrix`。
+//! 2D 框架模型请用 [`crate::model::Model::new_with_dim`]`(3, 2)` 声明几何维数。
 
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};

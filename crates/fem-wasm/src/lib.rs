@@ -96,13 +96,18 @@ pub struct FemModel {
 
 #[wasm_bindgen]
 impl FemModel {
-    /// 新建模型。`ndf` = **每节点自由度个数**。
+    /// 新建模型。`ndf` = **每节点自由度个数**（旧兼容入口）。
     ///
     /// * 1D 杆 `ndf = 1`；2D 桁架 `ndf = 2`；3D 桁架 `ndf = 3`；
     /// * 2D 框架（`u,v,θz`）`ndf = 3`；3D 框架 / 壳（`u,v,w,θx,θy,θz`）`ndf = 6`。
     ///
-    /// 同一模型里可以混用使用不同自由度子集的单元（例如 `ndf = 6` 的 3D 框架
-    /// 体系里加 `addTruss` 支撑）：单元级别只取自己需要的那几个分量。
+    /// 几何空间维数 `dim` 按 `min(ndf, 3)` **推导**（`ndf = 6 → 3`、`ndf = 3 → 3`），
+    /// 与改造前逐位一致。`ndf = 3` 的"3D 桁架 / 2D 框架"歧义保持原样：
+    /// `addTruss` 按 **3D 桁架** 取分量 `[0,1,2]`。
+    ///
+    /// ⚠️ **2D 框架 + 桁架支撑**的模型请改用 [`FemModel::new_with_dim`]`(3, 2)`
+    /// 声明 2D 几何，否则桁架会按 3D 处理、把自重落到 `θz`（详见
+    /// [`FemModel::add_truss`]）。
     ///
     /// 注意：wasm ABI 不支持 `usize`，跨界一律用 `u32`。
     #[wasm_bindgen(constructor)]
@@ -114,6 +119,46 @@ impl FemModel {
         }
     }
 
+    /// 新建模型并**显式声明几何空间维数**：`ndf` = 每节点自由度个数，
+    /// `dim` = 几何空间维数（1 / 2 / 3）。
+    ///
+    /// `dim` 与 `ndf` 独立：`dim = 2, ndf = 3` 是 2D 框架（`u,v,θz`），
+    /// `dim = 3, ndf = 3` 是 3D 桁架（`u,v,w`）。`addTruss` /
+    /// `addTrussCorotational` 按 `dim` 取平动分量
+    /// （`min(ndf, dim)` 个，`dim = 2` 时 `comps = [0,1]`，**不碰 `θz`**）。
+    ///
+    /// # 校验（失败抛 `INVALID_MODEL`）
+    ///
+    /// * `dim ∈ {1, 2, 3}`；
+    /// * `dim <= ndf`（1D 模型至少要有 1 个自由度）。
+    ///
+    /// ```js
+    /// const m = FemModel.newWithDim(3, 2); // 2D 框架 + 桁架支撑：桁架只用 [0,1]
+    /// m.dim;                              // 2（只读）
+    /// ```
+    ///
+    /// JS 里是静态构造：`FemModel.newWithDim(ndf, dim)`（不是构造器重载，
+    /// 因为 wasm-bindgen 每个类型只支持一个 `constructor`）。
+    #[wasm_bindgen(js_name = newWithDim)]
+    pub fn new_with_dim(ndf: u32, dim: u32) -> Result<FemModel, wasm_bindgen::JsError> {
+        let inner = Model::new_with_dim(ndf as usize, dim as usize).map_err(to_js_error)?;
+        Ok(FemModel {
+            inner,
+            loads: Loads::new(),
+            patterns: Vec::new(),
+        })
+    }
+
+    /// 几何空间维数（只读，1/2/3）。
+    ///
+    /// 由 [`FemModel::new_with_dim`] 显式声明，或由 [`FemModel::new`] 按
+    /// `min(ndf, 3)` 推导。桁架类单元按它取平动分量；`ndf = 3` 时它与
+    /// `ndf` 相等，不能反推"3D 桁架还是 2D 框架"——要靠本属性区分。
+    #[wasm_bindgen(getter)]
+    pub fn dim(&self) -> u32 {
+        self.inner.dim() as u32
+    }
+
     /// 添加节点。
     #[wasm_bindgen(js_name = addNode)]
     pub fn add_node(&mut self, id: u32, x: f64, y: f64, z: f64) -> Result<(), wasm_bindgen::JsError> {
@@ -122,22 +167,35 @@ impl FemModel {
 
     /// 添加**轴向杆（桁架）单元**（1D/2D/3D 通用）。
     ///
-    /// 单元只使用每节点前 `min(ndf, 3)` 个**平动**自由度分量 `[0]` / `[0,1]` /
-    /// `[0,1,2]`，没有转角自由度：
+    /// 单元只使用每节点前 `min(ndf, dim)` 个**平动**自由度分量 `[0]` / `[0,1]` /
+    /// `[0,1,2]`（`dim` = 模型几何空间维数，见 [`FemModel::new_with_dim`]），
+    /// 没有转角自由度：
     ///
-    /// * `ndf = 1/2/3` → 1D/2D/3D 桁架（与旧行为一致）；
-    /// * `ndf = 6`（3D 框架体系）→ 取 `[0,1,2]`（`u,v,w`），仅凭平动自由度与
-    ///   框架单元共存；转角分量 `3..5` 不参与桁架，因此桁架**不产生弯矩**，
-    ///   也不会把转角当成空间坐标（旧版把整个 `ndf` 传给内核 → 6 维时越界 panic）。
+    /// | 模型 | 桁架分量 |
+    /// |---|---|
+    /// | `ndf = 1/2` | `[0]` / `[0,1]` |
+    /// | `ndf = 3, dim = 3`（3D 桁架） | `[0,1,2]`（`u,v,w`） |
+    /// | **`ndf = 3, dim = 2`（2D 框架）** | **`[0,1]`（`u,v`）——不碰 `θz`** |
+    /// | `ndf = 6, dim = 3`（3D 框架） | `[0,1,2]`（转角 `3..5` 不参与） |
+    /// | `ndf = 6, dim = 2` | `[0,1]` |
     ///
     /// `ndf = 0`（非法模型）时返回 `INVALID_MODEL`；几何长度为零的杆在求解时
     /// 返回 `DEGENERATE_ELEMENT`。
     ///
-    /// ⚠️ `ndf = 3` 既可能是 3D 桁架模型、也可能是 2D 框架（`u,v,θz`）模型，
-    /// 内核没有"模型是 2D 还是 3D"的元数据，无法自动区分；本入口沿用旧行为按
-    /// **3D 桁架** 取 `[0,1,2]`。在 2D 框架模型里加平面支撑时，第三个分量在
-    /// 平面内方向余弦为 0（不贡献刚度），但该自由度会被视为本单元使用。需要严格
-    /// 2D 支撑语义时，请用 `ndf = 2` 的桁架模型。
+    /// ⚠️ **2D 框架 + 桁架支撑必须声明 `dim = 2`**（`FemModel.newWithDim(3, 2)`）：
+    /// `ndf = 3` 既可能是 3D 桁架、也可能是 2D 框架（`u,v,θz`），只看 `ndf`
+    /// 无法区分。若用 `new FemModel(3)`（未声明，按 3D 处理），桁架会占用分量 2，
+    /// 而它在 2D 框架模型里是 **`θz`**：
+    ///
+    /// * 自重沿 `-z` 落到 `θz` 上 → 支反力变成力矩量纲、竖向反力缺失；
+    /// * 集中质量被摊到含 `θz` 的 3 个分量；
+    /// * `θz` 被标记"已使用" → 纯桁架节点未约束时 `SingularMatrix`。
+    ///
+    /// 声明 `dim = 2` 后桁架只用 `[0,1]`，三个问题都消失。单位置契约不变。
+    ///
+    /// * `density` —— 材料密度（kg/m³，可选；`> 0` 时参与自重与集中质量，
+    ///   `0`/省略 = 无质量）。旧调用 `addTruss(id, n1, n2, e, a)` 仍然有效
+    ///   （末尾可选参数省略即 0）。
     #[wasm_bindgen(js_name = addTruss)]
     pub fn add_truss(
         &mut self,
@@ -146,11 +204,18 @@ impl FemModel {
         n2: u32,
         e: f64,
         a: f64,
+        density: Option<f64>,
     ) -> Result<(), wasm_bindgen::JsError> {
-        // 桁架是**平动**单元：空间维数最多 3，绝不能把模型 ndf（6 = 3 平动 +
-        // 3 转动）当成维数传进内核。与 addTrussCorotational 保持同一口径。
-        let ndim = self.inner.ndf.min(3);
-        let el = Truss::new(id, [n1, n2], e, a, ndim);
+        // 桁架是**平动**单元：空间维数最多 3。取 min(ndf, dim)：
+        //  - ndf = 6 → 最多 3（绝不把 3 转动当维数传进内核）；
+        //  - ndf = 3, dim = 2 → 2（2D 框架里不碰 θz）；
+        //  - ndf = 3, dim = 3 / ndf = 6, dim = 3 → 3（旧行为不变）。
+        // 与 addTrussCorotational 保持同一口径。
+        let ndim = self.inner.ndf.min(self.inner.dim());
+        let mut el = Truss::new(id, [n1, n2], e, a, ndim);
+        if let Some(rho) = density {
+            el = el.with_density(rho);
+        }
         // 早失败：ndf = 0 等非法维数在 addTruss 时就报 INVALID_MODEL
         el.validate().map_err(to_js_error)?;
         self.inner.add_element(Box::new(el)).map_err(to_js_error)
@@ -158,10 +223,16 @@ impl FemModel {
 
     /// 添加**平面框架单元**（2 节点，每节点 3 自由度 u/v/θz）。
     ///
-    /// ⚠️ 只适用于 **`ndf = 3`** 的平面模型：本单元 `comps = [0,1,2]` 表示
-    /// `(u, v, θz)`，而 6 自由度（3D）模型里分量 2 是平动 `w`、`θz` 在分量 5。
-    /// 在 `ndf ≠ 3` 的模型里调用本入口会显式失败（`INVALID_MODEL`，消息说明
-    /// θz 的错位），不会静默算错。3D 模型请用 `addFrame3D`。
+    /// ⚠️ 只适用于 **`ndf = 3` 且几何为 2D**（`FemModel.newWithDim(3, 2)`）的
+    /// 平面模型：本单元 `comps = [0,1,2]` 表示 `(u, v, θz)`，而 6 自由度（3D）
+    /// 模型里分量 2 是平动 `w`、`θz` 在分量 5。
+    ///
+    /// * `ndf ≠ 3` → 显式失败（`INVALID_MODEL`，消息说明 θz 的错位），
+    ///   不会静默算错；3D 模型请用 `addFrame3D`；
+    /// * `ndf = 3` 且模型**显式声明** `dim = 3`（`newWithDim(3, 3)`）→ 同样
+    ///   显式失败，消息指引改用 `newWithDim(3, 2)` 或 `addFrame3D`；
+    /// * 旧的 `new FemModel(3)`（`dim` 未声明，推导为 3）保持可用（向后兼容），
+    ///   但该模型里加桁架会按 3D 处理 —— 混合模型请显式声明 `dim = 2`。
     ///
     /// * `hinge1` / `hinge2` —— 端部是否铰接（释放弯矩）
     /// * `udl` —— 局部 y 方向均布荷载（力/长度，可选）
@@ -681,8 +752,10 @@ impl FemModel {
     /// 添加**共旋桁架单元**（几何非线性：大位移、小应变；张力刚化 / 压杆失稳）。
     ///
     /// * 参数：`id, n1, n2, e, a`，末尾可选 `density`。
-    /// * 自由度：取 `min(model.ndf, 3)` 个**平动**分量（共旋桁架没有转角自由度，
-    ///   在 6 自由度模型里也能直接与共旋梁柱混用）。
+    /// * 自由度：取 `min(model.ndf, model.dim)` 个**平动**分量（共旋桁架没有
+    ///   转角自由度，在 6 自由度模型里也能直接与共旋梁柱混用）。与 `addTruss`
+    ///   同一口径：**2D 框架模型（`newWithDim(3, 2)`）里只取 `[0,1]`，不碰 `θz`**；
+    ///   `dim` 未声明（`new FemModel(3)`）时按 3D 取 `[0,1,2]`。
     /// * `density` 目前**不支持**（报 `NOT_IMPLEMENTED`）：非线性求解没有重力项，
     ///   自重请用 `addLoad` 加等效节点力。
     #[wasm_bindgen(js_name = addTrussCorotational)]
@@ -702,8 +775,8 @@ impl FemModel {
                 "非线性求解没有重力项；自重请用 addLoad 施加等效节点力",
             ));
         }
-        // 与 addTruss 同口径：本单元是**平动**单元，空间维数最多 3。
-        let ndim = self.inner.ndf.min(3);
+        // 与 addTruss 同口径：平动单元，空间维数取 min(ndf, dim)（≤ 3）。
+        let ndim = self.inner.ndf.min(self.inner.dim());
         let el = TrussCorotational::new(id, [n1, n2], e, a, ndim);
         // 早失败：ndf = 0 等非法维数在添加时就报 INVALID_MODEL（与 addTruss 一致）
         el.validate().map_err(to_js_error)?;
