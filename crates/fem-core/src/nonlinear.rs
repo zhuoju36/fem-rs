@@ -364,7 +364,8 @@ pub(crate) fn external_load(
             u: &zero_u,
             dof_index: &dof_index,
         };
-        let fe = el.equivalent_nodal_loads(&ctx)?;
+        // 非线性装配的专门入口：只拉索把初应变放进内力，这里返回 0。
+        let fe = el.nonlinear_equivalent_nodal_loads(&ctx)?;
         for (a, &d) in dof_index.iter().enumerate() {
             equiv[d] += fe[a];
         }
@@ -416,7 +417,7 @@ fn assemble_trial(
         // **`f_equiv` 只允许出现在 RHS**：既不能在这里漏加，也不能从
         // [`external_load`] 里删掉（删掉会让分布荷载在第一个增量步就全额施加、
         // 破坏荷载路径）。详见 `docs/audit-nonlinear-load-double-counting.md`。
-        let f_equiv = el.equivalent_nodal_loads(&ctx)?;
+        let f_equiv = el.nonlinear_equivalent_nodal_loads(&ctx)?;
         let m = dof_index.len();
         // 单元自身尺度：几何尺寸 L_e 与位移幅值
         let mut l_e = 0.0f64;

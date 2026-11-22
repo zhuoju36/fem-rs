@@ -4,6 +4,7 @@
 //! 热路径装配阶段可进一步按类型分桶做静态分发（见 ROADMAP §5.1）。
 
 pub mod condense;
+pub mod cable;
 pub mod continuum;
 pub mod truss_plastic;
 pub mod shell4;
@@ -114,6 +115,33 @@ pub trait Element: std::fmt::Debug {
         Ok(vec![0.0; ctx.dof_index.len()])
     }
 
+    /// **非线性装配**使用的等效节点荷载（默认与
+    /// [`Element::equivalent_nodal_loads`] 相同）。
+    ///
+    /// ## 为什么需要单独一个入口（只/拉索的主动集）
+    ///
+    /// 线性装配把"约束应变"（温度、初始应变）当作**常数等效节点荷载**放进
+    /// RHS：`K·u = F + f_eq`。这对**始终存在**的约束应变是正确的（温度、线性
+    /// 桁架的预应力）。
+    ///
+    /// 但**只受拉索**的预应力会随状态消失：索一旦松弛（`N = 0`），它就不再
+    /// 对结构施加任何力，而常数 `f_eq` 会继续留在 RHS 里（净系数 λ），导致
+    /// 松弛后仍"记住"预应力。索的初应变必须作为**内力**直接进入
+    /// `tangent()` 返回的 `f_int`，非线性装配不能再把同一份 `f_eq` 加回来。
+    ///
+    /// 约定：
+    ///
+    /// * 普通单元不覆盖（默认委托给 `equivalent_nodal_loads`），非线性装配与
+    ///   旧实现**逐位一致**；
+    /// * [`crate::element::cable::Cable`] 覆盖为**零**，并把初应变放进
+    ///   `tangent()` 的内力（见 `Cable` 模块文档"非线性与主动集"）；
+    /// * `analysis.rs` 的**线性**路径**不**调用本方法（仍用
+    ///   `equivalent_nodal_loads`），所以索在 `solve_linear` 里退化为"按
+    ///   `u = 0` 状态线性化的预应力桁架"（不追踪松弛）。
+    fn nonlinear_equivalent_nodal_loads(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        self.equivalent_nodal_loads(ctx)
+    }
+
     /// 设置单元的**局部线性分布荷载**（两端集度 `q1 → q2`，`s = 0 → L`）。
     ///
     /// 供建模层（如 wasm 的 `setFrameLoad`）在单元添加**之后**覆盖/设置分布荷载，
@@ -150,6 +178,26 @@ pub trait Element: std::fmt::Debug {
     /// 之后设置；默认实现显式返回 `NOT_IMPLEMENTED`。
     fn set_temperature(&mut self, _dt_uniform: f64, _dt_gradient: f64) -> Result<()> {
         Err(FemError::NotImplemented("该单元不支持温度荷载"))
+    }
+
+    /// 设置单元的**均匀初始（无应力）应变** `ε0`（无量纲），即**预应力**。
+    ///
+    /// 语义与各单元 builder（如
+    /// [`crate::element::frame3d::Frame3D::with_initial_strain`]）完全相同：
+    /// `ε0` 是无应力应变，与温度应变力学等价（`ε0 ↔ α·Δt`），但**不经过材料
+    /// 线膨胀系数**，因此量纲正确（无量纲），且预应力工况与温度工况在模型上
+    /// 可区分（`α` 可以保持 0）；两者可**共存**，等效节点荷载相加。
+    ///
+    /// 支持：`Frame2D` / `Frame3D` / `Truss` / `Cable`（均匀、沿杆长常数；
+    /// 沿截面的梯度不是初始应变而是曲率，不提供）。默认实现显式返回
+    /// `NOT_IMPLEMENTED`（不静默忽略）。
+    ///
+    /// 建模层入口：wasm `setElementInitialStrain(id, eps0)`（按单元类型分派）。
+    fn set_initial_strain(&mut self, _eps0: f64) -> Result<()> {
+        Err(FemError::NotImplemented(
+            "该单元不支持初始应变（预应力）：只有 Frame2D / Frame3D / Truss / Cable \
+             支持均匀初始应变",
+        ))
     }
 
     /// 设置单元的**局部面内均布牵引** `(q1, q2)`（力/面积，沿局部 `e1`/`e2`
