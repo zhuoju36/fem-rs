@@ -4,6 +4,9 @@
 //! **材料非线性、小位移**。几何非线性（共旋）、`Iyz` 耦合弯曲、端部刚域偏移、
 //! 端部释放在本期都不支持（见"能力边界"一节）。
 //!
+//! 局部轴命名按 **ADR-0021**（bio 仓 `docs/adr/0021-sign-conventions.md`）统一为
+//! `e1, e2, e3`；下文沿用的"局部 x/y/z"即 `e1/e2/e3`。
+//!
 //! # 1. 力学模型：集中塑性铰（concentrated / lumped plasticity）
 //!
 //! ```text
@@ -426,22 +429,22 @@ impl Frame3DPlastic {
                 self.id
             )));
         }
-        let ex = [dx / l, dy / l, dz / l];
+        let e1 = [dx / l, dy / l, dz / l];
         let h = (dx * dx + dy * dy).sqrt();
-        let ey = if h > 1e-12 {
+        let e2 = if h > 1e-12 {
             [-dy / h, dx / h, 0.0]
         } else {
             [1.0, 0.0, 0.0]
         };
-        let ez = [
-            ex[1] * ey[2] - ex[2] * ey[1],
-            ex[2] * ey[0] - ex[0] * ey[2],
-            ex[0] * ey[1] - ex[1] * ey[0],
+        let e3 = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
         ];
         let r = [
-            [ex[0], ex[1], ex[2]],
-            [ey[0], ey[1], ey[2]],
-            [ez[0], ez[1], ez[2]],
+            [e1[0], e1[1], e1[2]],
+            [e2[0], e2[1], e2[2]],
+            [e3[0], e3[1], e3[2]],
         ];
         let mut t = [[0.0f64; 12]; 12];
         for b in 0..4 {
