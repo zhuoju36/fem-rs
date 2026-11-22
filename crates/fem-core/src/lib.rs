@@ -21,9 +21,11 @@ pub mod nonlinear;
 pub mod pdelta;
 pub mod transient;
 pub mod model;
+pub mod mpc;
 
 pub use error::{FemError, Result};
 pub use model::Model;
+pub use mpc::{DiaphragmPlane, MultiPointConstraint};
 
 /// 内核版本号，供 JS 侧做兼容性检查。
 pub const KERNEL_VERSION: &str = env!("CARGO_PKG_VERSION");
