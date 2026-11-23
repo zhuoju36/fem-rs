@@ -553,6 +553,69 @@ impl Frame3DPlastic {
     }
 
     // ------------------------------------------------------------------
+    // 施工阶段：跨阶段状态搬运（同 id 单元在不同阶段的 Model 里是不同对象）
+    // ------------------------------------------------------------------
+
+    /// 导出**已提交**的铰状态，供
+    /// [`Element::export_stage_state`](crate::element::Element::export_stage_state)
+    /// 使用。
+    ///
+    /// 布局：4 个铰 × `(θp, β, Wp, max|M|)` = **16 个 f64**，铰顺序与
+    /// [`Self::plastic_rotations`] 一致（`[rz_i, ry_i, rz_j, ry_j]`）。
+    ///
+    /// 只导出**独立内变量与路径累积量**：`θp` 决定弹性/塑性分解，`β = H·θp`
+    /// 由它显式决定（导出只为诊断一致性），`Wp` 是累计耗散能（**不能**从 θp
+    /// 恢复），`max|M|` 是历史最大弯矩（同样不能从 θp 恢复）。铰弯矩
+    /// `moments` 不导出：它是当前构形的函数，下一次 `set_trial` 会重算。
+    pub fn stage_state(&self) -> Vec<f64> {
+        let st = self.state.borrow();
+        let mut out = Vec::with_capacity(16);
+        for h in &st.committed.hinges {
+            out.push(h.theta_p);
+            out.push(h.back_stress);
+            out.push(h.plastic_work);
+            out.push(h.max_abs_m);
+        }
+        out
+    }
+
+    /// 导入 [`Self::stage_state`] 导出的状态：**committed 与 trial 都置为该状态**
+    /// （下一阶段的第一次 `set_trial` 从这里出发，不会在零位移处产生虚假的
+    /// 反向塑性流动）。
+    ///
+    /// `state.len()` 必须为 16（否则 `DIMENSION_MISMATCH`）。
+    pub fn set_stage_state(&self, state: &[f64]) -> Result<()> {
+        if state.len() != 16 {
+            return Err(FemError::Dimension(format!(
+                "frame3d_plastic {}: 跨阶段铰状态长度 {} ≠ 16（4 个铰 × (θp, β, Wp, max|M|)）",
+                self.id,
+                state.len()
+            )));
+        }
+        if state.iter().any(|v| !v.is_finite()) {
+            return Err(FemError::Invalid(format!(
+                "frame3d_plastic {}: 跨阶段铰状态含非有限值",
+                self.id
+            )));
+        }
+        let mut hinges: [HingeState; 4] = [HingeState::default(); 4];
+        for (a, h) in hinges.iter_mut().enumerate() {
+            h.theta_p = state[a * 4];
+            h.back_stress = state[a * 4 + 1];
+            h.plastic_work = state[a * 4 + 2];
+            h.max_abs_m = state[a * 4 + 3];
+        }
+        let st = State {
+            hinges,
+            moments: [0.0; 4],
+        };
+        let mut f = self.state.borrow_mut();
+        f.committed = st;
+        f.trial = st;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
     // 内部实现
     // ------------------------------------------------------------------
 
@@ -987,6 +1050,22 @@ impl Element for Frame3DPlastic {
 
     fn comps(&self) -> &[usize] {
         &[0, 1, 2, 3, 4, 5]
+    }
+
+    /// 支持施工阶段（单元出生 / 安装构形）语义，见
+    /// [`Element::staged_supported`](crate::element::Element::staged_supported)。
+    fn staged_supported(&self) -> bool {
+        true
+    }
+
+    /// 导出已提交的铰状态（16 个 f64，见 [`Frame3DPlastic::stage_state`]）。
+    fn export_stage_state(&self) -> Option<Vec<f64>> {
+        Some(self.stage_state())
+    }
+
+    /// 导入上一阶段的铰状态（见 [`Frame3DPlastic::set_stage_state`]）。
+    fn import_stage_state(&self, state: &[f64]) -> Result<()> {
+        self.set_stage_state(state)
     }
 
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {

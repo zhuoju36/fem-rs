@@ -3764,3 +3764,746 @@ impl NonlinearResultJs {
         self.converged
     }
 }
+
+// ======================================================================
+// 施工阶段非线性：StagedFemModel / solveStagedNonlinear
+// ======================================================================
+
+/// 施工阶段的一个单元定义（**只支持 2 结点杆系单元**，见内核
+/// [`fem_core::staged::solve_staged_nonlinear`]）。
+enum StagedElem {
+    Frame3D {
+        id: u32,
+        n: [u32; 2],
+        e: f64,
+        nu: f64,
+        a: f64,
+        iy: f64,
+        iz: f64,
+        j: f64,
+    },
+    Frame3DCorotational {
+        id: u32,
+        n: [u32; 2],
+        e: f64,
+        nu: f64,
+        a: f64,
+        iy: f64,
+        iz: f64,
+        j: f64,
+    },
+    Frame3DPlastic {
+        id: u32,
+        n: [u32; 2],
+        e: f64,
+        nu: f64,
+        a: f64,
+        iy: f64,
+        iz: f64,
+        j: f64,
+        my_i: f64,
+        mz_i: f64,
+        my_j: f64,
+        mz_j: f64,
+        alpha: f64,
+    },
+    Truss {
+        id: u32,
+        n: [u32; 2],
+        e: f64,
+        a: f64,
+    },
+    TrussCorotational {
+        id: u32,
+        n: [u32; 2],
+        e: f64,
+        a: f64,
+    },
+    Cable {
+        id: u32,
+        n: [u32; 2],
+        e: f64,
+        a: f64,
+        eps0: f64,
+    },
+}
+
+impl StagedElem {
+    fn id(&self) -> u32 {
+        match self {
+            StagedElem::Frame3D { id, .. }
+            | StagedElem::Frame3DCorotational { id, .. }
+            | StagedElem::Frame3DPlastic { id, .. }
+            | StagedElem::Truss { id, .. }
+            | StagedElem::TrussCorotational { id, .. }
+            | StagedElem::Cable { id, .. } => *id,
+        }
+    }
+
+    fn build(&self, ndim: usize) -> Result<Box<dyn fem_core::element::Element>, JsError> {
+        use fem_core::element::cable::Cable;
+        use fem_core::element::frame3d_corotational::Frame3DCorotational;
+        use fem_core::element::truss_corotational::TrussCorotational;
+        let el: Box<dyn fem_core::element::Element> = match self {
+            StagedElem::Frame3D {
+                id,
+                n,
+                e,
+                nu,
+                a,
+                iy,
+                iz,
+                j,
+            } => Box::new(Frame3D::new(*id, *n, *e, *nu, *a, *iy, *iz, *j)),
+            StagedElem::Frame3DCorotational {
+                id,
+                n,
+                e,
+                nu,
+                a,
+                iy,
+                iz,
+                j,
+            } => Box::new(Frame3DCorotational::new(*id, *n, *e, *nu, *a, *iy, *iz, *j)),
+            StagedElem::Frame3DPlastic {
+                id,
+                n,
+                e,
+                nu,
+                a,
+                iy,
+                iz,
+                j,
+                my_i,
+                mz_i,
+                my_j,
+                mz_j,
+                alpha,
+            } => {
+                let alpha = if *alpha > 0.0 { *alpha } else { 0.02 };
+                Box::new(
+                    Frame3DPlastic::new(*id, *n, *e, *nu, *a, *iy, *iz, *j)
+                        .with_hinges(*my_i, *mz_i, *my_j, *mz_j)
+                        .with_hardening(alpha),
+                )
+            }
+            StagedElem::Truss { id, n, e, a } => Box::new(Truss::new(*id, *n, *e, *a, ndim)),
+            StagedElem::TrussCorotational { id, n, e, a } => {
+                Box::new(TrussCorotational::new(*id, *n, *e, *a, ndim))
+            }
+            StagedElem::Cable { id, n, e, a, eps0 } => {
+                let mut el = Cable::new(*id, *n, *e, *a, ndim);
+                if *eps0 != 0.0 {
+                    el = el.with_initial_strain(*eps0);
+                }
+                Box::new(el)
+            }
+        };
+        Ok(el)
+    }
+}
+
+/// **施工阶段建模器**（`solveStagedNonlinear` 的 JS 侧入口）。
+///
+/// ## 为什么单独一个建模器（而不是把 `FemModel[]` 传进来）
+///
+/// 内核入口 [`fem_core::staged::solve_staged_nonlinear`] 要求**每个阶段一个
+/// `Model`**（各阶段的活动子模型是不同对象、同 id 单元是不同实例）。在 wasm
+/// 边界上：
+///
+/// * 把 `FemModel` 实例数组传进来不可行（wasm-bindgen 不支持导出类型数组）；
+/// * 让 JS 为每个阶段重复建 `FemModel` 也不够：**内核要求同 id 单元在相邻阶段
+///   的结点完全一致**，并且每阶段模型都要包含**全部活动单元**（含旧单元的
+///   分布荷载）。靠 JS 手工重复最容易漏。
+///
+/// 所以这里用"**记录建模操作、求解时按阶段重放**"：调用方只需按施工顺序写
+/// `beginStage()` → `addFrame3D(...)` / `addLoad(...)`，重放由 Rust 侧完成，
+/// 绝不会漏掉旧单元、也不会把旧单元在阶段之间建错。
+///
+/// ## 用法
+///
+/// ```js
+/// const st = new StagedFemModel(6);          // 3D 框架 ndf = 6
+/// st.addNode(1, 0, 0, 0);                    // 结点编号全局（一次建全）
+/// st.addNode(2, 0, 0, 3);
+/// st.addNode(3, 0, 0, 6);
+/// st.fixNode(1, [0, 1, 2, 3, 4, 5]);
+///
+/// st.beginStage(0);                          // 阶段 1（gravity = 0）
+/// st.addFrame3D(1, 1, 2, E, A, Iy, Iz, J, nu);
+/// st.addLoad(2, 0, 5000);                    // 阶段 1 的增量荷载
+///
+/// st.beginStage(0);                          // 阶段 2
+/// st.addFrame3D(2, 2, 3, E, A, Iy, Iz, J, nu);
+/// st.addLoad(3, 0, 5000);
+///
+/// const r = st.solve(50, 1e-8, 4);           // maxIter, tolerance, substeps
+/// // r.displacements / r.reactions：按阶段行主序扁平（stageCount × dofs）
+/// ```
+///
+/// ## 语义速查
+///
+/// * 结点、约束**全局**：一次建好，所有阶段共用；
+/// * 单元的"出生阶段" = 调用 `addFrame3D` / `addTruss` … 时的当前阶段；
+/// * `addLoad` 是**该阶段新增**的荷载（累加到该阶段增量；不是累计值）；
+/// * `setFrameLoad(id, comp, q1, q2)` 是**该单元自身**的分布荷载：它会随单元
+///   在**每个**阶段模型里重建（旧单元也必须带），符合内核的调用约定；
+/// * 每个阶段模型都包含"截至该阶段"的全部单元与**全部结点**，结点编号必须
+///   全局一致（与内核要求相同）。
+#[wasm_bindgen]
+pub struct StagedFemModel {
+    ndf: usize,
+    dim: Option<usize>,
+    nodes: Vec<(u32, [f64; 3])>,
+    constraints: Vec<(u32, usize)>,
+    /// 每个阶段的 `gravity`。
+    stages: Vec<f64>,
+    /// `(出生阶段, 单元定义)`
+    elems: Vec<(usize, StagedElem)>,
+    /// `(阶段, 结点, 分量, 值)`：阶段增量荷载
+    loads: Vec<(usize, u32, usize, f64)>,
+    /// `(单元 id, 局部方向, q1, q2)`：单元自身分布荷载（每个阶段都重建）
+    udls: Vec<(u32, usize, f64, f64)>,
+}
+
+impl StagedFemModel {
+    fn current_stage(&self) -> Result<usize, JsError> {
+        if self.stages.is_empty() {
+            return Err(wasm_bindgen::JsError::new(
+                "[INVALID_MODEL] 还没开始任何施工阶段：先调用 beginStage(gravity) 再添加单元/荷载",
+            ));
+        }
+        Ok(self.stages.len() - 1)
+    }
+
+    fn check_new_element_id(&self, id: u32) -> Result<(), JsError> {
+        if self.elems.iter().any(|(_, e)| e.id() == id) {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[INVALID_MODEL] 单元 id {id} 重复：施工阶段里单元 id 必须全局唯一"
+            )));
+        }
+        Ok(())
+    }
+
+    /// 按阶段重放：阶段 `k` 的活动子模型 + 该阶段的增量荷载。
+    fn build_stage(&self, k: usize) -> Result<(Model, Loads), JsError> {
+        let mut m = match self.dim {
+            Some(d) => Model::new_with_dim(self.ndf, d).map_err(to_js_error)?,
+            None => Model::new(self.ndf),
+        };
+        for (id, xyz) in &self.nodes {
+            m.add_node(*id, *xyz).map_err(to_js_error)?;
+        }
+        for (node, comp) in &self.constraints {
+            m.fix(*node, &[*comp]).map_err(to_js_error)?;
+        }
+        let ndim = m.ndf.min(m.dim());
+        for (stage, def) in &self.elems {
+            if *stage > k {
+                continue;
+            }
+            m.add_element(def.build(ndim)?).map_err(to_js_error)?;
+            // ⚠️ 旧单元也必须重建自己的分布荷载（内核的调用约定：反力/端力
+            // 恢复要用每个单元自己的 f_equiv）。
+            for (id, comp, q1, q2) in &self.udls {
+                if *id == def.id() {
+                    m.set_element_local_distributed_load(*id, *comp, *q1, *q2)
+                        .map_err(to_js_error)?;
+                }
+            }
+        }
+        let mut loads = Loads::new();
+        for (stage, node, comp, value) in &self.loads {
+            if *stage == k {
+                *loads.entry((*node, *comp)).or_insert(0.0) += *value;
+            }
+        }
+        Ok((m, loads))
+    }
+}
+
+#[wasm_bindgen]
+impl StagedFemModel {
+    /// 新建施工阶段建模器（`ndf` = 每结点自由度个数；`dim` 按 `min(ndf, 3)` 推导）。
+    #[wasm_bindgen(constructor)]
+    pub fn new(ndf: u32) -> StagedFemModel {
+        StagedFemModel {
+            ndf: ndf as usize,
+            dim: None,
+            nodes: Vec::new(),
+            constraints: Vec::new(),
+            stages: Vec::new(),
+            elems: Vec::new(),
+            loads: Vec::new(),
+            udls: Vec::new(),
+        }
+    }
+
+    /// 新建并**显式声明**几何空间维数 `dim`（1/2/3，与 `FemModel.newWithDim` 同义）。
+    #[wasm_bindgen(js_name = newWithDim)]
+    pub fn new_with_dim(ndf: u32, dim: u32) -> Result<StagedFemModel, wasm_bindgen::JsError> {
+        // 立即校验 dim（非法组合在建模时就报，而不是拖到 solve）
+        Model::new_with_dim(ndf as usize, dim as usize).map_err(to_js_error)?;
+        Ok(StagedFemModel {
+            ndf: ndf as usize,
+            dim: Some(dim as usize),
+            nodes: Vec::new(),
+            constraints: Vec::new(),
+            stages: Vec::new(),
+            elems: Vec::new(),
+            loads: Vec::new(),
+            udls: Vec::new(),
+        })
+    }
+
+    /// 添加**全局**结点（所有阶段共用；结点编号必须全局一致）。
+    #[wasm_bindgen(js_name = addNode)]
+    pub fn add_node(
+        &mut self,
+        id: u32,
+        x: f64,
+        y: f64,
+        z: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        if self.nodes.iter().any(|(n, _)| *n == id) {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[DUPLICATE_NODE] 结点 id {id} 重复"
+            )));
+        }
+        self.nodes.push((id, [x, y, z]));
+        Ok(())
+    }
+
+    /// 约束**全局**结点自由度（所有阶段共用；v1 只支持零位移约束）。
+    ///
+    /// 非零指定位移（支座移动 / 体系转换）在 v1 **显式不支持**——请用
+    /// `fixNode`；需要指定位移的阶段化分析请对每个阶段单独调用内核
+    /// `solve_static_nonlinear_from`。
+    #[wasm_bindgen(js_name = fixNode)]
+    pub fn fix_node(
+        &mut self,
+        node: u32,
+        comps: &[u32],
+    ) -> Result<(), wasm_bindgen::JsError> {
+        if !self.nodes.iter().any(|(n, _)| *n == node) {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[UNKNOWN_NODE] 结点 {node} 尚未 addNode"
+            )));
+        }
+        for &c in comps {
+            if (c as usize) >= self.ndf {
+                return Err(wasm_bindgen::JsError::new(&format!(
+                    "[DIMENSION_MISMATCH] 分量 {c} 超出 ndf {}",
+                    self.ndf
+                )));
+            }
+            self.constraints.push((node, c as usize));
+        }
+        Ok(())
+    }
+
+    /// 开始一个新阶段（`gravity` 是该阶段**新激活单元**的自重加速度，0 = 不计）。
+    ///
+    /// 返回 1 基的阶段号。之后的 `addFrame3D` / `addTruss` / `addLoad` 都落在
+    /// 这个阶段。
+    #[wasm_bindgen(js_name = beginStage)]
+    pub fn begin_stage(&mut self, gravity: f64) -> Result<u32, wasm_bindgen::JsError> {
+        if !gravity.is_finite() {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[INVALID_MODEL] gravity 必须为有限值，实际 {gravity}"
+            )));
+        }
+        self.stages.push(gravity);
+        Ok(self.stages.len() as u32)
+    }
+
+    /// 当前阶段号（1 基；`0` = 还没 `beginStage`）。
+    #[wasm_bindgen(getter, js_name = stageCount)]
+    pub fn stage_count(&self) -> u32 {
+        self.stages.len() as u32
+    }
+
+    /// 添加 6 自由度空间框架单元（弹性，Timoshenko；`nu` 缺省用 `0.3` 请显式给）。
+    #[wasm_bindgen(js_name = addFrame3D)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_frame3d(
+        &mut self,
+        id: u32,
+        n1: u32,
+        n2: u32,
+        e: f64,
+        a: f64,
+        iy: f64,
+        iz: f64,
+        j: f64,
+        nu: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        self.check_new_element_id(id)?;
+        let stage = self.current_stage()?;
+        self.elems.push((
+            stage,
+            StagedElem::Frame3D {
+                id,
+                n: [n1, n2],
+                e,
+                nu,
+                a,
+                iy,
+                iz,
+                j,
+            },
+        ));
+        Ok(())
+    }
+
+    /// 添加**共旋**空间框架单元（几何非线性：大位移 / 大转动、小应变）。
+    #[wasm_bindgen(js_name = addFrame3DCorotational)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_frame3d_corotational(
+        &mut self,
+        id: u32,
+        n1: u32,
+        n2: u32,
+        e: f64,
+        a: f64,
+        iy: f64,
+        iz: f64,
+        j: f64,
+        nu: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        self.check_new_element_id(id)?;
+        let stage = self.current_stage()?;
+        self.elems.push((
+            stage,
+            StagedElem::Frame3DCorotational {
+                id,
+                n: [n1, n2],
+                e,
+                nu,
+                a,
+                iy,
+                iz,
+                j,
+            },
+        ));
+        Ok(())
+    }
+
+    /// 添加**集中塑性铰**空间框架单元（材料非线性；`alpha` ≤ 0 取缺省 0.02）。
+    ///
+    /// 塑性铰状态（`θp / β / Wp`）由内核**跨阶段搬运**：同一 id 的单元在后续
+    /// 阶段继续累积塑性转角，不会从 0 重来。
+    #[wasm_bindgen(js_name = addFrame3DPlastic)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_frame3d_plastic(
+        &mut self,
+        id: u32,
+        n1: u32,
+        n2: u32,
+        e: f64,
+        a: f64,
+        iy: f64,
+        iz: f64,
+        j: f64,
+        nu: f64,
+        my_i: f64,
+        mz_i: f64,
+        my_j: f64,
+        mz_j: f64,
+        alpha: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        self.check_new_element_id(id)?;
+        let stage = self.current_stage()?;
+        self.elems.push((
+            stage,
+            StagedElem::Frame3DPlastic {
+                id,
+                n: [n1, n2],
+                e,
+                nu,
+                a,
+                iy,
+                iz,
+                j,
+                my_i,
+                mz_i,
+                my_j,
+                mz_j,
+                alpha,
+            },
+        ));
+        Ok(())
+    }
+
+    /// 添加轴向杆（桁架）单元；平动维数取 `min(ndf, dim)`，与 `FemModel.addTruss` 同口径。
+    #[wasm_bindgen(js_name = addTruss)]
+    pub fn add_truss(
+        &mut self,
+        id: u32,
+        n1: u32,
+        n2: u32,
+        e: f64,
+        a: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        self.check_new_element_id(id)?;
+        let stage = self.current_stage()?;
+        self.elems
+            .push((stage, StagedElem::Truss { id, n: [n1, n2], e, a }));
+        Ok(())
+    }
+
+    /// 添加共旋桁架单元（几何非线性）。
+    #[wasm_bindgen(js_name = addTrussCorotational)]
+    pub fn add_truss_corotational(
+        &mut self,
+        id: u32,
+        n1: u32,
+        n2: u32,
+        e: f64,
+        a: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        self.check_new_element_id(id)?;
+        let stage = self.current_stage()?;
+        self.elems.push((
+            stage,
+            StagedElem::TrussCorotational { id, n: [n1, n2], e, a },
+        ));
+        Ok(())
+    }
+
+    /// 添加只受拉索单元（`eps0` = 均匀初始应变，0 = 无预应力）。
+    #[wasm_bindgen(js_name = addCable)]
+    pub fn add_cable(
+        &mut self,
+        id: u32,
+        n1: u32,
+        n2: u32,
+        e: f64,
+        a: f64,
+        eps0: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        self.check_new_element_id(id)?;
+        let stage = self.current_stage()?;
+        self.elems.push((
+            stage,
+            StagedElem::Cable {
+                id,
+                n: [n1, n2],
+                e,
+                a,
+                eps0,
+            },
+        ));
+        Ok(())
+    }
+
+    /// 设置单元的**局部分布荷载**（`comp`：1 = 局部 y、2 = 局部 z）。
+    ///
+    /// 分布荷载是**单元自身**的属性：在阶段重放时该单元存在的**每个阶段模型**
+    /// 都会带上它（旧单元也必须带，否则支座反力/端力少一份 `f_equiv`）。
+    /// 但本阶段**增量荷载**只取**新增单元**的等效节点荷载——旧单元的分布荷载
+    /// 已经在它出生的阶段计入，不会重复。
+    #[wasm_bindgen(js_name = setFrameLoad)]
+    pub fn set_frame_load(
+        &mut self,
+        id: u32,
+        comp: u32,
+        q1: f64,
+        q2: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        if !self.elems.iter().any(|(_, e)| e.id() == id) {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[UNKNOWN_ELEMENT] 单元 {id} 尚未添加"
+            )));
+        }
+        if q1.is_finite() == false || q2.is_finite() == false {
+            return Err(wasm_bindgen::JsError::new(
+                "[INVALID_MODEL] 分布荷载集度必须为有限值",
+            ));
+        }
+        self.udls.retain(|(eid, c, _, _)| !(*eid == id && *c == comp as usize));
+        self.udls.push((id, comp as usize, q1, q2));
+        Ok(())
+    }
+
+    /// 施加**本阶段新增**的集中荷载（同一 `(node, comp)` 多次调用**累加**）。
+    #[wasm_bindgen(js_name = addLoad)]
+    pub fn add_load(
+        &mut self,
+        node: u32,
+        comp: u32,
+        value: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        let stage = self.current_stage()?;
+        if !self.nodes.iter().any(|(n, _)| *n == node) {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[UNKNOWN_NODE] 结点 {node} 尚未 addNode"
+            )));
+        }
+        if (comp as usize) >= self.ndf {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[DIMENSION_MISMATCH] 荷载分量 {comp} 超出 ndf {}",
+                self.ndf
+            )));
+        }
+        if !value.is_finite() {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[INVALID_MODEL] 荷载值必须为有限值，实际 {value}"
+            )));
+        }
+        self.loads.push((stage, node, comp as usize, value));
+        Ok(())
+    }
+
+    /// **求解**：`maxIter` / `tolerance` / `substeps` 与 `FemModel.solveNonlinear`
+    /// 同义（`0` 分别取缺省 50 / 1e-8 / 4）。
+    #[wasm_bindgen(js_name = solve)]
+    pub fn solve(
+        &self,
+        max_iter: u32,
+        tolerance: f64,
+        substeps: u32,
+    ) -> Result<StagedNonlinearResultJs, wasm_bindgen::JsError> {
+        use fem_core::staged::{
+            solve_staged_nonlinear, StagedNonlinearOptions, StagedNonlinearStage,
+        };
+        if self.stages.is_empty() {
+            return Err(wasm_bindgen::JsError::new(
+                "[INVALID_MODEL] 施工阶段列表为空：至少调用一次 beginStage(gravity)",
+            ));
+        }
+        let models: Vec<(Model, Loads)> = (0..self.stages.len())
+            .map(|k| self.build_stage(k))
+            .collect::<Result<Vec<_>, _>>()?;
+        let stages: Vec<StagedNonlinearStage<'_>> = models
+            .iter()
+            .enumerate()
+            .map(|(k, (m, l))| StagedNonlinearStage {
+                model: m,
+                loads: l,
+                gravity: self.stages[k],
+            })
+            .collect();
+        let opts = StagedNonlinearOptions {
+            max_iter: if max_iter == 0 { 50 } else { max_iter as usize },
+            tolerance: if tolerance > 0.0 { tolerance } else { 1e-8 },
+            substeps: if substeps == 0 { 4 } else { substeps as usize },
+        };
+        let r = solve_staged_nonlinear(&stages, &opts).map_err(to_js_error)?;
+        let mut displacements = Vec::new();
+        let mut reactions = Vec::new();
+        let mut iterations = Vec::with_capacity(r.stages.len());
+        let mut activated = Vec::new();
+        let mut activated_offsets = Vec::with_capacity(r.stages.len() + 1);
+        activated_offsets.push(0u32);
+        for s in &r.stages {
+            displacements.extend_from_slice(&s.displacements);
+            reactions.extend_from_slice(&s.reactions);
+            iterations.push(s.iterations as u32);
+            activated.extend_from_slice(&s.activated);
+            activated_offsets.push(activated.len() as u32);
+        }
+        Ok(StagedNonlinearResultJs {
+            dofs: self
+                .build_stage(0)
+                .map(|(m, _)| m.n_dofs() as u32)
+                .unwrap_or(0),
+            stage_count: r.stages.len() as u32,
+            displacements: Float64Array::from(&displacements[..]),
+            reactions: Float64Array::from(&reactions[..]),
+            iterations: Uint32Array::from(&iterations[..]),
+            activated: Uint32Array::from(&activated[..]),
+            activated_offsets: Uint32Array::from(&activated_offsets[..]),
+            converged: r.converged,
+        })
+    }
+}
+
+/// 施工阶段求解结果（扁平数组，跨 wasm 边界 **一次拷贝**）。
+#[wasm_bindgen]
+pub struct StagedNonlinearResultJs {
+    dofs: u32,
+    stage_count: u32,
+    displacements: Float64Array,
+    reactions: Float64Array,
+    iterations: Uint32Array,
+    activated: Uint32Array,
+    activated_offsets: Uint32Array,
+    converged: bool,
+}
+
+#[wasm_bindgen]
+impl StagedNonlinearResultJs {
+    /// 总自由度数（全局 dof 布局）。
+    #[wasm_bindgen(getter)]
+    pub fn dofs(&self) -> u32 {
+        self.dofs
+    }
+
+    /// 阶段数。
+    #[wasm_bindgen(getter, js_name = stageCount)]
+    pub fn stage_count(&self) -> u32 {
+        self.stage_count
+    }
+
+    /// **逐阶段位移**（`Float64Array`，长度 = `stageCount × dofs`，按阶段行主序）。
+    ///
+    /// 第 `k` 阶段：`displacements.slice(k*dofs, (k+1)*dofs)`。各阶段是**同一套
+    /// 全局自由度**上的值，可直接相减（阶段增量位移）。
+    #[wasm_bindgen(getter)]
+    pub fn displacements(&self) -> Float64Array {
+        self.displacements.clone()
+    }
+
+    /// **逐阶段支座反力**（同布局；口径与 `solveNonlinear` 的 `reactions` 一致）。
+    #[wasm_bindgen(getter)]
+    pub fn reactions(&self) -> Float64Array {
+        self.reactions.clone()
+    }
+
+    /// 每阶段 Newton 迭代总次数（`Uint32Array`，长度 = `stageCount`）。
+    #[wasm_bindgen(getter)]
+    pub fn iterations(&self) -> Uint32Array {
+        self.iterations.clone()
+    }
+
+    /// 各阶段**新激活单元 id**（`Uint32Array`，拼接；偏移见 `activatedOffsets`）。
+    #[wasm_bindgen(getter)]
+    pub fn activated(&self) -> Uint32Array {
+        self.activated.clone()
+    }
+
+    /// 激活单元 id 的阶段偏移（`Uint32Array`，长度 = `stageCount + 1`，首元素 0）。
+    #[wasm_bindgen(getter, js_name = activatedOffsets)]
+    pub fn activated_offsets(&self) -> Uint32Array {
+        self.activated_offsets.clone()
+    }
+
+    /// 是否所有阶段都收敛（成功返回时恒为 `true`；不收敛会抛错）。
+    #[wasm_bindgen(getter)]
+    pub fn converged(&self) -> bool {
+        self.converged
+    }
+
+    /// **最后一个阶段**（施工完成态）的位移（`Float64Array`，长度 = `dofs`）。
+    #[wasm_bindgen(getter, js_name = finalDisplacements)]
+    pub fn final_displacements(&self) -> Float64Array {
+        let n = self.dofs as usize;
+        let len = self.displacements.length() as usize;
+        if n == 0 || len < n {
+            return Float64Array::new_with_length(0);
+        }
+        self.displacements.subarray(len as u32 - n as u32, len as u32)
+    }
+
+    /// **最后一个阶段**的支座反力（长度 = `dofs`）。
+    #[wasm_bindgen(getter, js_name = finalReactions)]
+    pub fn final_reactions(&self) -> Float64Array {
+        let n = self.dofs as usize;
+        let len = self.reactions.length() as usize;
+        if n == 0 || len < n {
+            return Float64Array::new_with_length(0);
+        }
+        self.reactions.subarray(len as u32 - n as u32, len as u32)
+    }
+}

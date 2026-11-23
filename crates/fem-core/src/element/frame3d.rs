@@ -1475,6 +1475,12 @@ impl Element for Frame3D {
         &[0, 1, 2, 3, 4, 5]
     }
 
+    /// 支持施工阶段（单元出生 / 安装构形）语义，见
+    /// [`Element::staged_supported`](crate::element::Element::staged_supported)。
+    fn staged_supported(&self) -> bool {
+        true
+    }
+
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
         self.check_iyz()?;
         let l = self.length(ctx)?;

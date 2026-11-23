@@ -375,6 +375,12 @@ impl Element for Cable {
         &self.comps
     }
 
+    /// 支持施工阶段（单元出生 / 安装构形）语义，见
+    /// [`Element::staged_supported`](crate::element::Element::staged_supported)。
+    fn staged_supported(&self) -> bool {
+        true
+    }
+
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
         self.validate()?;
         let (l0, l, n, _eps_m, force, state) = self.kinematics(ctx)?;
