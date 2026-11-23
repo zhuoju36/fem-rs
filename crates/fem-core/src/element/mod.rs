@@ -232,6 +232,47 @@ pub trait Element: std::fmt::Debug {
         ))
     }
 
+    /// 本单元是否支持**施工阶段（单元出生 / 安装构形 `u_act`）**语义。
+    ///
+    /// 施工阶段分析（[`crate::staged::solve_staged_nonlinear`]）要求：
+    ///
+    /// 1. **2 结点**（安装构形由两端定位，见"刚体延伸"）；
+    /// 2. 单元的内力只是"相对安装构形的变形"的函数：把传给它的位移换成
+    ///    `u − u_act` 后，`tangent()` 返回的内力就是 `f = K·(u − u_act)`
+    ///    （共旋 / 索按各自公式）。
+    ///
+    /// 满足这两条的本仓库单元只有：`Frame3D`、`Frame3DCorotational`、
+    /// `Frame3DPlastic`、`Truss`、`TrussCorotational`、`Cable`。
+    /// 默认 `false`（**显式拒绝**，不做静默降级）：壳（`u_act` 涉及翘曲法向）、
+    /// 实体、`Link`、MPC / 弹簧等一律不支持阶段化。
+    fn staged_supported(&self) -> bool {
+        false
+    }
+
+    /// **跨阶段内变量状态**导出（只读；`None` = 该单元没有内变量）。
+    ///
+    /// 施工阶段的每个阶段模型是**独立的 `Model`**，同一 id 的单元在下一阶段
+    /// 模型里是**新对象**（内变量为初始值）。求解器在每阶段收敛后按 id 导出
+    /// 本阶段末的**已提交**状态，并在下一阶段模型里导入，从而让
+    /// [`crate::staged::solve_staged_nonlinear`] 语义上的"同 id 单元"继续累积
+    /// 内变量（而不是从零重来）。对
+    /// [`crate::element::frame3d_plastic::Frame3DPlastic`] 就是 4 个铰的
+    /// `θp / β / Wp / max|M|`。
+    fn export_stage_state(&self) -> Option<Vec<f64>> {
+        None
+    }
+
+    /// 导入上一阶段 [`Element::export_stage_state`] 导出的状态。
+    ///
+    /// 约定：导入后 **committed 与 trial 都等于该状态**（下一阶段的第一次
+    /// `set_trial` 从这个已提交状态出发）。采用 `&self` + 内部可变性，与
+    /// [`Element::set_trial`] 同一约定。默认实现显式返回 `NOT_IMPLEMENTED`。
+    fn import_stage_state(&self, _state: &[f64]) -> Result<()> {
+        Err(FemError::NotImplemented(
+            "该单元不支持跨阶段状态导入（施工阶段分析）",
+        ))
+    }
+
     /// 把**全局端力** `f_global` 变换为单元**局部端力**（局部坐标/局部自由度顺序）。
     ///
     /// `f_global` 必须是同一个 `ctx`（同一状态）下 [`Element::tangent`] 返回的内力向量

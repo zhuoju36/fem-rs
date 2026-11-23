@@ -20,6 +20,7 @@ pub mod buckling;
 pub mod modal;
 pub mod nonlinear;
 pub mod pdelta;
+pub mod staged;
 pub mod transient;
 pub mod model;
 pub mod mpc;
@@ -27,6 +28,10 @@ pub mod mpc;
 pub use error::{FemError, Result};
 pub use model::Model;
 pub use mpc::{DiaphragmPlane, MultiPointConstraint};
+pub use staged::{
+    solve_staged_nonlinear, StagedNonlinearOptions, StagedNonlinearResult,
+    StagedNonlinearStage, StagedNonlinearStageResult,
+};
 
 /// 内核版本号，供 JS 侧做兼容性检查。
 pub const KERNEL_VERSION: &str = env!("CARGO_PKG_VERSION");
