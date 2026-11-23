@@ -1,6 +1,6 @@
 # 施工阶段非线性（增量续算 + 单元出生 + 状态跨阶段）
 
-分支：`feat/staged-nonlinear`
+分支：`fix/staged-density-export`（基线 `3614e3f`）
 内核入口：`fem_core::staged::solve_staged_nonlinear`（`crates/fem-core/src/staged.rs`）
 wasm 入口：`StagedFemModel`（`crates/fem-wasm/src/lib.rs`）+ `scripts/smoke-staged-nonlinear.mjs`
 
@@ -154,10 +154,55 @@ pub fn solve_staged_nonlinear(
 荷载不影响位移（增量荷载只由新增单元贡献），但会让支座反力/端力少一份
 `f_equiv`（典型表现：固定端弯矩差 `w·L_e²/12`）。
 
+### 5.1 阶段自重：**必须给单元 `density`**（wasm 可选末位参数）
+
+`beginStage(gravity)` 的语义是"对本阶段**新激活**单元调用
+`Element::self_weight(ctx, gravity)`，把结果当作真实外力累加进 `f_applied`"。
+而 `Frame3D::self_weight` / `Truss::self_weight` / `Cable::self_weight` 在
+`density <= 0` 时**直接返回零**。
+
+> ⚠️ **历史缺口**：wasm 的 `StagedElem::build` 曾**从不**调
+> `with_density(...)`，于是 `beginStage(9.8)` 会**静默丢掉整阶段自重**。
+> 施工阶段里自重是主要荷载——静默丢失是最坏的结果，所以现在：
+>
+> 1. `StagedElem` 的**每种变体**都带 `density: f64`，`build()` 一律传给单元；
+> 2. wasm 的 `addFrame3D` / `addTruss` / `addCable` 在**参数末位**新增可选
+>    `density`（kg/m³，缺省 / `undefined` = `0`，旧调用**逐位不变**）；
+> 3. 共旋 / 塑性铰单元**数学上不支持自重**，`density > 0` 时**显式报
+>    `NOT_IMPLEMENTED`**（消息说清"不支持自重"并给出替代入口），
+>    **不再静默返回零**。
+
+| 单元（wasm 入口） | `density` 支持 | `beginStage(g ≠ 0)` 且 `density > 0` |
+|---|---|---|
+| `addFrame3D`（线性 Timoshenko） | ✅ | 一致节点荷载 `ρ·A·L·g`（全局 −z；2D 模型 −y） |
+| `addTruss`（线性桁架） | ✅ | 两端各 `ρ·A·L·g/2` |
+| `addCable`（索） | ✅ | 两端各 `ρ·A·L·g/2`（同 `Truss` 口径） |
+| `addFrame3DCorotational` | ❌（显式拒绝） | `NOT_IMPLEMENTED`：「共旋 3D 梁柱单元不支持自重…请改用线性 `addFrame3D` 承担重力，或把自重折算成结点力用 `addLoad` 施加」 |
+| `addTrussCorotational` | ❌（显式拒绝） | `NOT_IMPLEMENTED`：「共旋桁架单元不支持自重…」 |
+| `addFrame3DPlastic`（集中塑性铰） | ❌（显式拒绝） | `NOT_IMPLEMENTED`：「集中塑性铰单元不支持自重…请另建线性 `addFrame3D` 承担重力」 |
+
+`density` 的取值在**建模时**校验：非负有限值，否则 `INVALID_MODEL`。
+
+**符号/位置约定**：自重沿**全局 −z**（3D）/ **全局 −y**（2D），由单元自己的
+`self_weight` 投影到局部坐标并生成一致节点荷载（含端弯矩）；对竖直杆它纯粹是
+轴向均布荷载，等效为两端各 `ρ·A·L·g/2`。
+
+**端力口径注意**：`Frame3D` 在自重路径下恢复的是**物理端力**
+`f_phys = K·u − f_sw`（例如悬臂柱柱底轴力 = 整根柱重、柱顶自由端 = 0）。
+若改用"把自重折算成结点力 + `density = 0`"建模，单元不知道自己承受的是分布
+荷载，端力口径不同（但**位移/反力一致**，见 §6.7）。要弯矩结果请优先用
+`beginStage(gravity)` + `density`。
+
+**阶段自重的"增量"语义**：`gravity` 只作用于**本阶段新激活**单元；旧的已激活
+单元的自重已在它出生的阶段计入（`f_applied` 累计），**不会重复计数**。所以
+"逐阶段加两根等长柱、每阶段 `beginStage(g)`"的最终反力是 `2·ρ·A·L·g`，不是
+`4·ρ·A·L·g`。
+
 ## 6. 验收（实测数字）
 
-全部由 `crates/fem-core/tests/staged_nonlinear.rs`（native）与
-`scripts/smoke-staged-nonlinear.mjs`（wasm）覆盖。
+由 `crates/fem-core/tests/staged_nonlinear.rs` / `staged_density.rs` /
+`staged_element_forces.rs`（native）与 `scripts/smoke-staged-nonlinear.mjs` /
+`scripts/smoke-staged-density.mjs`（wasm）覆盖。
 
 ### 6.1 单阶段 = 一次性（逐位）
 
@@ -253,12 +298,45 @@ u_C = [-1.029605e-4, -3.610206e-4, 3.877491e-5] m
 `u_C = u_B + θ_B × (X_C − X_B)`（误差 < `1e-12`，且**不是** 0、也**不是**纯
 平动 `u_B`）；新柱转角 = `θ_B`；新柱激活瞬间内力**恰好 0**。
 
-### 6.7 既有测试不变
+### 6.7 阶段自重（`density`）实测
 
-`cargo test -p fem-core`：**444 项全绿**（原有 **432** 项 + 新增 12 项：
-9 个施工阶段验收 + 3 个 `staged` 内部单测）；`cargo test --workspace` 全绿；
-既有 25 个 wasm 冒烟脚本行为不变（本改动对无阶段调用的路径完全无副作用：
-新增的只是 trait 默认方法与新模块/新类）。
+`ρ = 7850 kg/m³、A = 0.01 m²、L = 3 m、g = 9.81 m/s²` ⇒
+`ρ·A·L·g = 2310.255 N`。竖直构件、下端固定（索为顶端固定悬挂）：
+
+| 单元 | 阶段自重反力（实测 / 期望） | 相对误差 |
+|---|---|---|
+| `Frame3D` | `2310.255 / 2310.255` | `0` |
+| `Truss` | `2310.255 / 2310.255` | `0` |
+| `Cable`（悬挂） | `2310.255 / 2310.255` | `9.7e-12` |
+
+* **不传 `density` 时反力为 0**（与上表成对断言：证明是 `density` 生效，而不是
+  "无论给不给都零"的静默丢失）；
+* 与"把自重折算成结点力"的模型对比：位移 `max|Δu| = 0`、反力 `max|ΔR| = 0`
+  （wasm；native 断言 1e-9）——**不丢荷载**的硬证据；
+* 多阶段：两根柱各在自己出生阶段计入自重 ⇒ 最终反力 `= 2·ρ·A·L·g`
+  （实测 `4620.510 / 4620.510`，不是 4 倍）；
+* `Frame3D` 自重路径端力：柱底轴力 `= ρ·A·L·g`（物理内力）、柱顶自由端 `0`；
+* 三类不支持自重的单元（共旋梁柱 / 共旋桁架 / 集中塑性铰）在 `density > 0` +
+  `gravity ≠ 0` 时**显式 `NOT_IMPLEMENTED`**（消息含"不支持自重"）；
+  `gravity = 0` 时仍可用。
+
+### 6.8 端力导出（`elementForces`）实测
+
+| 断言 | 结果 |
+|---|---|
+| 单阶段端力 vs `solveNonlinear().elementForces` | **逐位相同**（`max|Δ| = 0`）；`elementIds` / 段偏移也一致 |
+| 多阶段新激活单元（第 2 阶段加柱、不加载） | 端力**恰好 0**（每一分量 `=== 0`）；旧单元 `max|Δ| = 0` |
+| 偏移一致性 | `elementForceOffsets` 末项 `= elementForces.length`（`18`）；`elementForceStageOffsets` 末项 `= elementIds.length`；`elementForceOffsets.length = elementIds.length + 1` |
+| `elementForceBases`（六类单元一段） | `local, global, local, global, global, global`（线性框架 / 共旋梁柱 / 塑性铰 / 桁架 / 共旋桁架 / 索） |
+| `elementForceTypes` | `frame3d, frame3d-corotational, frame3d-plastic, truss, truss-corotational, cable` |
+| 段长度 | `12 / 12 / 12 / 6 / 6 / 6`，`elementForceOffsets = 0,12,24,36,42,48,54` |
+
+### 6.9 既有测试不变
+
+`cargo test -p fem-core`：**457 项全绿**；`cargo test --workspace`：**475 项全绿**
+（**462 项既有** + 本分支新增 **13** 项：`tests/staged_density.rs` 9 项、
+`tests/staged_element_forces.rs` 4 项）。既有 wasm 冒烟脚本行为不变（本改动对
+无阶段调用的路径完全无副作用：只是新增 trait 方法与可选末位参数）。
 
 ## 7. wasm 侧设计：为什么是"记录 + 重放"的建模器
 
@@ -288,6 +366,42 @@ const r = st.solve(50, 1e-8, 4);           // maxIter, tolerance, substeps
   `dofs / stageCount / displacements / reactions`（按阶段行主序）、
   `iterations`、`activated` + `activatedOffsets`、`converged`，另有便利
   getter `finalDisplacements` / `finalReactions`（施工完成态）。
+* **逐阶段端力导出**（补上"bio 拿不到逐阶段端力 → 施工弯矩无法呈现"的缺口）：
+
+  ```ts
+  r.elementForces: Float64Array      // 所有阶段所有单元按 [stage][element] 拼接
+  r.elementForceOffsets: Uint32Array // 段偏移，长度 = 总段数 + 1（末项 = elementForces.length）
+  r.elementIds: Uint32Array          // 段 → 单元 id，长度 = 总段数（不去重）
+  r.elementForceStageOffsets: Uint32Array // 阶段 → 段区间 [start,end)，长度 = stageCount + 1
+  r.elementForceBases: string[]      // 每段 "local" / "global"
+  r.elementForceTypes: string[]      // 每段类型标签（见下）
+  ```
+
+  段 = `(阶段, 该阶段模型里的单元)` 的组合；第 `s` 段：
+  `elementForces.slice(elementForceOffsets[s], elementForceOffsets[s+1])`
+  长度 = 该单元自由度数（框架 / 塑性铰 **12**，桁架 / 索 **6**）。
+
+  **为什么是"两级偏移"而不是任务书建议的 `stageCount*(elementCount+1)`**：
+  活动集**逐阶段单调增长**（第 k 阶段模型只含截至该阶段的活动单元），各阶段
+  单元数不同，单个二维偏移数组无法自洽解码。这里用
+  `elementForceOffsets`（每个**段**的绝对起止）+ `elementForceStageOffsets`
+  （每个**阶段**的段区间）表达同一信息：任一段既能定位数值、也能定位阶段，
+  且 `偏移末项 = 总长` 可断言（见 §6.8）。
+
+  `elementIds` **不按 id 去重**：同一单元在每个阶段各占一段（每阶段一行），
+  这样 `ids / offsets / bases / types` 严格一一对应；去重会破坏
+  `[stage][element]` 的定位关系。要"每单元一份"请按 id 取最后一个阶段的段
+  （施工完成态）。
+
+  **`bases` / `types` 必须先读再解释数值**（这是踩过的坑）：
+
+  | `types` | `bases` | 端力含义 |
+  |---|---|---|
+  | `frame3d` | `local` | 局部 12 元组 `[N,Vy,Vz,T,My,Mz]×2`（轴力 `N = −local[0]`） |
+  | `frame3d-plastic` | `local` | 同上（塑性铰单元）；未屈服时与 `frame3d` 逐位一致 |
+  | `frame3d-corotational` | `global` | 全局节点分量（共旋单元无独立局部转角坐标） |
+  | `truss` / `truss-corotational` / `cable` | `global` | 全局节点分量 |
+
 * 支持 `Frame3D` / `Frame3DCorotational` / `Frame3DPlastic` / `Truss` /
   `TrussCorotational` / `Cable` + 单元分布荷载。壳/实体/MPC/弹簧/支座移动
   在建模器上**没有入口**（不会静默降级），对应内核会显式报错。
@@ -296,15 +410,16 @@ const r = st.solve(50, 1e-8, 4);           // maxIter, tolerance, substeps
 
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"
-export CARGO_TARGET_DIR=/home/zhuoju36/software-automation/fem-wt/stgn/target
+export CARGO_TARGET_DIR=/home/zhuoju36/software-automation/fem-wt/stgfix/target
 
-cargo test -p fem-core            # 444 项（432 既有 + 12 新增）
-cargo test --workspace
+cargo test -p fem-core            # 457 项
+cargo test --workspace            # 475 项（462 既有 + 13 新增）
 
 cd crates/fem-wasm
 wasm-pack build --target nodejs --release --no-opt --out-dir pkg --out-name femrs
 cd ../..
-node scripts/smoke-staged-nonlinear.mjs
+node scripts/smoke-staged-nonlinear.mjs   # 含 §6.8 端力导出断言
+node scripts/smoke-staged-density.mjs     # §6.7 阶段自重
 ```
 
 ## 9. 涉及文件
@@ -316,6 +431,10 @@ node scripts/smoke-staged-nonlinear.mjs
 | `crates/fem-core/src/element/mod.rs` | trait 新增 `staged_supported` / `export_stage_state` / `import_stage_state`（默认拒绝） |
 | `crates/fem-core/src/element/{frame3d,frame3d_corotational,frame3d_plastic,truss,truss_corotational,cable}.rs` | `staged_supported = true`；塑性单元新增 16 元铰状态导出/导入 |
 | `crates/fem-core/tests/staged_nonlinear.rs` | **新增**：七组验收 |
-| `crates/fem-wasm/src/lib.rs` | 新增 `StagedFemModel` / `StagedNonlinearResultJs` |
-| `scripts/smoke-staged-nonlinear.mjs` | **新增**：wasm 冒烟 |
+| `crates/fem-core/src/element/{frame3d_corotational,truss_corotational,frame3d_plastic}.rs` | `density` + `with_density`；`self_weight` / `lumped_mass` 在 `density > 0` 时显式 `NOT_IMPLEMENTED` |
+| `crates/fem-core/tests/staged_density.rs` | **新增**：阶段自重（三类单元 / 折算结点力一致性 / 多阶段不重复 / 显式拒绝） |
+| `crates/fem-core/tests/staged_element_forces.rs` | **新增**：端力导出语义（单阶段逐位 / 出生端力为 0 / 固定端弯矩） |
+| `crates/fem-wasm/src/lib.rs` | 新增 `StagedFemModel` / `StagedNonlinearResultJs`；`add*` 可选末位 `density`；端力两级偏移 + `bases` / `types` 导出 |
+| `scripts/smoke-staged-nonlinear.mjs` | **新增**：wasm 冒烟（含端力导出断言） |
+| `scripts/smoke-staged-density.mjs` | **新增**：阶段自重 wasm 冒烟 |
 | `docs/staged-nonlinear.md` | 本文档 |
