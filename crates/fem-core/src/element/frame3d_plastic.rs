@@ -398,6 +398,11 @@ pub struct Frame3DPlastic {
     pub offset_j: [f64; 3],
     /// 两端释放（**与塑性铰互斥**；任一释放为真 → `INVALID_MODEL`）。
     pub releases: [Releases3D; 2],
+    /// 材料密度（kg/m³）。**集中塑性铰单元不承担自重/分布荷载/质量**：本字段
+    /// 只用于让 [`Element::self_weight`] 在 `density > 0` 时**显式拒绝**（施工
+    /// 阶段 `beginStage(g)` 若给塑性单元密度则报 `NOT_IMPLEMENTED`），而不是
+    /// 静默返回零荷载、把整阶段自重丢掉。
+    pub density: f64,
     /// 弹性部分：完全复用 [`Frame3D`]（Timoshenko、12×12 局部刚度）。
     elastic: Frame3D,
     state: RefCell<FieldState>,
@@ -429,9 +434,20 @@ impl Frame3DPlastic {
             offset_i: [0.0; 3],
             offset_j: [0.0; 3],
             releases: [Releases3D::fixed(), Releases3D::fixed()],
+            density: 0.0,
             elastic: Frame3D::new(id, nodes, e, nu, a, iy, iz, j),
             state: RefCell::new(FieldState::default()),
         }
+    }
+
+    /// 设置材料密度（kg/m³）。
+    ///
+    /// ⚠️ 集中塑性铰单元**不承担**分布荷载/自重/质量（见模块文档 §4）：本字段
+    /// 只用于让施工阶段的 `beginStage(g)` **显式报错**而不是静默丢掉自重。
+    /// 需要自重的构件请另建线性 [`Frame3D`] 承担重力，或把自重折算成节点力。
+    pub fn with_density(mut self, density: f64) -> Self {
+        self.density = density;
+        self
     }
 
     /// 设置 4 个铰的**塑性弯矩容量** `(my_i, mz_i, my_j, mz_j)`，单位 `N·m`。
@@ -1120,11 +1136,27 @@ impl Element for Frame3DPlastic {
         Ok(vec![0.0; ctx.dof_index.len()])
     }
 
+    /// 集中塑性铰单元**没有自重一致荷载项**，`density > 0` 时显式拒绝：施工
+    /// 阶段 `beginStage(g)` 会按密度调用本方法，静默返回零会悄悄丢掉整阶段
+    /// 自重。`density = 0` 时保持历史行为（零向量）。
     fn self_weight(&self, ctx: &ElemCtx, _g: f64) -> Result<Vec<f64>> {
+        if self.density > 0.0 {
+            return Err(FemError::NotImplemented(
+                "集中塑性铰单元不支持自重（density > 0）：塑性铰单元不承担分布荷载/\
+                 自重，请另建线性 addFrame3D 承担重力，或把自重折算成节点力用 addLoad \
+                 施加（不要用密度静默代替）",
+            ));
+        }
         Ok(vec![0.0; ctx.dof_index.len()])
     }
 
     fn lumped_mass(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        if self.density > 0.0 {
+            return Err(FemError::NotImplemented(
+                "集中塑性铰单元不支持集中质量（density > 0）：请另建线性 addFrame3D \
+                 承担质量，或另加节点质量",
+            ));
+        }
         Ok(vec![0.0; ctx.dof_index.len()])
     }
 }
