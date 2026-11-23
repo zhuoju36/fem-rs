@@ -13,6 +13,7 @@ pub mod assembly;
 pub mod bench;
 pub mod element;
 pub mod error;
+pub mod influence;
 pub mod linalg;
 pub mod material;
 pub mod buckling;

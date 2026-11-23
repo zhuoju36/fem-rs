@@ -172,9 +172,14 @@ pub fn recover_element_forces(
 ///   约束传递到该支座：`R_m += Σ coef_{s,m}·Q_s`（见 [`crate::mpc`] §3.2）。
 ///   **只对支座主自由度**加，自由主自由度的平衡已隐含在凝聚后的方程组里；
 /// * `element_forces` 与 [`recover_element_forces`] 同口径。
+///
+/// `f_applied` 是**本次荷载工况**的真实外荷载（集中 + 自重），显式传入而不是
+/// 从 `assembly` 读取：复用分解的多右端项求解（[`FactoredSystem`]）每个工况的
+/// 外荷载不同，但共享同一套 `assembly`（刚度 / 约束 / 弹簧）。
 fn recover_results(
     model: &Model,
     assembly: &Assembly,
+    f_applied: &[f64],
     solution: &[f64],
 ) -> Result<(Vec<f64>, Vec<f64>, Vec<ElementForces>, Vec<f64>)> {
     let (f_internal, element_forces) = recover_element_forces(model, solution)?;
@@ -186,7 +191,7 @@ fn recover_results(
     for d in 0..n {
         let k = assembly.spring_k[d];
         if assembly.fixed[d] {
-            reactions[d] = f_internal[d] - assembly.f_applied[d];
+            reactions[d] = f_internal[d] - f_applied[d];
         } else if k != 0.0 {
             // 弹簧自由度的节点平衡：F_applied − Σf_int + (−k·u) = 0
             // ⇒ 反力 R = Σf_int − F_applied = −k·u，弹簧力（结构→地面）= +k·u。
@@ -196,7 +201,7 @@ fn recover_results(
                 // 弹簧支座反力恒为 `−k·u`，独立于约束。
                 -k * solution[d]
             } else {
-                f_internal[d] - assembly.f_applied[d]
+                f_internal[d] - f_applied[d]
             };
         }
     }
@@ -205,7 +210,7 @@ fn recover_results(
             let s = row.slave;
             let ks = assembly.spring_k[s];
             // 从自由度平衡：F + Q − Σf_int − k·u = 0
-            let q = f_internal[s] + ks * solution[s] - assembly.f_applied[s];
+            let q = f_internal[s] + ks * solution[s] - f_applied[s];
             mpc_forces[s] = q;
             // 支座（固定 / 弹簧）主自由度承担经约束传来的力
             for &(m, c) in &row.masters {
@@ -514,6 +519,18 @@ struct Assembly {
     f_mpc: Vec<f64>,
     /// MPC 消元表（`None` = 模型没有 MPC，走与旧版**逐位相同**的代码路径）
     mpc: Option<MpcReduction>,
+    /// MPC 变换矩阵 `T` 的行（**全局自由度**坐标）：`(全局从/主自由度, [(全局主自由度, 系数)])`。
+    ///
+    /// 用于复用分解的多右端项求解（[`FactoredSystem`]）：新增的集中荷载要经
+    /// `Tᵀ` 凝聚到保留自由度上，而 `f_mpc` 只对应**装配时**的那一份荷载
+    /// （通常是自重基准）。无 MPC 时为空。
+    mpc_rows: Vec<(usize, Vec<(usize, f64)>)>,
+    /// 全局自由度是否**进入（MPC 消元前的）方程组**（长度 `n`）。
+    ///
+    /// 多右端项求解校验"荷载是否施加在有效自由度上"必须用**消元前**的集合：
+    /// MPC 从自由度会被消元，但**允许**在其上施加荷载（随后经 `Tᵀ` 凝聚到
+    /// 主自由度）。若用消元后的 `sys_to_dof` 反推，会把从自由度误判为无效。
+    dof_in_system: Vec<bool>,
 }
 
 impl Assembly {
@@ -526,6 +543,36 @@ impl Assembly {
         match &self.mpc {
             Some(_) => self.f_mpc[gi],
             None => self.f_applied[gi] + self.f_equiv[gi],
+        }
+    }
+
+    /// 复用装配结果的全局荷载右端项：在**装配时的基准荷载**（例如自重）之上，
+    /// 叠加 `extra`（全局自由度上的追加集中荷载），并处理 MPC 凝聚。
+    ///
+    /// * 无 MPC：`f_applied + extra + f_equiv`；
+    /// * 有 MPC：`f_mpc + Tᵀ·extra`（`f_mpc` 已含基准荷载的 `Tᵀ(f − K·g)`）。
+    fn load_rhs(&self, extra: &[f64]) -> Vec<f64> {
+        match &self.mpc {
+            None => {
+                let mut out = vec![0.0f64; self.n];
+                for gi in 0..self.n {
+                    out[gi] = self.f_applied[gi] + extra[gi] + self.f_equiv[gi];
+                }
+                out
+            }
+            Some(_) => {
+                let mut out = self.f_mpc.clone();
+                for (gi, row) in &self.mpc_rows {
+                    let e = extra[*gi];
+                    if e == 0.0 {
+                        continue;
+                    }
+                    for &(gm, c) in row {
+                        out[gm] += c * e;
+                    }
+                }
+                out
+            }
         }
     }
 }
@@ -566,6 +613,9 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
             "模型没有任何有效自由度（单元为空或全部自由度被释放）".into(),
         ));
     }
+    // 消元前的"自由度是否进入方程组"：`FactoredSystem` 的荷载校验与装配层同口径
+    // （MPC 从自由度允许施加荷载，随后经 Tᵀ 凝聚）。
+    let dof_in_system: Vec<bool> = sys_of_dof.iter().map(|&s| s != usize::MAX).collect();
 
     // ---- 1. 外荷载向量（全局自由度坐标）
     //
@@ -748,8 +798,8 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
     // 「非零指定位移把耦合项移到右端」与「约束行换单位行」的既有逻辑原样
     // 作用在**凝聚后**的保留自由度系统上（推导见 `crate::mpc` 文档 §2）。
     let mut f_mpc = vec![0.0f64; n];
-    let (asm, sys_to_dof, ns) = match &mpc {
-        None => (asm, sys_to_dof, ns),
+    let (asm, sys_to_dof, ns, mpc_rows) = match &mpc {
+        None => (asm, sys_to_dof, ns, Vec::new()),
         Some(red) => {
             // 4a. 保留（非从）系统自由度：凝聚后方程组的未知量
             let mut red_of_sys = vec![usize::MAX; ns];
@@ -832,7 +882,22 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
                 }
             }
 
-            (reduced, red_to_dof, nr)
+            // 4g. 记录 T 的行（全局自由度坐标），供复用分解的多右端项求解使用
+            let rows_global: Vec<(usize, Vec<(usize, f64)>)> = sys_to_dof
+                .iter()
+                .enumerate()
+                .map(|(si, &gi)| {
+                    (
+                        gi,
+                        rows[si]
+                            .iter()
+                            .map(|&(m, c)| (red_to_dof[m], c))
+                            .collect(),
+                    )
+                })
+                .collect();
+
+            (reduced, red_to_dof, nr, rows_global)
         }
     };
 
@@ -850,6 +915,8 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
         assembly_ms,
         f_mpc,
         mpc,
+        mpc_rows,
+        dof_in_system,
     })
 }
 
@@ -865,6 +932,42 @@ fn expand_symmetric(asm: &CooAssembler) -> CooAssembler {
     out
 }
 
+/// 约束后的刚度矩阵（下三角 CSC）：剔除含约束自由度的耦合，固定自由度换成单位行。
+///
+/// [`solve_with_ldlt`] 与复用分解的 [`assemble_and_factor`] 共用这段**逐位相同**
+/// 的约束施加逻辑（修改之一必须同步修改另一条路径）。
+fn constrained_csc(assembly: &Assembly) -> (Vec<usize>, Vec<usize>, Vec<f64>) {
+    let ns = assembly.ns;
+    let full = expand_symmetric(&assembly.asm);
+    let mut constrained = CooAssembler::new(ns);
+    for &(i, j, v) in full.entries.iter() {
+        let gi = assembly.sys_to_dof[i];
+        let gj = assembly.sys_to_dof[j];
+        if assembly.fixed[gi] || assembly.fixed[gj] {
+            continue;
+        }
+        constrained.add(i, j, v);
+    }
+    for (si, &gi) in assembly.sys_to_dof.iter().enumerate() {
+        if assembly.fixed[gi] {
+            constrained.add(si, si, 1.0);
+        }
+    }
+    constrained.to_csc()
+}
+
+/// LDL^T 的节点图最小度排序（`ns % ndf == 0` 时按节点重排，否则自然序）。
+fn ldlt_perm(model: &Model, ns: usize, col_ptr: &[usize], row_idx: &[usize]) -> Vec<usize> {
+    let ndf = model.ndf;
+    if ns % ndf == 0 {
+        let adj = fem_linalg::ordering::node_graph(ns, ndf, col_ptr, row_idx);
+        let node_order = fem_linalg::ordering::min_degree_order(ns / ndf, &adj);
+        fem_linalg::ordering::node_order_to_dof(&node_order, ndf)
+    } else {
+        (0..ns).collect()
+    }
+}
+
 /// 对称稀疏 LDL^T 求解路径。
 ///
 /// 与通用 LU 的差别：只处理下三角（对称存储），分解运算量约减半；
@@ -873,7 +976,7 @@ fn solve_with_ldlt(model: &Model, assembly: &Assembly) -> Result<LinearResult> {
     let Assembly {
         asm,
         sys_to_dof,
-        fixed,
+        fixed: _,
         f_applied: _,
         f_equiv: _,
         mass,
@@ -885,29 +988,15 @@ fn solve_with_ldlt(model: &Model, assembly: &Assembly) -> Result<LinearResult> {
         spring_k: _,
         f_mpc: _,
         mpc: _,
+        mpc_rows: _,
+        dof_in_system: _,
     } = assembly;
     let (n, ns) = (*n, *ns);
     let t_total = Instant::now();
-    let ndf = model.ndf;
 
     // 约束：剔除含约束自由度的耦合，固定自由度用单位行
     let t1 = Instant::now();
-    let full = expand_symmetric(asm);
-    let mut constrained = CooAssembler::new(ns);
-    for &(i, j, v) in full.entries.iter() {
-        let gi = sys_to_dof[i];
-        let gj = sys_to_dof[j];
-        if fixed[gi] || fixed[gj] {
-            continue;
-        }
-        constrained.add(i, j, v);
-    }
-    for (si, &gi) in sys_to_dof.iter().enumerate() {
-        if fixed[gi] {
-            constrained.add(si, si, 1.0);
-        }
-    }
-    let (col_ptr, row_idx, values) = constrained.to_csc();
+    let (col_ptr, row_idx, values) = constrained_csc(assembly);
     let csc_ms = t1.elapsed().as_secs_f64() * 1e3;
 
     let mut rhs = vec![0.0f64; ns];
@@ -935,13 +1024,7 @@ fn solve_with_ldlt(model: &Model, assembly: &Assembly) -> Result<LinearResult> {
 
     // 排序：节点图最小度
     let t2 = Instant::now();
-    let perm = if ns % ndf == 0 {
-        let adj = fem_linalg::ordering::node_graph(ns, ndf, &col_ptr, &row_idx);
-        let node_order = fem_linalg::ordering::min_degree_order(ns / ndf, &adj);
-        fem_linalg::ordering::node_order_to_dof(&node_order, ndf)
-    } else {
-        (0..ns).collect::<Vec<_>>()
-    };
+    let perm = ldlt_perm(model, ns, &col_ptr, &row_idx);
     let symbolic_ms = t2.elapsed().as_secs_f64() * 1e3;
 
     // 分解 + 求解
@@ -964,7 +1047,7 @@ fn solve_with_ldlt(model: &Model, assembly: &Assembly) -> Result<LinearResult> {
 
     // 反力 / 弹簧力 / MPC 约束力 / 逐单元端力（统一口径，见 recover_results）
     let (reactions, spring_forces, element_forces, mpc_forces) =
-        recover_results(model, assembly, &solution)?;
+        recover_results(model, assembly, &assembly.f_applied, &solution)?;
 
     Ok(LinearResult {
         displacements: solution,
@@ -987,6 +1070,210 @@ fn solve_with_ldlt(model: &Model, assembly: &Assembly) -> Result<LinearResult> {
             iterations: 0,
             relative_residual: 0.0,
         },
+    })
+}
+
+/// 一次装配 + 一次 LDLᵀ 分解、可对多个右端项复用的线性系统。
+///
+/// # 用途
+///
+/// 影响线 / 移动荷载包络的本质是**同一刚度矩阵、不同荷载位置**的一系列线性解。
+/// 朴素的 [`solve_linear`] 每次都会重新装配、重新符号分析、重新数值分解；
+/// 而这里把"装配 + 约束 + 排序 + 分解"只做一次，之后每个荷载工况只做
+/// **一次前代/回代**（外加反力/端力恢复）。
+///
+/// # 性能边界
+///
+/// 分解次数恒为 **1**，回代次数 = [`FactoredSystem::solve`] 的调用次数
+/// （= 路径点数）。因此总代价是
+/// `O(装配 + 分解) + O(路径点数 × 回代)`，**不是** `O(路径点数 × 分解)`。
+/// 对稀疏 LDLᵀ，回代远快于分解，路径点数越多收益越大。
+///
+/// # 语义
+///
+/// 构造时用 `gravity` 装配**基准荷载**（自重；`gravity = 0` 时为零荷载）。
+/// 每次 [`FactoredSystem::solve`] 在基准之上叠加该工况的集中荷载：
+///
+/// ```text
+///   (K_约束) · u = f_applied(自重) + extra(本工况集中荷载) + f_equiv(分布荷载)
+/// ```
+///
+/// 于是"自重态 + 移动荷载响应"由线性叠加自动成立（见 `crate::influence`）。
+///
+/// # 限制
+///
+/// * 只对**线性**问题成立：刚度矩阵在装配时冻结；几何/材料非线性下叠加原理
+///   不成立，必须逐工况重算（本类型不提供）；
+/// * 模型自重在装配时固化，不能事后更换 `gravity`（请重新构造）。
+pub struct FactoredSystem {
+    /// 装配结果（刚度 / 约束 / 弹簧 / MPC / 基准荷载）
+    assembly: Assembly,
+    /// 约束后刚度矩阵的 LDLᵀ 分解（整个生命周期只分解一次）
+    factors: fem_linalg::ldlt::Ldlt,
+    /// 总自由度数
+    n: usize,
+    /// 系统自由度数（约束后方程组的阶数）
+    ns: usize,
+    /// 约束后 CSC 的非零元数（填充率诊断）
+    nnz_a: usize,
+    /// 全局自由度是否进入（MPC 消元前的）方程组（荷载校验用，口径同装配层）
+    dof_in_system: Vec<bool>,
+    /// 已完成的回代次数（性能 / 测试证据）
+    solves: std::cell::Cell<usize>,
+}
+
+impl FactoredSystem {
+    /// 总自由度数（模型级）。
+    pub fn n_dofs(&self) -> usize {
+        self.n
+    }
+
+    /// 进入方程组的自由度数（约束后阶数）。
+    pub fn n_system_dofs(&self) -> usize {
+        self.ns
+    }
+
+    /// 刚度矩阵的**数值分解次数**（恒为 1；测试与性能证据用）。
+    pub fn n_factorizations(&self) -> usize {
+        1
+    }
+
+    /// 已完成的**前代/回代次数**（每个荷载工况一次）。
+    pub fn n_solves(&self) -> usize {
+        self.solves.get()
+    }
+
+    /// 求解一个荷载工况（在装配时的基准荷载之上叠加 `loads`），返回完整结果。
+    ///
+    /// 只做一次前代/回代 + 反力/端力恢复；**不**重新装配、**不**重新分解。
+    /// 荷载校验口径与 [`solve_linear`] 一致：未知节点 / 分量越界 / 荷载施加在
+    /// 无效自由度上都会显式报错。
+    pub fn solve(&self, model: &Model, loads: &Loads) -> Result<LinearResult> {
+        let n = self.n;
+        let t_total = Instant::now();
+
+        // ---- 1. 追加集中荷载（全局自由度坐标，与装配层同一套校验）
+        let mut extra = vec![0.0f64; n];
+        for (&(node, comp), &value) in loads.iter() {
+            let pos = model.node_pos(node)?;
+            if comp >= model.ndf {
+                return Err(FemError::Dimension(format!(
+                    "load component {comp} exceeds ndf {}",
+                    model.ndf
+                )));
+            }
+            let d = model.dof_index(pos, comp);
+            if !self.dof_in_system[d] {
+                return Err(FemError::Invalid(format!(
+                    "荷载施加在无效自由度上（节点 {node} 分量 {comp}）：\
+                     该自由度被端部释放或无任何单元使用"
+                )));
+            }
+            extra[d] += value;
+        }
+
+        // ---- 2. 右端项（约束自由度换成指定位移值 + 指定位移耦合项修正）
+        let mut f_applied = self.assembly.f_applied.clone();
+        for (d, e) in extra.iter().enumerate() {
+            f_applied[d] += *e;
+        }
+        let load_rhs = self.assembly.load_rhs(&extra);
+        let mut rhs = vec![0.0f64; self.ns];
+        for (si, &gi) in self.assembly.sys_to_dof.iter().enumerate() {
+            rhs[si] = match self.assembly.prescribed[gi] {
+                Some(v) => v,
+                None => load_rhs[gi],
+            };
+        }
+        for &(i, j, v) in self.assembly.asm.entries.iter() {
+            let gi = self.assembly.sys_to_dof[i];
+            let gj = self.assembly.sys_to_dof[j];
+            match (self.assembly.prescribed[gi], self.assembly.prescribed[gj]) {
+                (None, Some(vj)) => rhs[i] -= v * vj,
+                (Some(vi), None) => rhs[j] -= v * vi,
+                _ => {}
+            }
+        }
+
+        // ---- 3. 前代/回代（复用分解）
+        let t_solve = Instant::now();
+        let mut sol = rhs;
+        self.factors.solve(&mut sol)?;
+        let solve_ms = t_solve.elapsed().as_secs_f64() * 1e3;
+
+        let mut solution = vec![0.0f64; n];
+        for (si, &gi) in self.assembly.sys_to_dof.iter().enumerate() {
+            solution[gi] = sol[si];
+        }
+        // MPC 从自由度回代：u_s = Σ coef·u_master + rhs
+        if let Some(red) = &self.assembly.mpc {
+            red.expand(&mut solution);
+        }
+        self.solves.set(self.solves.get() + 1);
+
+        // ---- 4. 反力 / 弹簧力 / MPC 约束力 / 逐单元端力
+        let (reactions, spring_forces, element_forces, mpc_forces) =
+            recover_results(model, &self.assembly, &f_applied, &solution)?;
+
+        Ok(LinearResult {
+            displacements: solution,
+            reactions,
+            spring_forces,
+            mpc_forces,
+            element_forces,
+            mass: self.assembly.mass.clone(),
+            n_dofs: n,
+            n_system_dofs: self.ns,
+            timing: Timing {
+                // 本次调用没有装配/分解；只有回代 + 恢复
+                assembly_ms: 0.0,
+                csc_ms: 0.0,
+                symbolic_ms: 0.0,
+                numeric_ms: 0.0,
+                solve_ms,
+                total_ms: t_total.elapsed().as_secs_f64() * 1e3,
+                nnz: self.factors.nnz_l() + self.ns,
+                fill_ratio: (self.factors.nnz_l() + self.ns) as f64
+                    / (self.nnz_a.max(1)) as f64,
+                iterations: 0,
+                relative_residual: 0.0,
+            },
+        })
+    }
+}
+
+/// 装配并对**约束后的刚度矩阵**做一次 LDLᵀ 分解，供多右端项复用。
+///
+/// `gravity` 决定装配时的基准荷载（自重；`0` = 无）。之后每次
+/// [`FactoredSystem::solve`] 只做一次前代/回代 —— 影响线 / 移动荷载包络的
+/// 性能就建立在这上面（见 `crate::influence` 模块文档）。
+///
+/// 与 [`solve_linear_with`] 的数值路径**逐位一致**：约束处理（剔除耦合 +
+/// 单位行）、排序、分解与回代共用同一套函数（[`constrained_csc`] +
+/// [`ldlt_perm`] + `Ldlt`），区别只是"分解与回代被拆开"。
+pub fn assemble_and_factor(model: &Model, gravity: f64) -> Result<FactoredSystem> {
+    let assembly = assemble(model, &Loads::new(), gravity)?;
+    let (col_ptr, row_idx, values) = constrained_csc(&assembly);
+    let perm = ldlt_perm(model, assembly.ns, &col_ptr, &row_idx);
+    let factors = fem_linalg::ldlt::Ldlt::factorize(
+        assembly.ns,
+        &col_ptr,
+        &row_idx,
+        &values,
+        Some(&perm),
+    )?;
+    let n = assembly.n;
+    let ns = assembly.ns;
+    let nnz_a = values.len();
+    let dof_in_system = assembly.dof_in_system.clone();
+    Ok(FactoredSystem {
+        assembly,
+        factors,
+        n,
+        ns,
+        nnz_a,
+        dof_in_system,
+        solves: std::cell::Cell::new(0),
     })
 }
 
@@ -1025,6 +1312,8 @@ fn solve_with_block_amg(
         spring_k: _,
         f_mpc: _,
         mpc: _,
+        mpc_rows: _,
+        dof_in_system: _,
     } = assembly;
     let (n, ns) = (*n, *ns);
     let t_total = Instant::now();
@@ -1114,7 +1403,7 @@ fn solve_with_block_amg(
 
     // 反力 / 弹簧力 / MPC 约束力 / 逐单元端力：与直接法完全一致
     let (reactions, spring_forces, element_forces, mpc_forces) =
-        recover_results(model, assembly, &solution)?;
+        recover_results(model, assembly, &assembly.f_applied, &solution)?;
 
     Ok(LinearResult {
         displacements: solution,
@@ -1233,6 +1522,8 @@ fn solve_with_assembly(
         spring_k: _,
         f_mpc: _,
         mpc: _,
+        mpc_rows: _,
+        dof_in_system: _,
     } = assembly;
     let n = *n;
     let ns = *ns;
@@ -1409,7 +1700,7 @@ fn solve_with_assembly(
 
     // ---- 6. 反力 / 弹簧力 / MPC 约束力 / 逐单元端力（统一口径，见 recover_results）
     let (reactions, spring_forces, element_forces, mpc_forces) =
-        recover_results(model, assembly, &solution)?;
+        recover_results(model, assembly, &assembly.f_applied, &solution)?;
 
     Ok(LinearResult {
         displacements: solution,

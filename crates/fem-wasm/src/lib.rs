@@ -2022,6 +2022,327 @@ impl FemModel {
         el.validate().map_err(to_js_error)?;
         self.inner.add_element(Box::new(el)).map_err(to_js_error)
     }
+
+    /// **影响线**：单位荷载沿 `path` 移动时，若干响应量随位置的变化。
+    ///
+    /// 对每个路径结点 `path[k]`，在全局自由度分量 `comp` 上施加
+    /// `sign·1.0` 的集中荷载，解一次线性问题并提取 `responses`。
+    /// 刚度矩阵只**装配 + 分解一次**，每个路径位置只做一次前代/回代
+    /// （内核 `influence` 模块文档有完整的性能边界说明）。
+    ///
+    /// ## 参数
+    ///
+    /// * `path` —— `Uint32Array`，移动单位荷载经过的结点序列（不能为空）；
+    /// * `comp` —— 施加的全局自由度分量（`0..ndf`；2D 框架竖向荷载用 `1`）；
+    /// * `sign` —— 单位荷载符号（竖向向下取 `-1.0`，全局 y 向上为正）；
+    /// * `responses` —— 响应对象数组，元素形如：
+    ///   ```js
+    ///   { kind: 'displacement', node, comp }  // 结点位移分量
+    ///   { kind: 'reaction',     node, comp }  // 支座反力分量
+    ///   { kind: 'endForce',     element, index } // 单元局部端力分量
+    ///   ```
+    ///   端力符号见内核 `analysis::ElementForces`（2D 框架左单元 `index = 5`
+    ///   是右端截面正弯矩）。
+    /// * `gravity` —— 可选，自重基准（`m/s²`）。省略 / `undefined` → `0`。
+    ///   `gravity ≠ 0` 时每个位置的响应 = **自重态 + 单位荷载响应**；
+    ///   纯影响线传 0（见内核 `influence` 模块文档"gravity 语义"）。
+    ///
+    /// ## 返回
+    ///
+    /// `InfluenceLine[]`（当前实现恒为单元素；`values[k]` 是长度为
+    /// `responses.length` 的 `Float64Array`，`stations[k]` 是加载结点；
+    /// 另附 `factorizations`（恒为 1）与 `substitutions`（= 路径点数）作为
+    /// 分解复用的性能证据）。
+    ///
+    /// ## 错误（带稳定错误码的 JS 异常）
+    ///
+    /// 空路径 / `sign` 非有限 → `INVALID_MODEL`；`comp` 越界 / 端力下标越界 →
+    /// `DIMENSION_MISMATCH`；未知结点 → `UNKNOWN_NODE`；未知单元 →
+    /// `UNKNOWN_ELEMENT`；响应对象缺字段 / 未知 `kind` → `INVALID_MODEL`。
+    ///
+    /// ⚠️ 只对**线性**问题有效；非线性模型请逐位置重做非线性求解（不支持）。
+    #[wasm_bindgen(js_name = solveInfluenceLines)]
+    pub fn solve_influence_lines_js(
+        &self,
+        path: &[u32],
+        comp: u32,
+        sign: f64,
+        responses: JsValue,
+        gravity: Option<f64>,
+    ) -> Result<JsValue, wasm_bindgen::JsError> {
+        // 可选参数：JS 省略 / undefined / null → None → 0
+        let gravity = gravity.unwrap_or(0.0);
+        let responses = parse_influence_responses(&responses)?;
+        let request = fem_core::influence::InfluenceRequest {
+            path: path.to_vec(),
+            comp: comp as usize,
+            sign,
+            responses,
+        };
+        let (lines, stats) =
+            fem_core::influence::solve_influence_lines_with_stats(&self.inner, gravity, &request)
+                .map_err(to_js_error)?;
+        Ok(influence_lines_to_js(&lines, stats))
+    }
+
+    /// **移动荷载包络**：一列车沿 `path` 逐个结点前进，逐响应取最大/最小值。
+    ///
+    /// 第 `k` 个行进位置把车辆 `j`（`convoy[j] = [结点偏移, 幅值]`）放在
+    /// `path[k + offset_j]`，幅值 `sign·magnitude_j`；越界车辆被忽略并计入
+    /// `truncatedPositions`。刚度矩阵只**装配 + 分解一次**。
+    ///
+    /// ## 参数
+    ///
+    /// * `path` —— `Uint32Array`，列车前进经过的结点序列；
+    /// * `comp` / `sign` —— 同 [`Self::solve_influence_lines_js`]；
+    /// * `convoy` —— `[结点偏移, 幅值]` 二元数组的数组，例如 2 辆车相距 2 个
+    ///   结点、各 1 N：`[[0, 1], [2, 1]]`；
+    /// * `responses` —— 同 [`Self::solve_influence_lines_js`]；
+    /// * `gravity` —— 可选自重基准（省略 / `undefined` → `0`）。
+    ///
+    /// ## 返回
+    ///
+    /// `MovingLoadEnvelope`：
+    /// * `max` / `min` —— `Float64Array`，逐响应极值（含符号；含自重基准）；
+    /// * `maxAt` / `minAt` —— `Uint32Array`，取到极值时**第一辆车**所在结点
+    ///   （并列时返回第一个严格更优的位置，浮点并列可能落在任一并列位置）；
+    /// * `stations` / `values` —— 实际参与包络的每个行进位置及其响应向量
+    ///   （诊断用；与 `max`/`min` 同一次求解）；
+    /// * `truncatedPositions` —— 至少一辆车越出路径末端的位置数；
+    /// * `factorizations` / `substitutions` —— 分解次数（恒为 1）与回代次数
+    ///   （= 参与包络的行进位置数），性能证据。
+    ///
+    /// ## 错误
+    ///
+    /// 同影响线；另外 `convoy` 为空、`convoy` 元素不是 `[offset, magnitude]`
+    /// 二元组、幅值非有限、**所有车辆在所有位置都越界** → `INVALID_MODEL`。
+    ///
+    /// ⚠️ 只对**线性**问题有效（原因同影响线）。
+    #[wasm_bindgen(js_name = solveMovingEnvelope)]
+    pub fn solve_moving_envelope_js(
+        &self,
+        path: &[u32],
+        comp: u32,
+        sign: f64,
+        convoy: JsValue,
+        responses: JsValue,
+        gravity: Option<f64>,
+    ) -> Result<JsValue, wasm_bindgen::JsError> {
+        let gravity = gravity.unwrap_or(0.0);
+        let convoy = parse_convoy(&convoy)?;
+        let responses = parse_influence_responses(&responses)?;
+        let request = fem_core::influence::MovingLoadRequest {
+            path: path.to_vec(),
+            comp: comp as usize,
+            sign,
+            convoy,
+            responses,
+        };
+        let (envelope, stats) =
+            fem_core::influence::solve_moving_envelope_with_stats(&self.inner, gravity, &request)
+                .map_err(to_js_error)?;
+        Ok(moving_envelope_to_js(&envelope, stats))
+    }
+}
+
+// ===========================================================================
+// 影响线 / 移动荷载包络：JS 对象 ⇄ 内核结构的转换
+// ===========================================================================
+
+/// 读一个 JS 对象的字段（缺失 / 反射失败 → `INVALID_MODEL`）。
+fn js_field(obj: &JsValue, key: &str, what: &str) -> Result<JsValue, wasm_bindgen::JsError> {
+    js_sys::Reflect::get(obj, &JsValue::from_str(key)).map_err(|_| {
+        wasm_bindgen::JsError::new(&format!(
+            "[INVALID_MODEL] {what} 缺少字段 \"{key}\"（应为数字 / 字符串）"
+        ))
+    })
+}
+
+/// 读一个非负整数字段（`node` / `comp` / `element` / `index` / 偏移）。
+fn js_u32_field(
+    obj: &JsValue,
+    key: &str,
+    what: &str,
+) -> Result<u32, wasm_bindgen::JsError> {
+    let v = js_field(obj, key, what)?;
+    let f = v.as_f64().ok_or_else(|| {
+        wasm_bindgen::JsError::new(&format!(
+            "[INVALID_MODEL] {what}.\"{key}\" 必须是数字（非负整数）"
+        ))
+    })?;
+    if !f.is_finite() || f < 0.0 || f.fract() != 0.0 || f > u32::MAX as f64 {
+        return Err(wasm_bindgen::JsError::new(&format!(
+            "[INVALID_MODEL] {what}.\"{key}\" 必须是非负整数，实际 {f}"
+        )));
+    }
+    Ok(f as u32)
+}
+
+/// 解析 `responses` 小对象数组 → 内核响应描述。
+fn parse_influence_responses(
+    v: &JsValue,
+) -> Result<Vec<fem_core::influence::InfluenceResponse>, wasm_bindgen::JsError> {
+    use fem_core::influence::InfluenceResponse;
+    if !js_sys::Array::is_array(v) {
+        return Err(wasm_bindgen::JsError::new(
+            "[INVALID_MODEL] responses 必须是数组（元素为 { kind, ... } 小对象）",
+        ));
+    }
+    let arr = js_sys::Array::from(v);
+    let mut out = Vec::with_capacity(arr.length() as usize);
+    for i in 0..arr.length() {
+        let obj = arr.get(i);
+        if obj.is_null() || obj.is_undefined() || !obj.is_object() {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[INVALID_MODEL] responses[{i}] 必须是对象"
+            )));
+        }
+        let what = format!("responses[{i}]");
+        let kind_val = js_field(&obj, "kind", &what)?;
+        let kind = kind_val.as_string().ok_or_else(|| {
+            wasm_bindgen::JsError::new(&format!(
+                "[INVALID_MODEL] {what}.kind 必须是字符串"
+            ))
+        })?;
+        let r = match kind.as_str() {
+            "displacement" => InfluenceResponse::Displacement {
+                node: js_u32_field(&obj, "node", &what)?,
+                comp: js_u32_field(&obj, "comp", &what)? as usize,
+            },
+            "reaction" => InfluenceResponse::Reaction {
+                node: js_u32_field(&obj, "node", &what)?,
+                comp: js_u32_field(&obj, "comp", &what)? as usize,
+            },
+            "endForce" => InfluenceResponse::EndForce {
+                element: js_u32_field(&obj, "element", &what)?,
+                index: js_u32_field(&obj, "index", &what)? as usize,
+            },
+            other => {
+                return Err(wasm_bindgen::JsError::new(&format!(
+                    "[INVALID_MODEL] {what}.kind = \"{other}\" 未知：只支持 \
+                     \"displacement\" / \"reaction\" / \"endForce\""
+                )))
+            }
+        };
+        out.push(r);
+    }
+    Ok(out)
+}
+
+/// 解析 `convoy`：`[[结点偏移, 幅值], ...]`。
+fn parse_convoy(v: &JsValue) -> Result<Vec<(usize, f64)>, wasm_bindgen::JsError> {
+    if !js_sys::Array::is_array(v) {
+        return Err(wasm_bindgen::JsError::new(
+            "[INVALID_MODEL] convoy 必须是数组（元素为 [结点偏移, 幅值] 二元组）",
+        ));
+    }
+    let arr = js_sys::Array::from(v);
+    let mut out = Vec::with_capacity(arr.length() as usize);
+    for i in 0..arr.length() {
+        let pair = arr.get(i);
+        if !js_sys::Array::is_array(&pair) {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[INVALID_MODEL] convoy[{i}] 必须是 [结点偏移, 幅值] 二元数组"
+            )));
+        }
+        let pair = js_sys::Array::from(&pair);
+        if pair.length() != 2 {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[INVALID_MODEL] convoy[{i}] 长度必须是 2（[结点偏移, 幅值]），实际 {}",
+                pair.length()
+            )));
+        }
+        let what = format!("convoy[{i}]");
+        // 数组元素用 `Array::get` 读取
+        let off_v = pair.get(0);
+        let mag_v = pair.get(1);
+        let off_f = off_v.as_f64().ok_or_else(|| {
+            wasm_bindgen::JsError::new(&format!(
+                "[INVALID_MODEL] {what}[0]（结点偏移）必须是数字"
+            ))
+        })?;
+        if !off_f.is_finite() || off_f < 0.0 || off_f.fract() != 0.0 || off_f > u32::MAX as f64 {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[INVALID_MODEL] {what}[0]（结点偏移）必须是非负整数，实际 {off_f}"
+            )));
+        }
+        let mag = mag_v.as_f64().ok_or_else(|| {
+            wasm_bindgen::JsError::new(&format!(
+                "[INVALID_MODEL] {what}[1]（幅值）必须是数字"
+            ))
+        })?;
+        out.push((off_f as usize, mag));
+    }
+    Ok(out)
+}
+
+/// 影响线数组 → `InfluenceLine[]`（`values` 为 `Float64Array[]`，`stations` 为 `Uint32Array`）。
+fn influence_lines_to_js(
+    lines: &[fem_core::influence::InfluenceLine],
+    stats: fem_core::influence::SolveStats,
+) -> JsValue {
+    let out = js_sys::Array::new();
+    for line in lines {
+        let obj = js_sys::Object::new();
+        let values = js_sys::Array::new();
+        for v in &line.values {
+            values.push(&Float64Array::from(&v[..]));
+        }
+        let _ = js_sys::Reflect::set(&obj, &JsValue::from_str("values"), &values);
+        let _ = js_sys::Reflect::set(
+            &obj,
+            &JsValue::from_str("stations"),
+            &Uint32Array::from(&line.stations[..]),
+        );
+        // 性能证据：刚度矩阵分解次数（恒为 1）与回代次数（= 路径点数）
+        let _ = js_sys::Reflect::set(
+            &obj,
+            &JsValue::from_str("factorizations"),
+            &JsValue::from_f64(stats.factorizations as f64),
+        );
+        let _ = js_sys::Reflect::set(
+            &obj,
+            &JsValue::from_str("substitutions"),
+            &JsValue::from_f64(stats.substitutions as f64),
+        );
+        out.push(&obj);
+    }
+    out.into()
+}
+
+/// 移动荷载包络 → JS 对象（camelCase 字段，与其它结果对象一致）。
+fn moving_envelope_to_js(
+    env: &fem_core::influence::MovingLoadEnvelope,
+    stats: fem_core::influence::SolveStats,
+) -> JsValue {
+    let obj = js_sys::Object::new();
+    let values = js_sys::Array::new();
+    for v in &env.values {
+        values.push(&Float64Array::from(&v[..]));
+    }
+    let set = |key: &str, v: &JsValue| {
+        let _ = js_sys::Reflect::set(&obj, &JsValue::from_str(key), v);
+    };
+    set("max", &Float64Array::from(&env.max[..]).into());
+    set("min", &Float64Array::from(&env.min[..]).into());
+    set("maxAt", &Uint32Array::from(&env.max_at[..]).into());
+    set("minAt", &Uint32Array::from(&env.min_at[..]).into());
+    set("stations", &Uint32Array::from(&env.stations[..]).into());
+    set("values", &values.into());
+    set(
+        "truncatedPositions",
+        &JsValue::from_f64(env.truncated_positions as f64),
+    );
+    // 性能证据：分解次数（恒为 1）与回代次数（= 参与包络的行进位置数）
+    set(
+        "factorizations",
+        &JsValue::from_f64(stats.factorizations as f64),
+    );
+    set(
+        "substitutions",
+        &JsValue::from_f64(stats.substitutions as f64),
+    );
+    obj.into()
 }
 
 /// 静力线性分析结果。
