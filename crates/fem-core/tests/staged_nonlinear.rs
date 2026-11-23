@@ -14,7 +14,10 @@
 
 use fem_core::analysis::Loads;
 use fem_core::element::frame3d::Frame3D;
+use fem_core::element::frame3d_corotational::Frame3DCorotational;
+use fem_core::element::frame3d_plastic::Frame3DPlastic;
 use fem_core::element::truss::Truss;
+use fem_core::element::{ElemCtx, Element};
 use fem_core::model::Model;
 use fem_core::nonlinear::{solve_static_nonlinear, NonlinearOptions};
 use fem_core::staged::{
@@ -47,6 +50,36 @@ fn equivalent_nonlinear_options(o: &StagedNonlinearOptions) -> NonlinearOptions 
 fn dof(model: &Model, node: u32, comp: usize) -> usize {
     let pos = model.node_pos(node).unwrap();
     model.dof_index(pos, comp)
+}
+
+/// 该单元在位移 `u` 下的**全局分量**内力（`tangent` 的返回值，用于取杆端弯矩；
+/// 对 `u_act = 0` 的阶段 0 单元，直接用总位移即可）。
+fn element_global_force(model: &Model, u: &[f64], id: u32) -> Vec<f64> {
+    let el = model
+        .elements
+        .iter()
+        .find(|e| e.id() == id)
+        .unwrap_or_else(|| panic!("没有单元 {id}"));
+    let coords = model.element_coords(el.as_ref()).unwrap();
+    let dof_index = model.element_dof_indices(el.as_ref()).unwrap();
+    let ctx = ElemCtx {
+        coords: &coords,
+        u,
+        dof_index: &dof_index,
+    };
+    let (_k, f) = el.tangent(&ctx).unwrap();
+    f
+}
+
+/// 单元已提交的跨阶段状态（`export_stage_state`）。
+fn element_stage_state(model: &Model, id: u32) -> Vec<f64> {
+    let el = model
+        .elements
+        .iter()
+        .find(|e| e.id() == id)
+        .unwrap_or_else(|| panic!("没有单元 {id}"));
+    el.export_stage_state()
+        .unwrap_or_else(|| panic!("单元 {id} 没有跨阶段状态"))
 }
 
 fn assert_close(actual: f64, expected: f64, tol: f64, what: &str) {
@@ -279,6 +312,450 @@ fn three_stage_cantilever_matches_linear_superposition() {
 }
 
 // ======================================================================
+// 验收 3：几何非线性 + 阶段
+// ======================================================================
+
+/// 两层柱：A(0,0,0) 固定 — B(0,0,3) — C(0,0,6)。
+/// 阶段 1：下柱 + B 处水平力 H；阶段 2：上柱 + C 处水平力 H 与轴力 P。
+fn two_story(corotational: bool, staged: bool) -> (Vec<Model>, Vec<Loads>) {
+    let e = 200e9;
+    let (a, iy, iz, j, nu) = (0.02, 2e-4, 2e-4, 1e-4, 0.3);
+    let mk = |id: u32, n1: u32, n2: u32| -> Box<dyn Element> {
+        if corotational {
+            Box::new(Frame3DCorotational::new(id, [n1, n2], e, nu, a, iy, iz, j))
+        } else {
+            Box::new(Frame3D::new(id, [n1, n2], e, nu, a, iy, iz, j).with_euler_bernoulli())
+        }
+    };
+    let mut models: Vec<Model> = Vec::new();
+    let mut loads: Vec<Loads> = Vec::new();
+    let n_stages = if staged { 2 } else { 1 };
+    for s in 0..n_stages {
+        let mut m = Model::new(6);
+        m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+        m.add_node(2, [0.0, 0.0, 3.0]).unwrap();
+        m.add_node(3, [0.0, 0.0, 6.0]).unwrap();
+        m.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+        m.add_element(mk(1, 1, 2)).unwrap();
+        let mut l = Loads::new();
+        if staged {
+            if s == 0 {
+                l.insert((2, 0), 5_000.0);
+            } else {
+                m.add_element(mk(2, 2, 3)).unwrap();
+                l.insert((3, 0), 5_000.0);
+                l.insert((3, 2), -200_000.0);
+            }
+        } else {
+            m.add_element(mk(2, 2, 3)).unwrap();
+            l.insert((2, 0), 5_000.0);
+            l.insert((3, 0), 5_000.0);
+            l.insert((3, 2), -200_000.0);
+        }
+        models.push(m);
+        loads.push(l);
+    }
+    (models, loads)
+}
+
+#[test]
+fn geometric_nonlinear_staged_differs_from_one_shot_and_from_linear() {
+    let run = |corotational: bool, staged: bool| {
+        let (models, loads) = two_story(corotational, staged);
+        let stages: Vec<StagedNonlinearStage<'_>> = models
+            .iter()
+            .zip(loads.iter())
+            .map(|(m, l)| StagedNonlinearStage {
+                model: m,
+                loads: l,
+                gravity: 0.0,
+            })
+            .collect();
+        let r = solve_staged_nonlinear(&stages, &opts(60, 1e-10, 4)).unwrap();
+        assert!(r.converged);
+        let last = r.stages.last().unwrap();
+        let model = models.last().unwrap();
+        // 下柱顶（节点 B）绕全局 y 的杆端弯矩（下柱 id = 1 的第 2 个节点）
+        let f = element_global_force(model, &last.displacements, 1);
+        let m_b = f[6 + 4].abs();
+        let tip_x = last.displacements[dof(model, 3, 0)];
+        (m_b, tip_x)
+    };
+
+    let (m_gn_staged, tip_gn_staged) = run(true, true);
+    let (m_gn_oneshot, tip_gn_oneshot) = run(true, false);
+    let (m_lin_staged, tip_lin_staged) = run(false, true);
+
+    // 1) 施工完成态 ≠ 一次性加载（几何非线性下路径相关）
+    let d_one = (m_gn_staged - m_gn_oneshot).abs() / m_gn_oneshot;
+    assert!(
+        d_one > 1e-4,
+        "几何非线性下施工完成态与一次性加载应有可观测差异：staged = {m_gn_staged:.6e}, \
+         one-shot = {m_gn_oneshot:.6e}（相对差 {d_one:.3e}）"
+    );
+    // 2) 几何非线性放大二阶效应：下柱顶弯矩 / 柱顶侧移都比逐阶段线性大
+    assert!(
+        m_gn_staged > m_lin_staged,
+        "共旋应放大下柱顶弯矩：gn = {m_gn_staged:.6e}, linear = {m_lin_staged:.6e}"
+    );
+    assert!(
+        tip_gn_staged.abs() > tip_lin_staged.abs(),
+        "共旋应放大柱顶侧移：gn = {tip_gn_staged:.6e}, linear = {tip_lin_staged:.6e}"
+    );
+    // 3) 一次性几何非线性 vs 逐阶段线性（二阶效应 + 路径差异）
+    assert!(m_gn_oneshot > m_lin_staged);
+
+    println!(
+        "验收 3：下柱顶弯矩 GN-逐阶段 = {m_gn_staged:.10e} N·m，\
+         GN-一次性 = {m_gn_oneshot:.10e} N·m（相对差 {d_one:.3e}），\
+         线性-逐阶段 = {m_lin_staged:.10e} N·m（GN/线性 = {:.6}）；\
+         柱顶侧移 GN-逐阶段 = {tip_gn_staged:.10e} m（GN-一次性 = {tip_gn_oneshot:.10e} m），         线性-逐阶段 = {tip_lin_staged:.10e} m",
+        m_gn_staged / m_lin_staged
+    );
+}
+
+// ======================================================================
+// 验收 4：出生无应力（并联两柱 150/50）
+// ======================================================================
+
+/// 一维并联两柱：结点 1、3 固定，结点 2 自由；单元 10 = (1,2)、11 = (2,3)。
+fn parallel_columns() -> (Model, Model) {
+    let e = 200e9;
+    let a = 0.01;
+    let build = |extra_column: bool| {
+        let mut m = Model::new(1);
+        m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+        m.add_node(2, [3.0, 0.0, 0.0]).unwrap();
+        m.add_node(3, [0.0, 0.0, 0.0]).unwrap();
+        m.fix(1, &[0]).unwrap();
+        m.fix(3, &[0]).unwrap();
+        m.add_element(Box::new(Truss::new(10, [1, 2], e, a, 1)))
+            .unwrap();
+        if extra_column {
+            m.add_element(Box::new(Truss::new(11, [2, 3], e, a, 1)))
+                .unwrap();
+        }
+        m
+    };
+    (build(false), build(true))
+}
+
+#[test]
+fn birth_is_stress_free_parallel_columns_150_50() {
+    let (m1, m2) = parallel_columns();
+    let k = 200e9 * 0.01 / 3.0;
+    let mut l1 = Loads::new();
+    l1.insert((2, 0), 100.0);
+    let mut l2 = Loads::new();
+    l2.insert((2, 0), 100.0); // 第 2 阶段再施加 100（增量）
+
+    let r = solve_staged_nonlinear(
+        &[
+            StagedNonlinearStage {
+                model: &m1,
+                loads: &l1,
+                gravity: 0.0,
+            },
+            StagedNonlinearStage {
+                model: &m2,
+                loads: &l2,
+                gravity: 0.0,
+            },
+        ],
+        &opts(30, 1e-10, 1),
+    )
+    .unwrap();
+
+    // 阶段 1：u = F/k，反力 −100（支座对结构的力，沿全局 −x）
+    let u1 = r.stages[0].displacements[dof(&m1, 2, 0)];
+    assert_close(u1, 100.0 / k, 1e-12, "阶段 1 柱顶位移");
+    assert_close(r.stages[0].reactions[dof(&m1, 1, 0)], -100.0, 1e-12, "阶段 1 反力");
+
+    // 阶段 2：新柱出生无应力 ⇒ 反力 150/50（不是 100/100）
+    let u2 = r.stages[1].displacements[dof(&m2, 2, 0)];
+    assert_close(u2, 150.0 / k, 1e-12, "阶段 2 柱顶位移");
+    let r_base1 = r.stages[1].reactions[dof(&m2, 1, 0)].abs();
+    let r_base2 = r.stages[1].reactions[dof(&m2, 3, 0)].abs();
+    assert_close(r_base1, 150.0, 1e-12, "阶段 2 反力 1");
+    assert_close(r_base2, 50.0, 1e-12, "阶段 2 反力 2");
+    // 新柱（id 11）端力：轴向 50
+    let f11 = &r.stages[1]
+        .element_forces
+        .iter()
+        .find(|f| f.element_id == 11)
+        .unwrap()
+        .local;
+    assert_close(f11[0].abs(), 50.0, 1e-12, "新柱轴力");
+
+    // 反向对照：若把新柱的安装构形当成 u_act = 0（"出生即受力"），会得到
+    // 100/100 —— 这里证明本实现确实是 150/50。
+    assert!(
+        (r_base1 - 100.0).abs() > 1.0,
+        "若新柱出生时已带安装前的全部变形，反力会是 100/100"
+    );
+}
+
+#[test]
+fn newly_activated_member_has_exactly_zero_force_at_birth() {
+    // 第 2 阶段只加柱、不加载：结构停在上一阶段末构形，新柱内力**恰好 0**。
+    let (m1, m2) = parallel_columns();
+    let mut l1 = Loads::new();
+    l1.insert((2, 0), 100.0);
+    let l2 = Loads::new();
+    let r = solve_staged_nonlinear(
+        &[
+            StagedNonlinearStage {
+                model: &m1,
+                loads: &l1,
+                gravity: 0.0,
+            },
+            StagedNonlinearStage {
+                model: &m2,
+                loads: &l2,
+                gravity: 0.0,
+            },
+        ],
+        &opts(30, 1e-10, 1),
+    )
+    .unwrap();
+    // 位移不变（新柱零应力、结构本来就平衡）
+    assert_bits(
+        &r.stages[1].displacements,
+        &r.stages[0].displacements,
+        "加柱不加载时位移不变",
+    );
+    assert_eq!(r.stages[1].iterations, 0, "残差为零 ⇒ 不应有 Newton 迭代");
+    let f11 = &r.stages[1]
+        .element_forces
+        .iter()
+        .find(|f| f.element_id == 11)
+        .unwrap()
+        .local;
+    for (i, v) in f11.iter().enumerate() {
+        assert!(
+            v.abs() <= 1e-12,
+            "新柱出生瞬间内力必须为 0：f[{i}] = {v:.3e}"
+        );
+    }
+    assert_close(
+        r.stages[1].reactions[dof(&m2, 1, 0)].abs(),
+        100.0,
+        1e-12,
+        "原有柱仍承担全部荷载",
+    );
+    assert_close(
+        r.stages[1].reactions[dof(&m2, 3, 0)].abs(),
+        0.0,
+        1e-12,
+        "新柱反力为 0",
+    );
+}
+
+// ======================================================================
+// 验收 5：塑性状态跨阶段
+// ======================================================================
+
+fn plastic_column(load: f64, stages: bool) -> (Vec<Model>, Vec<Loads>, f64) {
+    let e = 200e9;
+    let (a, iy, iz, j, nu) = (0.02, 1e-4, 1e-4, 1e-4, 0.3);
+    let my = 1.2e5; // 塑性弯矩容量（绕局部 z）
+    let build = |ids: &[u32]| {
+        let mut m = Model::new(6);
+        m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+        m.add_node(2, [3.0, 0.0, 0.0]).unwrap();
+        m.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+        for &id in ids {
+            m.add_element(Box::new(
+                Frame3DPlastic::new(id, [1, 2], e, nu, a, iy, iz, j)
+                    .with_hinges(0.0, my, 0.0, my)
+                    .with_hardening(0.02),
+            ))
+            .unwrap();
+        }
+        m
+    };
+    let _ = load;
+    if stages {
+        // 两个阶段用同一组单元（只加载，不新增构件）
+        let m1 = build(&[1]);
+        let m2 = build(&[1]);
+        let mut l1 = Loads::new();
+        l1.insert((2, 1), -50_000.0);
+        let mut l2 = Loads::new();
+        l2.insert((2, 1), -25_000.0);
+        let base_moment = 3.0 * 75_000.0;
+        (vec![m1, m2], vec![l1, l2], base_moment)
+    } else {
+        let m = build(&[1]);
+        let mut l = Loads::new();
+        l.insert((2, 1), -load);
+        (vec![m], vec![l], 3.0 * load)
+    }
+}
+
+#[test]
+fn plastic_hinge_state_continues_across_stages() {
+    let (models, loads, _mb) = plastic_column(75_000.0, true);
+    let stages: Vec<StagedNonlinearStage<'_>> = models
+        .iter()
+        .zip(loads.iter())
+        .map(|(m, l)| StagedNonlinearStage {
+            model: m,
+            loads: l,
+            gravity: 0.0,
+        })
+        .collect();
+    let r = solve_staged_nonlinear(&stages, &opts(60, 1e-10, 4)).unwrap();
+    assert!(r.converged);
+    let tp1 = element_stage_state(&models[0], 1);
+    let tp2 = element_stage_state(&models[1], 1);
+    // 状态布局：4 铰 × (θp, β, Wp, max|M|)；铰 0 = rz_i（柱脚，弯矩平面内）
+    let theta1 = tp1[0];
+    let theta2 = tp2[0];
+    assert!(theta1.abs() > 0.0, "第 1 阶段应出铰：θp = {theta1:e}");
+    assert!(
+        theta2.abs() > theta1.abs(),
+        "第 2 阶段 θp 应从上一阶段继续累积：θp1 = {theta1:e}, θp2 = {theta2:e}"
+    );
+    // Wp 也跨阶段累积
+    assert!(tp2[2].abs() > tp1[2].abs());
+
+    // 与"一次性加载到同一总荷载"对比：单调比例加载下最终 θp 应一致
+    let (om, ol, _) = plastic_column(75_000.0, false);
+    let one = solve_static_nonlinear(
+        &om[0],
+        &ol[0],
+        &NonlinearOptions {
+            max_iter: 60,
+            tol: 1e-10,
+            energy_tol: 1e-10,
+            load_steps: 8,
+            max_cutbacks: 8,
+        },
+    )
+    .unwrap();
+    assert!(one.converged);
+    let tp_one = element_stage_state(&om[0], 1);
+    assert_close(theta2, tp_one[0], 1e-8, "跨阶段 θp vs 一次性 θp");
+    println!(
+        "验收 5：θp 阶段 1 = {theta1:.12e} rad，阶段 2 = {theta2:.12e} rad，\
+         一次性 = {:.12e} rad（Wp: {:.6e} → {:.6e} J）",
+        tp_one[0], tp1[2], tp2[2]
+    );
+}
+
+// ======================================================================
+// 验收 6：刚体延伸
+// ======================================================================
+
+#[test]
+fn new_node_gets_rigid_body_extension_not_zero() {
+    let e = 200e9;
+    let (a, iy, iz, j, nu) = (0.01, 2e-4, 2e-4, 1e-4, 0.3);
+    // 阶段 1：斜杆 A(0,0,0)—B(2,0,1)，端部横向力（产生位移与转角）
+    let mut m1 = Model::new(6);
+    m1.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    m1.add_node(2, [2.0, 0.0, 1.0]).unwrap();
+    // 全局结点表必须在所有阶段一致：阶段 2 才用到的 C 也先在阶段 1 建好（未使用）
+    m1.add_node(3, [2.0, 0.0, 4.0]).unwrap();
+    m1.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+    m1.add_element(Box::new(Frame3D::new(1, [1, 2], e, nu, a, iy, iz, j)))
+        .unwrap();
+    let mut l1 = Loads::new();
+    l1.insert((2, 1), -2_000.0);
+    l1.insert((2, 2), 500.0);
+
+    // 阶段 2：在 B 上再接一根竖直柱，新结点 C(2,0,4)（无新荷载）
+    let mut m2 = Model::new(6);
+    m2.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    m2.add_node(2, [2.0, 0.0, 1.0]).unwrap();
+    m2.add_node(3, [2.0, 0.0, 4.0]).unwrap();
+    m2.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+    m2.add_element(Box::new(Frame3D::new(1, [1, 2], e, nu, a, iy, iz, j)))
+        .unwrap();
+    m2.add_element(Box::new(Frame3D::new(2, [2, 3], e, nu, a, iy, iz, j)))
+        .unwrap();
+    let l2 = Loads::new();
+
+    let r = solve_staged_nonlinear(
+        &[
+            StagedNonlinearStage {
+                model: &m1,
+                loads: &l1,
+                gravity: 0.0,
+            },
+            StagedNonlinearStage {
+                model: &m2,
+                loads: &l2,
+                gravity: 0.0,
+            },
+        ],
+        &opts(40, 1e-8, 1),
+    )
+    .unwrap();
+
+    let u1 = &r.stages[0].displacements;
+    let u2 = &r.stages[1].displacements;
+    let b = |c: usize| u1[dof(&m1, 2, c)];
+    let c_new = |c: usize| u2[dof(&m2, 3, c)];
+    // 刚体延伸：u_C = u_B + θ_B × (X_C − X_B)，θ_C = θ_B
+    let theta = [b(3), b(4), b(5)];
+    let r_vec = [0.0, 0.0, 3.0]; // X_C − X_B
+    let rot = [
+        theta[1] * r_vec[2] - theta[2] * r_vec[1],
+        theta[2] * r_vec[0] - theta[0] * r_vec[2],
+        theta[0] * r_vec[1] - theta[1] * r_vec[0],
+    ];
+    for c in 0..3 {
+        let expected = b(c) + rot[c];
+        let actual = c_new(c);
+        assert!(
+            (actual - expected).abs() <= 1e-12 * expected.abs().max(1.0),
+            "新结点平动分量 {c}: 实际 {actual:.17e}，刚体延伸期望 {expected:.17e}，\
+             纯平动（错）{:.17e}",
+            b(c)
+        );
+    }
+    for c in 3..6 {
+        assert_close(c_new(c), b(c), 1e-12, &format!("新结点转角分量 {c}"));
+    }
+    // 刚体延伸确实**不是** 0，也不是"纯平动"（转动项不可忽略）
+    let mag: f64 = (0..3).map(|c| c_new(c) * c_new(c)).sum::<f64>().sqrt();
+    assert!(mag > 1e-6, "新结点安装位移不应为 0：|u_C| = {mag:e}");
+    let rot_mag: f64 = (0..3).map(|c| rot[c] * rot[c]).sum::<f64>().sqrt();
+    assert!(
+        rot_mag > 1e-9,
+        "刚体转动项不应可忽略：|θ×r| = {rot_mag:e}（否则测不到转动）"
+    );
+    // 新柱在激活瞬间内力恰好为 0
+    let f2 = &r.stages[1]
+        .element_forces
+        .iter()
+        .find(|f| f.element_id == 2)
+        .unwrap()
+        .local;
+    for (i, v) in f2.iter().enumerate() {
+        assert!(
+            v.abs() <= 1e-12 * 2_000.0,
+            "新柱出生内力必须为 0：f[{i}] = {v:.3e}"
+        );
+    }
+    println!(
+        "验收 6：u_B = [{:.6e}, {:.6e}, {:.6e}]，θ_B = [{:.6e}, {:.6e}, {:.6e}]，\
+         刚体转动贡献 |θ×r| = {rot_mag:.6e} m，u_C = [{:.6e}, {:.6e}, {:.6e}]",
+        b(0),
+        b(1),
+        b(2),
+        b(3),
+        b(4),
+        b(5),
+        c_new(0),
+        c_new(1),
+        c_new(2)
+    );
+}
+
+// ======================================================================
 // 验收 7：显式拒绝
 // ======================================================================
 
@@ -454,6 +931,67 @@ fn unsupported_objects_are_explicit_errors() {
 
     // 显式类型标注，便于阅读（错误类型是 FemError）
     let _: &FemError = &e;
+}
+
+// ======================================================================
+// 索 / 共旋桁架阶段化 + 出生无应力
+// ======================================================================
+
+#[test]
+fn cable_born_stress_free_in_later_stage() {
+    use fem_core::element::cable::Cable;
+    use fem_core::element::truss_corotational::TrussCorotational;
+
+    let e = 200e9;
+    let a = 1e-3;
+    // 阶段 1：斜索 (1,2) 承担荷载
+    let mut m1 = Model::new(3);
+    m1.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    m1.add_node(2, [2.0, 0.0, 2.0]).unwrap();
+    m1.fix(1, &[0, 1, 2]).unwrap();
+    m1.fix(2, &[2]).unwrap(); // 只放开水平向（索只受拉，需约束刚体平动）
+    m1.add_element(Box::new(Cable::new(1, [1, 2], e, a, 3)))
+        .unwrap();
+    let mut l1 = Loads::new();
+    l1.insert((2, 0), 1_000.0);
+    l1.insert((2, 1), -500.0);
+    // 阶段 2：再并联一根共旋桁架
+    let mut m2 = Model::new(3);
+    m2.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    m2.add_node(2, [2.0, 0.0, 2.0]).unwrap();
+    m2.fix(1, &[0, 1, 2]).unwrap();
+    m2.fix(2, &[2]).unwrap();
+    m2.add_element(Box::new(Cable::new(1, [1, 2], e, a, 3)))
+        .unwrap();
+    m2.add_element(Box::new(TrussCorotational::new(2, [1, 2], e, a, 3)))
+        .unwrap();
+    let l2 = Loads::new();
+
+    let r = solve_staged_nonlinear(
+        &[
+            StagedNonlinearStage {
+                model: &m1,
+                loads: &l1,
+                gravity: 0.0,
+            },
+            StagedNonlinearStage {
+                model: &m2,
+                loads: &l2,
+                gravity: 0.0,
+            },
+        ],
+        &opts(60, 1e-10, 2),
+    )
+    .unwrap();
+    let f2 = &r.stages[1]
+        .element_forces
+        .iter()
+        .find(|f| f.element_id == 2)
+        .unwrap()
+        .local;
+    for (i, v) in f2.iter().enumerate() {
+        assert!(v.abs() <= 1e-12, "新桁架出生内力必须为 0：f[{i}] = {v:.3e}");
+    }
 }
 
 // 供编译器检查 `StagedNonlinearStageResult` 的字段形状
