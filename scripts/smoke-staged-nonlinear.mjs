@@ -18,7 +18,10 @@
 //   5. **塑性状态跨阶段**：`addFrame3DPlastic` 的铰状态跨阶段累积（用最终侧移
 //      / 迭代次数间接验证求解路径连续，见 native 测试的直接 θp 检查）；
 //   6. **API 形状 / 错误码**：扁平数组布局、`activatedOffsets`、`finalDisplacements`、
-//      以及 INVALID_MODEL / UNKNOWN_NODE / DIMENSION_MISMATCH 显式报错。
+//      以及 INVALID_MODEL / UNKNOWN_NODE / DIMENSION_MISMATCH 显式报错；
+//   7. **端力导出**：单阶段与 `solveNonlinear` 逐位相同；多阶段段/阶段两级偏移
+//      自洽（末项 = 总长）、新单元出生端力恰好 0、旧单元不变；
+//      `elementForceBases` / `elementForceTypes` 逐单元正确。
 
 import { FemModel, StagedFemModel } from "../crates/fem-wasm/pkg/femrs.js";
 
@@ -373,6 +376,180 @@ function twoStory(corotational, staged) {
     const st = new StagedFemModel(6);
     throws("6. 非法 gravity", () => st.beginStage(Number.NaN), "INVALID_MODEL");
   }
+}
+
+// ============================================================================
+// 7. 端力导出：elementForces / elementForceOffsets / elementIds /
+//    elementForceStageOffsets / elementForceBases / elementForceTypes
+// ============================================================================
+{
+  // 7a. 单阶段：与 `solveNonlinear` 的 elementForces **逐位相同**
+  const nodes = [
+    [1, 0, 0, 0],
+    [2, 2, 0, 0],
+    [3, 4, 0, 0],
+  ];
+  const st = new StagedFemModel(6);
+  for (const [id, x, y, z] of nodes) st.addNode(id, x, y, z);
+  st.fixNode(1, [0, 1, 2, 3, 4, 5]);
+  st.beginStage(0);
+  st.addFrame3D(1, 1, 2, E, A, I, I, J, 0.3);
+  st.addFrame3D(2, 2, 3, E, A, I, I, J, 0.3);
+  st.addLoad(3, 1, -1000);
+  st.addLoad(3, 4, 500);
+  st.addLoad(2, 0, 200);
+  const rs = st.solve(50, 1e-10, 5);
+
+  const fm = new FemModel(6);
+  for (const [id, x, y, z] of nodes) fm.addNode(id, x, y, z);
+  fm.fixNode(1, [0, 1, 2, 3, 4, 5]);
+  for (const [id, n1, n2] of [
+    [1, 1, 2],
+    [2, 2, 3],
+  ]) {
+    fm.addFrame3D(id, n1, n2, E, A, I, I, J, false, false, false, false, undefined, 0.3);
+  }
+  fm.addLoad(3, 1, -1000);
+  fm.addLoad(3, 4, 500);
+  fm.addLoad(2, 0, 200);
+  const rn = fm.solveNonlinear(5, 50, 1e-10);
+
+  ok(
+    "7a. 单阶段 elementForces 长度 = 单元数×12",
+    rs.elementForces.length === 24 && rs.elementForceOffsets.length === 3,
+    `len = ${rs.elementForces.length}，offsets = ${Array.from(rs.elementForceOffsets)}`,
+  );
+  let exact = true;
+  let maxDiff = 0;
+  for (let i = 0; i < rs.elementForces.length; i++) {
+    if (rs.elementForces[i] !== rn.elementForces[i]) exact = false;
+    maxDiff = Math.max(maxDiff, Math.abs(rs.elementForces[i] - rn.elementForces[i]));
+  }
+  ok(
+    "7a. 单阶段端力与 solveNonlinear 逐位相同",
+    exact,
+    `max|Δ| = ${maxDiff.toExponential(3)}`,
+  );
+  ok(
+    "7a. elementIds / offsets 与 solveNonlinear 一致",
+    Array.from(rs.elementIds).join(",") === Array.from(rn.elementIds).join(",") &&
+      Array.from(rs.elementForceOffsets).join(",") ===
+        Array.from(rn.elementForceOffsets).join(","),
+    `ids = ${Array.from(rs.elementIds)}`,
+  );
+  ok(
+    "7a. 单阶段 elementForceStageOffsets = [0, 2]",
+    rs.elementForceStageOffsets.length === 2 &&
+      rs.elementForceStageOffsets[0] === 0 &&
+      rs.elementForceStageOffsets[1] === 2,
+  );
+  ok(
+    "7a. bases 全为 local、types 全为 frame3d",
+    Array.from(rs.elementForceBases).every((b) => b === "local") &&
+      Array.from(rs.elementForceTypes).every((t) => t === "frame3d"),
+    `bases = [${Array.from(rs.elementForceBases)}]`,
+  );
+}
+{
+  // 7b. 多阶段：段偏移 / 阶段偏移；新单元出生端力恰好 0；旧单元不变
+  const st = new StagedFemModel(3);
+  st.addNode(1, 0, 0, 0);
+  st.addNode(2, 3, 0, 0);
+  st.addNode(3, 0, 0, 0);
+  st.fixNode(1, [0, 1, 2]);
+  st.fixNode(3, [0, 1, 2]);
+  st.fixNode(2, [1, 2]); // 3D 单轴桁架：横向约束
+  st.beginStage(0);
+  st.addTruss(10, 1, 2, E, A);
+  st.addLoad(2, 0, 100);
+  st.beginStage(0);
+  st.addTruss(11, 2, 3, E, A);
+  const r = st.solve(30, 1e-10, 1);
+
+  ok(
+    "7b. elementIds = [10,10,11]（每阶段一段，不去重）",
+    Array.from(r.elementIds).join(",") === "10,10,11",
+    Array.from(r.elementIds).toString(),
+  );
+  ok(
+    "7b. elementForceOffsets = [0,6,12,18]（桁架 6 元组）",
+    Array.from(r.elementForceOffsets).join(",") === "0,6,12,18",
+    Array.from(r.elementForceOffsets).toString(),
+  );
+  ok(
+    "7b. elementForceStageOffsets = [0,1,3]（阶段 → 段区间）",
+    Array.from(r.elementForceStageOffsets).join(",") === "0,1,3",
+    Array.from(r.elementForceStageOffsets).toString(),
+  );
+  const segOff = Array.from(r.elementForceOffsets);
+  const stageOff = Array.from(r.elementForceStageOffsets);
+  ok(
+    "7b. offset 末项 = elementForces.length",
+    segOff[segOff.length - 1] === r.elementForces.length,
+    `${segOff[segOff.length - 1]} vs ${r.elementForces.length}`,
+  );
+  ok(
+    "7b. stage 偏移末项 = elementIds.length",
+    stageOff[stageOff.length - 1] === r.elementIds.length,
+  );
+  ok(
+    "7b. elementForceOffsets.length = elementIds.length + 1",
+    r.elementForceOffsets.length === r.elementIds.length + 1,
+  );
+
+  // 新单元（段 2，id 11）在激活瞬间端力**恰好 0**
+  let newZero = true;
+  for (let i = segOff[2]; i < segOff[3]; i++) if (r.elementForces[i] !== 0) newZero = false;
+  ok("7b. 第 2 阶段新激活单元端力恰好 0", newZero);
+
+  // 旧单元（段 1）与上一阶段（段 0）一致（≤ 1e-12）
+  let oldMax = 0;
+  for (let k = 0; k < 6; k++) {
+    oldMax = Math.max(oldMax, Math.abs(r.elementForces[segOff[1] + k] - r.elementForces[segOff[0] + k]));
+  }
+  ok("7b. 旧单元端力与上一阶段一致（1e-12）", oldMax <= 1e-12, `max|Δ| = ${oldMax.toExponential(3)}`);
+}
+{
+  // 7c. 六类单元的 bases / types 逐段正确（全约束、零荷载 ⇒ 端力全 0）
+  const st = new StagedFemModel(6);
+  st.addNode(1, 0, 0, 0);
+  st.addNode(2, 0, 0, 3);
+  st.fixNode(1, [0, 1, 2, 3, 4, 5]);
+  st.fixNode(2, [0, 1, 2, 3, 4, 5]);
+  st.beginStage(0);
+  st.addFrame3D(1, 1, 2, E, A, I, I, J, 0.3);
+  st.addFrame3DCorotational(2, 1, 2, E, A, I, I, J, 0.3);
+  st.addFrame3DPlastic(3, 1, 2, E, A, I, I, J, 0.3, 1e9, 1e9, 1e9, 1e9, 0.02);
+  st.addTruss(4, 1, 2, E, A);
+  st.addTrussCorotational(5, 1, 2, E, A);
+  st.addCable(6, 1, 2, E, A, 0);
+  const r = st.solve(20, 1e-10, 1);
+  const bases = Array.from(r.elementForceBases);
+  const types = Array.from(r.elementForceTypes);
+  const wantBases = ["local", "global", "local", "global", "global", "global"];
+  const wantTypes = [
+    "frame3d",
+    "frame3d-corotational",
+    "frame3d-plastic",
+    "truss",
+    "truss-corotational",
+    "cable",
+  ];
+  ok(
+    "7c. elementForceBases 逐单元正确（共旋=global，塑性铰=local）",
+    bases.join(",") === wantBases.join(","),
+    bases.toString(),
+  );
+  ok(
+    "7c. elementForceTypes 逐单元正确",
+    types.join(",") === wantTypes.join(","),
+    types.toString(),
+  );
+  ok(
+    "7c. 段长度 = 12/12/12/6/6/6（offset 末项 54）",
+    Array.from(r.elementForceOffsets).join(",") === "0,12,24,36,42,48,54",
+    Array.from(r.elementForceOffsets).toString(),
+  );
 }
 
 console.log(failures === 0 ? "\n全部通过" : `\n${failures} 项失败`);

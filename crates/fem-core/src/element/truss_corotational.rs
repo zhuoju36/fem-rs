@@ -61,6 +61,11 @@ pub struct TrussCorotational {
     ndim: usize,
     /// 每节点使用的全局自由度分量，恒为 `0..ndim`。
     comps: Vec<usize>,
+    /// 材料密度（kg/m³）。**共旋桁架不支持自重/集中质量**：本字段只用于让
+    /// [`Element::self_weight`] 在 `density > 0` 时**显式拒绝**（施工阶段
+    /// `beginStage(g)` 若给共旋单元密度则报 `NOT_IMPLEMENTED`），而不是
+    /// 静默返回零荷载、把整阶段自重丢掉。
+    pub density: f64,
 }
 
 impl TrussCorotational {
@@ -83,7 +88,20 @@ impl TrussCorotational {
             area,
             ndim,
             comps: (0..ndim).collect(),
+            density: 0.0,
         }
+    }
+
+    /// 设置材料密度（kg/m³）。
+    ///
+    /// ⚠️ 共旋桁架的应变能只有轴向项，**没有自重一致荷载**；本单元不支持
+    /// 自重/集中质量。设置 `density > 0` 后调用 [`Element::self_weight`]
+    /// （施工阶段 `beginStage(g)` 会调用）或 [`Element::lumped_mass`] 会返回
+    /// `NOT_IMPLEMENTED`，**不会**静默给零。需要自重的杆件请用线性
+    /// [`Truss`](super::truss::Truss) 承担，或把自重折算成节点力。
+    pub fn with_density(mut self, density: f64) -> Self {
+        self.density = density;
+        self
     }
 
     /// 校验空间维数 `ndim`（由 `comps.len()` 体现）：必须在 `1..=3`，且
@@ -206,15 +224,29 @@ impl Element for TrussCorotational {
         Ok((k, f))
     }
 
-    fn self_weight(&self, ctx: &ElemCtx, g: f64) -> Result<Vec<f64>> {
+    /// 共旋桁架**没有自重一致荷载项**，`density > 0` 时显式拒绝：施工阶段
+    /// `beginStage(g)` 会按密度调用本方法，静默返回零会悄悄丢掉整阶段自重。
+    /// `density = 0` 时保持历史行为（零向量）。
+    fn self_weight(&self, ctx: &ElemCtx, _g: f64) -> Result<Vec<f64>> {
         self.validate()?;
-        let _ = (ctx, g);
-        Ok(vec![0.0; 2 * self.ndim])
+        if self.density > 0.0 {
+            return Err(FemError::NotImplemented(
+                "共旋桁架单元不支持自重（density > 0）：共旋桁架的应变能只有轴向项，\
+                 没有自重一致荷载。施工阶段里请改用线性 addTruss 承担重力，\
+                 或把自重折算成节点力用 addLoad 施加（不要用密度静默代替）",
+            ));
+        }
+        Ok(vec![0.0; ctx.dof_index.len()])
     }
 
     fn lumped_mass(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
         self.validate()?;
-        let _ = ctx;
-        Ok(vec![0.0; 2 * self.ndim])
+        if self.density > 0.0 {
+            return Err(FemError::NotImplemented(
+                "共旋桁架单元不支持集中质量（density > 0）：请用线性 addTruss 承担质量，\
+                 或另加节点质量",
+            ));
+        }
+        Ok(vec![0.0; ctx.dof_index.len()])
     }
 }

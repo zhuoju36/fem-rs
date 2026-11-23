@@ -59,6 +59,11 @@ pub struct Frame3DCorotational {
     pub iy: f64,
     pub iz: f64,
     pub j: f64,
+    /// 材料密度（kg/m³）。**共旋单元不支持自重/集中质量**：本字段只用于让
+    /// [`Element::self_weight`] 在 `density > 0` 时**显式拒绝**（施工阶段
+    /// `beginStage(g)` 若给共旋单元密度则报 `NOT_IMPLEMENTED`），而不是
+    /// 静默返回零荷载、把整阶段自重丢掉。
+    pub density: f64,
 }
 
 // ---------- 旋转工具 ----------
@@ -160,7 +165,21 @@ impl Frame3DCorotational {
             iy,
             iz,
             j,
+            density: 0.0,
         }
+    }
+
+    /// 设置材料密度（kg/m³）。
+    ///
+    /// ⚠️ 共旋 3D 梁柱的应变能是 `½·θ̄ᵀ·C·θ̄`，**没有自重一致荷载**这一项；
+    /// 因此本单元不支持自重/集中质量。设置 `density > 0` 后调用
+    /// [`Element::self_weight`]（施工阶段 `beginStage(g)` 会调用）或
+    /// [`Element::lumped_mass`] 都会返回 `NOT_IMPLEMENTED`，**不会**静默给零。
+    /// 需要自重的构件请用线性 [`Frame3D`](super::frame3d::Frame3D) 承担，或把
+    /// 自重折算成节点力。
+    pub fn with_density(mut self, density: f64) -> Self {
+        self.density = density;
+        self
     }
 
     /// 剪切模量 `G = E/(2(1+ν))`（与 `Frame3D::shear_modulus` 同口径）。
@@ -440,14 +459,28 @@ impl Element for Frame3DCorotational {
         Ok((k, f.to_vec()))
     }
 
-    fn self_weight(&self, ctx: &ElemCtx, g: f64) -> Result<Vec<f64>> {
-        let _ = (ctx, g);
-        Ok(vec![0.0; 12])
+    /// 共旋单元**没有自重一致荷载项**（应变能不含重力势），`density > 0` 时
+    /// 显式拒绝：施工阶段 `beginStage(g)` 会按密度调用本方法，静默返回零会
+    /// **悄悄丢掉整阶段自重**。`density = 0` 时保持历史行为（零向量）。
+    fn self_weight(&self, ctx: &ElemCtx, _g: f64) -> Result<Vec<f64>> {
+        if self.density > 0.0 {
+            return Err(FemError::NotImplemented(
+                "共旋 3D 梁柱单元不支持自重（density > 0）：共旋应变能里没有自重一致\
+                 荷载项，无法给出正确的等效节点力。施工阶段里请改用线性 addFrame3D \
+                 承担重力，或把自重折算成节点力用 addLoad 施加（不要用密度静默代替）",
+            ));
+        }
+        Ok(vec![0.0; ctx.dof_index.len()])
     }
 
     fn lumped_mass(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
-        let _ = ctx;
-        Ok(vec![0.0; 12])
+        if self.density > 0.0 {
+            return Err(FemError::NotImplemented(
+                "共旋 3D 梁柱单元不支持集中质量（density > 0）：请用线性 addFrame3D\
+                 承担质量，或在地震/模态分析里另加节点质量",
+            ));
+        }
+        Ok(vec![0.0; ctx.dof_index.len()])
     }
 }
 

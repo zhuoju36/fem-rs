@@ -3781,6 +3781,8 @@ enum StagedElem {
         iy: f64,
         iz: f64,
         j: f64,
+        /// 材料密度（kg/m³）；`0` = 无质量。用于 `beginStage(g)` 的阶段自重。
+        density: f64,
     },
     Frame3DCorotational {
         id: u32,
@@ -3791,6 +3793,9 @@ enum StagedElem {
         iy: f64,
         iz: f64,
         j: f64,
+        /// 材料密度（kg/m³）。共旋单元**不支持自重**：`> 0` 且 `beginStage(g)`
+        /// 的非零重力会显式报 `NOT_IMPLEMENTED`（不静默丢荷载）。
+        density: f64,
     },
     Frame3DPlastic {
         id: u32,
@@ -3806,18 +3811,25 @@ enum StagedElem {
         my_j: f64,
         mz_j: f64,
         alpha: f64,
+        /// 材料密度（kg/m³）。集中塑性铰单元**不支持自重**：`> 0` 且
+        /// `beginStage(g)` 的非零重力会显式报 `NOT_IMPLEMENTED`。
+        density: f64,
     },
     Truss {
         id: u32,
         n: [u32; 2],
         e: f64,
         a: f64,
+        /// 材料密度（kg/m³）；`0` = 无质量。用于 `beginStage(g)` 的阶段自重。
+        density: f64,
     },
     TrussCorotational {
         id: u32,
         n: [u32; 2],
         e: f64,
         a: f64,
+        /// 材料密度（kg/m³）。共旋单元**不支持自重**（显式报错，不静默丢荷载）。
+        density: f64,
     },
     Cable {
         id: u32,
@@ -3825,6 +3837,8 @@ enum StagedElem {
         e: f64,
         a: f64,
         eps0: f64,
+        /// 材料密度（kg/m³）；`0` = 无质量。用于 `beginStage(g)` 的阶段自重。
+        density: f64,
     },
 }
 
@@ -3837,6 +3851,36 @@ impl StagedElem {
             | StagedElem::Truss { id, .. }
             | StagedElem::TrussCorotational { id, .. }
             | StagedElem::Cable { id, .. } => *id,
+        }
+    }
+
+    /// 该单元端力的**参照系**：`"local"` = 局部坐标/局部自由度顺序（线性
+    /// `Frame3D`、集中塑性铰 `Frame3DPlastic`）；`"global"` = 全局节点分量
+    /// （共旋梁柱 / 共旋桁架 / 线性桁架 / 索）。与内核
+    /// [`Element::local_end_forces`](fem_core::element::Element::local_end_forces)
+    /// 的实际行为一一对应，下游据此解释 `elementForces` 的数值。
+    fn force_basis(&self) -> &'static str {
+        match self {
+            StagedElem::Frame3D { .. } | StagedElem::Frame3DPlastic { .. } => "local",
+            StagedElem::Frame3DCorotational { .. }
+            | StagedElem::Truss { .. }
+            | StagedElem::TrussCorotational { .. }
+            | StagedElem::Cable { .. } => "global",
+        }
+    }
+
+    /// 该单元的类型标签（与 `elementForceBases` 一样，逐段导出）。
+    ///
+    /// 取值：`frame3d` / `frame3d-corotational` / `frame3d-plastic` / `truss` /
+    /// `truss-corotational` / `cable`。
+    fn force_type(&self) -> &'static str {
+        match self {
+            StagedElem::Frame3D { .. } => "frame3d",
+            StagedElem::Frame3DCorotational { .. } => "frame3d-corotational",
+            StagedElem::Frame3DPlastic { .. } => "frame3d-plastic",
+            StagedElem::Truss { .. } => "truss",
+            StagedElem::TrussCorotational { .. } => "truss-corotational",
+            StagedElem::Cable { .. } => "cable",
         }
     }
 
@@ -3854,7 +3898,10 @@ impl StagedElem {
                 iy,
                 iz,
                 j,
-            } => Box::new(Frame3D::new(*id, *n, *e, *nu, *a, *iy, *iz, *j)),
+                density,
+            } => Box::new(
+                Frame3D::new(*id, *n, *e, *nu, *a, *iy, *iz, *j).with_density(*density),
+            ),
             StagedElem::Frame3DCorotational {
                 id,
                 n,
@@ -3864,7 +3911,11 @@ impl StagedElem {
                 iy,
                 iz,
                 j,
-            } => Box::new(Frame3DCorotational::new(*id, *n, *e, *nu, *a, *iy, *iz, *j)),
+                density,
+            } => Box::new(
+                Frame3DCorotational::new(*id, *n, *e, *nu, *a, *iy, *iz, *j)
+                    .with_density(*density),
+            ),
             StagedElem::Frame3DPlastic {
                 id,
                 n,
@@ -3879,20 +3930,39 @@ impl StagedElem {
                 my_j,
                 mz_j,
                 alpha,
+                density,
             } => {
                 let alpha = if *alpha > 0.0 { *alpha } else { 0.02 };
                 Box::new(
                     Frame3DPlastic::new(*id, *n, *e, *nu, *a, *iy, *iz, *j)
                         .with_hinges(*my_i, *mz_i, *my_j, *mz_j)
-                        .with_hardening(alpha),
+                        .with_hardening(alpha)
+                        .with_density(*density),
                 )
             }
-            StagedElem::Truss { id, n, e, a } => Box::new(Truss::new(*id, *n, *e, *a, ndim)),
-            StagedElem::TrussCorotational { id, n, e, a } => {
-                Box::new(TrussCorotational::new(*id, *n, *e, *a, ndim))
-            }
-            StagedElem::Cable { id, n, e, a, eps0 } => {
-                let mut el = Cable::new(*id, *n, *e, *a, ndim);
+            StagedElem::Truss {
+                id,
+                n,
+                e,
+                a,
+                density,
+            } => Box::new(Truss::new(*id, *n, *e, *a, ndim).with_density(*density)),
+            StagedElem::TrussCorotational {
+                id,
+                n,
+                e,
+                a,
+                density,
+            } => Box::new(TrussCorotational::new(*id, *n, *e, *a, ndim).with_density(*density)),
+            StagedElem::Cable {
+                id,
+                n,
+                e,
+                a,
+                eps0,
+                density,
+            } => {
+                let mut el = Cable::new(*id, *n, *e, *a, ndim).with_density(*density);
                 if *eps0 != 0.0 {
                     el = el.with_initial_strain(*eps0);
                 }
@@ -3900,6 +3970,20 @@ impl StagedElem {
             }
         };
         Ok(el)
+    }
+}
+
+/// 校验施工阶段单元的密度参数（缺省 / `undefined` → 0，必须是**非负有限**值）。
+///
+/// `density` 是 `add*` 的**可选末位参数**：省略保持旧行为（无质量），给了就参与
+/// `beginStage(gravity)` 的阶段自重。负值/非有限值在建模时即报错（不静默）。
+fn staged_density(density: Option<f64>) -> Result<f64, JsError> {
+    match density {
+        None => Ok(0.0),
+        Some(rho) if rho.is_finite() && rho >= 0.0 => Ok(rho),
+        Some(rho) => Err(wasm_bindgen::JsError::new(&format!(
+            "[INVALID_MODEL] density 必须是非负有限值（kg/m³），实际 {rho}"
+        ))),
     }
 }
 
@@ -3950,6 +4034,15 @@ impl StagedElem {
 ///   在**每个**阶段模型里重建（旧单元也必须带），符合内核的调用约定；
 /// * 每个阶段模型都包含"截至该阶段"的全部单元与**全部结点**，结点编号必须
 ///   全局一致（与内核要求相同）。
+/// * **阶段自重**：`addFrame3D` / `addTruss` / `addCable` 的**可选末位参数**
+///   `density`（kg/m³，缺省 0）配合 `beginStage(gravity)` 在单元**出生阶段**
+///   计入自重；共旋 / 塑性铰单元的 `density > 0` + 非零 `gravity` 会显式报
+///   `NOT_IMPLEMENTED`（不静默丢荷载）；
+/// * **逐阶段端力**：`r.elementForces`（`[stage][element]` 扁平）+ 两级偏移
+///   （`elementForceOffsets` 段偏移、`elementForceStageOffsets` 阶段偏移）+
+///   `elementIds` + `elementForceBases`（`local` / `global`）+
+///   `elementForceTypes`。数值必须与 `bases` 一起解释（共旋单元是全局分量、
+///   线性框架/塑性铰是局部），见 [`StagedNonlinearResultJs`] 各 getter 文档。
 #[wasm_bindgen]
 pub struct StagedFemModel {
     ndf: usize,
@@ -4124,6 +4217,10 @@ impl StagedFemModel {
     }
 
     /// 添加 6 自由度空间框架单元（弹性，Timoshenko；`nu` 缺省用 `0.3` 请显式给）。
+    ///
+    /// * `density` —— **可选末位参数**（kg/m³，`0`/省略 = 无质量）。`> 0` 时该
+    ///   单元在**出生阶段**按 `beginStage(gravity)` 的 `gravity` 产生自重
+    ///   （`ρ·A·L·g`，一致节点荷载）；旧调用 `addFrame3D(...9 个参数)` 仍然有效。
     #[wasm_bindgen(js_name = addFrame3D)]
     #[allow(clippy::too_many_arguments)]
     pub fn add_frame3d(
@@ -4137,9 +4234,11 @@ impl StagedFemModel {
         iz: f64,
         j: f64,
         nu: f64,
+        density: Option<f64>,
     ) -> Result<(), wasm_bindgen::JsError> {
         self.check_new_element_id(id)?;
         let stage = self.current_stage()?;
+        let density = staged_density(density)?;
         self.elems.push((
             stage,
             StagedElem::Frame3D {
@@ -4151,12 +4250,18 @@ impl StagedFemModel {
                 iy,
                 iz,
                 j,
+                density,
             },
         ));
         Ok(())
     }
 
     /// 添加**共旋**空间框架单元（几何非线性：大位移 / 大转动、小应变）。
+    ///
+    /// * `density` —— 可选末位参数（kg/m³）。⚠️ **共旋单元不支持自重**：
+    ///   给了 `density > 0` 且该阶段 `beginStage(gravity ≠ 0)` 时，求解会显式
+    ///   报 `NOT_IMPLEMENTED`（而不是静默丢掉整阶段自重）。需要自重的构件请
+    ///   用线性 `addFrame3D` 承担，或把自重折算成节点力用 `addLoad` 施加。
     #[wasm_bindgen(js_name = addFrame3DCorotational)]
     #[allow(clippy::too_many_arguments)]
     pub fn add_frame3d_corotational(
@@ -4170,9 +4275,11 @@ impl StagedFemModel {
         iz: f64,
         j: f64,
         nu: f64,
+        density: Option<f64>,
     ) -> Result<(), wasm_bindgen::JsError> {
         self.check_new_element_id(id)?;
         let stage = self.current_stage()?;
+        let density = staged_density(density)?;
         self.elems.push((
             stage,
             StagedElem::Frame3DCorotational {
@@ -4184,6 +4291,7 @@ impl StagedFemModel {
                 iy,
                 iz,
                 j,
+                density,
             },
         ));
         Ok(())
@@ -4211,9 +4319,11 @@ impl StagedFemModel {
         my_j: f64,
         mz_j: f64,
         alpha: f64,
+        density: Option<f64>,
     ) -> Result<(), wasm_bindgen::JsError> {
         self.check_new_element_id(id)?;
         let stage = self.current_stage()?;
+        let density = staged_density(density)?;
         self.elems.push((
             stage,
             StagedElem::Frame3DPlastic {
@@ -4230,12 +4340,16 @@ impl StagedFemModel {
                 my_j,
                 mz_j,
                 alpha,
+                density,
             },
         ));
         Ok(())
     }
 
     /// 添加轴向杆（桁架）单元；平动维数取 `min(ndf, dim)`，与 `FemModel.addTruss` 同口径。
+    ///
+    /// * `density` —— 可选末位参数（kg/m³，省略 = 无质量）；`> 0` 时在出生阶段
+    ///   按 `beginStage(gravity)` 产生自重（沿全局 −z / 2D 模型沿 −y）。
     #[wasm_bindgen(js_name = addTruss)]
     pub fn add_truss(
         &mut self,
@@ -4244,15 +4358,29 @@ impl StagedFemModel {
         n2: u32,
         e: f64,
         a: f64,
+        density: Option<f64>,
     ) -> Result<(), wasm_bindgen::JsError> {
         self.check_new_element_id(id)?;
         let stage = self.current_stage()?;
-        self.elems
-            .push((stage, StagedElem::Truss { id, n: [n1, n2], e, a }));
+        let density = staged_density(density)?;
+        self.elems.push((
+            stage,
+            StagedElem::Truss {
+                id,
+                n: [n1, n2],
+                e,
+                a,
+                density,
+            },
+        ));
         Ok(())
     }
 
     /// 添加共旋桁架单元（几何非线性）。
+    ///
+    /// * `density` —— 可选末位参数（kg/m³）。⚠️ **共旋单元不支持自重**：给了
+    ///   `density > 0` 且该阶段 `beginStage(gravity ≠ 0)` 时会显式报
+    ///   `NOT_IMPLEMENTED`（不静默丢荷载）。
     #[wasm_bindgen(js_name = addTrussCorotational)]
     pub fn add_truss_corotational(
         &mut self,
@@ -4261,17 +4389,28 @@ impl StagedFemModel {
         n2: u32,
         e: f64,
         a: f64,
+        density: Option<f64>,
     ) -> Result<(), wasm_bindgen::JsError> {
         self.check_new_element_id(id)?;
         let stage = self.current_stage()?;
+        let density = staged_density(density)?;
         self.elems.push((
             stage,
-            StagedElem::TrussCorotational { id, n: [n1, n2], e, a },
+            StagedElem::TrussCorotational {
+                id,
+                n: [n1, n2],
+                e,
+                a,
+                density,
+            },
         ));
         Ok(())
     }
 
     /// 添加只受拉索单元（`eps0` = 均匀初始应变，0 = 无预应力）。
+    ///
+    /// * `density` —— 可选末位参数（kg/m³，省略 = 无质量）；`> 0` 时在出生阶段
+    ///   按 `beginStage(gravity)` 产生自重。旧调用（直到 `eps0`）仍然有效。
     #[wasm_bindgen(js_name = addCable)]
     pub fn add_cable(
         &mut self,
@@ -4281,9 +4420,11 @@ impl StagedFemModel {
         e: f64,
         a: f64,
         eps0: f64,
+        density: Option<f64>,
     ) -> Result<(), wasm_bindgen::JsError> {
         self.check_new_element_id(id)?;
         let stage = self.current_stage()?;
+        let density = staged_density(density)?;
         self.elems.push((
             stage,
             StagedElem::Cable {
@@ -4292,6 +4433,7 @@ impl StagedFemModel {
                 e,
                 a,
                 eps0,
+                density,
             },
         ));
         Ok(())
@@ -4396,12 +4538,43 @@ impl StagedFemModel {
         let mut activated = Vec::new();
         let mut activated_offsets = Vec::with_capacity(r.stages.len() + 1);
         activated_offsets.push(0u32);
+        // 端力：所有阶段所有单元按 [stage][element] 顺序扁平拼接，配**两级偏移**
+        // —— 段偏移（每个单元一段）+ 阶段偏移（每个阶段在段序列里的区间）。
+        // 活动集逐阶段增长，各阶段单元数不同，所以不能只用一个 stageCount×(n+1)
+        // 的二维偏移表达；两级偏移可自洽解码（段偏移末项 = elementForces.length）。
+        let mut element_forces: Vec<f64> = Vec::new();
+        let mut element_force_offsets: Vec<u32> = vec![0u32];
+        let mut element_force_stage_offsets: Vec<u32> = vec![0u32];
+        let mut element_ids: Vec<u32> = Vec::new();
+        let element_force_bases = js_sys::Array::new();
+        let element_force_types = js_sys::Array::new();
         for s in &r.stages {
             displacements.extend_from_slice(&s.displacements);
             reactions.extend_from_slice(&s.reactions);
             iterations.push(s.iterations as u32);
             activated.extend_from_slice(&s.activated);
             activated_offsets.push(activated.len() as u32);
+            for ef in &s.element_forces {
+                element_forces.extend_from_slice(&ef.local);
+                element_force_offsets.push(element_forces.len() as u32);
+                element_ids.push(ef.element_id);
+                let def = self
+                    .elems
+                    .iter()
+                    .find(|(_, d)| d.id() == ef.element_id)
+                    .map(|(_, d)| d)
+                    .ok_or_else(|| {
+                        wasm_bindgen::JsError::new(&format!(
+                            "[UNKNOWN_ELEMENT] 施工阶段结果里出现未记录的单元 id {}（内部错误）",
+                            ef.element_id
+                        ))
+                    })?;
+                element_force_bases
+                    .push(&wasm_bindgen::JsValue::from_str(def.force_basis()));
+                element_force_types
+                    .push(&wasm_bindgen::JsValue::from_str(def.force_type()));
+            }
+            element_force_stage_offsets.push(element_ids.len() as u32);
         }
         Ok(StagedNonlinearResultJs {
             dofs: self
@@ -4414,6 +4587,12 @@ impl StagedFemModel {
             iterations: Uint32Array::from(&iterations[..]),
             activated: Uint32Array::from(&activated[..]),
             activated_offsets: Uint32Array::from(&activated_offsets[..]),
+            element_forces: Float64Array::from(&element_forces[..]),
+            element_force_offsets: Uint32Array::from(&element_force_offsets[..]),
+            element_force_stage_offsets: Uint32Array::from(&element_force_stage_offsets[..]),
+            element_ids: Uint32Array::from(&element_ids[..]),
+            element_force_bases,
+            element_force_types,
             converged: r.converged,
         })
     }
@@ -4429,6 +4608,12 @@ pub struct StagedNonlinearResultJs {
     iterations: Uint32Array,
     activated: Uint32Array,
     activated_offsets: Uint32Array,
+    element_forces: Float64Array,
+    element_force_offsets: Uint32Array,
+    element_force_stage_offsets: Uint32Array,
+    element_ids: Uint32Array,
+    element_force_bases: js_sys::Array,
+    element_force_types: js_sys::Array,
     converged: bool,
 }
 
@@ -4477,6 +4662,83 @@ impl StagedNonlinearResultJs {
     #[wasm_bindgen(getter, js_name = activatedOffsets)]
     pub fn activated_offsets(&self) -> Uint32Array {
         self.activated_offsets.clone()
+    }
+
+    /// **逐阶段逐单元端力**（`Float64Array`，所有阶段所有单元**按 `[stage][element]`
+    /// 顺序拼接**）。
+    ///
+    /// 段 `s`（从 0 起、按阶段顺序与各阶段模型里的单元顺序）的数值：
+    /// `elementForces.slice(elementForceOffsets[s], elementForceOffsets[s+1])`，
+    /// 长度 = 该单元自由度数（`Frame3D` / `Frame3DPlastic` 为 12，桁架 / 索为 6）。
+    ///
+    /// 端力的**符号**与内核 `ElementForces` 一致（节点作用在单元上的力），
+    /// **参照系**见 [`Self::element_force_bases`]（`local` / `global`）——两者
+    /// 必须一起读，否则数值无法解释（共旋单元是全局分量、线性框架/塑性铰是局部）。
+    ///
+    /// 一致性约定（有测试断言）：`elementForceOffsets[last] === elementForces.length`、
+    /// `elementForceOffsets.length === elementIds.length + 1`、
+    /// `elementForceStageOffsets[stageCount] === elementIds.length`。
+    #[wasm_bindgen(getter, js_name = elementForces)]
+    pub fn element_forces(&self) -> Float64Array {
+        self.element_forces.clone()
+    }
+
+    /// 端力的**段偏移**（`Uint32Array`，长度 = 总段数 + 1，首元素 0；末元素 =
+    /// `elementForces.length`）。
+    ///
+    /// 段 = (阶段, 该阶段模型里的单元) 的一个组合。活动集逐阶段增长，所以总段数
+    /// = `Σ_stage (该阶段单元数)`；阶段 → 段的映射见 [`Self::element_force_stage_offsets`]。
+    #[wasm_bindgen(getter, js_name = elementForceOffsets)]
+    pub fn element_force_offsets(&self) -> Uint32Array {
+        self.element_force_offsets.clone()
+    }
+
+    /// 端力的**阶段偏移**（`Uint32Array`，长度 = `stageCount + 1`，首元素 0）。
+    ///
+    /// 第 `k` 阶段的段区间：`[stageOffsets[k], stageOffsets[k+1])`（段索引，不是
+    /// 数值下标）；配合 [`Self::element_force_offsets`] 即可取出该阶段所有单元的
+    /// 端力。`stageOffsets[stageCount]` = 总段数 = `elementIds.length`。
+    #[wasm_bindgen(getter, js_name = elementForceStageOffsets)]
+    pub fn element_force_stage_offsets(&self) -> Uint32Array {
+        self.element_force_stage_offsets.clone()
+    }
+
+    /// 端力各段对应的**单元 id**（`Uint32Array`，长度 = 总段数）。
+    ///
+    /// **不按 id 去重**：同一单元在多个阶段里出现就占多个段（每个阶段一行），
+    /// 这样 `elementIds[s]` / `elementForceOffsets[s..s+1]` /
+    /// `elementForceBases[s]` / `elementForceTypes[s]` 严格一一对应；
+    /// 去重会破坏 `[stage][element]` 的定位关系。要"每单元一份"请自行按 id 取
+    /// 最后一个阶段的值（施工完成态）。
+    #[wasm_bindgen(getter, js_name = elementIds)]
+    pub fn element_ids(&self) -> Uint32Array {
+        self.element_ids.clone()
+    }
+
+    /// 端力各段的**参照系**（JS `string[]`，长度 = 总段数，与 `elementIds` 一一对应）。
+    ///
+    /// * `"local"` —— 局部坐标/局部自由度顺序：线性 `addFrame3D`（12 元组
+    ///   `[N,Vy,Vz,T,My,Mz]×2`，轴力 `N = −local[0]`）与 `addFrame3DPlastic`
+    ///   （塑性铰单元端力也是局部）；
+    /// * `"global"` —— 全局节点分量：`addFrame3DCorotational` /
+    ///   `addTruss` / `addTrussCorotational` / `addCable`（无独立局部转角坐标）。
+    ///
+    /// 与线性 `solveStatic()` / 非线性 `solveNonlinear()` 的 `elementForces`
+    /// 口径一致（见各自文档的 `bases` 说明）。
+    #[wasm_bindgen(getter, js_name = elementForceBases)]
+    pub fn element_force_bases(&self) -> js_sys::Array {
+        self.element_force_bases.clone()
+    }
+
+    /// 端力各段的**单元类型**（JS `string[]`，长度 = 总段数，与 `elementIds`
+    /// 一一对应）。
+    ///
+    /// 取值：`frame3d` / `frame3d-corotational` / `frame3d-plastic` / `truss` /
+    /// `truss-corotational` / `cable`。与 [`Self::element_force_bases`] 一起解释
+    /// 数值：例如 `frame3d-plastic` + `local`，`frame3d-corotational` + `global`。
+    #[wasm_bindgen(getter, js_name = elementForceTypes)]
+    pub fn element_force_types(&self) -> js_sys::Array {
+        self.element_force_types.clone()
     }
 
     /// 是否所有阶段都收敛（成功返回时恒为 `true`；不收敛会抛错）。
