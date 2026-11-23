@@ -33,14 +33,18 @@
 //! ## 移动荷载包络的解析值（由影响线叠加）
 //!
 //! 两辆车各 `P = 1`、沿路径相距 2 个结点时，跨中弯矩
-//! `M(k) = M_mid(x_k) + M_mid(x_{k+2})`（影响线叠加）。等间距 `s`、跨中为结点
-//! （`L = 10s`）时峰值出现在 `k = 3,4,5`：
+//! `M(k) = M_mid(x_k) + M_mid(x_{k+2})`（影响线叠加）。取 **10 结点非均匀布点**
+//! （结点 6 在跨中）：
 //!
 //! ```text
-//!   M(3) = M_mid(3s) + M_mid(5s) = 1.5s + 2.5s = 4s = 0.4L = 2L/5
+//!   x = 0, 0.1L, 0.2L, 0.3L, 0.4L, 0.5L, 0.625L, 0.75L, 0.875L, L
+//!   M(3) = M_mid(0.3L) + M_mid(0.5L) = 0.15L + 0.25L = 0.4L = 2L/5
 //! ```
 //!
-//! 三个位置并列取**第一个**（`k = 3`，即第一辆车在结点 4）。
+//! 非均匀布点让峰值位置**唯一**：`k = 3`（第一辆车在结点 4）。均匀布点
+//! （`L = 10s`，10 等分 / 11 结点）时 `k = 3,4,5` 三处并列同为 `4s = 2L/5`，
+//! 浮点并列会落在任一并列位置；`3b` 又验证了 10 结点均匀布点（跨中在单元内）
+//! 的线性内插：峰值 `3.5s = 7L/18`。
 
 use fem_core::analysis::{solve_linear_with, LinearResult, Loads};
 use fem_core::element::frame2d::Frame2D;
@@ -63,25 +67,34 @@ fn assert_rel(actual: f64, expected: f64, tol: f64, what: &str) {
     );
 }
 
-/// 等间距简支梁：结点 1..=n_elems+1，结点 1 铰支（u、v 固定），
-/// 最右端竖向滚支（仅 v 固定，转角自由）。
-fn build_beam(n_elems: usize, l: f64, rho: f64) -> Model {
+/// 按显式结点坐标建简支梁（结点 1..=xs.len()，两端支承：左铰支、右竖向滚支）。
+///
+/// 非均匀布点用于让移动荷载包络的**极值位置唯一**（均匀布点 + 对称截面时，
+/// 解析上多个行进位置会并列达到峰值，浮点并列会落在任一并列位置）。
+fn build_beam_at(xs: &[f64], rho: f64) -> Model {
     let mut m = Model::new(3);
-    let s = l / n_elems as f64;
-    for i in 0..=n_elems {
-        m.add_node((i + 1) as u32, [i as f64 * s, 0.0, 0.0])
-            .unwrap();
+    for (i, &x) in xs.iter().enumerate() {
+        m.add_node(i as u32 + 1, [x, 0.0, 0.0]).unwrap();
     }
-    for e in 0..n_elems {
-        let mut f = Frame2D::new((e + 1) as u32, [e as u32 + 1, e as u32 + 2], E, A, I);
+    for e in 0..xs.len() - 1 {
+        let mut f = Frame2D::new(e as u32 + 1, [e as u32 + 1, e as u32 + 2], E, A, I);
         if rho > 0.0 {
             f = f.with_density(rho);
         }
         m.add_element(Box::new(f)).unwrap();
     }
     m.fix(1, &[0, 1]).unwrap();
-    m.fix((n_elems + 1) as u32, &[1]).unwrap();
+    m.fix(xs.len() as u32, &[1]).unwrap();
     m
+}
+
+/// 等间距简支梁：结点 1..=n_elems+1，结点 1 铰支（u、v 固定），
+/// 最右端竖向滚支（仅 v 固定，转角自由）。
+fn build_beam(n_elems: usize, l: f64, rho: f64) -> Model {
+    let xs: Vec<f64> = (0..=n_elems)
+        .map(|i| i as f64 * l / n_elems as f64)
+        .collect();
+    build_beam_at(&xs, rho)
 }
 
 /// 单位荷载在 `x` 时，固定截面 `a` 的弯矩影响线（下缘受拉为正，P = 1）。
@@ -234,42 +247,68 @@ fn midspan_deflection_influence_line_matches_analytic() {
 }
 
 // ===========================================================================
-// 3. 移动荷载包络（跨中为结点：10 单元 / 11 结点）
+// 3. 移动荷载包络（10 结点、跨中为结点 6；非均匀布点 ⇒ 峰值位置唯一）
 // ===========================================================================
 #[test]
 fn moving_load_envelope_midspan_moment_matches_analytic() {
-    let (l, n_elems) = (10.0, 10);
-    let model = build_beam(n_elems, l, 0.0);
-    // 跨中 = 结点 6（x = L/2）；单元 5 连接结点 5→6，其右端弯矩 M = +local[5]。
+    let l = 10.0;
+    // 10 结点：前 5 段 L/10、后 4 段 L/8（结点 6 恰在跨中）。
+    // 非均匀布点让 2 辆车（偏移 0、2）的跨中弯矩峰值位置**唯一** ——
+    // 均匀布点 + 对称截面时解析上多个位置并列，浮点并列会落在任一并列位置。
+    let xs = [
+        0.0,
+        0.1 * l,
+        0.2 * l,
+        0.3 * l,
+        0.4 * l,
+        0.5 * l,
+        0.625 * l,
+        0.75 * l,
+        0.875 * l,
+        l,
+    ];
+    let model = build_beam_at(&xs, 0.0);
+    // 单元 5 连接结点 5（x=0.4L）→ 结点 6（x=0.5L=跨中）；右端弯矩 M = +local[5]。
     let moment_resp = InfluenceResponse::EndForce {
         element: 5,
         index: 5,
     };
-    // 一列车：2 辆车、各 1 N、沿路径相距 2 个结点。
     let request = MovingLoadRequest {
-        path: (1..=n_elems as u32 + 1).collect(),
+        path: (1..=xs.len() as u32).collect(),
         comp: 1,
         sign: -1.0,
         convoy: vec![(0, 1.0), (2, 1.0)],
         responses: vec![moment_resp],
     };
     let env = solve_moving_envelope(&model, 0.0, &request).unwrap();
+    let x = |station: u32| xs[(station - 1) as usize];
 
-    let s = l / n_elems as f64;
-    let x = |station: u32| (station - 1) as f64 * s;
-
-    // 解析：M(k) = IL(x_k) + IL(x_{k+2})，峰值 = 4s = 2L/5，在 k = 3,4,5 并列。
-    let mut expected_max = f64::NEG_INFINITY;
-    let mut expected_min = f64::INFINITY;
-    for k in 0..request.path.len() {
+    // 解析（影响线叠加）：M(k) = IL(x_k) + IL(x_{k+2})，越界车辆忽略。
+    let expected = |k: usize| {
         let mut m = 0.0;
         for &(offset, mag) in &request.convoy {
             if k + offset < request.path.len() {
                 m += moment_influence(x(request.path[k + offset]), l / 2.0, l) * mag;
             }
         }
-        expected_max = expected_max.max(m);
-        expected_min = expected_min.min(m);
+        m
+    };
+    let mut expected_max = f64::NEG_INFINITY;
+    let mut expected_min = f64::INFINITY;
+    for k in 0..request.path.len() {
+        expected_max = expected_max.max(expected(k));
+        expected_min = expected_min.min(expected(k));
+    }
+    // 逐位置与解析对拍（values 与 stations 一一对应）
+    assert_eq!(env.stations.len(), request.path.len());
+    for (row, &start) in env.stations.iter().enumerate() {
+        let k = (start - 1) as usize;
+        assert_rel(
+            env.values[row][0],
+            expected(k),
+            1e-12,
+            &format!("M(k={k}) 逐位置"),
+        );
     }
     assert_rel(
         env.max[0],
@@ -279,34 +318,15 @@ fn moving_load_envelope_midspan_moment_matches_analytic() {
     );
     assert_rel(env.max[0], 2.0 * l / 5.0, 1e-12, "跨中弯矩包络峰值 = 2L/5");
     assert_rel(env.min[0], expected_min, 1e-12, "包络最小跨中弯矩");
-    assert_rel(env.min[0], 0.0, 1e-15, "最小跨中弯矩 = 0（车到支座）");
+    assert_rel(env.min[0], 0.0, 1e-15, "最小跨中弯矩 = 0（车到右支座）");
 
-    // max_at 与手算一致：解析上 k=3,4,5 三个位置**并列**达到峰值 2L/5
-    // （第一辆车分别在结点 4、5、6）；实现用严格比较取第一个严格更大者，
-    // 浮点并列时可能落在任一并列位置。这里校验它确实取到极值位置。
-    assert!(
-        (4..=6).contains(&env.max_at[0]),
-        "max_at 应为并列峰值位置之一（结点 4/5/6），实际 {}",
-        env.max_at[0]
-    );
-    let max_row = env
-        .stations
-        .iter()
-        .position(|&s| s == env.max_at[0])
-        .expect("max_at 必须出现在参与包络的位置里");
-    assert_rel(
-        env.values[max_row][0],
-        env.max[0],
-        1e-15,
-        "max_at 位置确实取到最大值",
-    );
-    assert_rel(env.max[0], 2.0 * l / 5.0, 1e-12, "并列峰值 = 2L/5");
-    assert_eq!(env.min_at[0], 11, "min_at 应为结点 11（车在右支座）");
+    // 手算：M(3) = IL(0.3L) + IL(0.5L) = 0.15L + 0.25L = 0.4L = 2L/5，唯一峰值。
+    assert_rel(expected(3), 2.0 * l / 5.0, 1e-15, "手算峰值 M(3)");
+    assert_eq!(env.max_at[0], 4, "max_at = 结点 4（第一辆车在 k=3）");
+    assert_eq!(env.min_at[0], 10, "min_at = 结点 10（车在右支座）");
 
-    // 越界车辆：k=9,10 时第二辆车越界 → 2 个位置被截断。
+    // 越界车辆：k=8,9 时第二辆车越界 → 2 个位置被截断。
     assert_eq!(env.truncated_positions, 2, "截断位置数");
-    assert_eq!(env.stations.len(), request.path.len());
-    assert_eq!(env.values.len(), request.path.len());
 
     // 由影响线叠加求包络（另一条代码路径）→ 与包络一致。
     let il = solve_influence_lines(
@@ -740,6 +760,78 @@ fn gravity_shifts_envelope_by_gravity_state() {
                 base_resp[i] + il_0[0].values[k][i],
                 1e-10,
                 &format!("影响线 gravity 语义 k={k}, 响应 {i}"),
+            );
+        }
+    }
+}
+
+// ===========================================================================
+// 7. MPC（多点约束）：从自由度消元后仍复用同一次分解
+// ===========================================================================
+#[test]
+fn influence_lines_with_mpc_match_analytic() {
+    use fem_core::element::truss::Truss;
+    use fem_core::model::DofRef;
+
+    // 轴向杆链 1-2-3，`u2 = u3`（从自由度 2、主自由度 3）。
+    // 消元后只剩 u3：K' = TᵀKT = k1（u2/u3 同步平动时只有杆 1 变形）。
+    let (e, a, l) = (200e9, 0.01, 2.0);
+    let k1 = e * a / l;
+    let mut model = Model::new(1);
+    model.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    model.add_node(2, [l, 0.0, 0.0]).unwrap();
+    model.add_node(3, [2.0 * l, 0.0, 0.0]).unwrap();
+    model
+        .add_element(Box::new(Truss::new(1, [1, 2], e, a, 1)))
+        .unwrap();
+    model
+        .add_element(Box::new(Truss::new(2, [2, 3], e, a, 1)))
+        .unwrap();
+    model.fix(1, &[0]).unwrap();
+    model
+        .add_mpc(DofRef::new(2, 0), &[(DofRef::new(3, 0), 1.0)], 0.0)
+        .unwrap();
+
+    let request = InfluenceRequest {
+        path: vec![2, 3],
+        comp: 0,
+        sign: 1.0,
+        responses: vec![
+            InfluenceResponse::Displacement { node: 2, comp: 0 },
+            InfluenceResponse::Displacement { node: 3, comp: 0 },
+            InfluenceResponse::Reaction { node: 1, comp: 0 },
+            InfluenceResponse::EndForce {
+                element: 1,
+                index: 0,
+            },
+        ],
+    };
+    let (lines, stats) = solve_influence_lines_with_stats(&model, 0.0, &request).unwrap();
+    assert_eq!(stats.factorizations, 1, "MPC 模型同样只分解一次");
+    assert_eq!(stats.substitutions, 2);
+    let line = &lines[0];
+
+    // 单位荷载在结点 2（从自由度）或结点 3（主自由度）时 Tᵀf = 1，
+    // 于是 u2 = u3 = 1/k1、R1 = −1、杆 1 端力 local[0] = −N = −1。
+    for kk in 0..2 {
+        assert_rel(line.values[kk][0], 1.0 / k1, 1e-12, "u2");
+        assert_rel(line.values[kk][1], 1.0 / k1, 1e-12, "u3");
+        assert_rel(line.values[kk][2], -1.0, 1e-12, "R1 = −1");
+        assert_rel(line.values[kk][3], -1.0, 1e-12, "杆端力 local[0] = −1");
+    }
+
+    // 与逐次 solve_linear_with 一致（从自由度上加载也要被接受并正确凝聚）。
+    for (kk, &node) in request.path.iter().enumerate() {
+        let mut loads = Loads::new();
+        loads.insert((node, 0), 1.0);
+        let direct = solve_linear_with(&model, &loads, 0.0).unwrap();
+        let expected = extract(&model, &direct, &request.responses);
+        for (i, e) in expected.iter().enumerate() {
+            assert_rel(
+                line.values[kk][i],
+                *e,
+                1e-10,
+                &format!("MPC: 复用分解 vs solve_linear_with（位置 {kk}, 响应 {i}）"),
             );
         }
     }

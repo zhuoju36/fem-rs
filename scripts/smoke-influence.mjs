@@ -11,9 +11,9 @@
 //      R_A(x) = 1 − x/L、R_B(x) = x/L、M_mid(x) = min(x, L−x)/2（P=1 向下）；
 //      ΣR = 1；跨中峰值 = L/4；
 //   2. **分解复用**：返回的 `factorizations = 1`、`substitutions = 路径点数`；
-//   3. 移动荷载包络：2 辆车（相距 2 结点、各 1 N）→ 跨中弯矩峰值 = 2L/5，
-//      `maxAt` 落在并列峰值位置之一（结点 4/5/6），越界车辆计入
-//      `truncatedPositions = 2`；并由影响线叠加独立复算一次；
+//   3. 移动荷载包络：10 结点（跨中为结点 6，非均匀布点 ⇒ 峰值位置唯一）上
+//      2 辆车（相距 2 结点、各 1 N）→ 跨中弯矩峰值 = 2L/5、`maxAt = 4`；
+//      越界车辆计入 `truncatedPositions = 2`；并由影响线叠加独立复算一次；
 //   4. 重力语义：`gravity ≠ 0` 的包络 = 自重态 + `gravity = 0` 的包络（逐响应平移）；
 //   5. 错误路径：空路径 / 分量越界 / 未知结点 / 未知单元 / 端力下标越界 /
 //      空 convoy / 车辆全部越界 / 非法响应对象/N 元组 / 非有限幅值；
@@ -39,12 +39,6 @@ function check(name, actual, expected, tol, absScale = 1) {
 function checkEq(name, actual, expected) {
   const ok = actual === expected;
   console.log(`${ok ? "ok  " : "FAIL"} ${name}: 实际 ${actual} 期望 ${expected}`);
-  if (!ok) failures++;
-}
-
-function checkIn(name, actual, allowed) {
-  const ok = allowed.includes(actual);
-  console.log(`${ok ? "ok  " : "FAIL"} ${name}: 实际 ${actual} 期望 ∈ [${allowed}]`);
   if (!ok) failures++;
 }
 
@@ -90,6 +84,21 @@ function buildBeam({ rho = 0 } = {}) {
   }
   m.fixNode(1, [0, 1]);
   m.fixNode(NODES, [1]);
+  return m;
+}
+
+/// 10 结点、跨中为结点 6 的简支梁；前 5 段 L/10、后 4 段 L/8（非均匀布点）。
+/// 非均匀布点让 2 辆车（偏移 0、2）的跨中弯矩峰值位置**唯一**（k = 3）。
+const TEN_XS = [0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.625, 0.75, 0.875, 1.0].map((f) => f * L);
+const TEN_NODES = TEN_XS.length;
+function buildTenNodeBeam() {
+  const m = new FemModel(3);
+  TEN_XS.forEach((x, i) => m.addNode(i + 1, x, 0, 0));
+  for (let e = 0; e < TEN_NODES - 1; e++) {
+    m.addFrame2D(e + 1, e + 1, e + 2, E, A, I, false, false);
+  }
+  m.fixNode(1, [0, 1]);
+  m.fixNode(TEN_NODES, [1]);
   return m;
 }
 
@@ -145,34 +154,36 @@ function buildBeam({ rho = 0 } = {}) {
 // 2. 移动荷载包络（跨中弯矩）
 // ---------------------------------------------------------------------------
 {
-  const m = buildBeam();
+  const m = buildTenNodeBeam();
+  const path = Array.from({ length: TEN_NODES }, (_, i) => i + 1);
   const responses = [{ kind: "endForce", element: 5, index: 5 }];
   const convoy = [
     [0, 1.0],
     [2, 1.0],
   ];
-  const env = m.solveMovingEnvelope(Uint32Array.from(PATH), 1, -1.0, convoy, responses);
+  const env = m.solveMovingEnvelope(Uint32Array.from(path), 1, -1.0, convoy, responses);
 
+  // 手算：M(3) = M_mid(0.3L) + M_mid(0.5L) = 0.15L + 0.25L = 0.4L = 2L/5（唯一峰值）
   check("envelope: 跨中弯矩峰值 = 2L/5", env.max[0], (2 * L) / 5, 1e-12, 1e-3);
   check("envelope: 最小跨中弯矩 = 0", env.min[0], 0.0, 1e-15, 1e-6);
-  checkIn("envelope: maxAt ∈ {4,5,6}", env.maxAt[0], [4, 5, 6]);
-  checkEq("envelope: minAt = 11", env.minAt[0], 11);
+  checkEq("envelope: maxAt = 4", env.maxAt[0], 4);
+  checkEq("envelope: minAt = 10", env.minAt[0], 10);
   checkEq("envelope: truncatedPositions = 2", env.truncatedPositions, 2);
-  checkEq("envelope: stations 长度 = 路径点数", env.stations.length, NODES);
+  checkEq("envelope: stations 长度 = 路径点数", env.stations.length, TEN_NODES);
   checkEq("envelope: factorizations = 1", env.factorizations, 1);
-  checkEq("envelope: substitutions = 参与位置数", env.substitutions, NODES);
+  checkEq("envelope: substitutions = 参与位置数", env.substitutions, TEN_NODES);
 
   // maxAt 位置确实取到最大值
   const row = env.stations.indexOf(env.maxAt[0]);
   check("envelope: maxAt 位置值 = max", env.values[row][0], env.max[0], 1e-15, 1e-6);
 
   // 由影响线叠加独立复算
-  const line = m.solveInfluenceLines(Uint32Array.from(PATH), 1, -1.0, responses)[0];
+  const line = m.solveInfluenceLines(Uint32Array.from(path), 1, -1.0, responses)[0];
   let viaIl = -Infinity;
-  for (let k = 0; k < NODES; k++) {
+  for (let k = 0; k < TEN_NODES; k++) {
     let v = 0.0;
     for (const [off, mag] of convoy) {
-      if (k + off < NODES) v += line.values[k + off][0] * mag;
+      if (k + off < TEN_NODES) v += line.values[k + off][0] * mag;
     }
     viaIl = Math.max(viaIl, v);
   }

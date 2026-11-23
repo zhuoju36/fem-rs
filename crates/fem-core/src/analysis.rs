@@ -525,6 +525,12 @@ struct Assembly {
     /// `Tᵀ` 凝聚到保留自由度上，而 `f_mpc` 只对应**装配时**的那一份荷载
     /// （通常是自重基准）。无 MPC 时为空。
     mpc_rows: Vec<(usize, Vec<(usize, f64)>)>,
+    /// 全局自由度是否**进入（MPC 消元前的）方程组**（长度 `n`）。
+    ///
+    /// 多右端项求解校验"荷载是否施加在有效自由度上"必须用**消元前**的集合：
+    /// MPC 从自由度会被消元，但**允许**在其上施加荷载（随后经 `Tᵀ` 凝聚到
+    /// 主自由度）。若用消元后的 `sys_to_dof` 反推，会把从自由度误判为无效。
+    dof_in_system: Vec<bool>,
 }
 
 impl Assembly {
@@ -607,6 +613,9 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
             "模型没有任何有效自由度（单元为空或全部自由度被释放）".into(),
         ));
     }
+    // 消元前的"自由度是否进入方程组"：`FactoredSystem` 的荷载校验与装配层同口径
+    // （MPC 从自由度允许施加荷载，随后经 Tᵀ 凝聚）。
+    let dof_in_system: Vec<bool> = sys_of_dof.iter().map(|&s| s != usize::MAX).collect();
 
     // ---- 1. 外荷载向量（全局自由度坐标）
     //
@@ -907,6 +916,7 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
         f_mpc,
         mpc,
         mpc_rows,
+        dof_in_system,
     })
 }
 
@@ -979,6 +989,7 @@ fn solve_with_ldlt(model: &Model, assembly: &Assembly) -> Result<LinearResult> {
         f_mpc: _,
         mpc: _,
         mpc_rows: _,
+        dof_in_system: _,
     } = assembly;
     let (n, ns) = (*n, *ns);
     let t_total = Instant::now();
@@ -1105,8 +1116,8 @@ pub struct FactoredSystem {
     ns: usize,
     /// 约束后 CSC 的非零元数（填充率诊断）
     nnz_a: usize,
-    /// 系统自由度 → 全局自由度（`usize::MAX` = 该自由度不进入方程组）
-    sys_of_dof: Vec<usize>,
+    /// 全局自由度是否进入（MPC 消元前的）方程组（荷载校验用，口径同装配层）
+    dof_in_system: Vec<bool>,
     /// 已完成的回代次数（性能 / 测试证据）
     solves: std::cell::Cell<usize>,
 }
@@ -1152,7 +1163,7 @@ impl FactoredSystem {
                 )));
             }
             let d = model.dof_index(pos, comp);
-            if self.sys_of_dof[d] == usize::MAX {
+            if !self.dof_in_system[d] {
                 return Err(FemError::Invalid(format!(
                     "荷载施加在无效自由度上（节点 {node} 分量 {comp}）：\
                      该自由度被端部释放或无任何单元使用"
@@ -1254,17 +1265,14 @@ pub fn assemble_and_factor(model: &Model, gravity: f64) -> Result<FactoredSystem
     let n = assembly.n;
     let ns = assembly.ns;
     let nnz_a = values.len();
-    let mut sys_of_dof = vec![usize::MAX; n];
-    for (si, &gi) in assembly.sys_to_dof.iter().enumerate() {
-        sys_of_dof[gi] = si;
-    }
+    let dof_in_system = assembly.dof_in_system.clone();
     Ok(FactoredSystem {
         assembly,
         factors,
         n,
         ns,
         nnz_a,
-        sys_of_dof,
+        dof_in_system,
         solves: std::cell::Cell::new(0),
     })
 }
@@ -1305,6 +1313,7 @@ fn solve_with_block_amg(
         f_mpc: _,
         mpc: _,
         mpc_rows: _,
+        dof_in_system: _,
     } = assembly;
     let (n, ns) = (*n, *ns);
     let t_total = Instant::now();
@@ -1514,6 +1523,7 @@ fn solve_with_assembly(
         f_mpc: _,
         mpc: _,
         mpc_rows: _,
+        dof_in_system: _,
     } = assembly;
     let n = *n;
     let ns = *ns;
