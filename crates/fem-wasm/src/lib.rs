@@ -7,6 +7,7 @@
 
 use fem_core::analysis::{solve_linear_with, Loads};
 use fem_core::element::continuum::{Hex8, Quad4, Tet4, Tri3};
+use fem_core::element::shell3::Shell3;
 use fem_core::element::shell4::Shell4;
 use fem_core::material::PlaneKind;
 use fem_core::element::frame2d::{Frame2D, Releases2D};
@@ -325,6 +326,33 @@ impl FemModel {
         };
         self.inner
             .add_element(Box::new(Tri3::new(id, n, e, nu, thickness, plane)))
+            .map_err(to_js_error)
+    }
+
+    /// 添加**三角形平壳单元**（3 节点，6 自由度/节点：u,v,w,θx,θy,θz）。
+    ///
+    /// 膜为 CST 常应变三角，弯曲为 DKT 离散 Kirchhoff 三角（Batoz 1980），
+    /// 钻孔 `θz` 加人工小刚度。自由度布局与 `addShell4` 逐位相同，可在同一模型
+    /// 里混用。
+    ///
+    /// * `e` / `nu` —— 弹性模量与泊松比；
+    /// * `thickness` —— 板厚（弯曲刚度按 `t³/12`）。
+    ///
+    /// 局部系与符号约定见内核 `shell3` 模块文档。
+    #[wasm_bindgen(js_name = addShell3)]
+    pub fn add_shell3(
+        &mut self,
+        id: u32,
+        nodes: &[u32],
+        e: f64,
+        nu: f64,
+        thickness: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        let n: [u32; 3] = nodes
+            .try_into()
+            .map_err(|_| wasm_bindgen::JsError::new("[INVALID_MODEL] addShell3 需要 3 个节点"))?;
+        self.inner
+            .add_element(Box::new(Shell3::new(id, n, e, nu, thickness)))
             .map_err(to_js_error)
     }
 
