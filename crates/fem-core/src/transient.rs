@@ -141,7 +141,7 @@ impl TimeSeries {
         for i in 1..times.len() {
             if times[i] <= times[i - 1] {
                 return Err(FemError::InvalidOptions(format!(
-                    "时间序列表格：时间必须**严格递增**，第 {i} 点 t={} 不大于前一点 t={}",
+                    "时间序列表格：时间必须严格递增，第 {i} 点 t={} 不大于前一点 t={}",
                     times[i],
                     times[i - 1]
                 )));
