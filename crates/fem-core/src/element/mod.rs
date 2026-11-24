@@ -7,6 +7,7 @@ pub mod condense;
 pub mod cable;
 pub mod continuum;
 pub mod truss_plastic;
+pub mod shell3;
 pub mod shell4;
 pub mod shell4_corotational;
 pub mod truss_corotational;
