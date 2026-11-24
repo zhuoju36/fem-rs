@@ -348,18 +348,28 @@ pub fn solve_transient(
     let ground: Option<GroundTerm> = match &opts.ground_motion {
         None => None,
         Some(gm) => {
-            if gm.comp > GroundMotion::MAX_TRANSLATIONAL_COMP {
-                return Err(FemError::InvalidOptions(format!(
-                    "地面运动只支持平动方向（comp 0=UX / 1=UY / 2=UZ），\
-                     收到 comp={}（转动方向的地面运动没有工程含义，已拒绝）",
-                    gm.comp
-                )));
-            }
             if gm.comp >= model.ndf {
                 return Err(FemError::Dimension(format!(
                     "地面运动方向 comp={} 超出模型 ndf={}",
                     gm.comp, model.ndf
                 )));
+            }
+            if gm.comp > GroundMotion::MAX_TRANSLATIONAL_COMP {
+                return Err(FemError::InvalidOptions(format!(
+                    "地面运动只支持平动方向（comp 0=UX / 1=UY / 2=UZ），\
+                     收到 comp={}（ndf=6 时 comp 3..5 是转角 RX/RY/RZ；\
+                     转动方向的地面运动没有工程含义，已拒绝）",
+                    gm.comp
+                )));
+            }
+            // 2D 框架（ndf=3, dim=2）的分量 2 是 θz 转角，不是 UZ：
+            // 按 `Model::new_with_dim(3, 2)` 的口径，0/1 才是平动。
+            if model.ndf == 3 && model.dim() == 2 && gm.comp == 2 {
+                return Err(FemError::InvalidOptions(
+                    "地面运动只支持平动方向：本模型是 2D 框架（ndf=3, dim=2），\
+                     comp=2 是 θz 转角，请用 comp=0 (UX) 或 comp=1 (UY)"
+                        .into(),
+                ));
             }
             gm.series.validate()?;
             let dir = gm.direction();
