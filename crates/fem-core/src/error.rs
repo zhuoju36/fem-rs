@@ -23,6 +23,9 @@ pub enum FemError {
     Linear(String),
     /// 建模错误（自由度冲突、荷载施加在无效自由度上等）
     Invalid(String),
+    /// **分析选项 / 时程输入数据**非法（表格波形、地面运动方向等）。
+    /// 与建模错误区分：前端据此提示"改工况参数"而不是"改模型"。
+    InvalidOptions(String),
     /// 尚未实现的能力（避免静默降级）
     NotImplemented(&'static str),
 }
@@ -39,6 +42,7 @@ impl FemError {
             FemError::SingularMatrix(_) => "MATRIX_SINGULAR",
             FemError::Linear(_) => "LINEAR_ALGEBRA",
             FemError::Invalid(_) => "INVALID_MODEL",
+            FemError::InvalidOptions(_) => "INVALID_OPTIONS",
             FemError::NotImplemented(_) => "NOT_IMPLEMENTED",
         }
     }
@@ -55,6 +59,7 @@ impl fmt::Display for FemError {
             FemError::SingularMatrix(m) => write!(f, "singular matrix: {m}"),
             FemError::Linear(m) => write!(f, "linear algebra failure: {m}"),
             FemError::Invalid(m) => write!(f, "invalid model: {m}"),
+            FemError::InvalidOptions(m) => write!(f, "invalid options: {m}"),
             FemError::NotImplemented(m) => write!(f, "not implemented: {m}"),
         }
     }
