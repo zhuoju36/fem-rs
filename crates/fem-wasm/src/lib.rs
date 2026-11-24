@@ -18,7 +18,9 @@ use fem_core::element::truss::Truss;
 use fem_core::buckling::{solve_buckling, BucklingOptions};
 use fem_core::modal::{solve_modal, ModalOptions};
 use fem_core::pdelta::{solve_p_delta, PDeltaOptions};
-use fem_core::transient::{solve_transient, LoadPattern, TimeSeries, TransientOptions};
+use fem_core::transient::{
+    solve_transient, GroundMotion, LoadPattern, TimeSeries, TransientOptions,
+};
 use fem_core::model::Model;
 use js_sys::{Float64Array, Uint32Array};
 use wasm_bindgen::prelude::*;
@@ -93,6 +95,8 @@ pub struct FemModel {
     inner: Model,
     loads: Loads,
     patterns: Vec<LoadPattern>,
+    /// 地面运动（基底加速度，一致激励）；`None` = 无地面运动。
+    ground_motion: Option<GroundMotion>,
     /// 上一次 `solveNonlinear` / `solveNonlinearIncremental` 收敛构形的**完整
     /// 位移向量**（长度 = 总自由度数）。供 `solveNonlinearIncremental` 暖启动，
     /// 使往复/循环加载沿真实路径推进（见该方法文档）。
@@ -121,6 +125,7 @@ impl FemModel {
             inner: Model::new(ndf as usize),
             loads: Loads::new(),
             patterns: Vec::new(),
+            ground_motion: None,
             last_displacements: Vec::new(),
         }
     }
@@ -152,6 +157,7 @@ impl FemModel {
             inner,
             loads: Loads::new(),
             patterns: Vec::new(),
+            ground_motion: None,
             last_displacements: Vec::new(),
         })
     }
@@ -1570,26 +1576,95 @@ impl FemModel {
         b: f64,
         c: f64,
     ) -> Result<(), wasm_bindgen::JsError> {
-        let series = match kind {
-            "const" => TimeSeries::Constant(a),
-            "linear" => TimeSeries::Linear { f0: a, slope: b },
-            "trig" => TimeSeries::Trig {
-                amp: a,
-                period: b,
-                phase: c,
-            },
-            other => {
-                return Err(wasm_bindgen::JsError::new(&format!(
-                    "[INVALID_MODEL] 未知时间序列类型: {other}"
-                )))
-            }
-        };
+        let series = closed_form_series(kind, a, b, c)?;
         self.patterns.push(LoadPattern {
             node,
             comp: comp as usize,
             series,
         });
         Ok(())
+    }
+
+    /// 添加**表格波形**的节点力时程模式（真实地震记录 / 任意离散波形）。
+    ///
+    /// * `times` —— 时间点（s），**严格递增**；
+    /// * `values` —— 对应幅值（与 `times` 等长）。
+    ///
+    /// 校验在 Rust 侧（失败抛 `INVALID_OPTIONS`）：长度相等、至少 2 点、
+    /// ≤ 10000 点（超出请先重采样）、时间严格递增、全部有限。
+    /// 求值用**线性插值**；`t` 在 `[times[0], times[last]]` 外取**端点值**（不外推）。
+    ///
+    /// ```js
+    /// // 例：0.02 s 采样的加速度记录
+    /// m.addPatternTable(2, 0, times, values); // 节点 2、UX 方向
+    /// m.solveTransient(0.01, 2000, 0.0, 0.0);
+    /// ```
+    #[wasm_bindgen(js_name = addPatternTable)]
+    pub fn add_pattern_table(
+        &mut self,
+        node: u32,
+        comp: u32,
+        times: &[f64],
+        values: &[f64],
+    ) -> Result<(), wasm_bindgen::JsError> {
+        let series = TimeSeries::table(times.to_vec(), values.to_vec()).map_err(to_js_error)?;
+        self.patterns.push(LoadPattern {
+            node,
+            comp: comp as usize,
+            series,
+        });
+        Ok(())
+    }
+
+    /// 设置**地面运动**（基底加速度，一致激励）。每个时间步的荷载：
+    ///
+    /// ```text
+    /// f_eff(t) = f_nodal(t) − M·r·a_g(t)      r = comp 方向平动自由度 = 1
+    /// ```
+    ///
+    /// * `comp` —— 0=UX、1=UY、2=UZ（只支持平动；转动方向抛 `INVALID_OPTIONS`）；
+    /// * `kind` —— 闭式波形，口径同 [`Self::add_pattern`]：
+    ///   `"const"`（a=值）｜`"linear"`（a=初值, b=斜率）｜`"trig"`（a=幅值, b=周期, c=相位）。
+    ///
+    /// 与节点力时程（`addPattern` / `addPatternTable`）**同时生效**。
+    /// 需要质量矩阵：模型必须由材料密度或 `addNodalMass` 给出质量，否则
+    /// `solveTransient` 抛 `INVALID_MODEL`（不会当 0 静默计算）。
+    #[wasm_bindgen(js_name = setGroundMotion)]
+    pub fn set_ground_motion(
+        &mut self,
+        comp: u32,
+        kind: &str,
+        a: f64,
+        b: f64,
+        c: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        let series = closed_form_series(kind, a, b, c)?;
+        self.ground_motion =
+            Some(GroundMotion::new(comp as usize, series).map_err(to_js_error)?);
+        Ok(())
+    }
+
+    /// 设置**表格波形**的地面运动（真实地震加速度记录）。
+    ///
+    /// `comp` 口径同 [`Self::set_ground_motion`]；`times` / `values` 口径同
+    /// [`Self::add_pattern_table`]（线性插值、端点钳位、Rust 侧校验 + 上限 10000 点）。
+    #[wasm_bindgen(js_name = setGroundMotionTable)]
+    pub fn set_ground_motion_table(
+        &mut self,
+        comp: u32,
+        times: &[f64],
+        values: &[f64],
+    ) -> Result<(), wasm_bindgen::JsError> {
+        let series = TimeSeries::table(times.to_vec(), values.to_vec()).map_err(to_js_error)?;
+        self.ground_motion =
+            Some(GroundMotion::new(comp as usize, series).map_err(to_js_error)?);
+        Ok(())
+    }
+
+    /// 清除地面运动（回到 `ground_motion = None`，结果与旧实现逐位一致）。
+    #[wasm_bindgen(js_name = clearGroundMotion)]
+    pub fn clear_ground_motion(&mut self) {
+        self.ground_motion = None;
     }
 
     /// **线性特征值屈曲分析**：在当前 `loads`（参考工况）的应力状态上求解
@@ -1635,6 +1710,7 @@ impl FemModel {
             steps: steps as usize,
             rayleigh_mass,
             rayleigh_stiffness,
+            ground_motion: self.ground_motion.clone(),
             ..Default::default()
         };
         let r = solve_transient(&self.inner, &self.patterns, &opts).map_err(to_js_error)?;
@@ -2553,6 +2629,31 @@ impl StaticResult {
 }
 
 /// 把内核错误映射为带稳定错误码的 JS 异常。
+/// 解析闭式时间序列：`const`（a=值）｜`linear`（a=初值, b=斜率）｜
+/// `trig`（a=幅值, b=周期, c=相位）。表格波形请用 `*Table` 入口。
+fn closed_form_series(
+    kind: &str,
+    a: f64,
+    b: f64,
+    c: f64,
+) -> Result<TimeSeries, wasm_bindgen::JsError> {
+    Ok(match kind {
+        "const" => TimeSeries::Constant(a),
+        "linear" => TimeSeries::Linear { f0: a, slope: b },
+        "trig" => TimeSeries::Trig {
+            amp: a,
+            period: b,
+            phase: c,
+        },
+        other => {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[INVALID_MODEL] 未知时间序列类型: {other}（支持 const/linear/trig；\
+                 表格波形请用 addPatternTable / setGroundMotionTable）"
+            )))
+        }
+    })
+}
+
 fn to_js_error(e: fem_core::FemError) -> wasm_bindgen::JsError {
     wasm_bindgen::JsError::new(&format!("[{}] {e}", e.code()))
 }
