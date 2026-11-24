@@ -331,6 +331,25 @@ impl Shell3 {
         Ok((lxy, r))
     }
 
+    /// 把全局位移向量变换到**局部分量**（诊断/结果恢复用）。
+    ///
+    /// `ElemCtx::u` 是全局位移；[`Self::membrane_stress`] / [`Self::bending_moment`]
+    /// 的 B 矩阵按局部自由度定义，因此先做 `u_local = R·u_global`。
+    fn local_u_vector(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        let (_, r) = self.local_frame(ctx)?;
+        let ug = ctx.local_u();
+        let mut ul = vec![0.0f64; 18];
+        for i in 0..3 {
+            for a in 0..3 {
+                for b in 0..3 {
+                    ul[6 * i + a] += r[a][b] * ug[6 * i + b];
+                    ul[6 * i + 3 + a] += r[a][b] * ug[6 * i + 3 + b];
+                }
+            }
+        }
+        Ok(ul)
+    }
+
     /// 单元面积（诊断用；退化返回 0）。
     pub fn area(&self, ctx: &ElemCtx) -> f64 {
         let p = ctx.coords;
@@ -473,7 +492,7 @@ impl Shell3 {
     pub fn membrane_stress(&self, ctx: &ElemCtx) -> Result<Vec<[f64; 3]>> {
         let (lxy, _) = self.local_xy(ctx)?;
         let dp = self.d_plane();
-        let u = ctx.local_u();
+        let u = self.local_u_vector(ctx)?;
         let (x, y) = (
             [lxy[0][0], lxy[1][0], lxy[2][0]],
             [lxy[0][1], lxy[1][1], lxy[2][1]],
@@ -507,7 +526,7 @@ impl Shell3 {
     pub fn bending_moment(&self, ctx: &ElemCtx) -> Result<Vec<[f64; 3]>> {
         let (lxy, _) = self.local_xy(ctx)?;
         let db = self.d_bend();
-        let u = ctx.local_u();
+        let u = self.local_u_vector(ctx)?;
         let mut out = Vec::with_capacity(3);
         for qp in QP.iter() {
             let sh = batoz_shapes(&lxy, [qp[0], qp[1], qp[2]]);
