@@ -793,6 +793,65 @@ fn mixed_triangle_quad_mesh_works() {
 }
 
 // ---------------------------------------------------------------------------
+// 12. 诊断接口：面积 / 体积 / 集中质量 / 自重
+// ---------------------------------------------------------------------------
+
+#[test]
+fn diagnostics_area_volume_mass_and_self_weight_are_consistent() {
+    let coords = vec![
+        [0.0, 0.0, 0.0],
+        [2.0, 0.0, 0.0],
+        [0.4, 1.5, 0.0],
+    ];
+    let dof: Vec<usize> = (0..18).collect();
+    let u = vec![0.0f64; 18];
+    let c = ctx(&coords, &u, &dof);
+    let t = 0.1;
+    let rho = 7850.0;
+    let g = 9.81;
+    let el = Shell3::new(1, [1, 2, 3], E, NU, t).with_density(rho);
+
+    // 面积 = ½·底·高；体积 = 面积·厚度
+    let area_expect = 0.5 * 2.0 * 1.5;
+    let area = el.area(&c);
+    assert_rel(area, area_expect, 1e-15, "面积");
+    assert_rel(el.volume(&c), area_expect * t, 1e-15, "体积");
+
+    // 集中质量：每节点三个平动分量各 ρ·t·A/3，转动为 0
+    let m = el.lumped_mass(&c).unwrap();
+    let node_mass = rho * t * area_expect / 3.0;
+    let mut msum = 0.0f64;
+    for i in 0..3 {
+        for k in 0..3 {
+            assert_rel(m[6 * i + k], node_mass, 1e-14, "平动集中质量");
+            msum += m[6 * i + k];
+        }
+        for k in 3..6 {
+            assert_eq!(m[6 * i + k], 0.0, "转动分量不应有集中质量");
+        }
+    }
+    // 与 Shell4 同口径：每个平动分量各得 ρ·t·A/3，故 3 节点 × 3 分量
+    assert_rel(msum, 9.0 * node_mass, 1e-14, "集中质量总和");
+
+    // 自重：沿 −z，每节点 ρ·t·A·g/3；总和 = 总重
+    let f = el.self_weight(&c, g).unwrap();
+    let node_w = rho * t * area_expect * g / 3.0;
+    let mut fsum = 0.0f64;
+    for i in 0..3 {
+        assert_rel(f[6 * i + 2], -node_w, 1e-14, "自重节点力");
+        for k in [0usize, 1, 3, 4, 5] {
+            assert_eq!(f[6 * i + k], 0.0, "自重只应有全局 z 分量");
+        }
+        fsum += f[6 * i + 2];
+    }
+    assert_rel(fsum, -rho * t * area_expect * g, 1e-14, "自重总和");
+    println!(
+        "[Shell3] 诊断：A = {area:.6e}, V = {:.6e}, Σm = {msum:.6e}, ΣFz = {fsum:.6e}",
+        el.volume(&c)
+    );
+}
+
+// ---------------------------------------------------------------------------
 // 11. 局部系白盒
 // ---------------------------------------------------------------------------
 

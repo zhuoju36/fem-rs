@@ -289,11 +289,13 @@ impl Shell3 {
         let d12 = sub(p[1], p[0]);
         let d13 = sub(p[2], p[0]);
         let l12 = norm(d12);
+        let l13 = norm(d13);
         let mut n = cross(d12, d13);
         let two_a = norm(n);
-        // 相对退化判据：面积相对两边长平方可忽略 ⇒ 三点共线 / 边长退化
-        let scale = l12 * l12.max(norm(d13) * norm(d13)).max(1.0);
-        if l12 < 1e-300 || two_a <= 1e-14 * scale {
+        // 相对退化判据：2A（长度²）相对最长边平方（长度²）可忽略
+        // ⇒ 三点共线 / 边长退化
+        let scale2 = (l12 * l12).max(l13 * l13).max(1e-300);
+        if l12 < 1e-300 || two_a <= 1e-14 * scale2 {
             return Err(FemError::DegenerateElement(format!(
                 "shell3 {} has zero area",
                 self.id
