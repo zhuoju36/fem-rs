@@ -136,7 +136,7 @@ use crate::analysis::{assemble_for_modal, solve_linear, ElementForces, Loads};
 use crate::assembly::CooAssembler;
 use crate::element::ElemCtx;
 use crate::error::{FemError, Result};
-use crate::model::{DofState, Model};
+use crate::model::Model;
 
 /// P-Δ 分析选项。
 #[derive(Debug, Clone, Copy)]
@@ -293,6 +293,10 @@ pub fn solve_p_delta(model: &Model, loads: &Loads, opts: &PDeltaOptions) -> Resu
     // 结点局部坐标轴目前只支持线性静力：P-Δ 的几何刚度建立在**全局**位移/振型上，
     // 局部轴会改变刚体旋转的度量 —— fail-closed，在入口显式拒绝（不靠下游兜底）。
     crate::analysis::ensure_no_node_axes(model)?;
+    // 混合释放（Conflict）是线性静力的合法铰接节点，但 P-Δ 的几何刚度没有做
+    // 释放凝聚（`geometric_stiffness` 不知端部释放），混合释放会给出错误的
+    // 二阶刚度分配 —— fail-closed（拆节点或改用线性静力）。
+    model.reject_mixed_release("P-Δ 二阶分析")?;
     let t0 = Instant::now();
     let max_iter = opts.max_iter.max(1);
     let tol = if opts.tolerance > 0.0 && opts.tolerance.is_finite() {
@@ -377,20 +381,24 @@ pub fn solve_p_delta(model: &Model, loads: &Loads, opts: &PDeltaOptions) -> Resu
             kt.add(i, j, v);
         }
         let (col_ptr, row_idx, values) = kt.to_csc();
-        let factors =
-            match fem_linalg::ldlt::Ldlt::factorize(nf, &col_ptr, &row_idx, &values, Some(&asm.perm))
-            {
-                Ok(f) => f,
-                Err(e) => {
-                    // 切线刚度奇异（P-Δ 意义下的临界点）：保留上一个稳定迭代值，
-                    // 不把病态回代结果当成解返回。
-                    near_critical = true;
-                    warning = Some(near_critical_warning(&format!(
-                        "P-Δ 切线刚度 K_L + K_g 在自由自由度上奇异（{e}）"
-                    )));
-                    break;
-                }
-            };
+        let factors = match fem_linalg::ldlt::Ldlt::factorize(
+            nf,
+            &col_ptr,
+            &row_idx,
+            &values,
+            Some(&asm.perm),
+        ) {
+            Ok(f) => f,
+            Err(e) => {
+                // 切线刚度奇异（P-Δ 意义下的临界点）：保留上一个稳定迭代值，
+                // 不把病态回代结果当成解返回。
+                near_critical = true;
+                warning = Some(near_critical_warning(&format!(
+                    "P-Δ 切线刚度 K_L + K_g 在自由自由度上奇异（{e}）"
+                )));
+                break;
+            }
+        };
         negative_pivots = factors.diagonal().iter().filter(|&&d| d < 0.0).count();
         if negative_pivots > 0 {
             near_critical = true;
@@ -432,7 +440,11 @@ pub fn solve_p_delta(model: &Model, loads: &Loads, opts: &PDeltaOptions) -> Resu
         let change = relative_change(&u_new, &u, &free_global);
         history.push(change);
         let nrm = free_norm(&u_new, &free_global);
-        amplification = if base_norm > 0.0 { nrm / base_norm } else { 1.0 };
+        amplification = if base_norm > 0.0 {
+            nrm / base_norm
+        } else {
+            1.0
+        };
         // 上一轮的变化量（第 1 轮没有"上一轮"）
         let previous_change = if history.len() >= 2 {
             history[history.len() - 2]
@@ -550,7 +562,7 @@ fn count_free_dofs(model: &Model) -> Result<usize> {
     let mut count = 0usize;
     for pos in 0..model.n_nodes() {
         for c in 0..model.ndf {
-            let in_system = states[pos][c] == DofState::Active || model.has_spring(pos, c);
+            let in_system = states[pos][c].contributes_stiffness() || model.has_spring(pos, c);
             if in_system && !model.is_fixed(pos, c) {
                 count += 1;
             }
@@ -703,13 +715,15 @@ fn geometric_stiffness_and_rhs(
             u: u_prev,
             dof_index: &dof_index,
         };
-        let kgl = element.geometric_stiffness(&ctx_prev).map_err(|e| match e {
-            FemError::NotImplemented(_) => FemError::NotImplemented(
-                "P-Δ 需要单元的几何刚度 K_g：仅 frame2d / frame3d / truss / shell4 / link \
+        let kgl = element
+            .geometric_stiffness(&ctx_prev)
+            .map_err(|e| match e {
+                FemError::NotImplemented(_) => FemError::NotImplemented(
+                    "P-Δ 需要单元的几何刚度 K_g：仅 frame2d / frame3d / truss / shell4 / link \
                  提供；实体单元与共旋单元没有 K_g。大位移分析请用 solve_static_nonlinear",
-            ),
-            other => other,
-        })?;
+                ),
+                other => other,
+            })?;
         let m = dof_index.len();
         if kgl.len() != m * m {
             return Err(FemError::Dimension(format!(
@@ -770,7 +784,8 @@ mod tests {
         let mut m = Model::new(3);
         m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
         m.add_node(2, [l, 0.0, 0.0]).unwrap();
-        m.add_element(Box::new(Frame2D::new(1, [1, 2], e, a, i))).unwrap();
+        m.add_element(Box::new(Frame2D::new(1, [1, 2], e, a, i)))
+            .unwrap();
         m.fix(1, &[0, 1, 2]).unwrap();
         let mut loads = Loads::new();
         loads.insert((2, 1), -1000.0);

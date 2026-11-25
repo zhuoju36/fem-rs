@@ -679,8 +679,7 @@ fn attempt_step(
                 // 首步没有上一步方向可借 ⇒ 初始切线奇异，无法起步。
                 match prev {
                     Some((du_prev, dlam_prev)) => {
-                        let r = (dot(du_prev, du_prev)
-                            + cx.psi * cx.psi * dlam_prev * dlam_prev)
+                        let r = (dot(du_prev, du_prev) + cx.psi * cx.psi * dlam_prev * dlam_prev)
                             .sqrt();
                         if !(r.is_finite() && r > 0.0) {
                             return Err(FemError::Invalid(
@@ -776,11 +775,7 @@ fn attempt_step(
         // 球面约束 → δλ 的二次方程
         let du_tot: Vec<f64> = cx.free.iter().map(|&g| u[g] - u_start[g]).collect();
         let dlam_tot = lam - lam_start;
-        let p: Vec<f64> = du_tot
-            .iter()
-            .zip(du_r.iter())
-            .map(|(a, b)| a + b)
-            .collect();
+        let p: Vec<f64> = du_tot.iter().zip(du_r.iter()).map(|(a, b)| a + b).collect();
         let a = dot(&du_f, &du_f) + cx.psi * cx.psi;
         let b = 2.0 * (dot(&p, &du_f) + cx.psi * cx.psi * dlam_tot);
         let c = dot(&p, &p) + cx.psi * cx.psi * dlam_tot * dlam_tot - ds * ds;
@@ -862,9 +857,8 @@ fn attempt_step(
     }
     let du_final: Vec<f64> = cx.free.iter().map(|&g| u[g] - u_start[g]).collect();
     let dlam_final = lam - lam_start;
-    let achieved_radius = (dot(&du_final, &du_final)
-        + cx.psi * cx.psi * dlam_final * dlam_final)
-        .sqrt();
+    let achieved_radius =
+        (dot(&du_final, &du_final) + cx.psi * cx.psi * dlam_final * dlam_final).sqrt();
     Ok(Ok(StepData {
         u,
         lam,
@@ -954,19 +948,10 @@ pub fn solve_arc_length(
     }
 
     // ---------- 自由度分类（与 nonlinear 模块同口径） ----------
+    // 混合释放（Conflict）是线性静力的合法铰接节点；弧长自由由度分类只处理
+    // Active/Released，显式拒绝而不是漏掉刚度（fail-closed）。
+    model.reject_mixed_release("弧长法")?;
     let states = model.dof_states()?;
-    for (pos, row) in states.iter().enumerate() {
-        for (c, st) in row.iter().enumerate() {
-            if *st == DofState::Conflict {
-                return Err(FemError::Invalid(format!(
-                    "节点 {} 的自由度 {} 被部分相邻单元端部释放、部分未释放：\
-                     请把该节点拆分为两个节点（铰接处必须分节点）",
-                    model.node(pos).id,
-                    c
-                )));
-            }
-        }
-    }
     let mut free: Vec<usize> = Vec::new();
     let mut free_of = vec![usize::MAX; n];
     let mut prescribed: Vec<(usize, f64)> = Vec::new();
@@ -1024,12 +1009,13 @@ pub fn solve_arc_length(
     let psi = {
         let sys0 = assemble(model, &u0, &free, &free_of, false)?;
         let (cp, ri, vals) = sys0.k.to_csc();
-        let factors = fem_linalg::ldlt::Ldlt::factorize(nf, &cp, &ri, &vals, None).map_err(|e| {
-            FemError::Invalid(format!(
-                "弧长法：未变形构形的切线刚度奇异/非正定（{e}），无法建立首个预测步。\
+        let factors =
+            fem_linalg::ldlt::Ldlt::factorize(nf, &cp, &ri, &vals, None).map_err(|e| {
+                FemError::Invalid(format!(
+                    "弧长法：未变形构形的切线刚度奇异/非正定（{e}），无法建立首个预测步。\
                  请检查约束是否充分（是否存在机构自由度）、荷载是否施加在自由自由度上"
-            ))
-        })?;
+                ))
+            })?;
         let mut ut = f_ref.clone();
         factors.solve(&mut ut)?;
         for el in &model.elements {
@@ -1162,8 +1148,9 @@ pub fn solve_arc_length(
                     // "失败半径 ×0.9" 之下（失败是半径过大导致 ⇒ 这是可用的上界）。
                     if opts.adaptive {
                         let it = data.iters.max(1) as f64;
-                        let factor =
-                            (DESIRED_ITERATIONS / it).sqrt().clamp(SHRINK_MIN, GROWTH_MAX);
+                        let factor = (DESIRED_ITERATIONS / it)
+                            .sqrt()
+                            .clamp(SHRINK_MIN, GROWTH_MAX);
                         let mut next = ds * factor;
                         if let Some(dsf) = last_fail_radius {
                             next = next.min(0.9 * dsf);
@@ -1267,12 +1254,7 @@ mod tests {
     ///
     /// `u_t` 是切向（`K⁻¹F`）、`du_r` 是残差修正、`dlam_pred` 是预测载荷增量；
     /// 球面半径取预测步实际达到的半径（首迭代 `c ≈ 2Δu·δu_R`，很小）。
-    fn quad_for(
-        u_t: &[f64],
-        dlam_pred: f64,
-        du_r: &[f64],
-        psi: f64,
-    ) -> (f64, f64, f64, f64) {
+    fn quad_for(u_t: &[f64], dlam_pred: f64, du_r: &[f64], psi: f64) -> (f64, f64, f64, f64) {
         let du_pred: Vec<f64> = u_t.iter().map(|v| dlam_pred * v).collect();
         let ut2 = dot(u_t, u_t);
         let a = ut2 + psi * psi;

@@ -124,10 +124,7 @@ pub struct ElementForces {
 /// * `element_forces` —— 按模型中的单元顺序（`Model::elements`）逐单元给出局部端力。
 ///
 /// 端力的符号约定见 [`ElementForces`]。
-pub fn recover_element_forces(
-    model: &Model,
-    u: &[f64],
-) -> Result<(Vec<f64>, Vec<ElementForces>)> {
+pub fn recover_element_forces(model: &Model, u: &[f64]) -> Result<(Vec<f64>, Vec<ElementForces>)> {
     let n = model.n_dofs();
     if u.len() != n {
         return Err(FemError::Dimension(format!(
@@ -166,6 +163,69 @@ pub fn recover_element_forces(
     Ok((f_internal, element_forces))
 }
 
+/// 单元**端部位移**（局部坐标；2D/3D 框架为构件端面位移/转角，含释放端的
+/// 内部回代值 `u_b`）。
+///
+/// 与 [`ElementForces`] 一一对应（同一个单元、同一套自由度顺序），但语义是
+/// **位移**而不是力：它回答"释放端的实际转角/位移是多少"。
+///
+/// * `Frame2D` / `Frame3D`：局部坐标下的 6/12 分量端部位移；被释放自由度的
+///   分量是 `K_bb·u_b = f_b − K_ba·u_a` 的回代值（**不是**节点位移向量上的 0）。
+///   画变形图/内力图必须用它（铰接节点的节点转角不是物理量）；
+/// * 桁架 / 共旋 / 壳 / 实体：默认实现返回**全局节点分量**的节点位移
+///   （这些单元没有独立的局部转角坐标）。
+///
+/// 结果出口：[`LinearResult::element_end_displacements`] /
+/// wasm `StaticResult.elementEndDisplacements`。
+#[derive(Debug, Clone)]
+pub struct ElementEndDisplacements {
+    /// 单元编号（`Element::id()`）
+    pub element_id: u32,
+    /// 局部端位移（长度 = 该单元局部自由度数，顺序同 `ElemCtx::local_u`）
+    pub local: Vec<f64>,
+}
+
+/// 恢复所有单元的**端部位移**（顺序 = `Model::elements`）。
+///
+/// 与 [`recover_element_forces`] 同一套上下文（坐标 / 位移 / 自由度索引），
+/// 逐单元调用 [`Element::end_displacements`]。
+pub fn recover_element_end_displacements(
+    model: &Model,
+    u: &[f64],
+) -> Result<Vec<ElementEndDisplacements>> {
+    let n = model.n_dofs();
+    if u.len() != n {
+        return Err(FemError::Dimension(format!(
+            "位移向量长度 {} 与模型自由度数 {n} 不符",
+            u.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(model.elements.len());
+    for element in &model.elements {
+        let coords = model.element_coords(element.as_ref())?;
+        let dof_index = model.element_dof_indices(element.as_ref())?;
+        let ctx = ElemCtx {
+            coords: &coords,
+            u,
+            dof_index: &dof_index,
+        };
+        let local = element.end_displacements(&ctx)?;
+        if local.len() != dof_index.len() {
+            return Err(FemError::Dimension(format!(
+                "element {} returned {} end displacements, expected {}",
+                element.id(),
+                local.len(),
+                dof_index.len()
+            )));
+        }
+        out.push(ElementEndDisplacements {
+            element_id: element.id(),
+            local,
+        });
+    }
+    Ok(out)
+}
+
 /// 由位移恢复**反力、弹簧力、MPC 约束力与逐单元端力**（三条求解路径共用）。
 ///
 /// * `reactions[d] = Σ f_int − F_applied`，对**约束**与**弹簧支座**自由度计算；
@@ -176,18 +236,28 @@ pub fn recover_element_forces(
 /// * 若某条 MPC 的主自由度是**支座**（固定或弹簧），从自由度的不平衡力会经
 ///   约束传递到该支座：`R_m += Σ coef_{s,m}·Q_s`（见 [`crate::mpc`] §3.2）。
 ///   **只对支座主自由度**加，自由主自由度的平衡已隐含在凝聚后的方程组里；
-/// * `element_forces` 与 [`recover_element_forces`] 同口径。
+/// * `element_forces` 与 [`recover_element_forces`] 同口径；
+/// * `element_end_displacements` 与 [`recover_element_end_displacements`] 同口径
+///   （释放端的内部回代位移 `u_b`）。
 ///
 /// `f_applied` 是**本次荷载工况**的真实外荷载（集中 + 自重），显式传入而不是
 /// 从 `assembly` 读取：复用分解的多右端项求解（[`FactoredSystem`]）每个工况的
 /// 外荷载不同，但共享同一套 `assembly`（刚度 / 约束 / 弹簧）。
+#[allow(clippy::type_complexity)]
 fn recover_results(
     model: &Model,
     assembly: &Assembly,
     f_applied: &[f64],
     solution: &[f64],
-) -> Result<(Vec<f64>, Vec<f64>, Vec<ElementForces>, Vec<f64>)> {
+) -> Result<(
+    Vec<f64>,
+    Vec<f64>,
+    Vec<ElementForces>,
+    Vec<f64>,
+    Vec<ElementEndDisplacements>,
+)> {
     let (f_internal, element_forces) = recover_element_forces(model, solution)?;
+    let element_end_displacements = recover_element_end_displacements(model, solution)?;
     let n = assembly.n;
     let ndf = model.ndf;
     let mut reactions = vec![0.0f64; n];
@@ -269,7 +339,13 @@ fn recover_results(
             }
         }
     }
-    Ok((reactions, spring_forces, element_forces, mpc_forces))
+    Ok((
+        reactions,
+        spring_forces,
+        element_forces,
+        mpc_forces,
+        element_end_displacements,
+    ))
 }
 
 /// 校验"弹簧支座"与"位移约束"不在同一自由度上（求解入口的**防御性断言**）。
@@ -374,6 +450,10 @@ pub struct LinearResult {
     /// 全局位移（长度 = 总自由度数；被剔除的自由度置 0，其值无物理意义；
     /// 指定位移（沉降）自由度上就是指定的约束值旋转到全局后的分量）。
     ///
+    /// ⚠️ **铰接端**：被端部释放的节点自由度不进入方程组，这里恒为 0。
+    /// 它**不是**构件端部的真实转角/位移 —— 请用
+    /// [`LinearResult::element_end_displacements`]（释放端 `u_b` 回代值）。
+    ///
     /// 结点局部坐标轴存在时，方程组建在结点局部系上；**这里已经旋回全局**
     /// （`u_global = Rᵀ·u_local`），调用方无需自己转换。
     pub displacements: Vec<f64>,
@@ -444,6 +524,20 @@ pub struct LinearResult {
     pub spring_forces: Vec<f64>,
     /// **逐单元局部端力**（顺序 = `Model::elements`；符号约定见 [`ElementForces`]）
     pub element_forces: Vec<ElementForces>,
+    /// **逐单元局部端位移**（顺序 = `Model::elements`；顺序与长度同
+    /// [`LinearResult::element_forces`]）。
+    ///
+    /// 对 `Frame2D` / `Frame3D` 是局部坐标下的构件端面位移/转角；**被端部释放的
+    /// 自由度上是回代得到的真实端部位移 `u_b`**（`K_bb·u_b = f_b − K_ba·u_a`），
+    /// 与"释放端力恒为 0"严格配套。
+    ///
+    /// 为什么需要它：`displacements` 里被释放的**节点**自由度恒为 0（单元已凝聚
+    /// 掉该自由度），直接用它画变形图会把所有铰接端画成 0 转角。铰接节点两侧的
+    /// 构件各有独立端部转角，必须逐单元从本字段取。
+    ///
+    /// 对没有局部转角坐标的单元（桁架/共旋/壳/实体）是**全局节点分量**的节点
+    /// 位移（见 [`Element::end_displacements`]）。
+    pub element_end_displacements: Vec<ElementEndDisplacements>,
     /// 集中质量（后续动力分析用）
     pub mass: Vec<f64>,
     /// 总自由度数（模型级）
@@ -906,8 +1000,7 @@ fn rotate_element_stiffness(
                         Some(t) => {
                             let mut s = 0.0;
                             for p in 0..nc {
-                                s += t[i * nc + p]
-                                    * k_global[(ka * nc + p) * nl + kb * nc + q];
+                                s += t[i * nc + p] * k_global[(ka * nc + p) * nl + kb * nc + q];
                             }
                             s
                         }
@@ -952,7 +1045,6 @@ pub(crate) fn ensure_no_node_axes(model: &Model) -> Result<()> {
     Ok(())
 }
 
-
 /// 装配：遍历单元，累加刚度、等效节点荷载、自重与集中质量。
 ///
 /// # 结点局部坐标轴
@@ -971,11 +1063,18 @@ pub(crate) fn ensure_no_node_axes(model: &Model) -> Result<()> {
 /// 保证既有模型装配值**逐位不变**。恢复结果（反力/弹簧力/单元端力）一律按
 /// **全局**分量输出。
 fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
-    model.check_release_consistency()?;
+    // 端部释放的**机构限制**：两端同名平动/扭转释放已在单元建模期拒绝；
+    // 这里再查全局机构（某节点自由度被全部相邻单元释放且无支座/弹簧 ⇒ 该方向
+    // 无任何刚度来源）。混合释放（Conflict）是正常铰接节点，**不**报错。
+    model.check_release_mechanisms()?;
     let n = model.n_dofs();
     let states = model.dof_states()?;
 
     // ---- 0. 系统自由度映射：被端部释放或无人使用的自由度不进入方程组
+    //
+    // `Active`（有未释放单元）与 `Conflict`（部分单元释放、部分未释放 —— 梁端
+    // 铰接 + 柱刚接）都由单元提供刚度，**必须**进入方程组；`Released`（全部
+    // 相邻单元释放）与 `Unused` 没有单元刚度来源，只在挂了弹簧 / 参与 MPC 时进入。
     //
     // 例外 1：**挂了弹簧支座**的自由度即使没有单元使用，也必须进入方程组 ——
     // 弹簧本身就是它的刚度来源（典型场景：只有弹簧支撑的节点、半刚性连接的
@@ -1010,7 +1109,7 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
         for c in 0..model.ndf {
             let d = model.dof_index(pos, c);
             let in_mpc = mpc.as_ref().map(|m| m.is_mpc_dof(d)).unwrap_or(false);
-            if states[pos][c] == DofState::Active || model.has_spring(pos, c) || in_mpc {
+            if states[pos][c].contributes_stiffness() || model.has_spring(pos, c) || in_mpc {
                 sys_of_dof[d] = sys_to_dof.len();
                 sys_to_dof.push(d);
             }
@@ -1182,9 +1281,33 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
             if model.is_fixed(pos, c) {
                 let d = model.dof_index(pos, c);
                 if sys_of_dof[d] == usize::MAX {
+                    // **Released + 支座**是合法组合（铰接支座的约定）：该自由度
+                    // 不进入方程组、位移恒为 0，与 `fix`（约束 0）完全一致；构件
+                    // 释放端内力为 0。非零指定位移没有力学意义（端部自由度已被
+                    // 凝聚掉），显式拒绝而不是静默丢弃。
+                    let is_released = states[pos][c] == DofState::Released;
+                    if is_released {
+                        if let Some(v) = model.constraint_value(pos, c) {
+                            if v != 0.0 {
+                                return Err(FemError::Invalid(format!(
+                                    "节点 {} 的自由度 {c} 被**全部**相邻单元端部释放，\
+                                     同时又指定了非零位移 {v:.6e}：该自由度已被静力凝聚\
+                                     消去，指定位移不会传递到构件端部（构件端部转角由\
+                                     `elementEndDisplacements` 回代给出）。请改为约束 0、\
+                                     去掉约束，或把位移施加到未释放的自由度上",
+                                    model.node(pos).id
+                                )));
+                            }
+                        }
+                        // 约束 0：与"自由度不在方程组里、位移恒为 0"一致，跳过
+                        continue;
+                    }
+                    // `Unused`（无单元使用）与 Released 不同：约束一个没有单元的
+                    // 自由度仍按旧行为显式报错（可能是建模错误）。
                     return Err(FemError::Invalid(format!(
                         "节点 {} 的自由度 {} 被约束，但该自由度已被端部释放或无人使用",
-                        model.node(pos).id, c
+                        model.node(pos).id,
+                        c
                     )));
                 }
                 fixed[d] = true;
@@ -1335,10 +1458,7 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
                 .map(|(si, &gi)| {
                     (
                         gi,
-                        rows[si]
-                            .iter()
-                            .map(|&(m, c)| (red_to_dof[m], c))
-                            .collect(),
+                        rows[si].iter().map(|&(m, c)| (red_to_dof[m], c)).collect(),
                     )
                 })
                 .collect();
@@ -1474,7 +1594,6 @@ fn solve_with_ldlt(model: &Model, assembly: &Assembly) -> Result<LinearResult> {
         }
     }
 
-
     // 排序：节点图最小度
     let t2 = Instant::now();
     let perm = ldlt_perm(model, ns, &col_ptr, &row_idx);
@@ -1501,7 +1620,7 @@ fn solve_with_ldlt(model: &Model, assembly: &Assembly) -> Result<LinearResult> {
     assembly.expand_to_global(&mut solution);
 
     // 反力 / 弹簧力 / MPC 约束力 / 逐单元端力（统一口径，见 recover_results）
-    let (reactions, spring_forces, element_forces, mpc_forces) =
+    let (reactions, spring_forces, element_forces, mpc_forces, element_end_displacements) =
         recover_results(model, assembly, &assembly.f_applied, &solution)?;
 
     Ok(LinearResult {
@@ -1510,6 +1629,7 @@ fn solve_with_ldlt(model: &Model, assembly: &Assembly) -> Result<LinearResult> {
         spring_forces,
         mpc_forces,
         element_forces,
+        element_end_displacements,
         mass: mass.clone(),
         n_dofs: n,
         n_system_dofs: ns,
@@ -1621,7 +1741,9 @@ impl FactoredSystem {
             if !self.dof_in_system[d] {
                 return Err(FemError::Invalid(format!(
                     "荷载施加在无效自由度上（节点 {node} 分量 {comp}）：\
-                     该自由度被端部释放或无任何单元使用"
+                     该自由度被**全部**相邻单元端部释放或没有单元使用，没有刚度来源，\
+                     荷载无法被平衡（若被全部释放且无支座 ⇒ 机构）。请把荷载移到\
+                     未释放的自由度、加支座/弹簧，或改用可以传力的单元"
                 )));
             }
             extra[d] += value;
@@ -1669,7 +1791,7 @@ impl FactoredSystem {
         self.solves.set(self.solves.get() + 1);
 
         // ---- 4. 反力 / 弹簧力 / MPC 约束力 / 逐单元端力
-        let (reactions, spring_forces, element_forces, mpc_forces) =
+        let (reactions, spring_forces, element_forces, mpc_forces, element_end_displacements) =
             recover_results(model, &self.assembly, &f_applied, &solution)?;
 
         Ok(LinearResult {
@@ -1678,6 +1800,7 @@ impl FactoredSystem {
             spring_forces,
             mpc_forces,
             element_forces,
+            element_end_displacements,
             mass: self.assembly.mass.clone(),
             n_dofs: n,
             n_system_dofs: self.ns,
@@ -1690,8 +1813,7 @@ impl FactoredSystem {
                 solve_ms,
                 total_ms: t_total.elapsed().as_secs_f64() * 1e3,
                 nnz: self.factors.nnz_l() + self.ns,
-                fill_ratio: (self.factors.nnz_l() + self.ns) as f64
-                    / (self.nnz_a.max(1)) as f64,
+                fill_ratio: (self.factors.nnz_l() + self.ns) as f64 / (self.nnz_a.max(1)) as f64,
                 iterations: 0,
                 relative_residual: 0.0,
             },
@@ -1712,13 +1834,8 @@ pub fn assemble_and_factor(model: &Model, gravity: f64) -> Result<FactoredSystem
     let assembly = assemble(model, &Loads::new(), gravity)?;
     let (col_ptr, row_idx, values) = constrained_csc(&assembly);
     let perm = ldlt_perm(model, assembly.ns, &col_ptr, &row_idx);
-    let factors = fem_linalg::ldlt::Ldlt::factorize(
-        assembly.ns,
-        &col_ptr,
-        &row_idx,
-        &values,
-        Some(&perm),
-    )?;
+    let factors =
+        fem_linalg::ldlt::Ldlt::factorize(assembly.ns, &col_ptr, &row_idx, &values, Some(&perm))?;
     let n = assembly.n;
     let ns = assembly.ns;
     let nnz_a = values.len();
@@ -1863,7 +1980,7 @@ fn solve_with_block_amg(
     assembly.expand_to_global(&mut solution);
 
     // 反力 / 弹簧力 / MPC 约束力 / 逐单元端力：与直接法完全一致
-    let (reactions, spring_forces, element_forces, mpc_forces) =
+    let (reactions, spring_forces, element_forces, mpc_forces, element_end_displacements) =
         recover_results(model, assembly, &assembly.f_applied, &solution)?;
 
     Ok(LinearResult {
@@ -1872,6 +1989,7 @@ fn solve_with_block_amg(
         spring_forces,
         mpc_forces,
         element_forces,
+        element_end_displacements,
         mass: mass.clone(),
         n_dofs: n,
         n_system_dofs: ns,
@@ -2017,7 +2135,6 @@ fn solve_with_assembly(
             _ => {}
         }
     }
-
 
     let t_total = Instant::now();
     let mut csc_total = 0.0;
@@ -2167,7 +2284,7 @@ fn solve_with_assembly(
     assembly.expand_to_global(&mut solution);
 
     // ---- 6. 反力 / 弹簧力 / MPC 约束力 / 逐单元端力（统一口径，见 recover_results）
-    let (reactions, spring_forces, element_forces, mpc_forces) =
+    let (reactions, spring_forces, element_forces, mpc_forces, element_end_displacements) =
         recover_results(model, assembly, &assembly.f_applied, &solution)?;
 
     Ok(LinearResult {
@@ -2176,6 +2293,7 @@ fn solve_with_assembly(
         spring_forces,
         mpc_forces,
         element_forces,
+        element_end_displacements,
         mass: mass.clone(),
         n_dofs: n,
         n_system_dofs: ns,
@@ -2283,7 +2401,11 @@ mod tests {
             r.displacements[4]
         );
         // AB 杆轴力为 0 → B 点水平位移为 0
-        assert!(r.displacements[2].abs() < 1e-14, "u_Bx = {}", r.displacements[2]);
+        assert!(
+            r.displacements[2].abs() < 1e-14,
+            "u_Bx = {}",
+            r.displacements[2]
+        );
 
         // 整体平衡：支座反力之和与外荷载平衡（反力 = 支座对结构的作用力）
         let sum_ry = r.reactions[1] + r.reactions[3];
@@ -2313,9 +2435,7 @@ mod tests {
         model.add_node(1, [0.0, 0.0, 0.0]).unwrap();
         model.add_node(2, [0.0, 5.0, 0.0]).unwrap();
         model
-            .add_element(Box::new(
-                Truss::new(1, [1, 2], e, a, 2).with_density(rho),
-            ))
+            .add_element(Box::new(Truss::new(1, [1, 2], e, a, 2).with_density(rho)))
             .unwrap();
         model.fix(1, &[0, 1]).unwrap();
         // 竖向杆在水平方向无刚度 → 顶端也需约束水平位移
@@ -2357,22 +2477,23 @@ mod tests {
         assert_eq!(states[1][1], crate::model::DofState::Active);
     }
 
-    /// 混合释放（同一节点一部分单元释放、一部分未释放）应报建模错误
+    /// **混合释放已放开**（回归证明）：同一节点"梁端铰接 + 柱/梁刚接"是正常
+    /// 铰接节点，不再要求拆节点。
+    ///
+    /// 旧实现把这种情形判为 `Conflict` 并报 `INVALID_MODEL`；本测试断言：
+    /// 1. `dof_states` 报 `Conflict`（仅诊断，不拒绝）；
+    /// 2. 求解成功，且被释放单元在铰接端的**端弯矩为 0**、未释放单元照常传力；
+    /// 3. 整体平衡 `ΣR_y = P`（释放端的荷载经凝聚分配，不会丢）。
     #[test]
-    fn mixed_release_is_rejected() {
+    fn mixed_release_is_allowed_and_hinge_moment_is_zero() {
+        let p = 1.0e4;
         let mut model = Model::new(3);
         model.add_node(1, [0.0, 0.0, 0.0]).unwrap();
         model.add_node(2, [5.0, 0.0, 0.0]).unwrap();
         model.add_node(3, [10.0, 0.0, 0.0]).unwrap();
-        // 单元 1：节点 2 固结；单元 2：节点 2 铰接 → 冲突
+        // 单元 1：节点 2 固结；单元 2：节点 2 铰接（i 端释放弯矩）
         model
-            .add_element(Box::new(Frame2D::new(
-                1,
-                [1, 2],
-                200e9,
-                0.01,
-                1e-3,
-            )))
+            .add_element(Box::new(Frame2D::new(1, [1, 2], 200e9, 0.01, 1e-3)))
             .unwrap();
         model
             .add_element(Box::new(
@@ -2382,10 +2503,37 @@ mod tests {
                 ),
             ))
             .unwrap();
+        // 节点 1 固定、节点 3 固定：节点 2 由"单元 1（刚接悬臂）+ 单元 2
+        // （i 端铰接、j 端刚接）"共同支承，结构稳定。
         model.fix(1, &[0, 1, 2]).unwrap();
+        model.fix(3, &[0, 1, 2]).unwrap();
+        let mut loads = Loads::new();
+        loads.insert((2, 1), -p);
 
-        let err = solve_linear(&model, &Loads::new()).unwrap_err();
-        assert_eq!(err.code(), "INVALID_MODEL");
+        // 1) 状态：节点 2 的转角 = Conflict（部分释放），不再报错
+        let states = model.dof_states().unwrap();
+        assert_eq!(states[1][2], crate::model::DofState::Conflict);
+
+        // 2) 求解成功；单元 2（铰接单元）i 端弯矩恒为 0，j 端弯矩非零
+        let r = solve_linear(&model, &loads)
+            .unwrap_or_else(|e| panic!("混合释放应被允许，求解却失败：{e}"));
+        let ef = &r.element_forces;
+        assert_eq!(ef.len(), 2);
+        // 2D 局部端力：[N1, V1, M1, N2, V2, M2]
+        assert!(
+            ef[1].local[2].abs() < 1e-6 * p,
+            "铰接端弯矩应恒为 0，实际 {}",
+            ef[1].local[2]
+        );
+        assert!(
+            ef[1].local[5].abs() > 1e-3 * p,
+            "未释放端应传递弯矩，实际 {}",
+            ef[1].local[5]
+        );
+
+        // 3) 整体平衡：ΣR_y = P（无 MPC 时 ΣR = −ΣF_applied）
+        let sum_y: f64 = (0..3).map(|n| r.reactions[n * 3 + 1]).sum();
+        assert!((sum_y - p).abs() / p < 1e-10, "ΣR_y = {sum_y}，应为 {p}");
     }
 
     // ======================================================================
@@ -2498,7 +2646,12 @@ mod tests {
         assert!(r0.reactions[4].abs() < 1e-9, "无沉降时中支座反力应为 0");
         // 解析：R_B = −6EIδ/L³
         let expected = -6.0 * e * i * d / (l * l * l);
-        assert_rel(r1.reactions[4], expected, 1e-10, "中支座沉降反力 = −6EIδ/L³");
+        assert_rel(
+            r1.reactions[4],
+            expected,
+            1e-10,
+            "中支座沉降反力 = −6EIδ/L³",
+        );
         // 线性：2δ 的反力变化 = 2 × δ 的反力变化
         assert_rel(
             r2.reactions[4] - r0.reactions[4],
@@ -2541,8 +2694,8 @@ mod tests {
             m
         };
         let direct = solve_linear(&build(), &Loads::new()).unwrap();
-        let iter = solve_linear_iterative(&build(), &Loads::new(), &IterativeOptions::default())
-            .unwrap();
+        let iter =
+            solve_linear_iterative(&build(), &Loads::new(), &IterativeOptions::default()).unwrap();
         // 指定位移本身严格成立
         assert_rel(iter.displacements[4], -delta, 1e-15, "迭代法指定位移");
         // 位移与反力与直接法一致
@@ -2649,7 +2802,12 @@ mod tests {
         loads.insert((2, 0), p);
         let ra = solve_linear(&make(k, 0.0), &loads).unwrap();
         let rb = solve_linear(&make(k / 2.0, k / 2.0), &loads).unwrap();
-        assert_rel(rb.displacements[1], ra.displacements[1], 1e-14, "并联弹簧累加");
+        assert_rel(
+            rb.displacements[1],
+            ra.displacements[1],
+            1e-14,
+            "并联弹簧累加",
+        );
         assert_eq!(make(k, 0.0).spring_stiffness(1, 0), k);
         assert_eq!(make(k / 2.0, k / 2.0).spring_stiffness(1, 0), k);
 
@@ -2684,7 +2842,10 @@ mod tests {
         m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
         m.add_node(2, [1.0, 0.0, 0.0]).unwrap();
         m.fix(1, &[0, 1, 2]).unwrap();
-        assert_eq!(m.add_spring(1, 1, 1.0e7).unwrap_err().code(), "INVALID_MODEL");
+        assert_eq!(
+            m.add_spring(1, 1, 1.0e7).unwrap_err().code(),
+            "INVALID_MODEL"
+        );
         // 先弹簧后约束
         let mut m2 = Model::new(3);
         m2.add_node(1, [0.0, 0.0, 0.0]).unwrap();
@@ -2724,10 +2885,8 @@ mod tests {
         let mut m = Model::new(3);
         m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
         m.add_node(2, [l, 0.0, 0.0]).unwrap();
-        m.add_element(Box::new(
-            Frame2D::new(1, [1, 2], e, a, i).with_density(rho),
-        ))
-        .unwrap();
+        m.add_element(Box::new(Frame2D::new(1, [1, 2], e, a, i).with_density(rho)))
+            .unwrap();
         m.fix(1, &[0, 1, 2]).unwrap();
         m.add_spring(2, 1, 1.0e6).unwrap();
 

@@ -82,7 +82,9 @@
 
 use web_time::Instant;
 
-use crate::analysis::{add_spring_terms, check_spring_constraint_conflicts, spring_forces, ElementForces};
+use crate::analysis::{
+    add_spring_terms, check_spring_constraint_conflicts, spring_forces, ElementForces,
+};
 use crate::assembly::CooAssembler;
 use crate::element::ElemCtx;
 use crate::error::{FemError, Result};
@@ -337,10 +339,7 @@ impl ExternalLoad {
 }
 
 /// 载荷向量构建：**分别**给出真实外力（集中荷载）与单元分布荷载等效节点力。
-pub(crate) fn external_load(
-    model: &Model,
-    loads: &crate::analysis::Loads,
-) -> Result<ExternalLoad> {
+pub(crate) fn external_load(model: &Model, loads: &crate::analysis::Loads) -> Result<ExternalLoad> {
     let n = model.n_dofs();
     let mut applied = vec![0.0f64; n];
     let mut equiv = vec![0.0f64; n];
@@ -588,19 +587,11 @@ fn solve_static_nonlinear_impl(
     check_spring_constraint_conflicts(model)?;
 
     // ---------- 自由度分类 ----------
+    // 混合释放（Conflict = 同一节点部分单元释放、部分未释放）是线性静力的
+    // 合法铰接节点，但本路径的自由度分类只处理 Active/Released：显式拒绝，
+    // 不静默漏掉这些自由度的单元刚度（fail-closed）。
+    model.reject_mixed_release("非线性静力")?;
     let states = model.dof_states()?;
-    for (pos, row) in states.iter().enumerate() {
-        for (c, st) in row.iter().enumerate() {
-            if *st == DofState::Conflict {
-                return Err(FemError::Invalid(format!(
-                    "节点 {} 的自由度 {} 被部分相邻单元端部释放、部分未释放：\
-                     请把该节点拆分为两个节点（铰接处必须分节点）",
-                    model.node(pos).id,
-                    c
-                )));
-            }
-        }
-    }
     let mut free: Vec<usize> = Vec::new();
     let mut free_of = vec![usize::MAX; n];
     let mut prescribed: Vec<(usize, f64)> = Vec::new();
@@ -686,10 +677,7 @@ fn solve_static_nonlinear_impl(
 
     let f_ext: Vec<f64> = free.iter().map(|&g| f_ext_all[g]).collect();
     let f_ext_norm = f_ext.iter().map(|v| v * v).sum::<f64>().sqrt();
-    let f_ref = f_ext
-        .iter()
-        .fold(0.0f64, |a, v| a.max(v.abs()))
-        .max(1e-30);
+    let f_ref = f_ext.iter().fold(0.0f64, |a, v| a.max(v.abs())).max(1e-30);
 
     // 起点：旧入口从零位移开始；暖启动入口从上一收敛构形开始（见
     // `solve_static_nonlinear_from` 的文档）。`u_initial = None` 时与旧实现

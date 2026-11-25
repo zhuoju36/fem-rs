@@ -39,12 +39,40 @@ impl DofRef {
 }
 
 /// 节点自由度的状态。
+///
+/// ## 语义（端部释放设计的核心）
+///
+/// 端部释放是**单元端部**的属性，因此同一个节点上"某梁端铰接、某柱刚接"是
+/// 完全正常的铰接节点，**不是**建模错误。`dof_states()` 按相邻单元逐个统计：
+///
+/// | 状态 | 含义 | 线性静力处理 |
+/// |---|---|---|
+/// | [`DofState::Active`] | 至少有一个相邻单元**未释放**该分量 | 进入方程组（刚度来自这些单元） |
+/// | [`DofState::Conflict`] | **部分**相邻单元释放、部分未释放 | **允许**：进入方程组，释放单元贡献 0、未释放单元贡献正常刚度 —— 这正是"梁端铰 + 柱刚接" |
+/// | [`DofState::Released`] | **全部**相邻单元都释放该分量 | 该分量没有任何单元刚度来源；有支座/弹簧时按约束/弹簧处理，无支座时是**机构**（见 [`Model::check_release_mechanisms`]） |
+/// | [`DofState::Unused`] | 没有任何相邻单元使用该分量（如纯桁架节点的转角） | 从方程组剔除（有弹簧时进入） |
+///
+/// ## `Released` 与"隐式约束为 0"
+///
+/// `Released` 自由度**不进入方程组**，`displacements` 上该分量恒为 0。这**不是**
+/// 把铰接端"约束为 0"：单元内部已用静力凝聚消去该自由度，构件端部的真实
+/// 转角/位移由 `LinearResult::element_end_displacements` 逐单元给出（见
+/// [`crate::element::Element::end_displacements`]）。节点上的 0 只是"没有共享
+/// 自由度"的记录。
+///
+/// * **有支座约束**（`fix` / `set_constraint(…, 0.0)`）或**弹簧**：允许，位移
+///   按约束（0）/弹簧平衡，构件释放端的内力仍为 0；
+/// * **无支座且无弹簧**：若该分量是**平动**且节点上有 ≥2 个相邻单元都释放了它，
+///   节点沿该方向可自由漂移 ⇒ `INVALID_MODEL` 机构错误（见
+///   [`Model::check_release_mechanisms`]）。单构件自由端的释放是 no-op（自由端
+///   本来就不传力），不报错；**转动**分量的释放是铰接语义（两根构件各有独立
+///   端部转角），也不报错。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DofState {
     /// 正常参与计算
     Active,
-    /// 被所有相邻单元端部释放（铰接）→ 该自由度的内力恒为零，
-    /// **从方程组中剔除**（其位移值无物理意义）。
+    /// 被**全部**相邻单元端部释放（铰接）→ 该自由度的内力恒为零，
+    /// 无支座/弹簧时**从方程组中剔除**（其位移值无物理意义，见类型文档）。
     ///
     /// 例外：若该自由度上还挂了**弹簧支座**（`Model::add_spring`），
     /// 弹簧给了它独立的刚度，该自由度仍会进入方程组（见 `analysis::assemble`）。
@@ -52,8 +80,21 @@ pub enum DofState {
     /// 无任何单元使用（例如 3-DOF 模型中的纯桁架节点的转角），
     /// 且**没有弹簧**。有弹簧时会进入方程组。
     Unused,
-    /// 冲突：部分相邻单元释放、另一部分未释放 → 建模错误（应拆分为两个节点）
+    /// 部分相邻单元释放、另一部分未释放 —— **正常的铰接节点**（梁端铰接 +
+    /// 柱刚接）。仅作诊断，**不再报错**；该自由度按未释放单元提供的刚度进入
+    /// 方程组。
     Conflict,
+}
+
+impl DofState {
+    /// 该状态是否**由单元提供刚度**、应当进入方程组
+    /// （`Active` 与 `Conflict`；`Released` / `Unused` 没有单元刚度来源）。
+    ///
+    /// 注意：`Released` / `Unused` 上挂了弹簧时仍会进入方程组，调用方需自行
+    /// 叠加 `Model::has_spring` 条件（与 `analysis::assemble` 一致）。
+    pub fn contributes_stiffness(self) -> bool {
+        matches!(self, DofState::Active | DofState::Conflict)
+    }
 }
 
 /// 有限元模型。
@@ -395,7 +436,6 @@ impl Model {
         self.node_axes.iter().any(|a| a.is_some())
     }
 
-
     /// 添加单元。
     pub fn add_element(&mut self, element: Box<dyn Element>) -> Result<()> {
         // 单元引用的节点必须存在
@@ -670,8 +710,8 @@ impl Model {
         Ok(out)
     }
 
-    /// 分析每个节点自由度的状态（是否被端部释放、是否无人使用、是否冲突）。
-    pub fn dof_states(&self) -> Result<Vec<Vec<DofState>>> {
+    /// 统计每个节点自由度的**使用次数**与**被释放次数**（内部工具）。
+    fn release_stats(&self) -> Result<(Vec<Vec<usize>>, Vec<Vec<usize>>)> {
         let mut users = vec![vec![0usize; self.ndf]; self.n_nodes()];
         let mut releasers = vec![vec![0usize; self.ndf]; self.n_nodes()];
 
@@ -700,7 +740,16 @@ impl Model {
                 k += comps.len();
             }
         }
+        Ok((users, releasers))
+    }
 
+    /// 分析每个节点自由度的状态（是否被端部释放、是否无人使用、是否混合释放）。
+    ///
+    /// 状态语义见 [`DofState`]：**`Conflict`（部分释放）是合法的铰接节点**，
+    /// 不再报错；`Released`（全部释放）无支座时由
+    /// [`Model::check_release_mechanisms`] 做机构判定。
+    pub fn dof_states(&self) -> Result<Vec<Vec<DofState>>> {
+        let (users, releasers) = self.release_stats()?;
         let mut states = vec![vec![DofState::Active; self.ndf]; self.n_nodes()];
         for pos in 0..self.n_nodes() {
             for c in 0..self.ndf {
@@ -718,16 +767,150 @@ impl Model {
         Ok(states)
     }
 
-    /// 校验模型是否存在自由度冲突（同一节点被部分单元释放、部分未释放）。
+    /// 自由度分量的**可读名**（全局分量口径）：`ux/uy/uz/rx/ry/rz`。
+    ///
+    /// 映射按 [`Model::ndf`] 与 [`Model::dim`]：
+    ///
+    /// * `ndf >= 6` → `0..2` 平动、`3..5` 转动；
+    /// * `ndf == 3 && dim == 2` → 2D 框架 `(ux, uy, rz)`；
+    /// * `ndf == 3 && dim == 3` → 3D 桁架 `(ux, uy, uz)`；
+    /// * `ndf == 2 / 1` → `(ux, uy) / u`。
+    ///
+    /// 未知分量返回 `"dof"`（错误消息里同时给出分量号，不会丢信息）。
+    pub fn dof_name(&self, comp: usize) -> &'static str {
+        if self.ndf >= 6 {
+            return match comp {
+                0 => "ux",
+                1 => "uy",
+                2 => "uz",
+                3 => "rx",
+                4 => "ry",
+                5 => "rz",
+                _ => "dof",
+            };
+        }
+        match (self.ndf, self.dim, comp) {
+            (1, _, 0) => "u",
+            (2, _, 0) => "ux",
+            (2, _, 1) => "uy",
+            (3, _, 0) => "ux",
+            (3, _, 1) => "uy",
+            (3, 2, 2) => "rz",
+            (3, _, 2) => "uz",
+            _ => "dof",
+        }
+    }
+
+    /// 该自由度分量是否为**转动**（`rx/ry/rz`）。
+    ///
+    /// 转动/平动的区分用于机构判定：[`DofState::Released`] 的转动分量是铰接
+    /// 语义（两根构件各有独立端部转角），平动分量则可能让节点自由漂移。
+    pub fn comp_is_rotational(&self, comp: usize) -> bool {
+        if self.ndf >= 6 {
+            (3..6).contains(&comp)
+        } else {
+            self.ndf == 3 && self.dim == 2 && comp == 2
+        }
+    }
+
+    /// 某节点分量上所有相邻单元（按 `Model::elements` 顺序）的编号。
+    fn adjacent_element_ids(&self, pos: usize, comp: usize) -> Vec<u32> {
+        let node_id = self.nodes[pos].id;
+        let mut out = Vec::new();
+        for el in &self.elements {
+            let mut ids = Vec::new();
+            el.node_ids(&mut ids);
+            if ids.contains(&node_id) && el.comps().contains(&comp) {
+                out.push(el.id());
+            }
+        }
+        out
+    }
+
+    /// **全局机构检查**：某节点自由度被**全部**相邻单元端部释放、且没有支座
+    /// 约束/弹簧时，它在结构里没有任何刚度来源 —— 若它是平动分量且节点上有
+    /// ≥2 个相邻单元都释放了它，节点沿该方向可自由漂移，**结构成为机构**。
+    ///
+    /// 返回 `INVALID_MODEL`，消息给出节点号、分量名、相邻单元编号与处理建议；
+    /// 在装配/检查阶段就报错，**不会**留给线性求解器报"矩阵奇异"。
+    ///
+    /// ## 判定细节（为什么不是"所有 Released 都报错"）
+    ///
+    /// * **转动分量**（`rx/ry/rz`）：`Released` 就是**铰接**语义 —— 两根构件
+    ///   在节点处各有独立的端部转角（单元内部已凝聚），节点转角不是物理自由度。
+    ///   例如"两端铰接的简支梁、支座只约束平动"是合法模型，不能报机构。
+    /// * **单构件自由端**：只连一根构件的节点上释放某平动分量，等于该端本来
+    ///   就不传这个方向的力（自由端端力恒为 0 是自然的），释放是 no-op，不报错。
+    /// * **有支座/弹簧**：位移按约束（0）/弹簧平衡，构件释放端内力仍为 0 —— 合法。
+    ///
+    /// 真正会导致求解器报奇异矩阵的其它情形（例如第 2 个平动分量也被释放、
+    /// 整体刚体平移）仍由各求解入口的奇异性检查兜底。
+    pub fn check_release_mechanisms(&self) -> Result<()> {
+        let (users, releasers) = self.release_stats()?;
+        for pos in 0..self.n_nodes() {
+            for c in 0..self.ndf {
+                if users[pos][c] == 0 || releasers[pos][c] != users[pos][c] {
+                    continue; // 不是"全部相邻单元都释放"
+                }
+                if self.constraint[pos][c].is_some() || self.has_spring(pos, c) {
+                    continue; // 有支座/弹簧：位移按约束/弹簧
+                }
+                if self.comp_is_rotational(c) {
+                    continue; // 铰接语义：节点转角不是物理自由度
+                }
+                if users[pos][c] < 2 {
+                    continue; // 单构件自由端：释放是 no-op
+                }
+                let adjacent = self.adjacent_element_ids(pos, c);
+                let list = adjacent
+                    .iter()
+                    .map(|id| id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(FemError::Invalid(format!(
+                    "节点 {} 的自由度 {c}（{}）被全部相邻单元（{}）端部释放，且该节点没有\
+                     支座约束或弹簧：该自由度的结构刚度为零，节点沿该方向可自由漂移 ⇒ 机构。\
+                     请为节点 {} 加支座/弹簧，或不要释放该分量（只释放一端），\
+                     或改用桁架单元 / 把铰接处拆成两个节点",
+                    self.nodes[pos].id,
+                    self.dof_name(c),
+                    list,
+                    self.nodes[pos].id
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// 兼容入口：**旧版**校验"同一节点被部分单元释放、部分未释放"并报错；
+    /// 现在这种**混合释放是合法的铰接节点**，本方法改为执行
+    /// [`Model::check_release_mechanisms`]（全局机构检查）。
+    ///
+    /// 保留旧名是为了不破坏外部调用；新代码请直接用
+    /// [`Model::check_release_mechanisms`]。
     pub fn check_release_consistency(&self) -> Result<()> {
+        self.check_release_mechanisms()
+    }
+
+    /// 供**尚不支持混合释放**的分析路径复用：存在 [`DofState::Conflict`]
+    /// （同一节点部分单元释放、部分未释放）时显式拒绝，并给出路径名。
+    ///
+    /// 线性静力支持混合释放（梁端铰接 + 柱刚接）；非线性静力 / 弧长法 /
+    /// 施工阶段 / 屈曲 / P-Δ 的自由度分类或几何刚度尚未做一致的释放凝聚，
+    /// 因此 fail-closed：不静默按错误刚度算。
+    pub fn reject_mixed_release(&self, analysis: &str) -> Result<()> {
         let states = self.dof_states()?;
         for (pos, row) in states.iter().enumerate() {
             for (c, st) in row.iter().enumerate() {
                 if *st == DofState::Conflict {
                     return Err(FemError::Invalid(format!(
-                        "节点 {} 的自由度 {} 被部分相邻单元端部释放、部分未释放：\
-                         请把该节点拆分为两个节点（铰接处必须分节点）",
-                        self.nodes[pos].id, c
+                        "{analysis}：节点 {} 的自由度 {c}（{}）被部分相邻单元端部释放、\
+                         部分未释放（混合释放）。线性静力支持这种铰接节点（梁端铰接 + \
+                         柱刚接），但{analysis}的自由度分类/几何刚度尚未对混合释放做一致\
+                         处理，会漏掉或错误分配该自由度的单元刚度。请把该节点拆分为两个\
+                         节点（铰接处必须分节点），或改用线性静力分析",
+                        self.nodes[pos].id,
+                        self.dof_name(c)
                     )));
                 }
             }

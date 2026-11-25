@@ -99,6 +99,10 @@ pub fn solve_buckling_with_displacements(
             "参考位移向量的长度必须等于模型总自由度数".into(),
         ));
     }
+    // 混合释放（Conflict = 同一节点部分单元释放、部分未释放）是线性静力的
+    // 合法铰接节点；但几何刚度 `K_g` 没有做释放凝聚（它只看单元轴力/斜率，
+    // 不知道端部释放），混合释放会在屈曲里给出错误的刚度分配 —— fail-closed。
+    model.reject_mixed_release("屈曲分析")?;
     // 2) 自由自由度上的 K 与 K_g
     let asm = crate::analysis::assemble_for_modal(model)?;
     let nf = asm.n_free;
