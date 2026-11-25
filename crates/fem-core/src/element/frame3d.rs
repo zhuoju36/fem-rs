@@ -1677,8 +1677,8 @@ impl Frame3D {
     ///   K_bb·u_b = f_b − K_ba·u_a
     /// ```
     ///
-    /// 回代得到 `u_b`，其中 `f` 是**一致节点荷载**（分布荷载 + 温度 + 初始应变
-    /// + 自重；自重由装配层的 `self_weight` 记录下来）。它与
+    /// 回代得到 `u_b`，其中 `f` 是**一致节点荷载**（分布荷载、温度、初始应变、
+    /// 自重；自重由装配层的 `self_weight` 记录下来）。它与
     /// [`Element::local_end_forces`] 的"释放端力恒为 0"严格配套：
     /// `K_bb·u_b + K_ba·u_a − f_b = 0`。
     ///
@@ -3546,12 +3546,7 @@ mod tests {
     /// 两端同时释放同一平动分量 / 扭转 ⇒ 机构（INVALID_MODEL）；弯曲允许。
     #[test]
     fn forbidden_double_release_combinations_are_mechanisms() {
-        for (bits, name) in [
-            (0x01u32, "ux"),
-            (0x02, "uy"),
-            (0x04, "uz"),
-            (0x08, "rx"),
-        ] {
+        for (bits, name) in [(0x01u32, "ux"), (0x02, "uy"), (0x04, "uz"), (0x08, "rx")] {
             let f = release_el(rel(bits), rel(bits));
             let err = f.check_release_mechanism().unwrap_err();
             assert_eq!(err.code(), "INVALID_MODEL", "0x{bits:X} 应拒绝");
@@ -3575,8 +3570,6 @@ mod tests {
     #[test]
     fn single_end_release_matches_closed_form_condensation() {
         let l = 4.0;
-        let f = release_el(rel(0), rel(0));
-        let k = f.local_stiffness(l);
         let f0 = vec![0.0; 12];
         let eiz = 200e9 * 3.6e-4; // EIz
         let eiy = 200e9 * 6.4e-4; // EIy
@@ -3639,10 +3632,7 @@ mod tests {
         }
 
         // 4) 单端轴向/扭转释放：保留端对应刚度归零（另一端已无传递路径）
-        for (bits, kept_dof, ref_scale) in [
-            (0x01u32, 6usize, ea / l),
-            (0x08, 9, gj / l),
-        ] {
+        for (bits, kept_dof, ref_scale) in [(0x01u32, 6usize, ea / l), (0x08, 9, gj / l)] {
             let e = release_el(rel(bits), rel(0));
             let (kc, _, kept) =
                 condense(&e.local_stiffness(l), &f0, &e.released_local_dofs()).unwrap();
@@ -3696,11 +3686,18 @@ mod tests {
         let u = vec![
             1e-3, -2e-3, 3e-3, 1e-4, -2e-4, 3e-4, -1e-3, 2e-3, -3e-3, -1e-4, 2e-4, -3e-4,
         ];
-        let cases = [(0x20u32, 0u32), (0x10, 0), (0x02, 0), (0, 0x30), (0, 0x01), (0x04, 0x08)];
+        let cases = [
+            (0x20u32, 0u32),
+            (0x10, 0),
+            (0x02, 0),
+            (0, 0x30),
+            (0, 0x01),
+            (0x04, 0x08),
+        ];
         for (r1, r2) in cases {
             let e = release_el(rel(r1), rel(r2));
             let c = ctx([[0.0, 0.0, 0.0], [l, 0.0, 0.0]], u.clone());
-            let (k, f_int) = e.tangent(&c).unwrap();
+            let (_k, f_int) = e.tangent(&c).unwrap();
             let local_forces = e.local_end_forces(&c, &f_int).unwrap();
             let ed = e.local_end_displacements(&c).unwrap();
             assert_eq!(ed.len(), 12);
@@ -3715,10 +3712,11 @@ mod tests {
                 );
             }
             // 完全局部刚度（凝聚前）乘回代位移 == 物理端力
-            let mut f_phys = vec![0.0f64; 12];
-            for i in 0..12 {
-                for j in 0..12 {
-                    f_phys[i] += e.local_stiffness(l)[i * 12 + j] * u_local[j];
+            let k_full = e.local_stiffness(l);
+            let mut f_phys = [0.0f64; 12];
+            for (i, fi) in f_phys.iter_mut().enumerate() {
+                for (j, uj) in u_local.iter().enumerate() {
+                    *fi += k_full[i * 12 + j] * uj;
                 }
             }
             let force_scale = f_phys.iter().fold(0.0f64, |m, v| m.max(v.abs())).max(1e-9);
@@ -3740,8 +3738,6 @@ mod tests {
                     local_forces[i]
                 );
             }
-            // 也验证 K_bb 非奇异（否则回代会报错）
-            let _ = k;
         }
     }
 
@@ -3760,5 +3756,4 @@ mod tests {
         assert!(msg.contains("K_bb"), "应说明 K_bb 奇异：{msg}");
         assert!(msg.contains("请调整释放组合"), "应给可操作建议：{msg}");
     }
-
 }

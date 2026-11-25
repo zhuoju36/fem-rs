@@ -3734,6 +3734,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 Some(0x40),
             )
             .unwrap_err();

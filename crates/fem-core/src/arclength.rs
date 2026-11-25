@@ -951,6 +951,7 @@ pub fn solve_arc_length(
     // 混合释放（Conflict）是线性静力的合法铰接节点；弧长自由由度分类只处理
     // Active/Released，显式拒绝而不是漏掉刚度（fail-closed）。
     model.reject_mixed_release("弧长法")?;
+    model.check_release_mechanisms()?;
     let states = model.dof_states()?;
     let mut free: Vec<usize> = Vec::new();
     let mut free_of = vec![usize::MAX; n];

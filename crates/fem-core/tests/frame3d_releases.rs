@@ -92,10 +92,8 @@ fn simply_supported_two_element_beam_udl() {
     m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
     m.add_node(2, [L / 2.0, 0.0, 0.0]).unwrap();
     m.add_node(3, [L, 0.0, 0.0]).unwrap();
-    m.add_element(Box::new(
-        eb(1, 1, 2, rel(0x20), rel(0)).with_udl(q, 0.0),
-    ))
-    .unwrap();
+    m.add_element(Box::new(eb(1, 1, 2, rel(0x20), rel(0)).with_udl(q, 0.0)))
+        .unwrap();
     m.add_element(Box::new(eb(2, 2, 3, rel(0), rel(0x20)).with_udl(q, 0.0)))
         .unwrap();
     // 只约束平动 + 扭转（rx）：弯曲转角不约束（Released，应该允许）。
@@ -112,7 +110,12 @@ fn simply_supported_two_element_beam_udl() {
 
     // 跨中挠度（+y）
     let v_mid = r.displacements[1 * 6 + 1];
-    assert_rel(v_mid, 5.0 * q * L.powi(4) / (384.0 * E * IZ), 1e-9, "跨中挠度");
+    assert_rel(
+        v_mid,
+        5.0 * q * L.powi(4) / (384.0 * E * IZ),
+        1e-9,
+        "跨中挠度",
+    );
     // 支座反力：+y 荷载 ⇒ 反力 −qL/2
     assert_rel(r.reactions[1], -q * L / 2.0, 1e-9, "左支座 R_y");
     assert_rel(r.reactions[2 * 6 + 1], -q * L / 2.0, 1e-9, "右支座 R_y");
@@ -308,8 +311,16 @@ fn axial_release_at_one_end_carries_no_axial_force() {
     m.fix(2, &[0, 1, 2, 3, 4, 5]).unwrap();
     let (m, loads) = load(m, &[]);
     let r = solve_linear(&m, &loads).unwrap();
-    assert_near0(r.element_forces[0].local[0], E * AREA * 1.2e-5 * 30.0, "i 端轴力");
-    assert_near0(r.element_forces[0].local[6], E * AREA * 1.2e-5 * 30.0, "j 端轴力");
+    assert_near0(
+        r.element_forces[0].local[0],
+        E * AREA * 1.2e-5 * 30.0,
+        "i 端轴力",
+    );
+    assert_near0(
+        r.element_forces[0].local[6],
+        E * AREA * 1.2e-5 * 30.0,
+        "j 端轴力",
+    );
     // 释放端内部位移 = 自由热伸长 αΔtL（另一端固定、本端释放）
     // 节点 2 固定 ⇒ 自由膨胀时节点 1 端沿 −x 移动 αΔtL（u_b 为负）
     assert_rel(
@@ -327,12 +338,7 @@ fn axial_release_at_one_end_carries_no_axial_force() {
 /// 两端同时释放同一平动分量 / 扭转 ⇒ 建模期 `INVALID_MODEL`。
 #[test]
 fn double_translation_or_torsion_release_is_invalid_model() {
-    for (bits, name) in [
-        (0x01u32, "ux"),
-        (0x02, "uy"),
-        (0x04, "uz"),
-        (0x08, "rx"),
-    ] {
+    for (bits, name) in [(0x01u32, "ux"), (0x02, "uy"), (0x04, "uz"), (0x08, "rx")] {
         let mut m = Model::new(6);
         m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
         m.add_node(2, [L, 0.0, 0.0]).unwrap();
@@ -358,7 +364,8 @@ fn all_adjacent_release_without_support_is_mechanism() {
         m.add_node(3, [10.0, 0.0, 0.0]).unwrap();
         m.add_element(Box::new(eb(1, 1, 2, rel(0), rel(0x01))))
             .unwrap();
-        m.add_element(Box::new(eb(2, 2, 3, rel(0x01), rel(0)))).unwrap();
+        m.add_element(Box::new(eb(2, 2, 3, rel(0x01), rel(0))))
+            .unwrap();
         m.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
         m.fix(3, &[0, 1, 2, 3, 4, 5]).unwrap();
         m
@@ -380,8 +387,16 @@ fn all_adjacent_release_without_support_is_mechanism() {
     let p = 3_000.0;
     let (m, loads) = load(m, &[(2, 1, -p)]);
     let r = solve_linear(&m, &loads).expect("有支座的 Released 自由度应允许");
-    assert_near0(r.element_forces[0].local[6], E * AREA / 5.0, "单元 1 j 端轴力");
-    assert_near0(r.element_forces[1].local[0], E * AREA / 5.0, "单元 2 i 端轴力");
+    assert_near0(
+        r.element_forces[0].local[6],
+        E * AREA / 5.0,
+        "单元 1 j 端轴力",
+    );
+    assert_near0(
+        r.element_forces[1].local[0],
+        E * AREA / 5.0,
+        "单元 2 i 端轴力",
+    );
     // 横向荷载仍由两根悬臂梁分担，整体平衡
     let sum: f64 = (0..3).map(|n| r.reactions[n * 6 + 1]).sum();
     assert_rel(sum, p, 1e-9, "ΣR_y");
@@ -417,11 +432,9 @@ fn partial_release_beam_hinge_column_rigid() {
     m.add_node(1, [0.0, 0.0, 0.0]).unwrap(); // 柱脚
     m.add_node(2, [0.0, 0.0, h]).unwrap(); // 梁柱节点
     m.add_node(3, [4.0, 0.0, h]).unwrap(); // 梁远端（支座）
-    // 柱：刚接
-    m.add_element(Box::new(Frame3D::new(
-        10, [1, 2], E, NU, AREA, IY, IZ, J,
-    )))
-    .unwrap();
+                                           // 柱：刚接
+    m.add_element(Box::new(Frame3D::new(10, [1, 2], E, NU, AREA, IY, IZ, J)))
+        .unwrap();
     // 梁：i 端（节点 2）铰接（释放绕 z 弯矩）
     m.add_element(Box::new(eb(20, 2, 3, rel(0x20), rel(0))))
         .unwrap();
@@ -462,7 +475,8 @@ fn partial_release_torsion_transfers_only_through_rigid_member() {
     m.add_node(3, [l1 + l2, 0.0, 0.0]).unwrap();
     m.add_element(Box::new(eb(1, 1, 2, rel(0), rel(0x08))))
         .unwrap();
-    m.add_element(Box::new(eb(2, 2, 3, rel(0), rel(0)))).unwrap();
+    m.add_element(Box::new(eb(2, 2, 3, rel(0), rel(0))))
+        .unwrap();
     m.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
     m.fix(3, &[0, 1, 2, 3, 4, 5]).unwrap();
     let (m, loads) = load(m, &[(2, 3, t)]);
@@ -496,10 +510,8 @@ fn released_dof_with_support_constraint() {
         m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
         m.add_node(2, [L / 2.0, 0.0, 0.0]).unwrap();
         m.add_node(3, [L, 0.0, 0.0]).unwrap();
-        m.add_element(Box::new(
-            eb(1, 1, 2, rel(0x20), rel(0)).with_udl(q, 0.0),
-        ))
-        .unwrap();
+        m.add_element(Box::new(eb(1, 1, 2, rel(0x20), rel(0)).with_udl(q, 0.0)))
+            .unwrap();
         m.add_element(Box::new(eb(2, 2, 3, rel(0), rel(0x20)).with_udl(q, 0.0)))
             .unwrap();
         m
@@ -525,4 +537,33 @@ fn released_dof_with_support_constraint() {
         format!("{err}").contains("指定位移"),
         "非零指定位移应显式拒绝：{err}"
     );
+}
+
+/// `Released` + **弹簧支座**：弹簧给该自由度独立刚度（进入方程组），
+/// 构件释放端内力仍为 0。
+#[test]
+fn released_dof_with_spring_support() {
+    let k = 2.0e6; // N/m
+    let p = 4_000.0;
+    let mut m = Model::new(6);
+    m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    m.add_node(2, [5.0, 0.0, 0.0]).unwrap();
+    m.add_node(3, [10.0, 0.0, 0.0]).unwrap();
+    // 两根共线杆在节点 2 都释放轴向：节点 2 的 ux 没有单元刚度
+    m.add_element(Box::new(eb(1, 1, 2, rel(0), rel(0x01))))
+        .unwrap();
+    m.add_element(Box::new(eb(2, 2, 3, rel(0x01), rel(0))))
+        .unwrap();
+    m.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+    m.fix(3, &[0, 1, 2, 3, 4, 5]).unwrap();
+    // 只给节点 2 的 ux 一根弹簧：位移 = P/k，两根杆轴力仍为 0
+    m.add_spring(2, 0, k).unwrap();
+    let (m, loads) = load(m, &[(2, 0, p)]);
+    let states = m.dof_states().unwrap();
+    assert_eq!(states[1][0], DofState::Released);
+    let r = solve_linear(&m, &loads).expect("Released + 弹簧应允许");
+    assert_rel(r.displacements[1 * 6 + 0], p / k, 1e-12, "弹簧位移");
+    assert_rel(r.spring_forces[1 * 6 + 0], p, 1e-12, "弹簧力");
+    assert_near0(r.element_forces[0].local[6], p, "单元 1 j 端轴力");
+    assert_near0(r.element_forces[1].local[0], p, "单元 2 i 端轴力");
 }

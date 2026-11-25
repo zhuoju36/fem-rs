@@ -315,6 +315,7 @@ pub fn solve_staged_nonlinear(
         // 混合释放（Conflict）是线性静力的合法铰接节点；施工阶段的自由度
         // 分类只处理 Active/Released，显式拒绝而不是漏掉刚度（fail-closed）。
         model.reject_mixed_release(&format!("施工阶段 {}", k + 1))?;
+        model.check_release_mechanisms()?;
         let states = model.dof_states()?;
 
         // ---- 1. 本阶段活动集与新增单元 ----

@@ -591,6 +591,7 @@ fn solve_static_nonlinear_impl(
     // 合法铰接节点，但本路径的自由度分类只处理 Active/Released：显式拒绝，
     // 不静默漏掉这些自由度的单元刚度（fail-closed）。
     model.reject_mixed_release("非线性静力")?;
+    model.check_release_mechanisms()?;
     let states = model.dof_states()?;
     let mut free: Vec<usize> = Vec::new();
     let mut free_of = vec![usize::MAX; n];

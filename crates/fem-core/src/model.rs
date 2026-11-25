@@ -711,6 +711,7 @@ impl Model {
     }
 
     /// 统计每个节点自由度的**使用次数**与**被释放次数**（内部工具）。
+    #[allow(clippy::type_complexity)]
     fn release_stats(&self) -> Result<(Vec<Vec<usize>>, Vec<Vec<usize>>)> {
         let mut users = vec![vec![0usize; self.ndf]; self.n_nodes()];
         let mut releasers = vec![vec![0usize; self.ndf]; self.n_nodes()];
@@ -796,6 +797,8 @@ impl Model {
             (3, _, 0) => "ux",
             (3, _, 1) => "uy",
             (3, 2, 2) => "rz",
+            // `Model::new(3)` 的 dim 是推导值（未声明）：分量 2 可能是 θz 或 uz
+            (3, 3, 2) if !self.dim_is_declared() => "rz/uz",
             (3, _, 2) => "uz",
             _ => "dof",
         }
@@ -809,7 +812,10 @@ impl Model {
         if self.ndf >= 6 {
             (3..6).contains(&comp)
         } else {
-            self.ndf == 3 && self.dim == 2 && comp == 2
+            // `ndf == 3` 的分量 2 在 2D 框架里是 θz（释放它 = 铰接），在 3D
+            // 桁架里是 uz（桁架没有端部释放）。因此这里按"可能是转动"处理：
+            // 否则 `Model::new(3)` 的 2D 框架在节点两侧都铰接时会被误判机构。
+            self.ndf == 3 && comp == 2
         }
     }
 
@@ -854,6 +860,12 @@ impl Model {
                 }
                 if self.constraint[pos][c].is_some() || self.has_spring(pos, c) {
                     continue; // 有支座/弹簧：位移按约束/弹簧
+                }
+                // MPC 涉及的自由度由约束方程消元/回代（见 `mpc` 模块），不按
+                // "没有单元刚度"判机构；MPC 落在 Released 自由度上"允许但无意义"。
+                let d = self.dof_index(pos, c);
+                if self.mpcs.iter().any(|m| m.dofs().any(|x| x == d)) {
+                    continue;
                 }
                 if self.comp_is_rotational(c) {
                     continue; // 铰接语义：节点转角不是物理自由度

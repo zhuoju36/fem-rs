@@ -2477,6 +2477,48 @@ mod tests {
         assert_eq!(states[1][1], crate::model::DofState::Active);
     }
 
+    /// **`Model::new(3)` 的 2D 框架内部铰**：节点两侧单元都释放转角 ⇒ 该节点
+    /// 转角 `Released` 且无支座。这是标准铰接语义，**不能**被机构检查误杀
+    /// （`ndf = 3` 时分量 2 对 2D 框架是 θz）。
+    #[test]
+    fn internal_hinge_in_2d_frame_model_new3_is_not_mechanism() {
+        let p = 5_000.0;
+        let mut model = Model::new(3);
+        model.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+        model.add_node(2, [2.5, 0.0, 0.0]).unwrap();
+        model.add_node(3, [5.0, 0.0, 0.0]).unwrap();
+        model
+            .add_element(Box::new(
+                Frame2D::new(1, [1, 2], 200e9, 0.01, 1e-3).with_releases(
+                    crate::element::frame2d::Releases2D::fixed(),
+                    crate::element::frame2d::Releases2D::hinge(),
+                ),
+            ))
+            .unwrap();
+        model
+            .add_element(Box::new(
+                Frame2D::new(2, [2, 3], 200e9, 0.01, 1e-3).with_releases(
+                    crate::element::frame2d::Releases2D::hinge(),
+                    crate::element::frame2d::Releases2D::fixed(),
+                ),
+            ))
+            .unwrap();
+        model.fix(1, &[0, 1, 2]).unwrap();
+        model.fix(3, &[0, 1]).unwrap();
+        let mut loads = Loads::new();
+        loads.insert((2, 1), -p);
+
+        let states = model.dof_states().unwrap();
+        assert_eq!(states[1][2], crate::model::DofState::Released);
+        let r =
+            solve_linear(&model, &loads).expect("2D 框架内部铰（Released 转角）不应被误判为机构");
+        // 铰接端弯矩 0，两支座反力合计 = P
+        assert!(r.element_forces[0].local[5].abs() < 1e-6 * p);
+        assert!(r.element_forces[1].local[2].abs() < 1e-6 * p);
+        let sum: f64 = (0..3).map(|n| r.reactions[n * 3 + 1]).sum();
+        assert!((sum - p).abs() / p < 1e-10, "ΣR_y = {sum}，应为 {p}");
+    }
+
     /// **混合释放已放开**（回归证明）：同一节点"梁端铰接 + 柱/梁刚接"是正常
     /// 铰接节点，不再要求拆节点。
     ///
