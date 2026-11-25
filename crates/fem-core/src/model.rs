@@ -820,7 +820,10 @@ impl Model {
     }
 
     /// 某节点分量上所有相邻单元（按 `Model::elements` 顺序）的编号。
-    fn adjacent_element_ids(&self, pos: usize, comp: usize) -> Vec<u32> {
+    ///
+    /// `pub(crate)`：机构诊断（[`crate::analysis`] 的近奇异 / 零能模式检查）
+    /// 需要在错误消息里列出"节点 / 自由度 / 相邻单元"，与本方法同一口径。
+    pub(crate) fn adjacent_element_ids(&self, pos: usize, comp: usize) -> Vec<u32> {
         let node_id = self.nodes[pos].id;
         let mut out = Vec::new();
         for el in &self.elements {
@@ -851,6 +854,11 @@ impl Model {
     ///
     /// 真正会导致求解器报奇异矩阵的其它情形（例如第 2 个平动分量也被释放、
     /// 整体刚体平移）仍由各求解入口的奇异性检查兜底。
+    ///
+    /// ⚠️ 本检查只覆盖"**单个自由度**没有任何刚度来源"。跨自由度的整体零能
+    /// 机构（典型：内部铰两侧都释放弯曲 + 两端支座转角自由 ⇒ 三铰共线）不在
+    /// 本检查范围内，由线性静力求解前的**对角缩放条件数探测**兜底并报
+    /// `INVALID_MODEL`（见 `analysis::check_mechanism_probe`）。
     pub fn check_release_mechanisms(&self) -> Result<()> {
         let (users, releasers) = self.release_stats()?;
         for pos in 0..self.n_nodes() {

@@ -49,6 +49,40 @@
 > ⚠️ 单个"两端铰接"的单元横向刚度为零（无曲率 ⇒ 无弯矩）。简支梁必须用
 > **多个单元**建模，这是正确性判据而不是缺陷。
 
+
+### 整体零能机构与近奇异保护（`fix-hinge-singular`）
+
+单个自由度"有刚度"**不等于**整体结构没有机构。最典型的是**三铰共线**：
+
+```text
+  A ────── M ────── B       A/B 只约束平动（转角自由）
+        ↑ 内部铰            M 两侧单元都释放弯曲（ry+rz 或 rz）
+```
+
+两半跨各自都是"两端无弯矩"的构件，在 M 处共用竖向位移、在 A/B 处可自由
+转动 ⇒ 结构可以像"折尺"一样整体折叠。精确刚度矩阵**奇异**；但浮点消元的
+舍入会让稀疏 LU / LDLᵀ **成功分解**，旧版因此静默返回 `1e11` 量级的伪位移，
+且不报机构（`fix-hinge-singular` 修复的正是这一点）。
+
+修复后（线性静力 / LDLᵀ / 复用分解三条路径同一口径）：
+
+* 只要模型含**端部释放**（`Released` 或 `Conflict`），求解前做**对角缩放
+  条件数**探测：
+  `B = D^{-1/2}·K·D^{-1/2}`，`D = diag(K)`；`λ_min` 用 2 步逆迭代估计，
+  `λ_max` 用 Gershgorin 行和上界。`cond(B) > 1e12` ⇒ 判零能机构；
+* 直接返回 `INVALID_MODEL`，消息给出：条件数估计、**零能模式位移最大的
+  节点/自由度/相邻单元**、常见原因（三铰共线）与建议（约束至少一个支座
+  转角、加转动弹簧、把简支梁改为"只在支座端释放 + 跨中连续"、每跨至少
+  划分 2 个单元）；
+* **不会**用截断/清零把伪解"修"成 0 —— 是机构就显式报机构。
+
+> ✅ 合法且有限的相关模型：
+> * **只在支座端释放弯曲**（跨中节点连续）⇒ 真正的简支梁：
+>   `5qL⁴/(384EI)`、`PL³/(48EI)`；
+> * **内部铰 + 至少一个支座转动约束**（固端-铰-铰）⇒
+>   `7qL⁴/(384EI)`（每跨 `L/2`，Euler–Bernoulli）；
+> * 单侧内部铰 + 另一侧连续、支座转动有约束 ⇒ 有限，铰端弯矩 0。
+
 ## 3. 模型层语义：部分释放是合法的
 
 端部释放是**单元端部**的属性，所以同一节点上"某梁端铰接、某柱刚接"是正常的
@@ -191,3 +225,10 @@ const ed = r.elementEndDisplacements;     // 第 e 个单元: ed[off[e] .. off[e
 | `released_dof_with_spring_support` | Released+弹簧：位移 P/k、弹簧力 P、端力 0 |
 | `internal_hinge_in_2d_frame_model_new3_is_not_mechanism` | `Model::new(3)` 的 2D 框架内部铰不被机构检查误杀（ndf=3 的分量 2 = θz） |
 | `frame3d_release_bits_binding` / `..._wasm_runtime` | wasm 位掩码入口/端位移/错误路径 |
+| `internal_hinge_with_free_support_rotations_is_mechanism` | 三铰共线（EB/Timo × 均布/集中）⇒ 直接法 / LDLᵀ / 复用分解都 `INVALID_MODEL`；消息含节点/自由度/相邻单元/建议 |
+| `internal_hinge_single_bending_axis_is_still_mechanism` | 只释放 `rz` 同样机构（与释放分量数无关） |
+| `internal_hinge_2d_frame_is_mechanism` | 2D 框架（ndf=3）内部铰 + 支座 θz 自由同样显式报机构 |
+| `elements_hinged_at_both_ends_are_mechanism` | 两端都铰（单元横向刚度 0）⇒ 显式机构，不返回伪解 |
+| `internal_hinge_with_one_fixed_support_rotation_matches_analytic` | 固端-铰-铰内部铰：`7qL⁴/384EI`、R=3qL/4+qL/4、铰端弯矩 0、u_b 回代一致 |
+| `single_sided_internal_release_is_finite` | 单侧内部铰对照：有限、铰端弯矩 0、ΣR |
+| `support_hinge_simply_supported_beam_still_matches_analytic` | 支座端释放简支梁：`5qL⁴/384EI`、`PL³/48EI`（修复不误杀） |

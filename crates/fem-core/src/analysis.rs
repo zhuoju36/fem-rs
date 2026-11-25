@@ -686,6 +686,13 @@ struct Assembly {
     /// MPC 从自由度会被消元，但**允许**在其上施加荷载（随后经 `Tᵀ` 凝聚到
     /// 主自由度）。若用消元后的 `sys_to_dof` 反推，会把从自由度误判为无效。
     dof_in_system: Vec<bool>,
+    /// 模型是否存在**端部释放**（[`DofState::Released`] 或 [`DofState::Conflict`]）。
+    ///
+    /// 端部释放是唯一会"消去 / 削弱节点自由度"的建模手段，也是本仓库里最容易把
+    /// 结构变成机构（例如三铰共线、单侧铰 + 支座转角自由）的来源；近奇异/机构
+    /// 探测（[`check_mechanism_probe`]）只在这种模型上启用，普通模型的开销与旧版
+    /// **完全相同**。
+    has_element_release: bool,
     /// 每结点自由度数：`rot` 里的旋转块按它分块（`ndf × ndf`）。
     ndf: usize,
     /// 逐结点旋转块（`ndf × ndf`，行主序，**全局 → 局部**）。
@@ -1069,6 +1076,14 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
     model.check_release_mechanisms()?;
     let n = model.n_dofs();
     let states = model.dof_states()?;
+    // 只要存在端部释放（`Released` 或 `Conflict`）就启用近奇异/机构探测
+    // （见 `check_mechanism_probe`）；普通模型完全跳过，开销与旧版一致。
+    // 注意不能用"只检查 Released"：单侧内部铰的铰节点是 `Conflict`（另一侧连续），
+    // 但当另一侧支座转角也自由时整体仍是机构。
+    let has_element_release = states.iter().any(|row| {
+        row.iter()
+            .any(|s| matches!(s, DofState::Released | DofState::Conflict))
+    });
 
     // ---- 0. 系统自由度映射：被端部释放或无人使用的自由度不进入方程组
     //
@@ -1483,6 +1498,7 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
         mpc,
         mpc_rows,
         dof_in_system,
+        has_element_release,
         ndf,
         rot,
         has_axes,
@@ -1503,11 +1519,11 @@ fn expand_symmetric(asm: &CooAssembler) -> CooAssembler {
     out
 }
 
-/// 约束后的刚度矩阵（下三角 CSC）：剔除含约束自由度的耦合，固定自由度换成单位行。
+/// 约束后的刚度矩阵（COO，**完整对称**）：剔除含约束自由度的耦合，固定自由度换成单位行。
 ///
-/// [`solve_with_ldlt`] 与复用分解的 [`assemble_and_factor`] 共用这段**逐位相同**
-/// 的约束施加逻辑（修改之一必须同步修改另一条路径）。
-fn constrained_csc(assembly: &Assembly) -> (Vec<usize>, Vec<usize>, Vec<f64>) {
+/// [`solve_with_ldlt`]、[`assemble_and_factor`] 与直接法共用这段**逐位相同**的
+/// 约束施加逻辑；近奇异/机构探测（[`check_mechanism_probe`]）也读这个矩阵。
+fn constrained_coo(assembly: &Assembly) -> CooAssembler {
     let ns = assembly.ns;
     let full = expand_symmetric(&assembly.asm);
     let mut constrained = CooAssembler::new(ns);
@@ -1524,7 +1540,254 @@ fn constrained_csc(assembly: &Assembly) -> (Vec<usize>, Vec<usize>, Vec<f64>) {
             constrained.add(si, si, 1.0);
         }
     }
-    constrained.to_csc()
+    constrained
+}
+
+/// **近奇异 / 零能机构**探测：对角缩放条件数阈值。
+///
+/// 为什么用"对角缩放后的条件数"而不是原始条件数：框架/壳体模型的平动刚度
+/// （N/m）与转动刚度（N·m/rad）量纲不同，原始条件数天然可以达到 1e10；
+/// 用 `D^{-1/2}·K·D^{-1/2}`（`D = diag(K)`）后条件数无量纲，健康的框架模型
+/// 通常 < 1e3，而零能机构（三铰共线、未约束刚体模式）会给出 ≥ 1e14。
+const MECHANISM_SCALED_COND_MAX: f64 = 1.0e12;
+
+/// 某自由度的"节点 / 分量 / 相邻单元"诊断片段。
+fn dof_diagnostic(model: &Model, assembly: &Assembly, si: usize, extra: &str) -> String {
+    let ndf = assembly.ndf.max(1);
+    let gd = assembly.sys_to_dof[si];
+    let pos = gd / ndf;
+    let comp = gd % ndf;
+    let node = model.node(pos).id;
+    let adj = model.adjacent_element_ids(pos, comp);
+    let list = adj
+        .iter()
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "节点 {node} 的 {}（分量 {comp}）{extra}，相邻单元 [{list}]",
+        model.dof_name(comp)
+    )
+}
+
+/// 构造**可操作**的机构 / 近奇异错误（`INVALID_MODEL`）。
+///
+/// * `mode` —— 零能模式的位移形状（系统自由度坐标，长度 `ns`）；`None` 时
+///   退化为列出所有 `Released` 自由度；
+/// * `cause` —— 数值诊断（条件数估计、零主元等）。
+fn mechanism_error(
+    model: &Model,
+    assembly: &Assembly,
+    mode: Option<&[f64]>,
+    cause: &str,
+) -> FemError {
+    let mut msg = String::from(
+        "结构刚度矩阵近奇异 / 存在零能机构：线性静力解不唯一，已拒绝返回数值解\
+         （不会用 1e11 量级的伪解掩盖错误）。\n",
+    );
+    msg.push_str(&format!("数值诊断：{cause}\n"));
+
+    if let Some(m) = mode {
+        let mut idx: Vec<usize> = (0..m.len()).collect();
+        idx.sort_by(|a, b| {
+            m[*b]
+                .abs()
+                .partial_cmp(&m[*a].abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        msg.push_str("机构模式位移最大的自由度（相对幅值）：\n");
+        for &si in idx.iter().take(3) {
+            if m[si] == 0.0 {
+                continue;
+            }
+            msg.push_str("  - ");
+            msg.push_str(&dof_diagnostic(
+                model,
+                assembly,
+                si,
+                &format!("幅值 {:.3e}", m[si].abs()),
+            ));
+            msg.push('\n');
+        }
+    } else if let Ok(states) = model.dof_states() {
+        // 没有零能模式形状（例如分解直接报零主元）：列出被全部相邻单元释放的
+        // 自由度 —— 它们是端部释放类机构最直接的线索。
+        let mut listed = 0usize;
+        msg.push_str("被全部相邻单元端部释放（Released）的自由度：\n");
+        'outer: for (pos, row) in states.iter().enumerate() {
+            for (comp, s) in row.iter().enumerate() {
+                if *s != DofState::Released {
+                    continue;
+                }
+                let node = model.node(pos).id;
+                let adj = model.adjacent_element_ids(pos, comp);
+                let list = adj
+                    .iter()
+                    .map(|id| id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                msg.push_str(&format!(
+                    "  - 节点 {node} 的 {}（分量 {comp}），相邻单元 [{list}]\n",
+                    model.dof_name(comp)
+                ));
+                listed += 1;
+                if listed >= 6 {
+                    break 'outer;
+                }
+            }
+        }
+        if listed == 0 {
+            msg.push_str("  - （无）\n");
+        }
+    }
+
+    msg.push_str(
+        "常见原因：同一节点两侧单元都释放弯曲（内部铰），而两端支座的转角又都自由/被释放 \
+         ⇒ 三个铰共线，梁可像\"折尺\"一样整体折叠（三铰共线机构）；\
+         也可能是其它未约束的刚体/零能模式。\n\
+         建议：1) 约束至少一个支座转角，或把支座改为转动约束；\
+         2) 在铰处加转动弹簧（半刚性连接）；\
+         3) 若本意是简支梁，请只在支座端释放弯曲（中间节点保持连续），并每跨至少划分 2 个单元；\
+         4) 若确实是机构，请按机构修改模型，而不是依赖求解器给出数值。",
+    );
+    FemError::Invalid(msg)
+}
+
+/// 分解直接失败时：含端部释放的模型统一包装成可操作的机构诊断；其它模型保持
+/// 原有错误码（例如无约束桁架的 `MATRIX_SINGULAR`）。
+fn mechanism_from_factor_failure(model: &Model, assembly: &Assembly, detail: &str) -> FemError {
+    if assembly.has_element_release {
+        mechanism_error(model, assembly, None, detail)
+    } else {
+        FemError::SingularMatrix(detail.to_string())
+    }
+}
+
+/// **近奇异 / 零能机构探测**（只在模型含端部释放 `Released` / `Conflict` 时启用）。
+///
+/// 端部释放把节点自由度从方程组里消去后，即使**每个**节点自由度单独看都有
+/// 刚度来源，组合起来仍可能让**整体**结构成为机构（典型：内部铰 + 两个支座
+/// 转角自由 = 三铰共线）。
+/// 这种矩阵在精确算术下奇异，但浮点消元的舍入可能让稀疏 LU / LDLᵀ **成功分解**
+/// 并给出 `1e11` 量级的伪解（本仓库的 `fix-hinge-singular` 就是这种情形）。
+///
+/// 这里不看主元绝对值（量纲不可比），而是用**对角缩放后的条件数**：
+///
+/// ```text
+///   B = D^{-1/2}·K·D^{-1/2},   D = diag(K)
+///   cond(B) = λ_max(B) / λ_min(B)
+/// ```
+///
+/// `λ_min` 用 2 步逆迭代 `K·x_{k+1} = D·x_k` 估计（复用已经做好的分解，
+/// 代价是 2 次回代）；`λ_max` 用 Gershgorin 行和上界。健康框架模型的
+/// `cond(B)` 通常 < 1e3，而三铰共线机构在本仓库实测 ≈ 1e16。
+fn check_mechanism_probe(
+    model: &Model,
+    assembly: &Assembly,
+    constrained: &CooAssembler,
+    solve: &mut dyn FnMut(&mut [f64]) -> std::result::Result<(), fem_linalg::LinError>,
+) -> Result<()> {
+    if !assembly.has_element_release {
+        return Ok(());
+    }
+    let ns = assembly.ns;
+    if ns == 0 {
+        return Ok(());
+    }
+
+    // ---- 1. 对角（用于缩放）与缩放后的行和上界（λ_max 的 Gershgorin 上界）
+    let mut diag = vec![0.0f64; ns];
+    for &(i, j, v) in constrained.entries.iter() {
+        if i == j {
+            diag[i] += v;
+        }
+    }
+    for (si, &d) in diag.iter().enumerate() {
+        if !(d > 0.0) {
+            // 用单位模式指向该自由度，让错误消息给出节点 / 分量 / 相邻单元。
+            let mut mode = vec![0.0f64; ns];
+            mode[si] = 1.0;
+            return Err(mechanism_error(
+                model,
+                assembly,
+                Some(&mode),
+                &format!(
+                    "第 {si} 个系统自由度的对角刚度为 {d:.3e}（≤ 0）——\
+                     该自由度没有任何刚度来源"
+                ),
+            ));
+        }
+    }
+    let mut row_scaled = vec![0.0f64; ns];
+    for &(i, j, v) in constrained.entries.iter() {
+        row_scaled[i] += v.abs() / (diag[i].sqrt() * diag[j].sqrt());
+    }
+    let rho_max = row_scaled.iter().copied().fold(0.0f64, f64::max).max(1.0);
+
+    // ---- 2. 逆迭代估计 λ_min(B)（等价于广义特征问题 K·v = μ·D·v）
+    let mut x = vec![0.0f64; ns];
+    // 确定性伪随机 ±1 种子：避免与某个特定机构模式恰好正交。
+    let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+    for v in x.iter_mut() {
+        rng = rng
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        *v = if rng >> 63 == 0 { 1.0 } else { -1.0 };
+    }
+    let mut mu = f64::INFINITY;
+    for _ in 0..2 {
+        let mut y = vec![0.0f64; ns];
+        for i in 0..ns {
+            y[i] = diag[i] * x[i];
+        }
+        if let Err(e) = solve(&mut y) {
+            return Err(mechanism_error(
+                model,
+                assembly,
+                Some(&x),
+                &format!("零能模式探测的求解失败（分解在奇异方向不可解）：{e}"),
+            ));
+        }
+        let scale = y.iter().fold(0.0f64, |a, b| a.max(b.abs()));
+        if !scale.is_finite() || scale == 0.0 {
+            return Err(mechanism_error(
+                model,
+                assembly,
+                Some(&x),
+                &format!("零能模式探测出现非有限放大（scale = {scale:e}）"),
+            ));
+        }
+        for v in y.iter_mut() {
+            *v /= scale;
+        }
+        // Rayleigh 商：A·y = D·x / scale ⇒ μ = yᵀA y / (yᵀD y)
+        let mut num = 0.0f64;
+        let mut den = 0.0f64;
+        for i in 0..ns {
+            num += y[i] * diag[i] * x[i];
+            den += y[i] * diag[i] * y[i];
+        }
+        mu = num / (den * scale);
+        x = y;
+    }
+
+    let cond = if mu > 0.0 && mu.is_finite() {
+        rho_max / mu
+    } else {
+        f64::INFINITY
+    };
+    if !(mu > 0.0) || !cond.is_finite() || cond > MECHANISM_SCALED_COND_MAX {
+        return Err(mechanism_error(
+            model,
+            assembly,
+            Some(&x),
+            &format!(
+                "对角缩放条件数估计 ≈ {cond:.3e}（阈值 {MECHANISM_SCALED_COND_MAX:.0e}），\
+                 最小特征值量级 μ ≈ {mu:.3e}"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// LDL^T 的节点图最小度排序（`ns % ndf == 0` 时按节点重排，否则自然序）。
@@ -1569,7 +1832,8 @@ fn solve_with_ldlt(model: &Model, assembly: &Assembly) -> Result<LinearResult> {
 
     // 约束：剔除含约束自由度的耦合，固定自由度用单位行
     let t1 = Instant::now();
-    let (col_ptr, row_idx, values) = constrained_csc(assembly);
+    let constrained = constrained_coo(assembly);
+    let (col_ptr, row_idx, values) = constrained.to_csc();
     let csc_ms = t1.elapsed().as_secs_f64() * 1e3;
 
     let mut rhs = vec![0.0f64; ns];
@@ -1601,8 +1865,13 @@ fn solve_with_ldlt(model: &Model, assembly: &Assembly) -> Result<LinearResult> {
 
     // 分解 + 求解
     let t3 = Instant::now();
-    let factors = fem_linalg::ldlt::Ldlt::factorize(ns, &col_ptr, &row_idx, &values, Some(&perm))?;
+    let factors = fem_linalg::ldlt::Ldlt::factorize(ns, &col_ptr, &row_idx, &values, Some(&perm))
+        .map_err(|e| {
+        mechanism_from_factor_failure(model, assembly, &format!("稀疏 LDLᵀ 分解失败：{e}"))
+    })?;
     let numeric_ms = t3.elapsed().as_secs_f64() * 1e3;
+    // 近奇异 / 零能机构探测（与直接法同一口径；LDLᵀ 也漏检舍入后的伪主元）。
+    check_mechanism_probe(model, assembly, &constrained, &mut |b| factors.solve(b))?;
     let t4 = Instant::now();
     let mut sol = rhs.clone();
     factors.solve(&mut sol)?;
@@ -1828,14 +2097,20 @@ impl FactoredSystem {
 /// 性能就建立在这上面（见 `crate::influence` 模块文档）。
 ///
 /// 与 [`solve_linear_with`] 的数值路径**逐位一致**：约束处理（剔除耦合 +
-/// 单位行）、排序、分解与回代共用同一套函数（[`constrained_csc`] +
+/// 单位行）、排序、分解与回代共用同一套函数（[`constrained_coo`] +
 /// [`ldlt_perm`] + `Ldlt`），区别只是"分解与回代被拆开"。
 pub fn assemble_and_factor(model: &Model, gravity: f64) -> Result<FactoredSystem> {
     let assembly = assemble(model, &Loads::new(), gravity)?;
-    let (col_ptr, row_idx, values) = constrained_csc(&assembly);
+    let constrained = constrained_coo(&assembly);
+    let (col_ptr, row_idx, values) = constrained.to_csc();
     let perm = ldlt_perm(model, assembly.ns, &col_ptr, &row_idx);
     let factors =
-        fem_linalg::ldlt::Ldlt::factorize(assembly.ns, &col_ptr, &row_idx, &values, Some(&perm))?;
+        fem_linalg::ldlt::Ldlt::factorize(assembly.ns, &col_ptr, &row_idx, &values, Some(&perm))
+            .map_err(|e| {
+                mechanism_from_factor_failure(model, &assembly, &format!("稀疏 LDLᵀ 分解失败：{e}"))
+            })?;
+    // 与 `solve_linear_ldlt` 同一口径：分解成功不代表没有零能模式（舍入伪主元）。
+    check_mechanism_probe(model, &assembly, &constrained, &mut |b| factors.solve(b))?;
     let n = assembly.n;
     let ns = assembly.ns;
     let nnz_a = values.len();
@@ -2153,21 +2428,7 @@ fn solve_with_assembly(
         }
         SolverKind::Direct => {
             // 施加约束：剔除含约束自由度的行/列，约束自由度改为单位行
-            let full = expand_symmetric(asm);
-            let mut constrained = CooAssembler::new(ns);
-            for &(i, j, v) in full.entries.iter() {
-                let gi = sys_to_dof[i];
-                let gj = sys_to_dof[j];
-                if fixed[gi] || fixed[gj] {
-                    continue;
-                }
-                constrained.add(i, j, v);
-            }
-            for (si, &gi) in sys_to_dof.iter().enumerate() {
-                if fixed[gi] {
-                    constrained.add(si, si, 1.0);
-                }
-            }
+            let constrained = constrained_coo(assembly);
             let (col_ptr, row_idx, values) = constrained.to_csc();
             csc_total = t1.elapsed().as_secs_f64() * 1e3;
             nnz = values.len();
@@ -2178,9 +2439,15 @@ fn solve_with_assembly(
             symbolic_ms = t2.elapsed().as_secs_f64() * 1e3;
 
             let t3 = Instant::now();
-            solver.factorize(&col_ptr, &row_idx, &values)?;
+            solver.factorize(&col_ptr, &row_idx, &values).map_err(|e| {
+                mechanism_from_factor_failure(model, assembly, &format!("稀疏 LU 分解失败：{e}"))
+            })?;
             numeric_ms = t3.elapsed().as_secs_f64() * 1e3;
             fill_ratio = solver.fill_ratio().unwrap_or(0.0);
+
+            // 近奇异 / 零能机构探测：稀疏 LU 对"精确奇异但舍入后主元非零"的
+            // 矩阵会静默成功（内部铰三铰共线实测 1e12+ 位移），必须在回代前拦下。
+            check_mechanism_probe(model, assembly, &constrained, &mut |b| solver.solve(b))?;
 
             let t4 = Instant::now();
             solver.solve(&mut rhs)?;
