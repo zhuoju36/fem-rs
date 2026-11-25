@@ -724,6 +724,64 @@ impl FemModel {
             .map_err(to_js_error)
     }
 
+    /// 设置结点的**局部坐标轴**（3×3，行优先 9 个数）。
+    ///
+    /// `axes = [x'x, x'y, x'z,  y'x, y'y, y'z,  z'x, z'y, z'z]`：三行分别是
+    /// 局部 `x / y / z` 轴在**全局**坐标系中的方向（单位、两两正交、右手系，
+    /// 容差 `1e-9`）。
+    ///
+    /// 设置后该结点的 `fixNode` / `prescribeNode` 的**分量按局部系**解释，
+    /// 例如"45° 斜面的滚动支座"（约束局部 `x'` 即斜面法向）：
+    ///
+    /// ```js
+    /// const c = Math.SQRT1_2;
+    /// m.setNodeAxes(2, [c, c, 0,  -c, c, 0,  0, 0, 1]);
+    /// m.fixNode(2, [0]);          // u·x' = 0：沿 45° 斜面的滚动支座
+    /// m.addLoad(2, 1, -P);        // 结点荷载仍按**全局**分量
+    /// const r = m.solveStatic();  // 位移/反力仍按**全局**分量输出
+    /// ```
+    ///
+    /// # 错误
+    ///
+    /// * 长度 ≠ 9 → `[INVALID_MODEL]`；
+    /// * 非单位 / 非正交 / 左手系 / 非有限值 → `[INVALID_MODEL]`（消息含结点号与原因）；
+    /// * 未知结点 → `[UNKNOWN_NODE]`；
+    /// * 模型 `ndf ∉ {2, 3, 6}` → `[INVALID_MODEL]`。
+    ///
+    /// # 能力边界（fail-closed）
+    ///
+    /// **只支持线性静力**（`solveStatic` / `solveStaticWithGravity`）。模态
+    /// `solveModal`、屈曲 `solveBuckling`、瞬态 `solveTransient`、非线性
+    /// `solveNonlinear`、弧长、施工阶段、P-Δ、影响线/移动荷载在检测到任一结点
+    /// 有局部轴时显式抛 `[NOT_IMPLEMENTED]`，绝不静默按全局轴算错。
+    #[wasm_bindgen(js_name = setNodeAxes)]
+    pub fn set_node_axes(
+        &mut self,
+        node: u32,
+        axes: &[f64],
+    ) -> Result<(), wasm_bindgen::JsError> {
+        if axes.len() != 9 {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[INVALID_MODEL] setNodeAxes 需要 9 个数（3×3 行优先：局部 x / y / z 轴在全局中的方向），\
+                 实际传入 {} 个",
+                axes.len()
+            )));
+        }
+        let m = [
+            [axes[0], axes[1], axes[2]],
+            [axes[3], axes[4], axes[5]],
+            [axes[6], axes[7], axes[8]],
+        ];
+        self.inner.set_node_axes(node, m).map_err(to_js_error)
+    }
+
+    /// 清除结点的**局部坐标轴**（恢复全局坐标轴）。幂等；未知结点抛
+    /// `[UNKNOWN_NODE]`。
+    #[wasm_bindgen(js_name = clearNodeAxes)]
+    pub fn clear_node_axes(&mut self, node: u32) -> Result<(), wasm_bindgen::JsError> {
+        self.inner.clear_node_axes(node).map_err(to_js_error)
+    }
+
     /// 添加**共旋 3D 梁柱单元**（几何非线性：大位移 / 大转动、小应变）。
     ///
     /// ## 参数
@@ -3212,6 +3270,50 @@ mod tests {
                 "单次 addLoad 与旧 Loads::insert 路径的反力在自由度 {i} 上不逐位一致"
             );
         }
+    }
+
+    /// **`setNodeAxes` 绑定的成功路径**（native 也跑）：9 个数 → 内核结点局部轴，
+    /// 45° 斜支座的线性静力解与解析解一致；`clearNodeAxes` 恢复全局。
+    #[test]
+    fn set_node_axes_binding_roundtrip_and_solve() {
+        let (e, a, l, p) = (200e9, 0.01, 4.0, 1000.0);
+        let c = std::f64::consts::FRAC_1_SQRT_2;
+        let mut m = FemModel::new(3);
+        m.add_node(1, 0.0, 0.0, 0.0).unwrap();
+        m.add_node(2, l, 0.0, 0.0).unwrap();
+        m.add_truss(1, 1, 2, e, a, None).unwrap();
+        m.fix_node(1, &[0, 1, 2]).unwrap();
+        m.set_node_axes(2, &[c, c, 0.0, -c, c, 0.0, 0.0, 0.0, 1.0])
+            .unwrap();
+        m.fix_node(2, &[0, 2]).unwrap();
+        m.add_load(2, 1, -p).unwrap();
+
+        let r = fem_core::analysis::solve_linear(&m.inner, &m.loads).unwrap();
+        let k = e * a / l;
+        assert!((r.displacements[3] - p / k).abs() / (p / k) < 1e-12);
+        assert!((r.displacements[4] + p / k).abs() / (p / k) < 1e-12);
+        assert!((r.reactions[3] - p).abs() / p < 1e-12);
+        assert!((r.reactions[4] - p).abs() / p < 1e-12);
+
+        m.clear_node_axes(2).unwrap();
+        assert!(m.inner.node_axes(1).is_none());
+        assert!(!m.inner.has_node_axes());
+    }
+
+    /// `setNodeAxes` 长度 ≠ 9 / 左手系 → `[INVALID_MODEL]`（wasm 侧错误映射）。
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test]
+    fn set_node_axes_rejects_wrong_length_and_left_handed() {
+        let mut m = FemModel::new(3);
+        m.add_node(1, 0.0, 0.0, 0.0).unwrap();
+        let err = m.set_node_axes(1, &[1.0, 0.0, 0.0]).unwrap_err();
+        let msg = format!("{err:?}");
+        assert!(msg.contains("INVALID_MODEL"), "长度 ≠ 9 应报 INVALID_MODEL：{msg}");
+        let err = m
+            .set_node_axes(1, &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -1.0])
+            .unwrap_err();
+        let msg = format!("{err:?}");
+        assert!(msg.contains("INVALID_MODEL"), "左手系应报 INVALID_MODEL：{msg}");
     }
 }
 
