@@ -3476,4 +3476,289 @@ mod tests {
             res.displacements[8], res.reactions[4], res.reactions[5]
         );
     }
+
+    // ==================================================================
+    // 端部释放：每端 6 个独立开关（共 12）/ 位掩码 / 机构 / 凝聚
+    // ==================================================================
+
+    fn rel(bits: u32) -> Releases3D {
+        Releases3D::from_bits(bits).unwrap()
+    }
+
+    /// 沿 x 轴的 EB 单元（剪切面积为 ∞ ⇒ 与经典梁闭式解对拍）。
+    fn release_el(r1: Releases3D, r2: Releases3D) -> Frame3D {
+        Frame3D::new(1, [1, 2], 200e9, 0.3, 0.12, 6.4e-4, 3.6e-4, 1e-3)
+            .with_euler_bernoulli()
+            .with_releases(r1, r2)
+    }
+
+    fn position_of(kept: &[usize], dof: usize) -> usize {
+        kept.iter().position(|&k| k == dof).unwrap()
+    }
+
+    /// 位掩码覆盖 12 个开关；hinge/pin 位序不变；非法位显式拒绝。
+    #[test]
+    fn releases3d_bits_cover_twelve_switches() {
+        for bits in 0..64u32 {
+            let r = Releases3D::from_bits(bits).unwrap();
+            assert_eq!(r.bits(), bits, "位掩码 0x{bits:X} 往返不一致");
+        }
+        assert_eq!(Releases3D::hinge().bits(), 0x30, "球铰 = ry+rz = 0x30");
+        assert_eq!(Releases3D::pin().bits(), 0x39, "销轴 = ux+rx+ry+rz = 0x39");
+        assert!(Releases3D::fixed().is_empty());
+        // union：hinge + (ux+rx) = pin
+        assert_eq!(Releases3D::hinge().union(rel(0x09)).bits(), 0x39);
+        for bits in [0x40u32, 0x80, 0x1000, u32::MAX] {
+            let err = Releases3D::from_bits(bits).unwrap_err();
+            assert_eq!(err.code(), "INVALID_MODEL");
+            assert!(format!("{err}").contains("位掩码"));
+        }
+    }
+
+    /// `released_local_dofs` 覆盖全部 12 个局部自由度（含新增的 1/2、7/8）。
+    #[test]
+    fn released_local_dofs_maps_all_twelve() {
+        for end in 0..2usize {
+            for bit in 0..6usize {
+                let masks = if end == 0 {
+                    [1u32 << bit, 0u32]
+                } else {
+                    [0u32, 1u32 << bit]
+                };
+                let f = release_el(rel(masks[0]), rel(masks[1]));
+                assert_eq!(
+                    f.released_local_dofs(),
+                    vec![end * 6 + bit],
+                    "end {end} bit {bit} 映射错误"
+                );
+                assert_eq!(f.released_dof_names().len(), 1);
+            }
+        }
+        // i 端球铰 + j 端销轴（既有组合）：4/5 + 6/9/10/11
+        let f = release_el(Releases3D::hinge(), Releases3D::pin());
+        assert_eq!(f.released_local_dofs(), vec![4, 5, 6, 9, 10, 11]);
+        assert_eq!(
+            f.released_dof_names(),
+            vec!["i.ry", "i.rz", "j.ux", "j.rx", "j.ry", "j.rz"]
+        );
+    }
+
+    /// 两端同时释放同一平动分量 / 扭转 ⇒ 机构（INVALID_MODEL）；弯曲允许。
+    #[test]
+    fn forbidden_double_release_combinations_are_mechanisms() {
+        for (bits, name) in [
+            (0x01u32, "ux"),
+            (0x02, "uy"),
+            (0x04, "uz"),
+            (0x08, "rx"),
+        ] {
+            let f = release_el(rel(bits), rel(bits));
+            let err = f.check_release_mechanism().unwrap_err();
+            assert_eq!(err.code(), "INVALID_MODEL", "0x{bits:X} 应拒绝");
+            let msg = format!("{err}");
+            assert!(msg.contains("机构"), "0x{bits:X} 消息应说明机构：{msg}");
+            assert!(msg.contains(name), "0x{bits:X} 消息应含分量 {name}：{msg}");
+            assert!(msg.contains("frame3d 1"), "消息应含单元号：{msg}");
+            // 每次凝聚入口（tangent）也必须拒绝
+            let c = ctx([[0.0, 0.0, 0.0], [4.0, 0.0, 0.0]], vec![0.0; 12]);
+            assert_eq!(f.tangent(&c).unwrap_err().code(), "INVALID_MODEL");
+        }
+        // 弯曲两端释放（标准铰接）允许
+        for bits in [0x10u32, 0x20, 0x30] {
+            release_el(rel(bits), rel(bits))
+                .check_release_mechanism()
+                .unwrap_or_else(|e| panic!("两端弯曲释放 0x{bits:X} 应允许：{e}"));
+        }
+    }
+
+    /// 单端释放的凝聚刚度对**闭式解**（EB 纯弯/轴/扭子块）。
+    #[test]
+    fn single_end_release_matches_closed_form_condensation() {
+        let l = 4.0;
+        let f = release_el(rel(0), rel(0));
+        let k = f.local_stiffness(l);
+        let f0 = vec![0.0; 12];
+        let eiz = 200e9 * 3.6e-4; // EIz
+        let eiy = 200e9 * 6.4e-4; // EIy
+        let ea = 200e9 * 0.12;
+        let gj = 200e9 / (2.0 * 1.3) * 1e-3;
+
+        // 1) 释放 i 端 shear_y（局部 1）：[rz1, v2, rz2] = (EIz/L)[[1,0,-1],[0,0,0],[-1,0,1]]
+        let e = release_el(rel(0x02), rel(0));
+        let (kc, _, kept) = condense(&e.local_stiffness(l), &f0, &e.released_local_dofs()).unwrap();
+        let (p1, p2, p3) = (
+            position_of(&kept, 5),
+            position_of(&kept, 7),
+            position_of(&kept, 11),
+        );
+        let scale = eiz / l;
+        assert!((kc[p1 * kept.len() + p1] - scale).abs() < 1e-9 * scale);
+        assert!((kc[p1 * kept.len() + p2]).abs() < 1e-9 * scale);
+        assert!((kc[p1 * kept.len() + p3] + scale).abs() < 1e-9 * scale);
+        assert!((kc[p2 * kept.len() + p2]).abs() < 1e-9 * scale);
+        assert!((kc[p3 * kept.len() + p3] - scale).abs() < 1e-9 * scale);
+
+        // 2) 释放 i 端 shear_z（局部 2）：[ry1, w2, ry2] = (EIy/L)[[1,0,-1],[0,0,0],[-1,0,1]]
+        let e = release_el(rel(0x04), rel(0));
+        let (kc, _, kept) = condense(&e.local_stiffness(l), &f0, &e.released_local_dofs()).unwrap();
+        let (p1, p2, p3) = (
+            position_of(&kept, 4),
+            position_of(&kept, 8),
+            position_of(&kept, 10),
+        );
+        let scale = eiy / l;
+        assert!((kc[p1 * kept.len() + p1] - scale).abs() < 1e-9 * scale);
+        assert!((kc[p1 * kept.len() + p3] + scale).abs() < 1e-9 * scale);
+        assert!((kc[p2 * kept.len() + p2]).abs() < 1e-9 * scale);
+        assert!((kc[p3 * kept.len() + p3] - scale).abs() < 1e-9 * scale);
+
+        // 3) 释放 i 端 bend_z（局部 5）：propped cantilever 闭式 3EI/L³ 模式
+        let e = release_el(rel(0x20), rel(0));
+        let (kc, _, kept) = condense(&e.local_stiffness(l), &f0, &e.released_local_dofs()).unwrap();
+        let (p1, p2, p3) = (
+            position_of(&kept, 1),
+            position_of(&kept, 7),
+            position_of(&kept, 11),
+        );
+        // K_c[v1,v2,θ2] = (EIz/L³)·[[3,−3,3L],[−3,3,−3L],[3L,−3L,3L²]]
+        let scale = eiz / (l * l * l);
+        let expect = [
+            [3.0, -3.0, 3.0 * l],
+            [-3.0, 3.0, -3.0 * l],
+            [3.0 * l, -3.0 * l, 3.0 * l * l],
+        ];
+        for (a, ia) in [p1, p2, p3].iter().enumerate() {
+            for (b, ib) in [p1, p2, p3].iter().enumerate() {
+                let want = scale * expect[a][b];
+                let got = kc[ia * kept.len() + ib];
+                assert!(
+                    (got - want).abs() < 1e-9 * scale * (1.0 + l * l),
+                    "释放 rz1 的 K_c[{ia}][{ib}] = {got}，期望 {want}"
+                );
+            }
+        }
+
+        // 4) 单端轴向/扭转释放：保留端对应刚度归零（另一端已无传递路径）
+        for (bits, kept_dof, ref_scale) in [
+            (0x01u32, 6usize, ea / l),
+            (0x08, 9, gj / l),
+        ] {
+            let e = release_el(rel(bits), rel(0));
+            let (kc, _, kept) =
+                condense(&e.local_stiffness(l), &f0, &e.released_local_dofs()).unwrap();
+            let p = position_of(&kept, kept_dof);
+            assert!(
+                kc[p * kept.len() + p].abs() < 1e-9 * ref_scale,
+                "0x{bits:X} 释放后保留端刚度应为 0，实际 {}",
+                kc[p * kept.len() + p]
+            );
+        }
+    }
+
+    /// 两端弯曲释放（标准铰）：横向刚度为零、端弯矩为零；单端释放的
+    /// 端力分量恒为 0（12 个开关逐一遍历）。
+    #[test]
+    fn released_end_force_components_are_zero() {
+        let l = 4.0;
+        // 任意非零节点位移（含刚体分量），逐个单端释放检查释放分量为 0
+        let u = vec![
+            1e-3, -2e-3, 3e-3, 1e-4, -2e-4, 3e-4, //
+            -1e-3, 2e-3, -3e-3, -1e-4, 2e-4, -3e-4,
+        ];
+        for end in 0..2usize {
+            for bit in 0..6usize {
+                let masks = if end == 0 {
+                    [1u32 << bit, 0u32]
+                } else {
+                    [0u32, 1u32 << bit]
+                };
+                let e = release_el(rel(masks[0]), rel(masks[1]));
+                let c = ctx([[0.0, 0.0, 0.0], [l, 0.0, 0.0]], u.clone());
+                let (_k, f_int) = e.tangent(&c).unwrap();
+                let local = e.local_end_forces(&c, &f_int).unwrap();
+                let dof = end * 6 + bit;
+                let force_scale = f_int.iter().fold(0.0f64, |m, v| m.max(v.abs())).max(1.0);
+                assert!(
+                    local[dof].abs() < 1e-9 * force_scale,
+                    "end {end} bit {bit}（局部 {dof}）端力应为 0，实际 {}",
+                    local[dof]
+                );
+            }
+        }
+    }
+
+    /// `local_end_displacements` 的 `u_b` 回代与凝聚严格配套：
+    /// 用回代后的完整局部位移乘**凝聚前**刚度，非释放分量与 `local_end_forces`
+    /// 一致，释放分量为 0（`K_bb·u_b + K_ba·u_a − f_b = 0`）。
+    #[test]
+    fn end_displacements_back_substitution_is_consistent() {
+        let l = 4.0;
+        let u = vec![
+            1e-3, -2e-3, 3e-3, 1e-4, -2e-4, 3e-4, -1e-3, 2e-3, -3e-3, -1e-4, 2e-4, -3e-4,
+        ];
+        let cases = [(0x20u32, 0u32), (0x10, 0), (0x02, 0), (0, 0x30), (0, 0x01), (0x04, 0x08)];
+        for (r1, r2) in cases {
+            let e = release_el(rel(r1), rel(r2));
+            let c = ctx([[0.0, 0.0, 0.0], [l, 0.0, 0.0]], u.clone());
+            let (k, f_int) = e.tangent(&c).unwrap();
+            let local_forces = e.local_end_forces(&c, &f_int).unwrap();
+            let ed = e.local_end_displacements(&c).unwrap();
+            assert_eq!(ed.len(), 12);
+            // 轴上单元 T = I：局部位移就是节点全局位移（释放端替换为 u_b）
+            let mut u_local = u.clone();
+            let released = e.released_local_dofs();
+            for &d in &released {
+                u_local[d] = ed[d];
+                assert!(
+                    ed[d].is_finite(),
+                    "释放端 {d} 的 u_b 应有限（r1=0x{r1:X}, r2=0x{r2:X}）"
+                );
+            }
+            // 完全局部刚度（凝聚前）乘回代位移 == 物理端力
+            let mut f_phys = vec![0.0f64; 12];
+            for i in 0..12 {
+                for j in 0..12 {
+                    f_phys[i] += e.local_stiffness(l)[i * 12 + j] * u_local[j];
+                }
+            }
+            let force_scale = f_phys.iter().fold(0.0f64, |m, v| m.max(v.abs())).max(1e-9);
+            for &d in &released {
+                assert!(
+                    f_phys[d].abs() < 1e-9 * force_scale,
+                    "回代后释放端 {d} 的端力应为 0，实际 {}",
+                    f_phys[d]
+                );
+            }
+            for i in 0..12 {
+                if released.contains(&i) {
+                    continue;
+                }
+                assert!(
+                    (f_phys[i] - local_forces[i]).abs() < 1e-8 * force_scale,
+                    "非释放端力[{i}] 不一致：回代 {} vs 凝聚 {}",
+                    f_phys[i],
+                    local_forces[i]
+                );
+            }
+            // 也验证 K_bb 非奇异（否则回代会报错）
+            let _ = k;
+        }
+    }
+
+    /// 释放组合本身让 `K_bb` 奇异时：错误带上单元号、释放组合与建议，
+    /// 不是 `solve_dense` 的泛化消息。
+    #[test]
+    fn singular_kbb_is_wrapped_with_actionable_message() {
+        let e = release_el(rel(0x02), rel(0));
+        let zero_k = vec![0.0; 144];
+        let zero_f = vec![0.0; 12];
+        let err = e.condense_local(&zero_k, &zero_f).unwrap_err();
+        assert_eq!(err.code(), "INVALID_MODEL");
+        let msg = format!("{err}");
+        assert!(msg.contains("frame3d 1"), "{msg}");
+        assert!(msg.contains("i.uy"), "应列出释放组合：{msg}");
+        assert!(msg.contains("K_bb"), "应说明 K_bb 奇异：{msg}");
+        assert!(msg.contains("请调整释放组合"), "应给可操作建议：{msg}");
+    }
+
 }
