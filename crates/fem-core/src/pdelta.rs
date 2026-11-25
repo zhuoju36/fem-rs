@@ -290,6 +290,9 @@ pub struct PDeltaResult {
 /// }
 /// ```
 pub fn solve_p_delta(model: &Model, loads: &Loads, opts: &PDeltaOptions) -> Result<PDeltaResult> {
+    // 结点局部坐标轴目前只支持线性静力：P-Δ 的几何刚度建立在**全局**位移/振型上，
+    // 局部轴会改变刚体旋转的度量 —— fail-closed，在入口显式拒绝（不靠下游兜底）。
+    crate::analysis::ensure_no_node_axes(model)?;
     let t0 = Instant::now();
     let max_iter = opts.max_iter.max(1);
     let tol = if opts.tolerance > 0.0 && opts.tolerance.is_finite() {

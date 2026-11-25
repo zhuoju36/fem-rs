@@ -287,6 +287,11 @@ pub fn solve_staged_nonlinear(
     stages: &[StagedNonlinearStage<'_>],
     options: &StagedNonlinearOptions,
 ) -> Result<StagedNonlinearResult> {
+    // 结点局部坐标轴：施工阶段按**全局**自由度做残差/平衡，局部轴目前只在线性
+    // 静力里实现 —— 任一阶段含局部轴就显式拒绝（fail-closed）。
+    for stage in stages {
+        crate::analysis::ensure_no_node_axes(stage.model)?;
+    }
     validate(stages, options)?;
 
     let n = stages[0].model.n_dofs();

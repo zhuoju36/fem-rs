@@ -342,6 +342,10 @@ pub fn solve_influence_lines_with_stats(
     gravity: f64,
     request: &InfluenceRequest,
 ) -> Result<(Vec<InfluenceLine>, SolveStats)> {
+    // 结点局部坐标轴目前只支持线性静力（而且不支持 MPC）：影响线/移动荷载的
+    // 加载位置与响应自由度都按**全局**自由度定义，局部基会改变"在哪个自由度上加
+    // 单位荷载"的可解释性 —— fail-closed，显式拒绝。
+    crate::analysis::ensure_no_node_axes(model)?;
     validate_path(model, &request.path, request.comp)?;
     check_finite(request.sign, &[])?;
     let resolved = resolve_responses(model, &request.responses)?;
@@ -392,6 +396,8 @@ pub fn solve_moving_envelope_with_stats(
     gravity: f64,
     request: &MovingLoadRequest,
 ) -> Result<(MovingLoadEnvelope, SolveStats)> {
+    // 结点局部坐标轴目前只支持线性静力：同影响线，显式拒绝（fail-closed）。
+    crate::analysis::ensure_no_node_axes(model)?;
     validate_path(model, &request.path, request.comp)?;
     if request.convoy.is_empty() {
         return Err(FemError::Invalid(
