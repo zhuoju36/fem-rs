@@ -20,7 +20,30 @@
 //!   u̇_{n+1} = u̇_n + Δt[(1−γ)ü_n + γü_{n+1}]
 //! ```
 //!
-//! 荷载用**时间序列**描述（常数 / 线性 / 简谐），便于从 WASM 侧传纯数据。
+//! 荷载用**时间序列**描述（常数 / 线性 / 简谐 / **表格**），便于从 WASM 侧传纯数据。
+//! 表格波形是离散时间-幅值点（真实地震记录），线性插值、区间外取端点值。
+//!
+//! ## 地面运动（基底加速度，一致激励）
+//!
+//! [`TransientOptions::ground_motion`] 给出基底加速度 `a_g(t)`（同样是
+//! [`TimeSeries`]，因此闭式与真实记录都可用）。每个时间步的荷载向量为
+//!
+//! ```text
+//!   f_eff(t) = f_nodal(t) − M·r·a_g(t)
+//! ```
+//!
+//! 其中 `r` 是影响向量（`comp` 方向**平动**自由度为 1，其余 0），`M` 是
+//! 本求解器实际使用的质量矩阵（当前为集中质量对角阵，见模块开头）。符号
+//! 推导：设 `u` 为相对位移，
+//!
+//! ```text
+//!   M ü + C u̇ + K u = f_nodal          （结构自身坐标，u 为相对基底位移）
+//!   绝对加速度 = ü + r·a_g  ⇒ 惯性力 −M(ü + r a_g)
+//!   ⇒ M ü + C u̇ + K u = f_nodal − M·r·a_g
+//! ```
+//!
+//! 因此地震等效荷载与地面加速度**反号**（`a_g > 0` 时惯性力沿负方向）。
+//! `ground_motion = None` 时不执行任何额外运算，结果与旧实现**逐位一致**。
 //!
 //! ## 能力边界：本路径是**线性**的
 //!
@@ -42,8 +65,14 @@ use crate::assembly::CooAssembler;
 use crate::error::{FemError, Result};
 use crate::model::Model;
 
-/// 时间序列（荷载随时间变化）。
-#[derive(Debug, Clone, Copy)]
+/// 表格波形允许的最大点数（首版限制：wasm 传参 + 二分查找的工程上限）。
+///
+/// 超出时**显式拒绝**（错误码 `INVALID_OPTIONS`）并提示重采样，
+/// 不静默截断——截断会改变输入波形的频谱含量。
+pub const MAX_TABLE_POINTS: usize = 10_000;
+
+/// 时间序列（荷载 / 地面加速度随时间变化）。
+#[derive(Debug, Clone)]
 pub enum TimeSeries {
     /// 常量 `f0`
     Constant(f64),
@@ -51,26 +80,160 @@ pub enum TimeSeries {
     Linear { f0: f64, slope: f64 },
     /// 简谐 `amp·sin(2πt/T + phase)`
     Trig { amp: f64, period: f64, phase: f64 },
+    /// **表格波形**：离散时间-幅值点，**线性插值**；`t` 落在 `[times[0],
+    /// times[last]]` 外时取**端点值**（不外推、不报错）。
+    ///
+    /// 不变量（[`TimeSeries::validate`] 强制）：`times.len() == values.len()`、
+    /// 至少 2 点、`times` **严格递增**、所有值有限。请用
+    /// [`TimeSeries::table`] 构造以获得即时校验。
+    Table { times: Vec<f64>, values: Vec<f64> },
 }
 
 impl TimeSeries {
+    /// 构造并校验表格波形（推荐入口：失败早于求解）。
+    ///
+    /// 校验项：长度相等、至少 2 点、≤ [`MAX_TABLE_POINTS`] 点、时间严格递增、
+    /// 时间与幅值全部有限。失败返回 `INVALID_OPTIONS`（输入数据问题）。
+    pub fn table(times: Vec<f64>, values: Vec<f64>) -> Result<Self> {
+        let s = Self::Table { times, values };
+        s.validate()?;
+        Ok(s)
+    }
+
+    /// 校验时间序列参数（目前只有 `Table` 有可校验的不变量）。
+    pub fn validate(&self) -> Result<()> {
+        let TimeSeries::Table { times, values } = self else {
+            return Ok(());
+        };
+        if times.len() != values.len() {
+            return Err(FemError::InvalidOptions(format!(
+                "时间序列表格：times 有 {} 个点、values 有 {} 个点，长度必须相等",
+                times.len(),
+                values.len()
+            )));
+        }
+        if times.len() < 2 {
+            return Err(FemError::InvalidOptions(format!(
+                "时间序列表格：至少需要 2 个点（当前 {} 个），否则无法插值",
+                times.len()
+            )));
+        }
+        if times.len() > MAX_TABLE_POINTS {
+            return Err(FemError::InvalidOptions(format!(
+                "时间序列表格：点数 {} 超过上限 {MAX_TABLE_POINTS}，请先重采样（首版 wasm 传参上限）",
+                times.len()
+            )));
+        }
+        for (i, &t) in times.iter().enumerate() {
+            if !t.is_finite() {
+                return Err(FemError::InvalidOptions(format!(
+                    "时间序列表格：第 {i} 个时间点非有限值（{t}）"
+                )));
+            }
+        }
+        for (i, &v) in values.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(FemError::InvalidOptions(format!(
+                    "时间序列表格：第 {i} 个幅值非有限值（{v}）"
+                )));
+            }
+        }
+        for i in 1..times.len() {
+            if times[i] <= times[i - 1] {
+                return Err(FemError::InvalidOptions(format!(
+                    "时间序列表格：时间必须严格递增，第 {i} 点 t={} 不大于前一点 t={}",
+                    times[i],
+                    times[i - 1]
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// 求 `t` 时刻的值。
+    ///
+    /// 表格波形用**二分查找**（`partition_point`，O(log n)）定位区间；
+    /// 区间外取端点值。非法表格（未通过 [`TimeSeries::validate`]）上的行为未定义，
+    /// 请经 [`TimeSeries::table`] 构造或由 `solve_transient` 先校验。
     pub fn at(&self, t: f64) -> f64 {
-        match *self {
-            TimeSeries::Constant(v) => v,
+        match self {
+            TimeSeries::Constant(v) => *v,
             TimeSeries::Linear { f0, slope } => f0 + slope * t,
             TimeSeries::Trig { amp, period, phase } => {
                 amp * (2.0 * std::f64::consts::PI * t / period + phase).sin()
+            }
+            TimeSeries::Table { times, values } => {
+                let n = times.len().min(values.len());
+                if n == 0 {
+                    return 0.0;
+                }
+                if n == 1 {
+                    return values[0];
+                }
+                // 第一个 times[i] > t 的位置；i=0 ⇒ t < times[0]，i=n ⇒ t ≥ times[n-1]
+                let i = times[..n].partition_point(|&x| x <= t);
+                if i == 0 {
+                    values[0]
+                } else if i >= n {
+                    values[n - 1]
+                } else {
+                    let (t0, t1) = (times[i - 1], times[i]);
+                    let w = (t - t0) / (t1 - t0);
+                    // 加权平均形式：节点处（w=0）与中点（w=0.5）都精确
+                    (1.0 - w) * values[i - 1] + w * values[i]
+                }
             }
         }
     }
 }
 
 /// 荷载模式：节点 + 分量 + 时间序列。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct LoadPattern {
     pub node: u32,
     pub comp: usize,
     pub series: TimeSeries,
+}
+
+/// **地面运动**（基底加速度，一致激励）。
+///
+/// 只支持**平动**方向：`comp` 0=UX、1=UY、2=UZ（转动地面运动没有工程含义，
+/// 显式拒绝）。`series` 是地面加速度时程 `a_g(t)`（单位 m/s²），既可以是
+/// 闭式波形，也可以是**真实地震记录表格**（[`TimeSeries::Table`]）。
+#[derive(Debug, Clone)]
+pub struct GroundMotion {
+    /// 地面运动方向：0=UX、1=UY、2=UZ（每节点平动分量）
+    pub comp: usize,
+    /// 地面加速度时程 `a_g(t)`（m/s²）
+    pub series: TimeSeries,
+}
+
+impl GroundMotion {
+    /// 支持的最大平动分量（0=UX、1=UY、2=UZ）。
+    pub const MAX_TRANSLATIONAL_COMP: usize = 2;
+
+    /// 构造地面运动并校验方向（只支持平动）。
+    ///
+    /// 失败返回 `INVALID_OPTIONS`。模型 `ndf` 是否覆盖该分量由
+    /// `solve_transient` 校验（构造时还拿不到模型）。
+    pub fn new(comp: usize, series: TimeSeries) -> Result<Self> {
+        series.validate()?;
+        if comp > Self::MAX_TRANSLATIONAL_COMP {
+            return Err(FemError::InvalidOptions(format!(
+                "地面运动只支持平动方向 comp ∈ {{0=UX, 1=UY, 2=UZ}}，\
+                 收到 comp={comp}（转动方向的地面运动没有工程含义，已拒绝）"
+            )));
+        }
+        Ok(Self { comp, series })
+    }
+
+    /// 方向名（`UX` / `UY` / `UZ`）。
+    pub fn direction(&self) -> &'static str {
+        ["UX", "UY", "UZ"]
+            .get(self.comp)
+            .copied()
+            .unwrap_or("?")
+    }
 }
 
 /// 瞬态分析选项。
@@ -90,6 +253,9 @@ pub struct TransientOptions {
     pub rayleigh_stiffness: f64,
     /// 初始速度（长度 = 总自由度数；`None` 则全零）
     pub initial_velocity: Option<Vec<f64>>,
+    /// **地面运动**（基底加速度，一致激励）。`None` 表示无地面运动，
+    /// 此时结果与旧实现**逐位一致**。
+    pub ground_motion: Option<GroundMotion>,
 }
 
 impl Default for TransientOptions {
@@ -102,6 +268,7 @@ impl Default for TransientOptions {
             rayleigh_mass: 0.0,
             rayleigh_stiffness: 0.0,
             initial_velocity: None,
+            ground_motion: None,
         }
     }
 }
@@ -149,6 +316,17 @@ pub fn solve_transient(
     }
     let dt = opts.dt;
 
+    // ---- 时程输入校验（表格波形的长度/递增/有限性；非法 ⇒ INVALID_OPTIONS）
+    for (k, p) in patterns.iter().enumerate() {
+        p.series.validate().map_err(|e| match e {
+            FemError::InvalidOptions(m) => FemError::InvalidOptions(format!(
+                "荷载模式 #{k}（节点 {} comp {}）：{m}",
+                p.node, p.comp
+            )),
+            other => other,
+        })?;
+    }
+
     // ---- 荷载源节点/分量 → 自由自由度索引
     let mut pat_dof: Vec<Option<usize>> = Vec::with_capacity(patterns.len());
     for p in patterns {
@@ -162,6 +340,69 @@ pub fn solve_transient(
         let gi = model.dof_index(pos, p.comp);
         pat_dof.push(asm.free_global.iter().position(|&g| g == gi));
     }
+
+    // ---- 地面运动：影响向量 r（comp 方向平动自由度为 1）
+    //
+    // 只把 `r_i = 1` 的自由自由度记下来，逐步叠加 `−m_i·a_g(t)`（集中质量
+    // 对角阵 ⇒ `(M·r)_i = m_i`）。转动方向、无质量、该方向无自由自由度都显式报错。
+    let ground: Option<GroundTerm> = match &opts.ground_motion {
+        None => None,
+        Some(gm) => {
+            if gm.comp >= model.ndf {
+                return Err(FemError::Dimension(format!(
+                    "地面运动方向 comp={} 超出模型 ndf={}",
+                    gm.comp, model.ndf
+                )));
+            }
+            if gm.comp > GroundMotion::MAX_TRANSLATIONAL_COMP {
+                return Err(FemError::InvalidOptions(format!(
+                    "地面运动只支持平动方向（comp 0=UX / 1=UY / 2=UZ），\
+                     收到 comp={}（ndf=6 时 comp 3..5 是转角 RX/RY/RZ；\
+                     转动方向的地面运动没有工程含义，已拒绝）",
+                    gm.comp
+                )));
+            }
+            // 2D 框架（ndf=3, dim=2）的分量 2 是 θz 转角，不是 UZ：
+            // 按 `Model::new_with_dim(3, 2)` 的口径，0/1 才是平动。
+            if model.ndf == 3 && model.dim() == 2 && gm.comp == 2 {
+                return Err(FemError::InvalidOptions(
+                    "地面运动只支持平动方向：本模型是 2D 框架（ndf=3, dim=2），\
+                     comp=2 是 θz 转角，请用 comp=0 (UX) 或 comp=1 (UY)"
+                        .into(),
+                ));
+            }
+            gm.series.validate()?;
+            let dir = gm.direction();
+            let comp_dofs: Vec<usize> = asm
+                .free_global
+                .iter()
+                .enumerate()
+                .filter(|&(_, &gi)| gi % model.ndf == gm.comp)
+                .map(|(li, _)| li)
+                .collect();
+            if comp_dofs.is_empty() {
+                return Err(FemError::InvalidOptions(format!(
+                    "地面运动 {dir} 方向没有自由自由度（该方向没有单元，或全部被约束）"
+                )));
+            }
+            let dofs: Vec<usize> = comp_dofs
+                .iter()
+                .copied()
+                .filter(|&i| asm.mass[i] > 0.0)
+                .collect();
+            if dofs.is_empty() {
+                return Err(FemError::Invalid(format!(
+                    "地面运动需要质量矩阵：模型在 {dir} 方向没有质量。\
+                     请给单元设置材料密度（自重）或添加节点集中质量（addNodalMass）；\
+                     不会把无密度当作 0 静默计算"
+                )));
+            }
+            Some(GroundTerm {
+                dofs,
+                series: gm.series.clone(),
+            })
+        }
+    };
 
     // ---- 有效刚度 K_eff = K(1 + γβ_R/(βΔt)) + M·(αγ/(βΔt) + 1/(βΔt²))
     let scale_k = 1.0 + gamma * opts.rayleigh_stiffness / (beta * dt);
@@ -190,7 +431,8 @@ pub fn solve_transient(
     let mut a = vec![0.0f64; nf]; // 初始加速度：由平衡方程求解（u̇=0 时）
 
     // 初始加速度：M a = F(0) − C v − K u（集中质量 ⇒ 逐点除）
-    let f0 = eval_load(patterns, &pat_dof, 0.0, nf);
+    let mut f0 = eval_load(patterns, &pat_dof, 0.0, nf);
+    apply_ground(&mut f0, ground.as_ref(), &asm.mass, 0.0);
     let mut ku0 = vec![0.0f64; nf];
     asm.matvec(&u, &mut ku0); // K·u0 = 0（u0 为零）
     let mut kv0 = vec![0.0f64; nf];
@@ -245,6 +487,7 @@ pub fn solve_transient(
         let t_next = (step + 1) as f64 * dt;
         // 有效荷载 F_eff = F(t+Δt) + M·[c1 u + c2 v + c3 a] + C·[γ/(βΔt)u + (γ/β−1)v + Δt(γ/(2β)−1)a]
         let mut fe = eval_load(patterns, &pat_dof, t_next, nf);
+        apply_ground(&mut fe, ground.as_ref(), &asm.mass, t_next);
         let mut cvvec = vec![0.0f64; nf];
         for i in 0..nf {
             cvvec[i] = gamma / (beta * dt) * u[i]
@@ -298,7 +541,7 @@ pub fn solve_transient(
     })
 }
 
-/// 计算某时刻的荷载向量（自由自由度坐标）。
+/// 计算某时刻的节点力荷载向量（自由自由度坐标）。
 fn eval_load(patterns: &[LoadPattern], pat_dof: &[Option<usize>], t: f64, nf: usize) -> Vec<f64> {
     let mut f = vec![0.0f64; nf];
     for (p, dof) in patterns.iter().zip(pat_dof.iter()) {
@@ -307,4 +550,26 @@ fn eval_load(patterns: &[LoadPattern], pat_dof: &[Option<usize>], t: f64, nf: us
         }
     }
     f
+}
+
+/// 地面运动的影响向量非零项：局部自由自由度索引 + 该方向的地面加速度时程。
+struct GroundTerm {
+    /// `r_i = 1` 的自由自由度局部索引（该方向有质量）
+    dofs: Vec<usize>,
+    /// `a_g(t)`
+    series: TimeSeries,
+}
+
+/// 叠加地面运动惯性荷载 `−M·r·a_g(t)`。
+///
+/// `M` 为集中质量对角阵 ⇒ `(M·r)_i = mass[i]`（仅 `r_i = 1` 的分量）。
+/// `ground = None` 时**不做任何运算**，保证无地面运动路径与旧实现逐位一致。
+fn apply_ground(f: &mut [f64], ground: Option<&GroundTerm>, mass: &[f64], t: f64) {
+    let Some(g) = ground else {
+        return;
+    };
+    let ag = g.series.at(t);
+    for &i in &g.dofs {
+        f[i] -= mass[i] * ag;
+    }
 }
