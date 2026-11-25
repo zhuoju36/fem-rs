@@ -9,6 +9,64 @@
 //!
 //! **局部自由度顺序**：`[u1, v1, w1, rx1, ry1, rz1, u2, v2, w2, rx2, ry2, rz2]`。
 //!
+//! # 端部释放（每端 6 个独立开关，共 12 个）
+//!
+//! [`Releases3D`] 对 i、j 两端**各自**提供 6 个独立开关，与局部自由度一一对应：
+//!
+//! | 开关 | 局部 DOF | 释放的端力 | wasm 位掩码 |
+//! |---|---|---|---|
+//! | [`Releases3D::axial`] | `ux` | 轴力 `N` | bit 0 |
+//! | [`Releases3D::shear_y`] | `uy` | 局部 y 向剪力 `V_y` | bit 1 |
+//! | [`Releases3D::shear_z`] | `uz` | 局部 z 向剪力 `V_z` | bit 2 |
+//! | [`Releases3D::torsion`] | `rx` | 扭矩 `T` | bit 3 |
+//! | [`Releases3D::bend_y`] | `ry` | 绕 y 弯矩 `M_y` | bit 4 |
+//! | [`Releases3D::bend_z`] | `rz` | 绕 z 弯矩 `M_z` | bit 5 |
+//!
+//! [`Releases3D::hinge`]（球铰：`ry + rz`）与 [`Releases3D::pin`]
+//! （销轴：`ux + rx + ry + rz`）保留为**快捷构造**，语义不变。
+//! 位掩码用 [`Releases3D::from_bits`] / [`Releases3D::bits`]；wasm 入口
+//! `addFrame3D(..., release_i?, release_j?)` 与 `setFrame3DReleases` 传的就是它。
+//!
+//! ## 允许 / 禁止组合（机构限制）
+//!
+//! 释放 = 假定该端力为零，用**静力凝聚**把该自由度从单元方程中消去
+//! （见 [`super::condense`]），刚度与荷载一并凝聚到保留自由度。并非任意组合
+//! 都物理可解：
+//!
+//! * **禁止**：两端同时释放**同一平动分量**（`axial` = 局部 x、`shear_y` = 局部 y、
+//!   `shear_z` = 局部 z）。该分量两端都没有力边界 ⇒ 构件沿该方向可自由漂移
+//!   （刚体平移），是机构 → `INVALID_MODEL`，消息说明分量与处理建议。
+//! * **禁止**：两端同时释放**扭转** `torsion`（`rx`）—— 构件绕自身轴可自由
+//!   转动（刚体扭转），同样是机构。
+//! * **允许**：两端同时释放**弯曲**（`bend_y` / `bend_z`）—— 标准"两端铰接"。
+//!   注意单个两端铰接的单元横向刚度为零（无曲率 ⇒ 无弯矩），简支梁必须用
+//!   **多个单元**建模；这是正确性判据，不是缺陷（见 `condense.rs` 的测试）。
+//! * 其它组合（单端释放任意分量、一端释放平动 + 另一端释放弯曲等）在
+//!   `K_bb` 非奇异的范围内允许；若释放组合本身让 `K_bb` 奇异，凝聚入口返回
+//!   `INVALID_MODEL` 并列出**释放组合**与建议，不会把 `solve_dense` 的泛化
+//!   "矩阵奇异"消息直接抛给调用方。
+//!
+//! 释放是**单元端部**的属性，因此同一节点上"某梁端铰接、某柱刚接"完全合法
+//! （模型层不再要求拆节点），见 [`crate::model::DofState::Conflict`]。
+//!
+//! ## 结果口径
+//!
+//! * 被释放的**端力分量恒为 0**（[`Element::local_end_forces`] 对应分量为 0）；
+//! * 释放端的**实际端位移**（含被凝聚掉的内部 `u_b`）由
+//!   [`Frame3D::local_end_displacements`] 给出（模型层经
+//!   [`Element::end_displacements`] / `LinearResult::element_end_displacements`
+//!   导出）。画变形图/内力图必须用它：被释放的**节点**自由度不进入方程组，
+//!   `LinearResult::displacements` 上该分量为 0，**不是**构件端部的真实转角；
+//! * 端部刚域偏移与释放的先后：**先凝聚、后刚臂**（释放作用在构件端面）。
+//!
+//! ## 非线性 / 施工阶段 / 弧长路径
+//!
+//! 这些路径**不支持**"同一节点上部分单元释放、部分未释放"的**混合释放**：
+//! 遇到 [`crate::model::DofState::Conflict`] 显式报 `INVALID_MODEL`
+//! （建议拆节点或改用线性静力），不会静默按错误刚度计算。
+//! 全部相邻单元都释放（[`crate::model::DofState::Released`]）的释放在这些
+//! 路径里仍按"剔除自由度"处理（与线性路径同口径）。
+//!
 //! **默认行为：Timoshenko（含剪切变形）**。
 //!
 //! 剪切面积默认取 `A_s = κ·A`（矩形截面 `κ = 5/6`，见 [`SHEAR_FACTOR_RECT`]），
@@ -460,21 +518,39 @@
 //! * 线性屈曲的 `K_g` 含预应力轴力，但**不**做几何非线性重分布（要重分布请用
 //!   共旋/非线性路径）。
 
-use super::condense::condense;
+use super::condense::{condense, released_displacements};
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
 use crate::linalg::{mat_mul, transpose};
 
-/// 空间框架端部释放。
+/// 空间框架端部释放：**每端 6 个独立开关，共 12 个**。
+///
+/// 开关与局部自由度的对应见模块文档"端部释放"：
+/// `axial → ux`、`shear_y → uy`、`shear_z → uz`、`torsion → rx`、
+/// `bend_y → ry`、`bend_z → rz`。
+///
+/// # 机构限制
+///
+/// * 两端同时释放**同一平动分量**（`axial` / `shear_y` / `shear_z`）→
+///   构件沿该方向可自由漂移（刚体平移），[`Element::tangent`] 等入口返回
+///   `INVALID_MODEL`；
+/// * 两端同时释放**扭转** `torsion` → 绕杆轴的刚体扭转，同样报机构错误；
+/// * 两端同时释放**弯曲** `bend_y` / `bend_z` 是允许的（标准两端铰接）。
+///
+/// 详细说明、结果口径与位掩码定义见模块文档。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Releases3D {
-    /// 释放轴向
+    /// 释放轴向（局部 `ux`，轴力 `N`）
     pub axial: bool,
-    /// 释放扭转
+    /// 释放**局部 y 向平动**（`uy`，局部 y 向剪力 `V_y`）—— 本版新增
+    pub shear_y: bool,
+    /// 释放**局部 z 向平动**（`uz`，局部 z 向剪力 `V_z`）—— 本版新增
+    pub shear_z: bool,
+    /// 释放扭转（局部 `rx`，扭矩 `T`）
     pub torsion: bool,
-    /// 释放绕 y 轴的弯矩（对应 `ry`）
+    /// 释放绕 y 轴的弯矩（局部 `ry`，`M_y`）
     pub bend_y: bool,
-    /// 释放绕 z 轴的弯矩（对应 `rz`）
+    /// 释放绕 z 轴的弯矩（局部 `rz`，`M_z`）
     pub bend_z: bool,
 }
 
@@ -483,23 +559,79 @@ impl Releases3D {
     pub fn fixed() -> Self {
         Self::default()
     }
-    /// 铰接端（释放绕 y、绕 z 的弯矩；轴力与扭矩仍传递 —— 即"球铰"）。
+    /// 铰接端（释放绕 y、绕 z 的弯矩；轴力、剪力与扭矩仍传递 —— 即"球铰"）。
     pub fn hinge() -> Self {
         Self {
-            axial: false,
-            torsion: false,
             bend_y: true,
             bend_z: true,
+            ..Self::default()
         }
     }
-    /// 销轴端（释放轴向、两向弯矩与扭转）。
+    /// 销轴端（释放轴向、两向弯矩与扭转；两个横向平动仍传递）。
     pub fn pin() -> Self {
         Self {
             axial: true,
             torsion: true,
             bend_y: true,
             bend_z: true,
+            ..Self::default()
         }
+    }
+
+    /// **位掩码的全部合法位**（bit 0..5 对应 `ux, uy, uz, rx, ry, rz`）。
+    pub const ALL_BITS: u32 = 0b11_1111;
+
+    /// 单端的位掩码：bit 0 = `ux`、bit 1 = `uy`、bit 2 = `uz`、
+    /// bit 3 = `rx`、bit 4 = `ry`、bit 5 = `rz`。
+    ///
+    /// wasm 入口 `addFrame3D(..., release_i?, release_j?)` /
+    /// `setFrame3DReleases` 直接用这个编码。
+    pub fn bits(&self) -> u32 {
+        (self.axial as u32)
+            | ((self.shear_y as u32) << 1)
+            | ((self.shear_z as u32) << 2)
+            | ((self.torsion as u32) << 3)
+            | ((self.bend_y as u32) << 4)
+            | ((self.bend_z as u32) << 5)
+    }
+
+    /// 由**位掩码**构造（bit 0..5 含义同 [`Releases3D::bits`]）。
+    ///
+    /// 超出 [`Releases3D::ALL_BITS`] 的位视为非法（`INVALID_MODEL`）——
+    /// 不静默忽略，否则调用方传错位序会得到"看起来正常但释放错了分量"的结果。
+    pub fn from_bits(bits: u32) -> Result<Self> {
+        if bits & !Self::ALL_BITS != 0 {
+            return Err(FemError::Invalid(format!(
+                "Releases3D::from_bits: 非法位掩码 0x{bits:X}（只允许 bit 0..5，\
+                 即 0x{:X}；对应 ux, uy, uz, rx, ry, rz）",
+                Self::ALL_BITS
+            )));
+        }
+        Ok(Self {
+            axial: bits & (1 << 0) != 0,
+            shear_y: bits & (1 << 1) != 0,
+            shear_z: bits & (1 << 2) != 0,
+            torsion: bits & (1 << 3) != 0,
+            bend_y: bits & (1 << 4) != 0,
+            bend_z: bits & (1 << 5) != 0,
+        })
+    }
+
+    /// 两个释放集的**并集**（用于 wasm `hinge1` 与位掩码同时给出时合并）。
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            axial: self.axial || other.axial,
+            shear_y: self.shear_y || other.shear_y,
+            shear_z: self.shear_z || other.shear_z,
+            torsion: self.torsion || other.torsion,
+            bend_y: self.bend_y || other.bend_y,
+            bend_z: self.bend_z || other.bend_z,
+        }
+    }
+
+    /// 是否没有任何释放（固结端）。
+    pub fn is_empty(&self) -> bool {
+        self.bits() == 0
     }
 }
 
@@ -968,34 +1100,112 @@ impl Frame3D {
         Ok(l)
     }
 
-    /// 被释放的局部自由度索引。
+    /// 被释放的局部自由度索引（升序）。
+    ///
+    /// 局部索引：i 端 `0..6` = `ux, uy, uz, rx, ry, rz`，j 端 `6..12` 同序。
     fn released_local_dofs(&self) -> Vec<usize> {
-        let mut v = Vec::new();
-        if self.releases[0].axial {
-            v.push(0);
-        }
-        if self.releases[0].torsion {
-            v.push(3);
-        }
-        if self.releases[0].bend_y {
-            v.push(4);
-        }
-        if self.releases[0].bend_z {
-            v.push(5);
-        }
-        if self.releases[1].axial {
-            v.push(6);
-        }
-        if self.releases[1].torsion {
-            v.push(9);
-        }
-        if self.releases[1].bend_y {
-            v.push(10);
-        }
-        if self.releases[1].bend_z {
-            v.push(11);
+        let mut v = Vec::with_capacity(12);
+        for (end, r) in self.releases.iter().enumerate() {
+            let base = 6 * end;
+            for (bit, on) in [
+                (0usize, r.axial),
+                (1, r.shear_y),
+                (2, r.shear_z),
+                (3, r.torsion),
+                (4, r.bend_y),
+                (5, r.bend_z),
+            ] {
+                if on {
+                    v.push(base + bit);
+                }
+            }
         }
         v
+    }
+
+    /// 释放分量的可读名称（`i.ux`、`j.rz` …），用于错误消息与诊断。
+    pub fn released_dof_names(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        for (end, r) in self.releases.iter().enumerate() {
+            for (bit, on) in [
+                (0usize, r.axial),
+                (1, r.shear_y),
+                (2, r.shear_z),
+                (3, r.torsion),
+                (4, r.bend_y),
+                (5, r.bend_z),
+            ] {
+                if on {
+                    // 静态字符串按 end 分组，避免运行期分配格式串
+                    out.push(match (end, bit) {
+                        (0, 0) => "i.ux",
+                        (0, 1) => "i.uy",
+                        (0, 2) => "i.uz",
+                        (0, 3) => "i.rx",
+                        (0, 4) => "i.ry",
+                        (0, 5) => "i.rz",
+                        (1, 0) => "j.ux",
+                        (1, 1) => "j.uy",
+                        (1, 2) => "j.uz",
+                        (1, 3) => "j.rx",
+                        (1, 4) => "j.ry",
+                        _ => "j.rz",
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// **机构限制**：两端同时释放同一平动分量或扭转 ⇒ 刚体平移/扭转，返回
+    /// `INVALID_MODEL`（可操作消息）。
+    ///
+    /// 两端同时释放**弯曲**是允许的（标准两端铰接），这里不拦。
+    /// 该检查在 [`Element::validate_model`]（建模期）与每次凝聚前都会执行。
+    pub fn check_release_mechanism(&self) -> Result<()> {
+        let [i, j] = self.releases;
+        for (comp, a, b) in [
+            ("轴向 ux", i.axial, j.axial),
+            ("横向平动 uy", i.shear_y, j.shear_y),
+            ("横向平动 uz", i.shear_z, j.shear_z),
+            ("扭转 rx", i.torsion, j.torsion),
+        ] {
+            if a && b {
+                let hint = if comp.starts_with("扭转") {
+                    "构件绕自身轴可自由转动（刚体扭转），成为机构。请只释放一端，\
+                     或改用可传递扭矩的连接构造"
+                } else {
+                    "构件沿该方向可自由漂移（刚体平移），成为机构。请只释放一端；\
+                     若确实需要完全自由的端部，请改用桁架单元或把铰接处拆成两个节点"
+                };
+                return Err(FemError::Invalid(format!(
+                    "frame3d {}: 两端同时释放了同一分量「{comp}」⇒ {hint}",
+                    self.id
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// 凝聚（含机构检查 + 可操作的奇异诊断）。
+    ///
+    /// `K_bb` 奇异说明"释放组合本身在单元内部构成机构"（除两端同名平动/扭转
+    /// 之外理论不会发生，但浮点组合与将来新增自由度仍需兜底）：把
+    /// `solve_dense` 的泛化消息包装成**带单元号与释放组合**的 `INVALID_MODEL`。
+    fn condense_local(&self, k: &[f64], f: &[f64]) -> Result<(Vec<f64>, Vec<f64>, Vec<usize>)> {
+        self.check_release_mechanism()?;
+        let released = self.released_local_dofs();
+        condense(k, f, &released).map_err(|e| match e {
+            FemError::Invalid(detail) => FemError::Invalid(format!(
+                "frame3d {}: 端部释放组合 [{}] 使静力凝聚的 K_bb 奇异\
+                 （该组合在单元内部构成机构）：{detail}。请调整释放组合：\
+                 不要两端同时释放同一平动分量或扭转，或把铰接处拆成两个节点、\
+                 改用桁架单元",
+                self.id,
+                self.released_dof_names().join(", ")
+            )),
+            other => other,
+        })
     }
 
     /// 局部刚度矩阵（12×12，含凝聚结果）。
@@ -1091,12 +1301,7 @@ impl Frame3D {
         let cpi = inv2(cp);
         // S⁻¹ = diag(1/(G·A_sy), 1/(G·A_sz))；A_s = ∞ ⇒ 0（Euler–Bernoulli）
         let g = self.shear_modulus();
-        let si = [
-            1.0 / (g * self.as_y),
-            0.0,
-            0.0,
-            1.0 / (g * self.as_z),
-        ];
+        let si = [1.0 / (g * self.as_y), 0.0, 0.0, 1.0 / (g * self.as_z)];
         // H = (L³/12)·C′⁻¹ + L·S⁻¹（对称）
         let c1 = l * l * l / 12.0;
         let h = [
@@ -1111,19 +1316,14 @@ impl Frame3D {
         // W = (L²/4)·H⁻¹ ,  V = (L/2)·H⁻¹
         let wq = l * l / 4.0;
         let w = [wq * hi[0], wq * hi[1], wq * hi[1], wq * hi[3]];
-        let v = [l / 2.0 * hi[0], l / 2.0 * hi[1], l / 2.0 * hi[1], l / 2.0 * hi[3]];
-        let sum_cn_w = [
-            cn[0] + w[0],
-            cn[1] + w[1],
-            cn[1] + w[1],
-            cn[3] + w[3],
+        let v = [
+            l / 2.0 * hi[0],
+            l / 2.0 * hi[1],
+            l / 2.0 * hi[1],
+            l / 2.0 * hi[3],
         ];
-        let neg_cn_w = [
-            -cn[0] + w[0],
-            -cn[1] + w[1],
-            -cn[1] + w[1],
-            -cn[3] + w[3],
-        ];
+        let sum_cn_w = [cn[0] + w[0], cn[1] + w[1], cn[1] + w[1], cn[3] + w[3]];
+        let neg_cn_w = [-cn[0] + w[0], -cn[1] + w[1], -cn[1] + w[1], -cn[3] + w[3]];
         let neg_v = [-v[0], -v[1], -v[1], -v[3]];
         let neg_hi = [-hi[0], -hi[1], -hi[1], -hi[3]];
         // 4×4 块结构（每块 2×2）。对称位置**复用同一个数组** ⇒ 严格对称。
@@ -1179,9 +1379,19 @@ impl Frame3D {
         // φ 只进入转动–转动项与 1/(1+φ) 因子，不进入 6L 项的符号。
         let bb = [
             [12.0, s * 6.0 * l, -12.0, s * 6.0 * l],
-            [s * 6.0 * l, (4.0 + phi) * l * l, -s * 6.0 * l, (2.0 - phi) * l * l],
+            [
+                s * 6.0 * l,
+                (4.0 + phi) * l * l,
+                -s * 6.0 * l,
+                (2.0 - phi) * l * l,
+            ],
             [-12.0, -s * 6.0 * l, 12.0, -s * 6.0 * l],
-            [s * 6.0 * l, (2.0 - phi) * l * l, -s * 6.0 * l, (4.0 + phi) * l * l],
+            [
+                s * 6.0 * l,
+                (2.0 - phi) * l * l,
+                -s * 6.0 * l,
+                (4.0 + phi) * l * l,
+            ],
         ];
         for (a, &ia) in idx.iter().enumerate() {
             for (b, &ib) in idx.iter().enumerate() {
@@ -1263,7 +1473,12 @@ impl Frame3D {
     fn trapezoid_hermite(q1: f64, q2: f64, l: f64) -> (f64, f64, f64, f64) {
         if q1 == q2 {
             let q = q1;
-            (q * l / 2.0, q * l * l / 12.0, q * l / 2.0, -q * l * l / 12.0)
+            (
+                q * l / 2.0,
+                q * l * l / 12.0,
+                q * l / 2.0,
+                -q * l * l / 12.0,
+            )
         } else {
             (
                 l * (7.0 * q1 + 3.0 * q2) / 20.0,
@@ -1370,11 +1585,7 @@ impl Frame3D {
             row[i] = 1.0;
         }
         for (blk, r) in [self.offset_i, self.offset_j].iter().enumerate() {
-            let s = [
-                [0.0, -r[2], r[1]],
-                [r[2], 0.0, -r[0]],
-                [-r[1], r[0], 0.0],
-            ];
+            let s = [[0.0, -r[2], r[1]], [r[2], 0.0, -r[0]], [-r[1], r[0], 0.0]];
             let off = blk * 6;
             for i in 0..3 {
                 for j in 0..3 {
@@ -1401,11 +1612,7 @@ impl Frame3D {
             row[i] = 1.0;
         }
         for (blk, r) in [self.offset_i, self.offset_j].iter().enumerate() {
-            let s = [
-                [0.0, -r[2], r[1]],
-                [r[2], 0.0, -r[0]],
-                [-r[1], r[0], 0.0],
-            ];
+            let s = [[0.0, -r[2], r[1]], [r[2], 0.0, -r[0]], [-r[1], r[0], 0.0]];
             let off = blk * 6;
             for i in 0..3 {
                 for j in 0..3 {
@@ -1460,6 +1667,62 @@ impl Frame3D {
         let a_t = transpose(&a_flat, 12, 12);
         mat_mul(&a_t, 12, 12, f_member, 1)
     }
+
+    /// 单元**局部端部位移**（12 分量，含被释放自由度的内部回代值 `u_b`）。
+    ///
+    /// 释放自由度不在模型方程组里（`LinearResult::displacements` 上恒为 0），
+    /// 但构件端部实际会转动/平动。由凝聚前的单元方程
+    ///
+    /// ```text
+    ///   K_bb·u_b = f_b − K_ba·u_a
+    /// ```
+    ///
+    /// 回代得到 `u_b`，其中 `f` 是**一致节点荷载**（分布荷载 + 温度 + 初始应变
+    /// + 自重；自重由装配层的 `self_weight` 记录下来）。它与
+    /// [`Element::local_end_forces`] 的"释放端力恒为 0"严格配套：
+    /// `K_bb·u_b + K_ba·u_a − f_b = 0`。
+    ///
+    /// 端部刚域偏移按 `q_member = A·q_node`、`u_local = T·q_member` 变换
+    /// （与端力同一套 `T`），返回的是**构件端面**的位移/转角。
+    ///
+    /// 画变形图/内力图请用它，而不是被释放的**节点**自由度：铰接节点的转角
+    /// 不是物理量（两根构件各自有独立的端部转角）。
+    pub fn local_end_displacements(&self, ctx: &ElemCtx) -> Result<[f64; 12]> {
+        let l = self.length(ctx)?;
+        let t = self.transform(ctx)?;
+        let u_member = self.motion_to_member(&ctx.local_u());
+        let mut u_local = [0.0f64; 12];
+        for (i, row) in t.iter().enumerate() {
+            let mut s = 0.0;
+            for (j, tij) in row.iter().enumerate() {
+                s += tij * u_member[j];
+            }
+            u_local[i] = s;
+        }
+        let released = self.released_local_dofs();
+        if released.is_empty() {
+            return Ok(u_local);
+        }
+        // 一致节点荷载（释放端回代需要 f_b）；自重是装配层单独施加的，也要算进来。
+        let mut f = self.local_equivalent_load(l)?;
+        let sw = self.self_weight_applied.borrow();
+        if sw.len() == 12 {
+            let f_member = self.force_to_member(&sw);
+            for (i, row) in t.iter().enumerate() {
+                let mut s = 0.0;
+                for (j, tij) in row.iter().enumerate() {
+                    s += tij * f_member[j];
+                }
+                f[i] += s;
+            }
+        }
+        let k = self.local_stiffness(l);
+        let ub = released_displacements(&k, &f, &released, &u_local)?;
+        for (idx, &dof) in released.iter().enumerate() {
+            u_local[dof] = ub[idx];
+        }
+        Ok(u_local)
+    }
 }
 
 impl Element for Frame3D {
@@ -1475,6 +1738,34 @@ impl Element for Frame3D {
         &[0, 1, 2, 3, 4, 5]
     }
 
+    /// 建模期早失败：两端同时释放同一平动分量/扭转属于机构，
+    /// [`Model::add_element`](crate::model::Model::add_element) 就会报
+    /// `INVALID_MODEL`（不必等到求解）。
+    fn validate_model(&self, _model: &crate::model::Model) -> Result<()> {
+        self.check_release_mechanism()
+    }
+
+    /// 单元**局部端位移**（含释放端的内部回代 `u_b`），见
+    /// [`Frame3D::local_end_displacements`]。
+    fn end_displacements(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        Ok(self.local_end_displacements(ctx)?.to_vec())
+    }
+
+    /// 用两端**位掩码**设置释放（bit 0..5 = `ux, uy, uz, rx, ry, rz`）。
+    ///
+    /// 失败（非法位 / 机构组合）时保持原释放集不变。
+    fn set_release_bits(&mut self, release_i: u32, release_j: u32) -> Result<()> {
+        let ri = Releases3D::from_bits(release_i)?;
+        let rj = Releases3D::from_bits(release_j)?;
+        let saved = self.releases;
+        self.releases = [ri, rj];
+        if let Err(e) = self.check_release_mechanism() {
+            self.releases = saved;
+            return Err(e);
+        }
+        Ok(())
+    }
+
     /// 支持施工阶段（单元出生 / 安装构形）语义，见
     /// [`Element::staged_supported`](crate::element::Element::staged_supported)。
     fn staged_supported(&self) -> bool {
@@ -1487,8 +1778,8 @@ impl Element for Frame3D {
         let k_local = self.local_stiffness(l);
         let f_local = self.local_equivalent_load(l)?;
 
-        let released = self.released_local_dofs();
-        let (k_cond, f_cond, kept) = condense(&k_local, &f_local, &released)?;
+        // 凝聚前先做机构检查；K_bb 奇异时给出带单元号与释放组合的可操作错误
+        let (k_cond, f_cond, kept) = self.condense_local(&k_local, &f_local)?;
         let m = kept.len();
         let mut k_full = vec![0.0; 144];
         let mut f_full = vec![0.0; 12];
@@ -1535,8 +1826,8 @@ impl Element for Frame3D {
         self.check_iyz()?;
         let l = self.length(ctx)?;
         let f_local = self.local_equivalent_load(l)?;
-        let released = self.released_local_dofs();
-        let (_kc, fc, kept) = condense(&self.local_stiffness(l), &f_local, &released)?;
+        // 与 tangent 同一套机构检查与奇异诊断
+        let (_kc, fc, kept) = self.condense_local(&self.local_stiffness(l), &f_local)?;
         let mut f_full = vec![0.0; 12];
         for (i, &ki) in kept.iter().enumerate() {
             f_full[ki] = fc[i];
@@ -1617,8 +1908,8 @@ impl Element for Frame3D {
         }
         let p1 = ctx.coords[0];
         let p2 = ctx.coords[1];
-        let l = ((p2[0] - p1[0]).powi(2) + (p2[1] - p1[1]).powi(2) + (p2[2] - p1[2]).powi(2))
-            .sqrt();
+        let l =
+            ((p2[0] - p1[0]).powi(2) + (p2[1] - p1[1]).powi(2) + (p2[2] - p1[2]).powi(2)).sqrt();
         if l < 1e-300 {
             return Err(FemError::DegenerateElement(format!(
                 "frame3d {} 长度为零",
@@ -1674,9 +1965,8 @@ impl Element for Frame3D {
         let l = self.length(ctx)?;
         let t = self.transform(ctx)?;
         let f_local = self.local_self_weight(ctx, &t, g)?;
-        // 端部释放：与局部均布荷载同一口径（静力凝聚，释放端弯矩为 0）
-        let released = self.released_local_dofs();
-        let (_kc, fc, kept) = condense(&self.local_stiffness(l), &f_local, &released)?;
+        // 端部释放：与局部均布荷载同一口径（静力凝聚，释放端力为 0）
+        let (_kc, fc, kept) = self.condense_local(&self.local_stiffness(l), &f_local)?;
         let mut f_cond = vec![0.0; 12];
         for (i, &ki) in kept.iter().enumerate() {
             f_cond[ki] = fc[i];
@@ -1821,7 +2111,11 @@ mod tests {
         for i in 0..12 {
             for j in 0..12 {
                 let expect = if i == j { 1.0 } else { 0.0 };
-                assert!((t[i][j] - expect).abs() < 1e-12, "T[{i}][{j}] = {}", t[i][j]);
+                assert!(
+                    (t[i][j] - expect).abs() < 1e-12,
+                    "T[{i}][{j}] = {}",
+                    t[i][j]
+                );
             }
         }
     }
@@ -1849,8 +2143,7 @@ mod tests {
         for i in 0..12 {
             for j in 0..12 {
                 assert!(
-                    (k[i * 12 + j] - k[j * 12 + i]).abs()
-                        <= 1e-9 * (1.0 + k[i * 12 + j].abs()),
+                    (k[i * 12 + j] - k[j * 12 + i]).abs() <= 1e-9 * (1.0 + k[i * 12 + j].abs()),
                     "K[{i}][{j}] 不对称"
                 );
             }
@@ -1903,8 +2196,7 @@ mod tests {
     #[test]
     fn self_weight_local_vector_horizontal_member() {
         let (rho, g, l) = (2500.0, 9.81, 5.0);
-        let f = Frame3D::new(1, [1, 2], 200e9, 0.3, 0.01, 1e-3, 2e-3, 1e-4)
-            .with_density(rho);
+        let f = Frame3D::new(1, [1, 2], 200e9, 0.3, 0.01, 1e-3, 2e-3, 1e-4).with_density(rho);
         let c = ctx([[0.0, 0.0, 0.0], [l, 0.0, 0.0]], vec![0.0; 12]);
         let t = f.transform(&c).unwrap();
         let fl = f.local_self_weight(&c, &t, g).unwrap();
@@ -1929,8 +2221,7 @@ mod tests {
     #[test]
     fn self_weight_local_vector_vertical_member_is_axial() {
         let (rho, g, l) = (2500.0, 9.81, 5.0);
-        let f = Frame3D::new(1, [1, 2], 200e9, 0.3, 0.01, 1e-3, 2e-3, 1e-4)
-            .with_density(rho);
+        let f = Frame3D::new(1, [1, 2], 200e9, 0.3, 0.01, 1e-3, 2e-3, 1e-4).with_density(rho);
         let c = ctx([[0.0, 0.0, 0.0], [0.0, 0.0, l]], vec![0.0; 12]);
         let t = f.transform(&c).unwrap();
         let fl = f.local_self_weight(&c, &t, g).unwrap();
@@ -2017,8 +2308,7 @@ mod tests {
         let l = f.length(c).unwrap();
         let f_local = f.local_equivalent_load(l).unwrap();
         let released = f.released_local_dofs();
-        let (_kc, fc, kept) =
-            condense(&legacy_local_stiffness(f, l), &f_local, &released).unwrap();
+        let (_kc, fc, kept) = condense(&legacy_local_stiffness(f, l), &f_local, &released).unwrap();
         let mut f_full = vec![0.0; 12];
         for (i, &ki) in kept.iter().enumerate() {
             f_full[ki] = fc[i];
@@ -2039,8 +2329,7 @@ mod tests {
         let t = f.transform(c).unwrap();
         let f_local = f.local_self_weight(c, &t, g).unwrap();
         let released = f.released_local_dofs();
-        let (_kc, fc, kept) =
-            condense(&legacy_local_stiffness(f, l), &f_local, &released).unwrap();
+        let (_kc, fc, kept) = condense(&legacy_local_stiffness(f, l), &f_local, &released).unwrap();
         let mut f_cond = vec![0.0; 12];
         for (i, &ki) in kept.iter().enumerate() {
             f_cond[ki] = fc[i];
@@ -2095,8 +2384,8 @@ mod tests {
         }
         let p1 = c.coords[0];
         let p2 = c.coords[1];
-        let l = ((p2[0] - p1[0]).powi(2) + (p2[1] - p1[1]).powi(2) + (p2[2] - p1[2]).powi(2))
-            .sqrt();
+        let l =
+            ((p2[0] - p1[0]).powi(2) + (p2[1] - p1[1]).powi(2) + (p2[2] - p1[2]).powi(2)).sqrt();
         let force = f.e * f.a * (ul[6] - ul[0]) / l;
         let ff = force / (30.0 * l);
         let idx1 = [1usize, 5, 7, 11];
@@ -2315,7 +2604,10 @@ mod tests {
              比值 {:.2}（O(h²) 理论 4）",
             err_n200 / err_n400
         );
-        assert!(err_n200 / err_n400 > 3.5 && err_n200 / err_n400 < 4.5, "中点法收敛阶不是 O(h²)");
+        assert!(
+            err_n200 / err_n400 > 3.5 && err_n200 / err_n400 < 4.5,
+            "中点法收敛阶不是 O(h²)"
+        );
         println!(
             "截面数值积分最大偏差：Simpson {worst_simpson:.3e}，\
              纤维+Richardson {worst_richardson:.3e}（要求 < 1e-8）"
@@ -2367,11 +2659,35 @@ mod tests {
             (k_z - kz_exp).abs() / kref
         );
         // 反向：把实测曲率代回 2×2 弯矩–曲率关系
-        assert_rel_scale(e * (iy * k_y + iyz * k_z), m_y, e * det * kref, 1e-10, "代回 M_y");
-        assert_rel_scale(e * (iyz * k_y + iz * k_z), m_z, e * det * kref, 1e-10, "代回 M_z");
+        assert_rel_scale(
+            e * (iy * k_y + iyz * k_z),
+            m_y,
+            e * det * kref,
+            1e-10,
+            "代回 M_y",
+        );
+        assert_rel_scale(
+            e * (iyz * k_y + iz * k_z),
+            m_z,
+            e * det * kref,
+            1e-10,
+            "代回 M_z",
+        );
         // 纯弯退化（s = 0 ⇒ 无剪切）：v2 = ½L²κ_z、w2 = ½L²κ_y
-        assert_rel_scale(res.displacements[7], 0.5 * l * l * k_z, l * l * kref, 1e-10, "v2=½L²κz");
-        assert_rel_scale(res.displacements[8], 0.5 * l * l * k_y, l * l * kref, 1e-10, "w2=½L²κy");
+        assert_rel_scale(
+            res.displacements[7],
+            0.5 * l * l * k_z,
+            l * l * kref,
+            1e-10,
+            "v2=½L²κz",
+        );
+        assert_rel_scale(
+            res.displacements[8],
+            0.5 * l * l * k_y,
+            l * l * kref,
+            1e-10,
+            "w2=½L²κy",
+        );
 
         println!(
             "β=30°: Iy={iy:.9e} Iz={iz:.9e} Iyz={iyz:.9e}；\
@@ -2411,7 +2727,13 @@ mod tests {
         assert_rel(k_z, kz_exp, 1e-10, "κ_z（纯 M_y 的耦合曲率）");
         // M_z = 0 的分量关系：E·(Iyz·κ_y + Iz·κ_z) = 0
         let scale = e * iyz.abs() * k_y.abs();
-        assert_rel_scale(e * (iyz * k_y + iz * k_z), 0.0, scale, 1e-10, "M_z=0 分量关系");
+        assert_rel_scale(
+            e * (iyz * k_y + iz * k_z),
+            0.0,
+            scale,
+            1e-10,
+            "M_z=0 分量关系",
+        );
         println!(
             "纯 M_y={m_y:e}: κ_y={k_y:.9e}, κ_z={k_z:.9e}（κ_z/κ_y = {:.6}）",
             k_z / k_y
@@ -2449,8 +2771,8 @@ mod tests {
             let with = Frame3D::new(1, [1, 2], 200e9, 0.3, by * hz, iy, iz, 1e-4)
                 .with_iyz(iyz)
                 .with_density(7850.0);
-            let without = Frame3D::new(1, [1, 2], 200e9, 0.3, by * hz, iy, iz, 1e-4)
-                .with_density(7850.0);
+            let without =
+                Frame3D::new(1, [1, 2], 200e9, 0.3, by * hz, iy, iz, 1e-4).with_density(7850.0);
             let (k1, f1) = with.tangent(&c).unwrap();
             let (k0, f0) = without.tangent(&c).unwrap();
             assert_bit_eq(&k1, &k0, &format!("{tag}: K(Iyz=0) vs 缺省"));
@@ -2574,8 +2896,8 @@ mod tests {
                 (f64::INFINITY, f64::INFINITY),
                 (0.02, 0.005),
             ] {
-                let el = Frame3D::new(1, [1, 2], e, nu, a, iy, iz, 1e-4)
-                    .with_shear_areas(as_y, as_z);
+                let el =
+                    Frame3D::new(1, [1, 2], e, nu, a, iy, iz, 1e-4).with_shear_areas(as_y, as_z);
                 // 直接调用耦合块（绕开 `iyz == 0` 分支），Iyz 缺省即 0
                 let mut k_coupled = vec![0.0; 144];
                 el.add_coupled_bending_block(&mut k_coupled, l);
@@ -2638,9 +2960,9 @@ mod tests {
             m[3 + ax] = 1.0;
             m[9 + ax] = 1.0;
             match ax {
-                0 => {}          // θx × (L,0,0) = 0
-                1 => m[8] = -l,  // θy：w = −θy·L
-                _ => m[7] = l,   // θz：v = +θz·L
+                0 => {}         // θx × (L,0,0) = 0
+                1 => m[8] = -l, // θy：w = −θy·L
+                _ => m[7] = l,  // θz：v = +θz·L
             }
             modes.push(m);
         }
@@ -2798,7 +3120,12 @@ mod tests {
 
         // (2) 节点处：M_node = M_member + r×F，r_i=(e,0,0)、F_i=(0,0,P)
         //     ⇒ r×F = (0,−eP,0) ⇒ M_y,node = −P·L − P·e = −P(L+e)
-        assert_rel(res.reactions[4], -p * (l + ecc), 1e-12, "节点 i 弯矩 = −P(L+e)");
+        assert_rel(
+            res.reactions[4],
+            -p * (l + ecc),
+            1e-12,
+            "节点 i 弯矩 = −P(L+e)",
+        );
         assert_rel(res.reactions[2], p, 1e-12, "节点 i 竖向反力 = P");
         assert_rel(
             res.reactions[4] - (-p * l),
@@ -2809,7 +3136,12 @@ mod tests {
 
         // (3) 刚臂不改变构件弹性长度 ⇒ 端部挠度与无偏移悬臂相同
         let w_expect = -(p * l * l * l / (3.0 * e_mod * iy) + p * l / (g * as_z));
-        assert_rel(res.displacements[8], w_expect, 1e-12, "端部挠度（手算 Timoshenko）");
+        assert_rel(
+            res.displacements[8],
+            w_expect,
+            1e-12,
+            "端部挠度（手算 Timoshenko）",
+        );
         println!(
             "i 端偏心 e={ecc}: 构件端面弯矩 {:+.9e}（=−PL={:.3e}），\
              节点弯矩 {:+.9e}（=−P(L+e)={:.3e}），端部挠度 {:.9e}（解析 {:.9e}）",
@@ -2855,7 +3187,12 @@ mod tests {
             - m_tip * l * l / (2.0 * e_mod * iy);
         let ry_j = p * l * l / (2.0 * e_mod * iy) + m_tip * l / (e_mod * iy);
         let w_node2 = w_j - ecc * ry_j; // (−e,0,0)×(0,ry,0) = (0,0,−e·ry)
-        assert_rel(res.displacements[8], w_node2, 1e-10, "端部挠度（刚臂运动学手算）");
+        assert_rel(
+            res.displacements[8],
+            w_node2,
+            1e-10,
+            "端部挠度（刚臂运动学手算）",
+        );
         assert_rel(res.displacements[10], ry_j, 1e-10, "端部转角（手算）");
         println!(
             "j 端偏心 e={ecc}: 端面 j 弯矩 {:+.9e}（=+Pe），端面 i 弯矩 {:+.9e}\
@@ -2898,11 +3235,7 @@ mod tests {
                 let f_m = [ef[blk * 6], ef[blk * 6 + 1], ef[blk * 6 + 2]];
                 let m_m = [ef[blk * 6 + 3], ef[blk * 6 + 4], ef[blk * 6 + 5]];
                 let f_n = [f_int[blk * 6], f_int[blk * 6 + 1], f_int[blk * 6 + 2]];
-                let m_n = [
-                    f_int[blk * 6 + 3],
-                    f_int[blk * 6 + 4],
-                    f_int[blk * 6 + 5],
-                ];
+                let m_n = [f_int[blk * 6 + 3], f_int[blk * 6 + 4], f_int[blk * 6 + 5]];
                 let cr = [
                     r[1] * f_m[2] - r[2] * f_m[1],
                     r[2] * f_m[0] - r[0] * f_m[2],
@@ -3143,5 +3476,4 @@ mod tests {
             res.displacements[8], res.reactions[4], res.reactions[5]
         );
     }
-
 }

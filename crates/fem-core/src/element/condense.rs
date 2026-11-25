@@ -1,21 +1,51 @@
 //! 端部释放（铰接）的**静力凝聚**。
 //!
-//! 释放一个自由度 = 假定该自由度上的内力（力矩）为零，把该自由度从单元方程中消去。
-//! 数学上：把单元自由度分为保留集 `a` 与释放集 `b`，由
+//! 释放一个自由度 = 假定该自由度上的端力（轴力/剪力/扭矩/弯矩）为零，把该
+//! 自由度从单元方程中消去。把单元自由度分为保留集 `a` 与释放集 `b`，单元
+//! 平衡 `K·u = f` 分块为
 //!
 //! ```text
-//!   K_bb · u_b = -(K_ba · u_a + f_b)
+//!   K_aa·u_a + K_ab·u_b = f_a
+//!   K_ba·u_a + K_bb·u_b = f_b
 //! ```
 //!
-//! 回代得到 `u_b`，代回保留集方程即得凝聚后的刚度与荷载：
+//! 由第二式回代得到被释放自由度的**内部位移**
 //!
 //! ```text
-//!   K_c = K_aa - K_ab · K_bb⁻¹ · K_ba
-//!   f_c = f_a - K_ab · K_bb⁻¹ · f_b
+//!   u_b = K_bb⁻¹ · (f_b − K_ba·u_a)
 //! ```
 //!
-//! 单元返回给装配器的仍是**完整自由度尺寸**的矩阵/向量，其中被释放的行/列（或分量）为 0，
-//! 这样模型装配层无需知道释放的存在；而被释放自由度在模型层的处理见 `model::ReleaseMap`。
+//! （这里 `f` 是**一致节点荷载向量**；端力是 `K·u − f`，所以 `u_b` 的物理含义
+//! 正是"使释放自由度上的端力为零"的那个位移。旧版本文档把 `f_b` 的符号写成
+//! `+`，与实现及端力符号约定不符，已按上式更正。）
+//!
+//! 代回保留集方程即得凝聚后的刚度与荷载：
+//!
+//! ```text
+//!   K_c = K_aa − K_ab · K_bb⁻¹ · K_ba
+//!   f_c = f_a − K_ab · K_bb⁻¹ · f_b
+//! ```
+//!
+//! [`condense`] 返回 `(K_c, f_c, kept)`；[`released_displacements`] 用同一套
+//! 分块回代 `u_b`，供结果处理导出"释放端的实际转角/位移"。
+//!
+//! ## 奇异与机构
+//!
+//! `K_bb` 奇异 ⇔ 释放组合本身在单元内部构成机构（例如两端同时释放同一平动
+//! 分量 ⇒ 刚体平移模式）。此时凝聚**无解**，本模块返回 `INVALID_MODEL`；
+//! 单元层（`frame3d`）会把错误包装成带单元号、释放分量名与调整建议的
+//! 可操作消息，不会把 `solve_dense` 的泛化"矩阵奇异"直接抛给调用方。
+//!
+//! 单元返回给装配器的仍是**完整自由度尺寸**的矩阵/向量，其中被释放的行/列
+//! （或分量）为 0，这样模型装配层无需知道释放的细节；模型层对自由度状态的
+//! 处理见 [`crate::model::DofState`]。
+//!
+//! ## 已知局限（有意如此）
+//!
+//! 凝聚是**线性静力**意义下的消元：它精确消去释放自由度、不引入任何近似，
+//! 但只对"端力为零"这一类线性约束成立。几何刚度（P-Δ/屈曲）没有做释放
+//! 凝聚 —— 因此那些路径遇到"同一节点部分单元释放、部分不释放"的混合释放
+//! 会显式拒绝（见 `frame3d` 模块文档"非线性 / 施工阶段 / 弧长路径"）。
 
 use crate::error::{FemError, Result};
 use crate::linalg::solve_dense;
@@ -23,8 +53,8 @@ use crate::linalg::solve_dense;
 /// 静力凝聚。
 ///
 /// * `k` —— `n × n` 行主序刚度矩阵
-/// * `f` —— 长度 `n` 的内力/荷载向量
-/// * `released` —— 被释放的自由度索引（升序、去重）
+/// * `f` —— 长度 `n` 的一致节点荷载向量（端力 = `K·u − f`）
+/// * `released` —— 被释放的自由度索引（未排序也可以，内部会升序去重）
 ///
 /// 返回 `(k_cond, f_cond, kept)`：`k_cond` 为 `m × m`（`m = n - |released|`），
 /// `f_cond` 长度 `m`，`kept` 为保留自由度的原索引（升序）。
@@ -124,6 +154,73 @@ pub fn condense(
     Ok((kc, fc, kept))
 }
 
+/// 由凝聚前的单元方程回代**被释放自由度的内部位移** `u_b`。
+///
+/// ```text
+///   u_b = K_bb⁻¹ · (f_b − K_ba·u_a)
+/// ```
+///
+/// * `k` —— `n × n` 行主序刚度矩阵（**凝聚前**的完整单元刚度）；
+/// * `f` —— 长度 `n` 的一致节点荷载向量（端力 = `K·u − f`）；
+/// * `released` —— 被释放的自由度索引（与 [`condense`] 同一集合，未排序也可以）；
+/// * `u` —— 长度 `n` 的端部位移；**只有保留分量 `u_a` 会被读取**（被释放分量
+///   可以传入任意值，通常是 0）。
+///
+/// 返回按 `released` **升序去重后**排列的 `u_b`（长度 = 去重后的释放数）。
+/// 它满足"释放自由度上的端力为零"：`K_bb·u_b + K_ba·u_a − f_b = 0`。
+///
+/// `K_bb` 奇异时返回 `INVALID_MODEL`（与 [`condense`] 同一口径，由调用方补充
+/// 单元号与释放组合的诊断信息）。
+pub fn released_displacements(
+    k: &[f64],
+    f: &[f64],
+    released: &[usize],
+    u: &[f64],
+) -> Result<Vec<f64>> {
+    let n = f.len();
+    if k.len() != n * n || u.len() != n {
+        return Err(FemError::Invalid(format!(
+            "released_displacements: 维度不符（k: {}, f: {n}, u: {}）",
+            k.len(),
+            u.len()
+        )));
+    }
+    let mut rel: Vec<usize> = released.to_vec();
+    rel.sort_unstable();
+    rel.dedup();
+    if rel.iter().any(|&r| r >= n) {
+        return Err(FemError::Invalid(
+            "released_displacements: 释放自由度索引越界".into(),
+        ));
+    }
+    let r = rel.len();
+    if r == 0 {
+        return Ok(Vec::new());
+    }
+    let kept: Vec<usize> = (0..n).filter(|i| !rel.contains(i)).collect();
+
+    let mut kbb = vec![0.0; r * r];
+    let mut rhs = vec![0.0; r];
+    for (i, &ri) in rel.iter().enumerate() {
+        rhs[i] = f[ri];
+        for (j, &rj) in rel.iter().enumerate() {
+            kbb[i * r + j] = k[ri * n + rj];
+        }
+        // rhs -= K_ba · u_a
+        let mut s = 0.0;
+        for &ka in &kept {
+            s += k[ri * n + ka] * u[ka];
+        }
+        rhs[i] -= s;
+    }
+    solve_dense(&kbb, r, &mut rhs).map_err(|e| {
+        FemError::Invalid(format!(
+            "released_displacements: 被释放自由度的 K_bb 奇异（释放组合在单元内部构成机构）：{e}"
+        ))
+    })?;
+    Ok(rhs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,11 +241,7 @@ mod tests {
         let f = vec![0.0; 4];
         let (kc, _fc, kept) = condense(&k, &f, &[1]).unwrap();
         assert_eq!(kept, vec![0, 2, 3]);
-        let expect = [
-            [3.0, -3.0, 3.0],
-            [-3.0, 3.0, -3.0],
-            [3.0, -3.0, 3.0],
-        ];
+        let expect = [[3.0, -3.0, 3.0], [-3.0, 3.0, -3.0], [3.0, -3.0, 3.0]];
         for i in 0..3 {
             for j in 0..3 {
                 assert!(
