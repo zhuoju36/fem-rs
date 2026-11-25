@@ -312,19 +312,11 @@ pub fn solve_staged_nonlinear(
 
     for (k, stage) in stages.iter().enumerate() {
         let model = stage.model;
+        // 混合释放（Conflict）是线性静力的合法铰接节点；施工阶段的自由度
+        // 分类只处理 Active/Released，显式拒绝而不是漏掉刚度（fail-closed）。
+        model.reject_mixed_release(&format!("施工阶段 {}", k + 1))?;
+        model.check_release_mechanisms()?;
         let states = model.dof_states()?;
-        for (pos, row) in states.iter().enumerate() {
-            for (c, st) in row.iter().enumerate() {
-                if *st == DofState::Conflict {
-                    return Err(FemError::Invalid(format!(
-                        "施工阶段 {}: 节点 {} 的自由度 {c} 被部分相邻单元端部释放、部分未释放：\
-                         请把该节点拆分为两个节点（铰接处必须分节点）",
-                        k + 1,
-                        model.node(pos).id
-                    )));
-                }
-            }
-        }
 
         // ---- 1. 本阶段活动集与新增单元 ----
         let cur_ids: Vec<u32> = model.elements.iter().map(|e| e.id()).collect();
@@ -379,8 +371,7 @@ pub fn solve_staged_nonlinear(
                 )));
             }
             let d = model.dof_index(pos, comp);
-            if model.constraint_value(pos, comp).is_none()
-                && states[pos][comp] != DofState::Active
+            if model.constraint_value(pos, comp).is_none() && states[pos][comp] != DofState::Active
             {
                 return Err(FemError::Invalid(format!(
                     "阶段 {}: 荷载施加在无效自由度上（节点 {node} 分量 {comp}）：该自由度在本阶段\

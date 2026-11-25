@@ -3,23 +3,23 @@
 //! `Element` 是**对象安全**的（无泛型方法），可以用 `Box<dyn Element>` 存放；
 //! 热路径装配阶段可进一步按类型分桶做静态分发（见 ROADMAP §5.1）。
 
-pub mod condense;
 pub mod cable;
+pub mod condense;
 pub mod continuum;
-pub mod truss_plastic;
+pub mod frame2d;
+pub mod frame2d_corotational;
+pub mod frame3d;
+pub mod frame3d_corotational;
+pub mod frame3d_plastic;
+pub mod hex8_j2;
+pub mod hex8_tl;
+pub mod link;
 pub mod shell3;
 pub mod shell4;
 pub mod shell4_corotational;
-pub mod truss_corotational;
-pub mod hex8_j2;
-pub mod hex8_tl;
-pub mod frame2d_corotational;
-pub mod frame3d_corotational;
-pub mod frame2d;
-pub mod frame3d;
-pub mod frame3d_plastic;
-pub mod link;
 pub mod truss;
+pub mod truss_corotational;
+pub mod truss_plastic;
 
 use crate::error::{FemError, Result};
 use crate::model::DofRef;
@@ -342,9 +342,7 @@ pub trait Element: std::fmt::Debug {
     /// 避免静默地忽略其几何刚度。
     fn geometric_stiffness(&self, _ctx: &ElemCtx) -> Result<Vec<f64>> {
         let _ = self.id();
-        Err(FemError::NotImplemented(
-            "该单元未实现几何刚度（屈曲分析）",
-        ))
+        Err(FemError::NotImplemented("该单元未实现几何刚度（屈曲分析）"))
     }
 
     /// 该单元**被释放**的自由度标记（长度 = 单元自由度，`true` = 释放）。
@@ -352,5 +350,38 @@ pub trait Element: std::fmt::Debug {
     /// 释放意味着该自由度的内力（力矩）恒为零。
     fn released_dofs(&self) -> Vec<bool> {
         vec![false; self.n_local()]
+    }
+
+    /// 用**每端位掩码**设置端部释放（`release_i` / `release_j`）。
+    ///
+    /// 位定义由单元类型解释：`frame3d` 为
+    /// [`Releases3D::bits`](crate::element::frame3d::Releases3D::bits)
+    /// （bit 0..5 = `ux, uy, uz, rx, ry, rz`，每端 6 个独立开关）。
+    ///
+    /// 默认实现**显式报 `NOT_IMPLEMENTED`**（不是静默忽略）：避免 wasm 层
+    /// `setFrame3DReleases` 对不支持释放的单元"看起来成功"。
+    /// 实现方应在失败时保持原状态不变（不留下半改的释放集）。
+    fn set_release_bits(&mut self, _release_i: u32, _release_j: u32) -> Result<()> {
+        Err(FemError::NotImplemented(
+            "该单元类型不支持端部释放位掩码（只有 frame3d 支持每端 6 个独立释放开关）",
+        ))
+    }
+
+    /// **单元端部位移**（长度 = [`Element::n_local`]()，顺序与
+    /// [`ElemCtx::local_u`] 一致）。
+    ///
+    /// 对**有独立局部坐标/端部释放**的单元（2D/3D 框架），这是局部坐标下的
+    /// 构件端面位移/转角，并且**被释放自由度的分量是回代得到的实际值 `u_b`**
+    /// （由 `K_bb·u_b = f_b − K_ba·u_a` 回代，与释放端力为零严格配套）。
+    /// 结果出口见 [`crate::analysis::LinearResult::element_end_displacements`]。
+    ///
+    /// 对没有局部转角坐标的单元（桁架、共旋、壳、实体），默认实现返回
+    /// [`ElemCtx::local_u`]（**全局节点分量**）—— 它们的端部位移就是节点位移。
+    ///
+    /// ⚠️ 被释放的**节点**自由度不进入方程组，`LinearResult::displacements`
+    /// 上该分量恒为 0；画变形图/内力图必须用本方法（或模型层出口），
+    /// 否则铰接端的转角会全部画成 0。
+    fn end_displacements(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        Ok(ctx.local_u())
     }
 }

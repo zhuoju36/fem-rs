@@ -105,7 +105,7 @@
 //! 仍由温度梯度分支处理。已知局限同 [`crate::element::frame3d::Frame3D`]：
 //! 无锚固滑移、无粘结、无初始曲率/初始弯矩，分段常数初始应变请拆成多个单元。
 
-use super::condense::condense;
+use super::condense::{condense, released_displacements};
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
 use crate::linalg::{mat_mul, transpose};
@@ -863,6 +863,47 @@ impl Element for Frame2D {
         v
     }
 
+    /// 局部端位移（6 分量）：被释放自由度的分量回代 `u_b`
+    /// （`K_bb·u_b = f_b − K_ba·u_a`），与"释放端力为 0"配套。
+    ///
+    /// 用于画变形图/内力图：被释放的节点自由度不进入方程组、位移恒为 0，
+    /// 不等于构件端部的真实转角。框架 2D 无刚臂偏移，直接 `u_local = T·u_global`。
+    fn end_displacements(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        let l = self.length(ctx)?;
+        let t = self.transform(ctx)?;
+        let u_global = ctx.local_u();
+        let mut u_local = vec![0.0f64; 6];
+        for (i, row) in t.iter().enumerate() {
+            let mut s = 0.0;
+            for (j, tij) in row.iter().enumerate() {
+                s += tij * u_global[j];
+            }
+            u_local[i] = s;
+        }
+        let released = self.released_local_dofs();
+        if released.is_empty() {
+            return Ok(u_local);
+        }
+        // 一致节点荷载（含自重一致荷载）
+        let mut f = self.local_equivalent_load(l)?;
+        let sw = self.self_weight_applied.borrow();
+        if sw.len() == 6 {
+            for (i, row) in t.iter().enumerate() {
+                let mut s = 0.0;
+                for (j, tij) in row.iter().enumerate() {
+                    s += tij * sw[j];
+                }
+                f[i] += s;
+            }
+        }
+        let k = self.local_stiffness(l);
+        let ub = released_displacements(&k, &f, &released, &u_local)?;
+        for (idx, &dof) in released.iter().enumerate() {
+            u_local[dof] = ub[idx];
+        }
+        Ok(u_local)
+    }
+
     fn set_local_distributed_load(&mut self, comp: usize, q1: f64, q2: f64) -> Result<()> {
         if !q1.is_finite() || !q2.is_finite() {
             return Err(FemError::Invalid(format!(
@@ -970,8 +1011,14 @@ mod tests {
         let k = f.local_stiffness(l);
         // 弯曲 DOF [v1, θ1, v2, θ2] → 全局索引 [1, 2, 4, 5]
         let scale = e * i / (l * l * l * (1.0 + phi));
-        assert!((k[7] - 12.0 * scale).abs() / (12.0 * scale) < 1e-12, "k(v1,v1)");
-        assert!((k[8] - 6.0 * l * scale).abs() / (6.0 * l * scale) < 1e-12, "k(v1,θ1)");
+        assert!(
+            (k[7] - 12.0 * scale).abs() / (12.0 * scale) < 1e-12,
+            "k(v1,v1)"
+        );
+        assert!(
+            (k[8] - 6.0 * l * scale).abs() / (6.0 * l * scale) < 1e-12,
+            "k(v1,θ1)"
+        );
         assert!(
             (k[14] - (4.0 + phi) * l * l * scale).abs() / ((4.0 + phi) * l * l * scale) < 1e-12,
             "k(θ1,θ1)"
@@ -994,14 +1041,7 @@ mod tests {
         let l = 5.0;
         let theta = 0.1;
         // 刚体转动：u = θ·(−y), v = θ·x
-        let u = vec![
-            0.0,
-            0.0,
-            theta,
-            0.0,
-            theta * l,
-            theta,
-        ];
+        let u = vec![0.0, 0.0, theta, 0.0, theta * l, theta];
         let c = ctx([[0.0, 0.0, 0.0], [l, 0.0, 0.0]], u, vec![0, 1, 2, 3, 4, 5]);
         let (_, f_int) = f.tangent(&c).unwrap();
         let scale = f.e * f.i / (l * l * l);
@@ -1016,7 +1056,11 @@ mod tests {
     fn udl_equivalent_nodal_loads() {
         let f = Frame2D::new(1, [1, 2], 200e9, 0.01, 1.0e-3).with_udl(10.0);
         let l = 5.0;
-        let c = ctx([[0.0, 0.0, 0.0], [l, 0.0, 0.0]], vec![0.0; 6], vec![0, 1, 2, 3, 4, 5]);
+        let c = ctx(
+            [[0.0, 0.0, 0.0], [l, 0.0, 0.0]],
+            vec![0.0; 6],
+            vec![0, 1, 2, 3, 4, 5],
+        );
         let f_eq = f.equivalent_nodal_loads(&c).unwrap();
         assert!((f_eq[1] - 10.0 * l / 2.0).abs() < 1e-12);
         assert!((f_eq[2] - 10.0 * l * l / 12.0).abs() < 1e-12);
@@ -1027,7 +1071,8 @@ mod tests {
     /// 端部释放标记正确
     #[test]
     fn release_flags() {
-        let f = Frame2D::new(1, [1, 2], 1.0, 1.0, 1.0).with_releases(Releases2D::pin(), Releases2D::hinge());
+        let f = Frame2D::new(1, [1, 2], 1.0, 1.0, 1.0)
+            .with_releases(Releases2D::pin(), Releases2D::hinge());
         let r = f.released_dofs();
         assert!(r[0] && r[2] && r[5]);
         assert!(!r[3] && !r[1] && !r[4]);
@@ -1038,7 +1083,11 @@ mod tests {
     fn self_weight_local_vector_horizontal_member() {
         let (rho, g, l) = (2500.0, 9.81, 5.0);
         let f = Frame2D::new(1, [1, 2], 200e9, 0.01, 1e-3).with_density(rho);
-        let c = ctx([[0.0, 0.0, 0.0], [l, 0.0, 0.0]], vec![0.0; 6], (0..6).collect());
+        let c = ctx(
+            [[0.0, 0.0, 0.0], [l, 0.0, 0.0]],
+            vec![0.0; 6],
+            (0..6).collect(),
+        );
         let t = f.transform(&c).unwrap();
         let fl = f.local_self_weight(&t, l, g);
         let w = rho * 0.01 * g;
@@ -1059,7 +1108,11 @@ mod tests {
     fn self_weight_local_vector_vertical_member_is_axial() {
         let (rho, g, l) = (2500.0, 9.81, 5.0);
         let f = Frame2D::new(1, [1, 2], 200e9, 0.01, 1e-3).with_density(rho);
-        let c = ctx([[0.0, 0.0, 0.0], [0.0, l, 0.0]], vec![0.0; 6], (0..6).collect());
+        let c = ctx(
+            [[0.0, 0.0, 0.0], [0.0, l, 0.0]],
+            vec![0.0; 6],
+            (0..6).collect(),
+        );
         let t = f.transform(&c).unwrap();
         let fl = f.local_self_weight(&t, l, g);
         let w = rho * 0.01 * g;

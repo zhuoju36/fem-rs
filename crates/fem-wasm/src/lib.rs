@@ -6,22 +6,22 @@
 //! * 错误映射为带**稳定错误码**的 JS 异常，便于前端分支处理。
 
 use fem_core::analysis::{solve_linear_with, Loads};
+use fem_core::buckling::{solve_buckling, BucklingOptions};
 use fem_core::element::continuum::{Hex8, Quad4, Tet4, Tri3};
-use fem_core::element::shell3::Shell3;
-use fem_core::element::shell4::Shell4;
-use fem_core::material::PlaneKind;
 use fem_core::element::frame2d::{Frame2D, Releases2D};
 use fem_core::element::frame3d::Frame3D;
 use fem_core::element::frame3d_plastic::Frame3DPlastic;
 use fem_core::element::link::Link;
+use fem_core::element::shell3::Shell3;
+use fem_core::element::shell4::Shell4;
 use fem_core::element::truss::Truss;
-use fem_core::buckling::{solve_buckling, BucklingOptions};
+use fem_core::material::PlaneKind;
 use fem_core::modal::{solve_modal, ModalOptions};
+use fem_core::model::Model;
 use fem_core::pdelta::{solve_p_delta, PDeltaOptions};
 use fem_core::transient::{
     solve_transient, GroundMotion, LoadPattern, TimeSeries, TransientOptions,
 };
-use fem_core::model::Model;
 use js_sys::{Float64Array, Uint32Array};
 use wasm_bindgen::prelude::*;
 
@@ -47,8 +47,16 @@ pub fn bench_ldlt(kind: &str, n: u32) -> Result<String, wasm_bindgen::JsError> {
     let t = r.timing;
     Ok(format!(
         "{},{},{},{},{:.4},{:.2},{:.2},{:.2},{:.2},{:.2}",
-        r.kind, n, r.dofs, t.nnz, t.fill_ratio, t.assembly_ms, t.symbolic_ms, t.numeric_ms,
-        t.solve_ms, t.total_ms
+        r.kind,
+        n,
+        r.dofs,
+        t.nnz,
+        t.fill_ratio,
+        t.assembly_ms,
+        t.symbolic_ms,
+        t.numeric_ms,
+        t.solve_ms,
+        t.total_ms
     ))
 }
 
@@ -174,7 +182,13 @@ impl FemModel {
 
     /// 添加节点。
     #[wasm_bindgen(js_name = addNode)]
-    pub fn add_node(&mut self, id: u32, x: f64, y: f64, z: f64) -> Result<(), wasm_bindgen::JsError> {
+    pub fn add_node(
+        &mut self,
+        id: u32,
+        x: f64,
+        y: f64,
+        z: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
         self.inner.add_node(id, [x, y, z]).map_err(to_js_error)
     }
 
@@ -498,6 +512,37 @@ impl FemModel {
     ///
     /// 局部 x 轴沿杆轴，局部 y 轴取全局 x–y 平面内与杆轴垂直的方向。
     ///
+    /// ## 端部释放（每端 6 个独立开关，共 12 个）
+    ///
+    /// * `hinge1` / `hinge2` —— **旧语义**：`true` = 该端球铰（释放 `ry + rz`，
+    ///   轴力/剪力/扭矩仍传递）。行为与旧版完全一致；
+    /// * `release_i` / `release_j` —— **可选**的每端位掩码（`u32`），
+    ///   bit 0..5 对应局部自由度 `ux, uy, uz, rx, ry, rz`：
+    ///
+    ///   ```text
+    ///     bit 0 = ux（轴力 N）        bit 1 = uy（局部 y 向剪力 V_y）
+    ///     bit 2 = uz（局部 z 向剪力 V_z）  bit 3 = rx（扭矩 T）
+    ///     bit 4 = ry（绕 y 弯矩 M_y）      bit 5 = rz（绕 z 弯矩 M_z）
+    ///   ```
+    ///
+    ///   例：`0x30` = 球铰（`ry+rz`）、`0x39` = 销轴（`ux+rx+ry+rz`）、
+    ///   `0x10` = 只释放绕 y 弯矩。与 `hinge1/hinge2` **同时给出时取并集**。
+    ///   省略（`undefined`）时行为与旧版逐位一致。
+    ///
+    /// **机构限制**（内核显式报 `INVALID_MODEL`，不静默接受）：
+    ///
+    /// * 两端同时释放**同一平动分量**（`ux/uy/uz`）或**扭转** `rx` → 构件可
+    ///   刚体平移/扭转，是机构（请只释放一端，或改用桁架单元/拆节点）；
+    /// * 两端同时释放**弯曲**（`ry/rz`）允许（标准两端铰接）；
+    /// * 非法位（≥ bit 6）→ `INVALID_MODEL`。
+    ///
+    /// 释放端的**实际端位移/转角**（含被凝聚掉的内部 `u_b`）用
+    /// `solveStatic().elementEndDisplacements` 读取；`displacements` 上被释放的
+    /// 节点自由度恒为 0（铰接节点的节点转角不是物理量）。
+    ///
+    /// 添加后也可用 [`Self::set_frame3d_releases`]（JS `setFrame3DReleases`）
+    /// 修改释放。
+    ///
     /// **默认 Timoshenko（含剪切变形）**：剪切面积 `A_s = κ·A`（矩形截面
     /// `κ = 5/6`，见 `fem_core::element::frame3d::SHEAR_FACTOR_RECT`），
     /// 剪切模量 `G = E/(2(1+ν))`；**扭转刚度 `GJ` 也用同一个 `G`**。
@@ -571,22 +616,32 @@ impl FemModel {
         oj_x: Option<f64>,
         oj_y: Option<f64>,
         oj_z: Option<f64>,
+        release_i: Option<u32>,
+        release_j: Option<u32>,
     ) -> Result<(), wasm_bindgen::JsError> {
         use fem_core::element::frame3d::{Releases3D, SHEAR_FACTOR_RECT};
         // 0.3 仅是 wasm 层的兼容缺省；内核不假定 ν
         let nu = nu.unwrap_or(0.3);
-        let mut el = Frame3D::new(id, [n1, n2], e, nu, a, iy, iz, j).with_releases(
-            if hinge1 {
-                Releases3D::hinge()
-            } else {
-                Releases3D::fixed()
-            },
-            if hinge2 {
-                Releases3D::hinge()
-            } else {
-                Releases3D::fixed()
-            },
-        );
+        // 释放：`hinge1/hinge2` 是旧语义（球铰 = ry+rz）；`release_i/release_j`
+        // 是每端 6 位的**独立开关**位掩码（bit 0..5 = ux,uy,uz,rx,ry,rz）。
+        // 两者同时给出时取**并集**（不静默忽略 hinge），非法位显式报错。
+        let mut r1 = if hinge1 {
+            Releases3D::hinge()
+        } else {
+            Releases3D::fixed()
+        };
+        let mut r2 = if hinge2 {
+            Releases3D::hinge()
+        } else {
+            Releases3D::fixed()
+        };
+        if let Some(bits) = release_i {
+            r1 = r1.union(Releases3D::from_bits(bits).map_err(to_js_error)?);
+        }
+        if let Some(bits) = release_j {
+            r2 = r2.union(Releases3D::from_bits(bits).map_err(to_js_error)?);
+        }
+        let mut el = Frame3D::new(id, [n1, n2], e, nu, a, iy, iz, j).with_releases(r1, r2);
         // 只在显式给出剪切面积时覆盖，缺省方向仍用 κ·A（矩形截面）
         if as_y.is_some() || as_z.is_some() {
             el = el.with_shear_areas(
@@ -615,11 +670,61 @@ impl FemModel {
             || oj_z.is_some()
         {
             el = el.with_offsets(
-                [oi_x.unwrap_or(0.0), oi_y.unwrap_or(0.0), oi_z.unwrap_or(0.0)],
-                [oj_x.unwrap_or(0.0), oj_y.unwrap_or(0.0), oj_z.unwrap_or(0.0)],
+                [
+                    oi_x.unwrap_or(0.0),
+                    oi_y.unwrap_or(0.0),
+                    oi_z.unwrap_or(0.0),
+                ],
+                [
+                    oj_x.unwrap_or(0.0),
+                    oj_y.unwrap_or(0.0),
+                    oj_z.unwrap_or(0.0),
+                ],
             );
         }
         self.inner.add_element(Box::new(el)).map_err(to_js_error)
+    }
+
+    /// **修改已添加**的 `addFrame3D` 单元的两端端部释放（每端 6 位独立开关）。
+    ///
+    /// 位掩码（**两端各一个 u32**，bit 0..5 对应局部自由度）：
+    ///
+    /// ```text
+    ///   bit 0 = ux（轴力 N）      bit 1 = uy（局部 y 向剪力 V_y）
+    ///   bit 2 = uz（局部 z 向剪力 V_z）  bit 3 = rx（扭矩 T）
+    ///   bit 4 = ry（绕 y 弯矩 M_y）      bit 5 = rz（绕 z 弯矩 M_z）
+    /// ```
+    ///
+    /// 例：只释放 j 端绕 z 弯矩 → `setFrame3DReleases(id, 0, 0b100000)`；
+    /// 旧"球铰"等价于 `0b110000`（ry+rz）。
+    ///
+    /// ## 机构限制（与内核一致，失败不改变原状态）
+    ///
+    /// * 两端同时释放**同一平动分量**（`ux/uy/uz`）或**扭转** `rx` → `INVALID_MODEL`
+    ///   （刚体平移/扭转，机构）；两端同时释放弯曲（`ry/rz`）允许；
+    /// * 非法位（≥ bit 6）→ `INVALID_MODEL`（不静默截断）；
+    /// * 单元不是 `frame3d` → `NOT_IMPLEMENTED`。
+    ///
+    /// 已有算例中把 j 端由固接改为铰接：`setFrame3DReleases(id, 0, 0b110000)`。
+    #[wasm_bindgen(js_name = setFrame3DReleases)]
+    pub fn set_frame3d_releases(
+        &mut self,
+        id: u32,
+        release_i: u32,
+        release_j: u32,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        let el = self
+            .inner
+            .elements
+            .iter_mut()
+            .find(|e| e.id() == id)
+            .ok_or_else(|| {
+                wasm_bindgen::JsError::new(&format!(
+                    "[UNKNOWN_ELEMENT] setFrame3DReleases: 未知单元 {id}"
+                ))
+            })?;
+        el.set_release_bits(release_i, release_j)
+            .map_err(to_js_error)
     }
 
     /// 添加**集中塑性铰空间框架单元**（弹性 Timoshenko 梁柱 + 两端双线性塑性铰）。
@@ -755,11 +860,7 @@ impl FemModel {
     /// `solveNonlinear`、弧长、施工阶段、P-Δ、影响线/移动荷载在检测到任一结点
     /// 有局部轴时显式抛 `[NOT_IMPLEMENTED]`，绝不静默按全局轴算错。
     #[wasm_bindgen(js_name = setNodeAxes)]
-    pub fn set_node_axes(
-        &mut self,
-        node: u32,
-        axes: &[f64],
-    ) -> Result<(), wasm_bindgen::JsError> {
+    pub fn set_node_axes(&mut self, node: u32, axes: &[f64]) -> Result<(), wasm_bindgen::JsError> {
         if axes.len() != 9 {
             return Err(wasm_bindgen::JsError::new(&format!(
                 "[INVALID_MODEL] setNodeAxes 需要 9 个数（3×3 行优先：局部 x / y / z 轴在全局中的方向），\
@@ -1048,7 +1149,11 @@ impl FemModel {
             tol: if tolerance > 0.0 { tolerance } else { 1e-8 },
             // wasm 只暴露一个容差：关掉能量判据，迭代次数/残差历史只反映残差判据
             energy_tol: 0.0,
-            load_steps: if load_steps == 0 { 10 } else { load_steps as usize },
+            load_steps: if load_steps == 0 {
+                10
+            } else {
+                load_steps as usize
+            },
             max_cutbacks: 8,
         };
         let r = solve_static_nonlinear(&self.inner, &self.loads, &opts).map_err(to_js_error)?;
@@ -1096,12 +1201,18 @@ impl FemModel {
         max_iter: u32,
         tolerance: f64,
     ) -> Result<NonlinearResultJs, wasm_bindgen::JsError> {
-        use fem_core::nonlinear::{solve_static_nonlinear, solve_static_nonlinear_from, NonlinearOptions};
+        use fem_core::nonlinear::{
+            solve_static_nonlinear, solve_static_nonlinear_from, NonlinearOptions,
+        };
         let opts = NonlinearOptions {
             max_iter: if max_iter == 0 { 50 } else { max_iter as usize },
             tol: if tolerance > 0.0 { tolerance } else { 1e-8 },
             energy_tol: 0.0,
-            load_steps: if load_steps == 0 { 10 } else { load_steps as usize },
+            load_steps: if load_steps == 0 {
+                10
+            } else {
+                load_steps as usize
+            },
             max_cutbacks: 8,
         };
         let n = self.inner.n_dofs();
@@ -1166,10 +1277,18 @@ impl FemModel {
     ) -> Result<ArcLengthResultJs, wasm_bindgen::JsError> {
         use fem_core::arclength::{solve_arc_length, ArcLengthOptions};
         let opts = ArcLengthOptions {
-            max_steps: if max_steps == 0 { 100 } else { max_steps as usize },
+            max_steps: if max_steps == 0 {
+                100
+            } else {
+                max_steps as usize
+            },
             max_iter: if max_iter == 0 { 50 } else { max_iter as usize },
             tol: if tolerance > 0.0 { tolerance } else { 1e-8 },
-            psi: if psi.is_finite() && psi > 0.0 { psi } else { 0.1 },
+            psi: if psi.is_finite() && psi > 0.0 {
+                psi
+            } else {
+                0.1
+            },
             adaptive: true,
         };
         let r = solve_arc_length(&self.inner, &self.loads, &opts).map_err(to_js_error)?;
@@ -1487,11 +1606,7 @@ impl FemModel {
     /// 提供它是为了让建模层按单元类型写出自解释的调用（预应力筋/索的初应变）；
     /// 内核仍按单元类型分派，不会因为别名而放宽校验。
     #[wasm_bindgen(js_name = addTrussStrain)]
-    pub fn add_truss_strain(
-        &mut self,
-        id: u32,
-        eps0: f64,
-    ) -> Result<(), wasm_bindgen::JsError> {
+    pub fn add_truss_strain(&mut self, id: u32, eps0: f64) -> Result<(), wasm_bindgen::JsError> {
         self.set_element_initial_strain(id, eps0)
     }
 
@@ -1697,8 +1812,7 @@ impl FemModel {
         c: f64,
     ) -> Result<(), wasm_bindgen::JsError> {
         let series = closed_form_series(kind, a, b, c)?;
-        self.ground_motion =
-            Some(GroundMotion::new(comp as usize, series).map_err(to_js_error)?);
+        self.ground_motion = Some(GroundMotion::new(comp as usize, series).map_err(to_js_error)?);
         Ok(())
     }
 
@@ -1714,8 +1828,7 @@ impl FemModel {
         values: &[f64],
     ) -> Result<(), wasm_bindgen::JsError> {
         let series = TimeSeries::table(times.to_vec(), values.to_vec()).map_err(to_js_error)?;
-        self.ground_motion =
-            Some(GroundMotion::new(comp as usize, series).map_err(to_js_error)?);
+        self.ground_motion = Some(GroundMotion::new(comp as usize, series).map_err(to_js_error)?);
         Ok(())
     }
 
@@ -1803,10 +1916,7 @@ impl FemModel {
     ///
     /// 请求阶数超过有质量自由度数时只返回 `rank(M)` 阶（其余为无限频率）。
     #[wasm_bindgen(js_name = solveModal)]
-    pub fn solve_modal_js(
-        &self,
-        num_modes: u32,
-    ) -> Result<ModalResultJs, wasm_bindgen::JsError> {
+    pub fn solve_modal_js(&self, num_modes: u32) -> Result<ModalResultJs, wasm_bindgen::JsError> {
         let opts = ModalOptions {
             num_modes: num_modes as usize,
             ..Default::default()
@@ -1870,7 +1980,12 @@ impl FemModel {
 
     /// 添加**节点集中质量**（动力/模态分析用）。
     #[wasm_bindgen(js_name = addNodalMass)]
-    pub fn add_nodal_mass(&mut self, node: u32, comp: u32, mass: f64) -> Result<(), wasm_bindgen::JsError> {
+    pub fn add_nodal_mass(
+        &mut self,
+        node: u32,
+        comp: u32,
+        mass: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
         self.inner
             .add_nodal_mass(node, comp as usize, mass)
             .map_err(to_js_error)
@@ -1900,6 +2015,14 @@ impl FemModel {
             offsets.push(flat.len() as u32);
             ids.push(ef.element_id);
         }
+        // 端部位移（含释放端回代 u_b）同样扁平化，offsets 与端力一一对应
+        let mut ed_flat: Vec<f64> = Vec::new();
+        let mut ed_offsets: Vec<u32> = Vec::with_capacity(r.element_end_displacements.len() + 1);
+        ed_offsets.push(0);
+        for ed in &r.element_end_displacements {
+            ed_flat.extend_from_slice(&ed.local);
+            ed_offsets.push(ed_flat.len() as u32);
+        }
         Ok(StaticResult {
             displacements: Float64Array::from(&r.displacements[..]),
             reactions: Float64Array::from(&r.reactions[..]),
@@ -1907,6 +2030,8 @@ impl FemModel {
             mpc_forces: Float64Array::from(&r.mpc_forces[..]),
             element_forces: Float64Array::from(&flat[..]),
             element_force_offsets: Uint32Array::from(&offsets[..]),
+            element_end_displacements: Float64Array::from(&ed_flat[..]),
+            element_end_displacement_offsets: Uint32Array::from(&ed_offsets[..]),
             element_ids: Uint32Array::from(&ids[..]),
             mass: Float64Array::from(&r.mass[..]),
             n_dofs: r.n_dofs as u32,
@@ -2321,11 +2446,7 @@ fn js_field(obj: &JsValue, key: &str, what: &str) -> Result<JsValue, wasm_bindge
 }
 
 /// 读一个非负整数字段（`node` / `comp` / `element` / `index` / 偏移）。
-fn js_u32_field(
-    obj: &JsValue,
-    key: &str,
-    what: &str,
-) -> Result<u32, wasm_bindgen::JsError> {
+fn js_u32_field(obj: &JsValue, key: &str, what: &str) -> Result<u32, wasm_bindgen::JsError> {
     let v = js_field(obj, key, what)?;
     let f = v.as_f64().ok_or_else(|| {
         wasm_bindgen::JsError::new(&format!(
@@ -2362,9 +2483,7 @@ fn parse_influence_responses(
         let what = format!("responses[{i}]");
         let kind_val = js_field(&obj, "kind", &what)?;
         let kind = kind_val.as_string().ok_or_else(|| {
-            wasm_bindgen::JsError::new(&format!(
-                "[INVALID_MODEL] {what}.kind 必须是字符串"
-            ))
+            wasm_bindgen::JsError::new(&format!("[INVALID_MODEL] {what}.kind 必须是字符串"))
         })?;
         let r = match kind.as_str() {
             "displacement" => InfluenceResponse::Displacement {
@@ -2419,9 +2538,7 @@ fn parse_convoy(v: &JsValue) -> Result<Vec<(usize, f64)>, wasm_bindgen::JsError>
         let off_v = pair.get(0);
         let mag_v = pair.get(1);
         let off_f = off_v.as_f64().ok_or_else(|| {
-            wasm_bindgen::JsError::new(&format!(
-                "[INVALID_MODEL] {what}[0]（结点偏移）必须是数字"
-            ))
+            wasm_bindgen::JsError::new(&format!("[INVALID_MODEL] {what}[0]（结点偏移）必须是数字"))
         })?;
         if !off_f.is_finite() || off_f < 0.0 || off_f.fract() != 0.0 || off_f > u32::MAX as f64 {
             return Err(wasm_bindgen::JsError::new(&format!(
@@ -2429,9 +2546,7 @@ fn parse_convoy(v: &JsValue) -> Result<Vec<(usize, f64)>, wasm_bindgen::JsError>
             )));
         }
         let mag = mag_v.as_f64().ok_or_else(|| {
-            wasm_bindgen::JsError::new(&format!(
-                "[INVALID_MODEL] {what}[1]（幅值）必须是数字"
-            ))
+            wasm_bindgen::JsError::new(&format!("[INVALID_MODEL] {what}[1]（幅值）必须是数字"))
         })?;
         out.push((off_f as usize, mag));
     }
@@ -2551,6 +2666,7 @@ impl PDeltaResultJs {
     pub fn element_force_offsets(&self) -> Uint32Array {
         self.element_force_offsets.clone()
     }
+
     #[wasm_bindgen(getter, js_name = elementIds)]
     pub fn element_ids(&self) -> Uint32Array {
         self.element_ids.clone()
@@ -2587,6 +2703,9 @@ pub struct StaticResult {
     mpc_forces: Float64Array,
     element_forces: Float64Array,
     element_force_offsets: Uint32Array,
+    /// 逐单元局部端位移（扁平；与 `element_forces` 同 offsets 结构）
+    element_end_displacements: Float64Array,
+    element_end_displacement_offsets: Uint32Array,
     element_ids: Uint32Array,
     mass: Float64Array,
     n_dofs: u32,
@@ -2634,6 +2753,34 @@ impl StaticResult {
     #[wasm_bindgen(getter, js_name = elementForceOffsets)]
     pub fn element_force_offsets(&self) -> Uint32Array {
         self.element_force_offsets.clone()
+    }
+
+    /// **逐单元局部端位移**（按单元顺序拼接的 `Float64Array`，与 `elementIds`
+    /// 一一对应；区间用 `elementEndDisplacementOffsets` 切分）。
+    ///
+    /// 对 `addFrame2D` / `addFrame3D` 是**局部坐标**下的构件端面位移/转角
+    /// （6 / 12 元组，顺序同 `elementForces`）；**被端部释放的自由度上是回代
+    /// 得到的真实端部位移 `u_b`**（`K_bb·u_b = f_b − K_ba·u_a`），与
+    /// `elementForces` 上"释放端力恒为 0"严格配套。
+    ///
+    /// ⚠️ **画变形图/内力图请用它，不要用 `displacements` 的铰接节点自由度**：
+    /// 被释放的节点自由度不进入方程组，`displacements` 上恒为 0；铰接节点两侧
+    /// 构件各有独立端部转角（例如简支梁端部的真实转角就在这里）。
+    ///
+    /// 对没有局部转角坐标的单元（桁架/共旋/壳/实体）是**全局节点分量**的节点
+    /// 位移（与 `displacements` 在该单元自由度上的分量相同）。
+    #[wasm_bindgen(getter, js_name = elementEndDisplacements)]
+    pub fn element_end_displacements(&self) -> Float64Array {
+        self.element_end_displacements.clone()
+    }
+
+    /// 端位移偏移量（`Uint32Array`，长度 = 单元数 + 1，首元素恒为 0）。
+    ///
+    /// 第 `i` 个单元的端位移区间为 `[offsets[i], offsets[i+1])`，与
+    /// `elementForceOffsets` 通常相同（同一单元的自由度数）。
+    #[wasm_bindgen(getter, js_name = elementEndDisplacementOffsets)]
+    pub fn element_end_displacement_offsets(&self) -> Uint32Array {
+        self.element_end_displacement_offsets.clone()
     }
 
     /// 单元编号（`Uint32Array`，顺序与 `Model::elements` 一致）。
@@ -2776,15 +2923,13 @@ mod tests {
             m.add_node(1, 0.0, 0.0, 0.0).unwrap();
             m.add_node(2, 0.0, 0.0, h).unwrap();
             if plastic {
-                m.add_frame3d_plastic(
-                    1, 1, 2, e, a, iy, iz, j, nu, 1e12, 1e12, 1e12, 1e12, alpha,
-                )
-                .unwrap();
+                m.add_frame3d_plastic(1, 1, 2, e, a, iy, iz, j, nu, 1e12, 1e12, 1e12, 1e12, alpha)
+                    .unwrap();
             } else {
                 // 尾部可选参数全部省略 ⇒ 与 addFrame3D 的默认 Timoshenko 一致
                 m.add_frame3d(
                     1, 1, 2, e, a, iy, iz, j, false, false, None, None, None, None, None, None,
-                    None, None, None, None, None, None, None,
+                    None, None, None, None, None, None, None, None, None,
                 )
                 .unwrap();
             }
@@ -2873,8 +3018,31 @@ mod tests {
         m.add_node(2, l, 0.0, 0.0).unwrap();
         // 尾部可选参数：…, as_z = None, iyz, 六个偏移全 None
         m.add_frame3d(
-            1, 1, 2, e, a, iy, iz, 1e-3, false, false, None, None, None, None, None, None,
-            Some(iyz), None, None, None, None, None, None,
+            1,
+            1,
+            2,
+            e,
+            a,
+            iy,
+            iz,
+            1e-3,
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(iyz),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
         )
         .unwrap();
         m.fix_node(1, &[0, 1, 2, 3, 4, 5]).unwrap();
@@ -2906,8 +3074,31 @@ mod tests {
         m.add_node(1, 0.0, 0.0, 0.0).unwrap();
         m.add_node(2, l, 0.0, 0.0).unwrap();
         m.add_frame3d(
-            1, 1, 2, e, a, iy, iz, 1e-3, false, false, None, None, None, None, None, None, None,
-            Some(ecc), Some(0.0), Some(0.0), None, None, None,
+            1,
+            1,
+            2,
+            e,
+            a,
+            iy,
+            iz,
+            1e-3,
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(ecc),
+            Some(0.0),
+            Some(0.0),
+            None,
+            None,
+            None,
+            None,
+            None,
         )
         .unwrap();
         m.fix_node(1, &[0, 1, 2, 3, 4, 5]).unwrap();
@@ -2938,16 +3129,58 @@ mod tests {
         m.add_node(2, 4.0, 0.0, 0.0).unwrap();
         let err = m
             .add_frame3d_corotational(
-                1, 1, 2, 2e11, 0.01, 1e-3, 2e-3, 1e-4, false, false, None, None, None, None,
-                None, None, Some(3e-4), None, None, None, None, None, None,
+                1,
+                1,
+                2,
+                2e11,
+                0.01,
+                1e-3,
+                2e-3,
+                1e-4,
+                false,
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(3e-4),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
             )
             .unwrap_err();
         let msg = format!("{err:?}");
         assert!(msg.contains("NOT_IMPLEMENTED"), "iyz 应被显式拒绝：{msg}");
         let err = m
             .add_frame3d_corotational(
-                1, 1, 2, 2e11, 0.01, 1e-3, 2e-3, 1e-4, false, false, None, None, None, None,
-                None, None, None, Some(0.2), Some(0.0), Some(0.0), None, None, None,
+                1,
+                1,
+                2,
+                2e11,
+                0.01,
+                1e-3,
+                2e-3,
+                1e-4,
+                false,
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(0.2),
+                Some(0.0),
+                Some(0.0),
+                None,
+                None,
+                None,
             )
             .unwrap_err();
         let msg = format!("{err:?}");
@@ -2990,8 +3223,7 @@ mod tests {
             m.add_node(2, l, 0.0, 0.0).unwrap();
             m.add_node(3, l, l, 0.0).unwrap();
             m.add_node(4, 0.0, l, 0.0).unwrap();
-            m.add_shell4(1, &[1, 2, 3, 4], e, nu, t, 0.0, None)
-                .unwrap();
+            m.add_shell4(1, &[1, 2, 3, 4], e, nu, t, 0.0, None).unwrap();
             if let Some((a, b)) = attribute {
                 m.set_shell_membrane_load(1, a, b).unwrap();
             } else {
@@ -3308,12 +3540,302 @@ mod tests {
         m.add_node(1, 0.0, 0.0, 0.0).unwrap();
         let err = m.set_node_axes(1, &[1.0, 0.0, 0.0]).unwrap_err();
         let msg = format!("{err:?}");
-        assert!(msg.contains("INVALID_MODEL"), "长度 ≠ 9 应报 INVALID_MODEL：{msg}");
+        assert!(
+            msg.contains("INVALID_MODEL"),
+            "长度 ≠ 9 应报 INVALID_MODEL：{msg}"
+        );
         let err = m
             .set_node_axes(1, &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -1.0])
             .unwrap_err();
         let msg = format!("{err:?}");
-        assert!(msg.contains("INVALID_MODEL"), "左手系应报 INVALID_MODEL：{msg}");
+        assert!(
+            msg.contains("INVALID_MODEL"),
+            "左手系应报 INVALID_MODEL：{msg}"
+        );
+    }
+
+    /// **12 个独立释放开关的 wasm 绑定**（native 侧实跑成功路径）：
+    ///
+    /// 1. `release_i/release_j` 位掩码与旧 `hinge` 语义一致（0x30 == 球铰）；
+    /// 2. 释放 bend_y 的悬臂挠度对 Timoshenko 解析解；
+    /// 3. 释放端力为 0、端位移出口给出真实转角（`u_b` 回代）；
+    /// 4. `setFrame3DReleases` 修改已添加单元后与"一开始就球铰"逐位一致。
+    ///
+    /// 错误路径（非法位 / 机构 / 未知单元 / 非 frame3d）会构造 `JsError`，
+    /// 而 wasm-bindgen 导入函数在 native 上不可调用 —— 这些断言在
+    /// `frame3d_release_bits_wasm_runtime`（wasm32）里执行。
+    #[test]
+    fn frame3d_release_bits_binding() {
+        use fem_core::analysis::solve_linear;
+        let (e, nu, a, iy, iz, j, l) = (200e9, 0.3, 0.12, 6.4e-4, 3.6e-4, 1e-3, 3.0);
+        let g = e / (2.0 * (1.0 + nu));
+        let as_z = 5.0 / 6.0 * a;
+        let p = 5.0e3;
+
+        // j 端释放 bend_y（bit 4 = 0x10）的悬臂：自由端弯矩本来为 0，释放是 no-op
+        let build = |release_j: Option<u32>, hinge2: bool| {
+            let mut m = FemModel::new(6);
+            m.add_node(1, 0.0, 0.0, 0.0).unwrap();
+            m.add_node(2, l, 0.0, 0.0).unwrap();
+            m.add_frame3d(
+                1, 1, 2, e, a, iy, iz, j, false, hinge2, None, None, None, None, None, None, None,
+                None, None, None, None, None, None, None, release_j,
+            )
+            .unwrap();
+            m.fix_node(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+            m.add_load(2, 2, -p).unwrap();
+            m
+        };
+
+        let m_bit = build(Some(0x10), false);
+        let r_bit = solve_linear(&m_bit.inner, &m_bit.loads).unwrap();
+        // 端部位移 = 解析挠度（Timoshenko）
+        let expect = -(p * l * l * l / (3.0 * e * iy) + p * l / (g * as_z));
+        let got = r_bit.displacements[8]; // 节点 2 的 uz
+        assert!(
+            (got - expect).abs() / expect.abs() < 1e-10,
+            "位掩码释放 bend_y 的悬臂挠度 {got} vs 解析 {expect}"
+        );
+        // 释放端力恒为 0（ry2 = 局部索引 10）
+        assert!(
+            r_bit.element_forces[0].local[10].abs() < 1e-9 * p * l,
+            "释放端弯矩应为 0：{}",
+            r_bit.element_forces[0].local[10]
+        );
+        // 端位移出口：释放端 ry2 是回代得到的真实转角
+        let ed = &r_bit.element_end_displacements[0].local;
+        assert_eq!(ed.len(), 12);
+        assert!(
+            (ed[10].abs() - p * l * l / (2.0 * e * iy)).abs() < 1e-9 * p * l * l / (2.0 * e * iy),
+            "端部转角应 = PL²/2EI，实际 {}",
+            ed[10]
+        );
+
+        // 位掩码 0x30（ry+rz）与旧 hinge2 逐位一致
+        let m_hinge = build(None, true);
+        let m_bits = build(Some(0x30), false);
+        let r_hinge = solve_linear(&m_hinge.inner, &m_hinge.loads).unwrap();
+        let r_bits = solve_linear(&m_bits.inner, &m_bits.loads).unwrap();
+        for (x, y) in r_hinge
+            .displacements
+            .iter()
+            .zip(r_bits.displacements.iter())
+        {
+            assert_eq!(x.to_bits(), y.to_bits(), "0x30 与 hinge 位移不一致");
+        }
+        for (x, y) in r_hinge.element_forces[0]
+            .local
+            .iter()
+            .zip(r_bits.element_forces[0].local.iter())
+        {
+            assert_eq!(x.to_bits(), y.to_bits(), "0x30 与 hinge 端力不一致");
+        }
+
+        // setFrame3DReleases：把固接悬臂 j 端改为球铰，结果 == 一开始就球铰
+        let m_set = build(None, false);
+        let mut m_set = m_set;
+        m_set.set_frame3d_releases(1, 0, 0x30).unwrap();
+        let r_set = solve_linear(&m_set.inner, &m_set.loads).unwrap();
+        for (x, y) in r_hinge.element_forces[0]
+            .local
+            .iter()
+            .zip(r_set.element_forces[0].local.iter())
+        {
+            assert_eq!(x.to_bits(), y.to_bits(), "setFrame3DReleases 后端力不一致");
+        }
+    }
+
+    /// **wasm32 实跑**：`addFrame3D` 的位掩码释放 + `elementEndDisplacements`
+    /// 跨边界（`Float64Array`）可用。
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test]
+    fn frame3d_release_bits_wasm_runtime() {
+        let (e, nu, a, iy, iz, j, l, p) = (200e9, 0.3, 0.12, 6.4e-4, 3.6e-4, 1e-3, 3.0, 5.0e3);
+        let g = e / (2.0 * (1.0 + nu));
+        let as_z = 5.0 / 6.0 * a;
+        let mut m = FemModel::new(6);
+        m.add_node(1, 0.0, 0.0, 0.0).unwrap();
+        m.add_node(2, l, 0.0, 0.0).unwrap();
+        // j 端只释放 bend_y（0x10）
+        m.add_frame3d(
+            1,
+            1,
+            2,
+            e,
+            a,
+            iy,
+            iz,
+            j,
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(0x10),
+        )
+        .unwrap();
+        m.fix_node(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+        m.add_load(2, 2, -p).unwrap();
+        let r = m.solve_static().unwrap();
+        let u = r.displacements().to_vec();
+        let expect = -(p * l * l * l / (3.0 * e * iy) + p * l / (g * as_z));
+        let got = u[8];
+        assert!(
+            (got - expect).abs() / expect.abs() < 1e-9,
+            "wasm32 位掩码释放挠度 {got} vs 解析 {expect}"
+        );
+        let ed = r.element_end_displacements().to_vec();
+        assert_eq!(ed.len(), 12);
+        assert!(ed[10].abs() > 1e-9, "释放端 ry2 端位移应非零：{}", ed[10]);
+        assert_eq!(
+            r.element_end_displacement_offsets().to_vec(),
+            vec![0u32, 12],
+            "端位移 offsets 应为 [0, 12]"
+        );
+
+        // ---- 错误路径（只在 wasm32 可构造 JsError） ----
+        // 1) 非法位 0x40
+        let mut bad = FemModel::new(6);
+        bad.add_node(1, 0.0, 0.0, 0.0).unwrap();
+        bad.add_node(2, l, 0.0, 0.0).unwrap();
+        let err = bad
+            .add_frame3d(
+                1,
+                1,
+                2,
+                e,
+                a,
+                iy,
+                iz,
+                j,
+                false,
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(0x40),
+            )
+            .unwrap_err();
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("INVALID_MODEL") && msg.contains("0x40"),
+            "非法位应报 INVALID_MODEL 并给出掩码：{msg}"
+        );
+
+        // 2) 两端同时释放 ux → 机构
+        let mut mech = FemModel::new(6);
+        mech.add_node(1, 0.0, 0.0, 0.0).unwrap();
+        mech.add_node(2, l, 0.0, 0.0).unwrap();
+        let err = mech
+            .add_frame3d(
+                1,
+                1,
+                2,
+                e,
+                a,
+                iy,
+                iz,
+                j,
+                false,
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(0x01),
+                Some(0x01),
+            )
+            .unwrap_err();
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("INVALID_MODEL") && msg.contains("机构"),
+            "两端同释放 ux 应报机构：{msg}"
+        );
+
+        // 3) setFrame3DReleases：非法组合失败后原状态不变
+        let mut mm = FemModel::new(6);
+        mm.add_node(1, 0.0, 0.0, 0.0).unwrap();
+        mm.add_node(2, l, 0.0, 0.0).unwrap();
+        mm.add_frame3d(
+            1, 1, 2, e, a, iy, iz, j, false, false, None, None, None, None, None, None, None, None,
+            None, None, None, None, None, None, None,
+        )
+        .unwrap();
+        mm.fix_node(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+        mm.add_load(2, 2, -p).unwrap();
+        // 初始固接解（仅用于确认非法调用前后可正常求解）
+        mm.solve_static().unwrap();
+        mm.set_frame3d_releases(1, 0, 0x30).unwrap();
+        let err = mm.set_frame3d_releases(1, 0x01, 0x01).unwrap_err();
+        assert!(format!("{err:?}").contains("INVALID_MODEL"));
+        let err = mm.set_frame3d_releases(999, 0, 0).unwrap_err();
+        assert!(format!("{err:?}").contains("UNKNOWN_ELEMENT"));
+        // 失败后释放集不变：端力仍与固接时一致
+        let r1 = mm.solve_static().unwrap();
+        // 注意：第一次 set 成功把 j 端改为球铰，这里比较的是"非法调用未改动"，
+        // 故与成功设置后的结果一致（重新算一次作为基准）
+        let mut mm2 = FemModel::new(6);
+        mm2.add_node(1, 0.0, 0.0, 0.0).unwrap();
+        mm2.add_node(2, l, 0.0, 0.0).unwrap();
+        mm2.add_frame3d(
+            1, 1, 2, e, a, iy, iz, j, false, false, None, None, None, None, None, None, None, None,
+            None, None, None, None, None, None, None,
+        )
+        .unwrap();
+        mm2.fix_node(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+        mm2.add_load(2, 2, -p).unwrap();
+        mm2.set_frame3d_releases(1, 0, 0x30).unwrap();
+        let r2 = mm2.solve_static().unwrap();
+        for (x, y) in r1
+            .element_forces()
+            .to_vec()
+            .iter()
+            .zip(r2.element_forces().to_vec().iter())
+        {
+            assert_eq!(x.to_bits(), y.to_bits(), "非法调用不应改变释放状态");
+        }
+
+        // 4) 非 frame3d 单元 → NOT_IMPLEMENTED
+        let mut mt = FemModel::new(3);
+        mt.add_node(1, 0.0, 0.0, 0.0).unwrap();
+        mt.add_node(2, l, 0.0, 0.0).unwrap();
+        mt.add_truss(1, 1, 2, e, a, None).unwrap();
+        let err = mt.set_frame3d_releases(1, 0, 0).unwrap_err();
+        assert!(
+            format!("{err:?}").contains("NOT_IMPLEMENTED"),
+            "非 frame3d 单元应报 NOT_IMPLEMENTED：{err:?}"
+        );
     }
 }
 
@@ -4130,9 +4652,7 @@ impl StagedElem {
                 iz,
                 j,
                 density,
-            } => Box::new(
-                Frame3D::new(*id, *n, *e, *nu, *a, *iy, *iz, *j).with_density(*density),
-            ),
+            } => Box::new(Frame3D::new(*id, *n, *e, *nu, *a, *iy, *iz, *j).with_density(*density)),
             StagedElem::Frame3DCorotational {
                 id,
                 n,
@@ -4144,8 +4664,7 @@ impl StagedElem {
                 j,
                 density,
             } => Box::new(
-                Frame3DCorotational::new(*id, *n, *e, *nu, *a, *iy, *iz, *j)
-                    .with_density(*density),
+                Frame3DCorotational::new(*id, *n, *e, *nu, *a, *iy, *iz, *j).with_density(*density),
             ),
             StagedElem::Frame3DPlastic {
                 id,
@@ -4404,11 +4923,7 @@ impl StagedFemModel {
     /// `fixNode`；需要指定位移的阶段化分析请对每个阶段单独调用内核
     /// `solve_static_nonlinear_from`。
     #[wasm_bindgen(js_name = fixNode)]
-    pub fn fix_node(
-        &mut self,
-        node: u32,
-        comps: &[u32],
-    ) -> Result<(), wasm_bindgen::JsError> {
+    pub fn fix_node(&mut self, node: u32, comps: &[u32]) -> Result<(), wasm_bindgen::JsError> {
         if !self.nodes.iter().any(|(n, _)| *n == node) {
             return Err(wasm_bindgen::JsError::new(&format!(
                 "[UNKNOWN_NODE] 结点 {node} 尚未 addNode"
@@ -4694,7 +5209,8 @@ impl StagedFemModel {
                 "[INVALID_MODEL] 分布荷载集度必须为有限值",
             ));
         }
-        self.udls.retain(|(eid, c, _, _)| !(*eid == id && *c == comp as usize));
+        self.udls
+            .retain(|(eid, c, _, _)| !(*eid == id && *c == comp as usize));
         self.udls.push((id, comp as usize, q1, q2));
         Ok(())
     }
@@ -4800,10 +5316,8 @@ impl StagedFemModel {
                             ef.element_id
                         ))
                     })?;
-                element_force_bases
-                    .push(&wasm_bindgen::JsValue::from_str(def.force_basis()));
-                element_force_types
-                    .push(&wasm_bindgen::JsValue::from_str(def.force_type()));
+                element_force_bases.push(&wasm_bindgen::JsValue::from_str(def.force_basis()));
+                element_force_types.push(&wasm_bindgen::JsValue::from_str(def.force_type()));
             }
             element_force_stage_offsets.push(element_ids.len() as u32);
         }
@@ -4986,7 +5500,8 @@ impl StagedNonlinearResultJs {
         if n == 0 || len < n {
             return Float64Array::new_with_length(0);
         }
-        self.displacements.subarray(len as u32 - n as u32, len as u32)
+        self.displacements
+            .subarray(len as u32 - n as u32, len as u32)
     }
 
     /// **最后一个阶段**的支座反力（长度 = `dofs`）。
