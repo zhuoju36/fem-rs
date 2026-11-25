@@ -15,6 +15,11 @@ use crate::mpc::MpcReduction;
 
 /// 荷载集合：`(节点号, 自由度分量) -> 荷载值`。
 ///
+/// **方向口径**：`(node, comp)` 与数值始终是**全局**分量 —— 即使结点设了局部
+/// 坐标轴（[`crate::model::Model::set_node_axes`]），结点荷载也**不**按局部系
+/// 解释；装配时内核把它转成局部右端项（`f_local = R·f_global`），
+/// `LinearResult::displacements` / `reactions` 仍按全局分量输出。
+///
 /// ⚠️ 这是 `HashMap`：`insert` 是**覆盖**。要在同一自由度上表达多个来源的
 /// 荷载之和（内核装配口径就是 `f_applied[d] += value`），必须用
 /// `*loads.entry(key).or_insert(0.0) += v`，不要连续 `insert` 两次。
@@ -184,12 +189,56 @@ fn recover_results(
 ) -> Result<(Vec<f64>, Vec<f64>, Vec<ElementForces>, Vec<f64>)> {
     let (f_internal, element_forces) = recover_element_forces(model, solution)?;
     let n = assembly.n;
+    let ndf = model.ndf;
     let mut reactions = vec![0.0f64; n];
     let mut spring_forces = vec![0.0f64; n];
     let mut mpc_forces = vec![0.0f64; n];
     let mpc = assembly.mpc.as_ref();
+
+    // ---- 结点局部坐标轴的反力 / 弹簧力口径（整结点处理）
+    //
+    // 约束沿**局部方向**时，支座反力在全局的多个分量上都可能非零（例如 45° 斜
+    // 滚动支座的反力 (P, P, 0) 落在全局 x、y 两个自由度上），所以不能像无轴
+    // 结点那样"只在被约束的那个分量上写 f_int − F_applied"。正确做法：该结点
+    // 只要**有任何支座**（约束或弹簧），整个结点的全局分量都取节点平衡
+    // `R = Σf_int − F_applied`（自由分量上该差值理论上为 0）。
+    //
+    // 弹簧力 `K_s·u`（`K_s = Rᵀ·diag(k)·R`）在全局也有结点内耦合，同样整结点
+    // 计算后按全局分量输出（见 [`Assembly::spring_forces_global`]）。
+    let has_axes = assembly.has_axes;
+    let mut node_supported = vec![false; model.n_nodes()];
+    let mut node_spring = vec![false; model.n_nodes()];
+    if has_axes {
+        for pos in 0..model.n_nodes() {
+            for c in 0..ndf {
+                let d = model.dof_index(pos, c);
+                if assembly.fixed[d] {
+                    node_supported[pos] = true;
+                }
+                if assembly.spring_k[d] != 0.0 {
+                    node_supported[pos] = true;
+                    node_spring[pos] = true;
+                }
+            }
+        }
+    }
+    let spring_global = if has_axes {
+        Some(assembly.spring_forces_global(solution))
+    } else {
+        None
+    };
     for d in 0..n {
         let k = assembly.spring_k[d];
+        if has_axes && assembly.rot[d / ndf].is_some() {
+            // 有局部轴的结点：全局分量整结点输出
+            if node_supported[d / ndf] {
+                reactions[d] = f_internal[d] - f_applied[d];
+            }
+            if node_spring[d / ndf] {
+                spring_forces[d] = spring_global.as_ref().unwrap()[d];
+            }
+            continue;
+        }
         if assembly.fixed[d] {
             reactions[d] = f_internal[d] - f_applied[d];
         } else if k != 0.0 {
@@ -323,7 +372,10 @@ pub(crate) fn spring_forces(model: &Model, u: &[f64]) -> Vec<f64> {
 #[derive(Debug, Clone)]
 pub struct LinearResult {
     /// 全局位移（长度 = 总自由度数；被剔除的自由度置 0，其值无物理意义；
-    /// 指定位移（沉降）自由度上就是指定的约束值）
+    /// 指定位移（沉降）自由度上就是指定的约束值旋转到全局后的分量）。
+    ///
+    /// 结点局部坐标轴存在时，方程组建在结点局部系上；**这里已经旋回全局**
+    /// （`u_global = Rᵀ·u_local`），调用方无需自己转换。
     pub displacements: Vec<f64>,
     /// **支座对结构的作用力**（长度 = 总自由度数）。
     ///
@@ -331,6 +383,11 @@ pub struct LinearResult {
     /// * **弹簧支座自由度**：同样为 `R = Σ f_int − F_applied`，由节点平衡可化简为
     ///   `R = −k·u`（地面通过弹簧作用在结构上的力）；
     /// * 其余自由度为 0。
+    ///
+    /// **结点局部坐标轴**：反力按**全局分量**输出。约束/弹簧沿局部方向时，支座
+    /// 反力的全局分量会落在同一结点的**多个**自由度上（例如 45° 斜支座的反力
+    /// `(P, P, 0)`）。此时该结点只要有任何支座，整个结点的每个全局分量都是
+    /// `Σ f_int − F_applied`（自由分量上该差值理论上为 0）。
     ///
     /// ## `R = Σ f_int − F_applied` 的推导（含指定位移）
     ///
@@ -405,6 +462,10 @@ pub fn solve_linear(model: &Model, loads: &Loads) -> Result<LinearResult> {
 /// 静力线性分析。
 ///
 /// `gravity` > 0 时计入单元自重（按材料密度与截面面积）。
+///
+/// **结点局部坐标轴**是线性静力的唯一支持入口：约束/弹簧按局部系、结点荷载
+/// 按全局输入（装配转局部）、位移与反力按全局输出。其它分析类型在检测到局部轴
+/// 时显式 `NOT_IMPLEMENTED`（见 [`ensure_no_node_axes`]）。
 ///
 /// 流程：自由度状态分析（端部释放 / 无人使用的自由度剔除）→ 装配 COO →
 /// 施加约束 → 转 CSC → 稀疏 LU 符号分析 + 数值分解 → 回代 → 由单元内力计算反力。
@@ -531,6 +592,23 @@ struct Assembly {
     /// MPC 从自由度会被消元，但**允许**在其上施加荷载（随后经 `Tᵀ` 凝聚到
     /// 主自由度）。若用消元后的 `sys_to_dof` 反推，会把从自由度误判为无效。
     dof_in_system: Vec<bool>,
+    /// 每结点自由度数：`rot` 里的旋转块按它分块（`ndf × ndf`）。
+    ndf: usize,
+    /// 逐结点旋转块（`ndf × ndf`，行主序，**全局 → 局部**）。
+    ///
+    /// `None` = 该结点用全局坐标轴（无轴，或轴恰为单位矩阵 —— 恒等轴在装配层
+    /// 等价于全局，跳过旋转以保证数值逐位不变）。全部为 `None` 时整条旋转路径
+    /// 跳过，与无轴旧版**逐位一致**。
+    rot: Vec<Option<Vec<f64>>>,
+    /// 是否存在**非恒等**结点局部轴（= `rot` 中有 `Some`）。
+    has_axes: bool,
+    /// **局部系**下的真实外荷载（`f_applied` 的逐结点旋转版）。
+    ///
+    /// 全局版仍在 `f_applied`（反力口径要全局分量）；本向量只用于**局部系方程组**
+    /// 的右端项，仅 `has_axes` 时有效。
+    f_applied_local: Vec<f64>,
+    /// **局部系**下的等效节点荷载（仅 `has_axes` 时有效）。
+    f_equiv_local: Vec<f64>,
 }
 
 impl Assembly {
@@ -540,6 +618,11 @@ impl Assembly {
     /// * 有 MPC：只用 `f_mpc`（它已经把 `Tᵀ(f − K·g)` 凝聚到保留自由度上，
     ///   再加原荷载会重复计数）。
     fn rhs_load(&self, gi: usize) -> f64 {
+        if self.has_axes {
+            // 方程组建在结点局部系上：右端项必须是**局部分量**。
+            // （局部轴与 MPC 同时存在已在装配入口显式拒绝，故此处无 MPC。）
+            return self.f_applied_local[gi] + self.f_equiv_local[gi];
+        }
         match &self.mpc {
             Some(_) => self.f_mpc[gi],
             None => self.f_applied[gi] + self.f_equiv[gi],
@@ -549,10 +632,30 @@ impl Assembly {
     /// 复用装配结果的全局荷载右端项：在**装配时的基准荷载**（例如自重）之上，
     /// 叠加 `extra`（全局自由度上的追加集中荷载），并处理 MPC 凝聚。
     ///
-    /// * 无 MPC：`f_applied + extra + f_equiv`；
+    /// * 无局部轴、无 MPC：`f_applied + extra + f_equiv`；
+    /// * 有局部轴：`R·(f_applied + extra + f_equiv)`（逐结点旋到局部系）；
     /// * 有 MPC：`f_mpc + Tᵀ·extra`（`f_mpc` 已含基准荷载的 `Tᵀ(f − K·g)`）。
-    fn load_rhs(&self, extra: &[f64]) -> Vec<f64> {
-        match &self.mpc {
+    ///
+    /// `extra` 始终按**全局**分量传入（既有契约）；旋转只发生在右端项组装处。
+    fn load_rhs(&self, extra: &[f64]) -> Result<Vec<f64>> {
+        if self.has_axes {
+            let extra_local = rotate_dof_to_local(&self.rot, self.ndf, extra);
+            // 防御：旋转后的追加荷载若落到"不进入方程组"的自由度上会被静默丢掉
+            for (d, v) in extra_local.iter().enumerate() {
+                if *v != 0.0 && !self.dof_in_system[d] {
+                    return Err(FemError::Invalid(format!(
+                        "追加荷载旋转到结点局部系后落在无效自由度 d={d} 上：\
+                         该自由度被端部释放或无任何单元使用。请检查局部轴方向与单元覆盖的分量"
+                    )));
+                }
+            }
+            let mut out = vec![0.0f64; self.n];
+            for gi in 0..self.n {
+                out[gi] = self.f_applied_local[gi] + extra_local[gi] + self.f_equiv_local[gi];
+            }
+            return Ok(out);
+        }
+        Ok(match &self.mpc {
             None => {
                 let mut out = vec![0.0f64; self.n];
                 for gi in 0..self.n {
@@ -573,11 +676,300 @@ impl Assembly {
                 }
                 out
             }
+        })
+    }
+
+    /// 把**局部系**解向量逐结点旋回**全局**（无轴时是空操作）。
+    ///
+    /// 线性静力的方程组建在结点局部系上（否则斜向约束无法表达），但
+    /// `LinearResult::displacements` / `reactions` 与单元端力恢复一律按**全局**
+    /// 分量输出（既有契约）。单元 `tangent` / `local_end_forces` 也只认全局位移，
+    /// 所以必须在恢复结果**之前**调用本方法。
+    fn expand_to_global(&self, u: &mut [f64]) {
+        if !self.has_axes {
+            return;
         }
+        let g = rotate_dof_to_global(&self.rot, self.ndf, u);
+        u.copy_from_slice(&g);
+    }
+
+    /// **全局**弹簧力向量 `K_s·u_global`（`K_s = Rᵀ·diag(k)·R`）。
+    ///
+    /// 弹簧在局部系里是"对角刚度 `k_c`"；旋回全局后同一结点的不同全局分量之间
+    /// 会有耦合，因此必须按结点整体计算，不能逐自由度 `k_d·u_d`（仅无轴时两者相同）。
+    /// 只在 `has_axes` 时调用（无轴路径仍走旧的逐自由度乘法，逐位不变）。
+    fn spring_forces_global(&self, u_global: &[f64]) -> Vec<f64> {
+        let u_local = rotate_dof_to_local(&self.rot, self.ndf, u_global);
+        let mut f_local = vec![0.0f64; self.n];
+        for d in 0..self.n {
+            f_local[d] = self.spring_k[d] * u_local[d];
+        }
+        rotate_dof_to_global(&self.rot, self.ndf, &f_local)
     }
 }
 
+/// 结点旋转块（`ndf × ndf`，行主序，**全局 → 局部**）；`None` = 该 `ndf` 没有
+/// 可定义的旋转语义（正常路径下 [`Model::set_node_axes`] 已拒绝）。
+///
+/// * `ndf = 2`：`axes` 左上 2×2；
+/// * `ndf = 3` 且 `dim = 2`（2D 框架 `(u,v,θz)`）：`diag(2×2, 1)`，转角不随平移转；
+/// * `ndf = 3` 且 `dim = 3`（3D 平动）：`axes` 3×3；
+/// * `ndf = 6`：`blockdiag(axes, axes)`（平动与转动一起转，与商业软件一致）。
+fn rot_block(axes: &[[f64; 3]; 3], ndf: usize, dim: usize) -> Option<Vec<f64>> {
+    if !matches!(ndf, 2 | 3 | 6) {
+        return None;
+    }
+    let mut m = vec![0.0f64; ndf * ndf];
+    match ndf {
+        2 => {
+            for i in 0..2 {
+                for j in 0..2 {
+                    m[i * 2 + j] = axes[i][j];
+                }
+            }
+        }
+        3 if dim == 2 => {
+            for i in 0..2 {
+                for j in 0..2 {
+                    m[i * 3 + j] = axes[i][j];
+                }
+            }
+            // 2D 框架的第 3 个分量是 θz（绕全局 z 的转角），不参与旋转
+            m[2 * 3 + 2] = 1.0;
+        }
+        3 => {
+            for i in 0..3 {
+                for j in 0..3 {
+                    m[i * 3 + j] = axes[i][j];
+                }
+            }
+        }
+        _ => {
+            // ndf = 6：blockdiag(axes, axes)
+            for b in 0..2 {
+                for i in 0..3 {
+                    for j in 0..3 {
+                        m[(b * 3 + i) * 6 + (b * 3 + j)] = axes[i][j];
+                    }
+                }
+            }
+        }
+    }
+    Some(m)
+}
+
+/// 旋转块是否**恰为**单位矩阵（逐位比较）。
+///
+/// 恒等轴在装配层等价于"全局坐标轴"：直接按 `None` 处理，整条旋转路径跳过，
+/// 保证"给既有模型设单位轴"与"不设轴"的数值**逐位相同**。
+fn is_identity_block(m: &[f64], ndf: usize) -> bool {
+    (0..ndf * ndf).all(|k| {
+        let (i, j) = (k / ndf, k % ndf);
+        m[k] == if i == j { 1.0 } else { 0.0 }
+    })
+}
+
+/// 模型逐结点的**有效**旋转块：无轴、或轴恰为单位矩阵的结点为 `None`。
+fn node_rot_blocks(model: &Model) -> Result<Vec<Option<Vec<f64>>>> {
+    let ndf = model.ndf;
+    let mut out = Vec::with_capacity(model.n_nodes());
+    for pos in 0..model.n_nodes() {
+        match model.node_axes(pos) {
+            None => out.push(None),
+            Some(a) => {
+                let m = rot_block(&a, ndf, model.dim()).ok_or_else(|| {
+                    FemError::Invalid(format!(
+                        "节点 {} 设了局部坐标轴，但模型 ndf = {ndf} 没有可定义的旋转语义：\
+                         只支持 ndf = 2 / 3 / 6",
+                        model.node(pos).id
+                    ))
+                })?;
+                out.push(if is_identity_block(&m, ndf) {
+                    None
+                } else {
+                    Some(m)
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// 全局自由度向量 → 局部自由度向量（`v_local = R·v_global`，逐结点）。
+fn rotate_dof_to_local(rot: &[Option<Vec<f64>>], ndf: usize, v_global: &[f64]) -> Vec<f64> {
+    let mut out = v_global.to_vec();
+    for (pos, blk) in rot.iter().enumerate() {
+        let Some(m) = blk else { continue };
+        let base = pos * ndf;
+        for i in 0..ndf {
+            let mut s = 0.0;
+            for j in 0..ndf {
+                s += m[i * ndf + j] * v_global[base + j];
+            }
+            out[base + i] = s;
+        }
+    }
+    out
+}
+
+/// 局部自由度向量 → 全局自由度向量（`v_global = Rᵀ·v_local`，逐结点）。
+fn rotate_dof_to_global(rot: &[Option<Vec<f64>>], ndf: usize, v_local: &[f64]) -> Vec<f64> {
+    let mut out = v_local.to_vec();
+    for (pos, blk) in rot.iter().enumerate() {
+        let Some(m) = blk else { continue };
+        let base = pos * ndf;
+        for i in 0..ndf {
+            let mut s = 0.0;
+            for j in 0..ndf {
+                s += m[j * ndf + i] * v_local[base + j];
+            }
+            out[base + i] = s;
+        }
+    }
+    out
+}
+
+/// 把单元刚度旋到结点局部系：`K' = R·K·Rᵀ`，`R = blockdiag(R_1, …, R_n)`。
+///
+/// 返回 `Ok(None)` 表示该单元**没有任何结点**带非恒等局部轴 —— 调用方必须原样
+/// 使用全局刚度（不复制、不乘单位矩阵），以保证既有模型装配值逐位不变。
+///
+/// 单元的自由度分量集合必须在该结点旋转下**封闭**（旋转不会把单元使用的分量与
+/// 未参与该单元的全局分量耦合）；否则只转这个子块是不自洽的，显式报
+/// `NOT_IMPLEMENTED`（fail-closed）。
+fn rotate_element_stiffness(
+    model: &Model,
+    element: &dyn crate::element::Element,
+    rot: &[Option<Vec<f64>>],
+    k_global: &[f64],
+    nl: usize,
+) -> Result<Option<Vec<f64>>> {
+    let mut ids = Vec::new();
+    element.node_ids(&mut ids);
+    let comps = element.comps();
+    let nc = comps.len();
+    if nc == 0 || nl != ids.len() * nc {
+        return Err(FemError::Dimension(format!(
+            "element {} 的自由度布局异常：nl = {nl}，comps = {nc}，节点数 = {}",
+            element.id(),
+            ids.len()
+        )));
+    }
+    let ndf = model.ndf;
+    let mut blocks: Vec<Option<Vec<f64>>> = Vec::with_capacity(ids.len());
+    let mut any = false;
+    for &id in &ids {
+        let pos = model.node_pos(id)?;
+        let Some(m) = &rot[pos] else {
+            blocks.push(None);
+            continue;
+        };
+        // 封闭性：单元分量 ci 不得与未参与该单元的全局分量 p 发生旋转耦合
+        for &ci in comps {
+            for p in 0..ndf {
+                if comps.contains(&p) || m[ci * ndf + p] == 0.0 {
+                    continue;
+                }
+                return Err(FemError::NotImplemented(
+                    "结点局部坐标轴目前只支持线性静力，且要求单元自由度分量集合在结点\
+                     旋转下封闭：该单元使用了分量，但结点旋转会把它与未参与该单元的全局\
+                     分量耦合，只转子块会不自洽。请把局部轴改到与单元自由度一致的方向，\
+                     或改用覆盖全部相关分量的单元/等价建模",
+                ));
+            }
+        }
+        // 单元分量上的子块 T_k（nc × nc）
+        let mut t = vec![0.0f64; nc * nc];
+        for (i, &ci) in comps.iter().enumerate() {
+            for (j, &cj) in comps.iter().enumerate() {
+                t[i * nc + j] = m[ci * ndf + cj];
+            }
+        }
+        blocks.push(Some(t));
+        any = true;
+    }
+    if !any {
+        return Ok(None);
+    }
+    let nn = ids.len();
+    let mut out = vec![0.0f64; nl * nl];
+    let mut tmp = vec![0.0f64; nc * nc];
+    for ka in 0..nn {
+        for kb in 0..nn {
+            let ta = blocks[ka].as_deref();
+            let tb = blocks[kb].as_deref();
+            // tmp = (T_a 或 I)·K_ab
+            for i in 0..nc {
+                for q in 0..nc {
+                    tmp[i * nc + q] = match ta {
+                        None => k_global[(ka * nc + i) * nl + kb * nc + q],
+                        Some(t) => {
+                            let mut s = 0.0;
+                            for p in 0..nc {
+                                s += t[i * nc + p]
+                                    * k_global[(ka * nc + p) * nl + kb * nc + q];
+                            }
+                            s
+                        }
+                    };
+                }
+            }
+            // out = tmp·(T_b 或 I)ᵀ
+            for i in 0..nc {
+                for j in 0..nc {
+                    out[(ka * nc + i) * nl + kb * nc + j] = match tb {
+                        None => tmp[i * nc + j],
+                        Some(t) => {
+                            let mut s = 0.0;
+                            for q in 0..nc {
+                                s += tmp[i * nc + q] * t[j * nc + q];
+                            }
+                            s
+                        }
+                    };
+                }
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
+/// **能力边界**：结点局部坐标轴目前只在**线性静力**里实现（fail-closed）。
+///
+/// 模态 / 屈曲 / 瞬态 / 非线性静力 / 弧长法 / 施工阶段 / P-Δ 入口都调用本函数。
+/// 局部轴会改变特征向量方向与几何刚度的一致性，半支持等于给错结果 —— 因此
+/// 一旦发现任一结点有局部轴就显式报 `NOT_IMPLEMENTED`，并给出等价建模替代。
+pub(crate) fn ensure_no_node_axes(model: &Model) -> Result<()> {
+    if model.has_node_axes() {
+        return Err(FemError::NotImplemented(
+            "结点局部坐标轴目前只支持线性静力（solve_linear / solveStatic 及其 \
+             LDLᵀ / 迭代 / 复用分解变体）：模态、屈曲、瞬态、非线性静力、弧长法、\
+             施工阶段、P-Δ、影响线 / 移动荷载均未实现局部坐标轴。斜向约束请改为\
+             等价建模：把斜向约束方向分解到全局分量（或用斜杆 / 刚性杆单元表达\
+             约束方向），或把整根构件与支座一起转到目标方向后用全局坐标轴建模",
+        ));
+    }
+    Ok(())
+}
+
+
 /// 装配：遍历单元，累加刚度、等效节点荷载、自重与集中质量。
+///
+/// # 结点局部坐标轴
+///
+/// 结点设了 [`crate::model::Model::set_node_axes`] 时，方程组建在**结点局部系**
+/// 上（否则斜向约束无法表达）：
+///
+/// ```text
+///   K_ab' = R_a · K_ab · R_bᵀ                  （单元刚度块旋到局部）
+///   f_local = R · f_global                     （结点荷载：全局输入 → 局部方程组）
+///   u_local = 局部解，求解后 u_global = Rᵀ·u_local 交给结果恢复
+///   K_s    = diag(k) 直接加到局部对角            （弹簧沿局部方向）
+/// ```
+///
+/// 无局部轴（或轴恰为单位矩阵）的结点 `R = I`：**跳过乘法而不是乘单位矩阵**，
+/// 保证既有模型装配值**逐位不变**。恢复结果（反力/弹簧力/单元端力）一律按
+/// **全局**分量输出。
 fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
     model.check_release_consistency()?;
     let n = model.n_dofs();
@@ -594,7 +986,24 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
     // 它的刚度完全由从自由度凝聚而来）；从自由度即使 Unused，也可能带荷载
     // （要经 Tᵀ 凝聚到主自由度上），或需要有"实际位移"来算弹簧力。
     // 没有 MPC 时这个条件恒假，装配路径与旧版**逐位相同**。
+    // 逐结点有效旋转块（`None` = 全局；恒等轴也归一为 `None`，跳过旋转）。
+    // 没有任何非恒等局部轴时 `has_axes = false`，下面所有旋转分支都不进入，
+    // 与改造前**逐位相同**。
+    let ndf = model.ndf;
+    let rot = node_rot_blocks(model)?;
+    let has_axes = rot.iter().any(|r| r.is_some());
+
     let mpc = crate::mpc::build_reduction(model)?;
+    // 局部轴与 MPC 互斥（fail-closed）：MPC 方程写在**全局**自由度上，与按局部系
+    // 装配的方程组不是同一个自由度基；半支持会给出静默错误的结果。
+    if has_axes && mpc.is_some() {
+        return Err(FemError::NotImplemented(
+            "结点局部坐标轴目前只支持线性静力，且暂不支持与 MPC（多点约束）同时使用：\
+             MPC 方程写在全局自由度上，与按局部系装配的自由度基不一致。\
+             请把斜向约束改为等价建模（分解到全局分量），或把 MPC 与局部轴拆到两次\
+             分析里分别施加",
+        ));
+    }
     let mut sys_of_dof = vec![usize::MAX; n];
     let mut sys_to_dof: Vec<usize> = Vec::new();
     for pos in 0..model.n_nodes() {
@@ -668,6 +1077,15 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
                 nl * nl
             )));
         }
+        // 结点局部坐标轴：`K_ab' = R_a·K_ab·R_bᵀ`。
+        // 无轴（或该单元不涉及任何带轴结点）时返回 `None`，下面继续用**原始**
+        // `k_global` —— 不复制、不乘单位矩阵，既有模型装配值逐位不变。
+        let rotated = if has_axes {
+            rotate_element_stiffness(model, element.as_ref(), &rot, &k_global, nl)?
+        } else {
+            None
+        };
+        let k_use: &[f64] = rotated.as_deref().unwrap_or(&k_global);
         for a in 0..nl {
             for b in 0..nl {
                 let sa = sys_of_dof[dof_index[a]];
@@ -682,7 +1100,7 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
                 if sa < sb {
                     continue;
                 }
-                asm.add(sa, sb, k_global[a * nl + b]);
+                asm.add(sa, sb, k_use[a * nl + b]);
             }
         }
         // 分布荷载 → 等效节点荷载（离散化手段，不参与反力平衡）
@@ -725,6 +1143,34 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
         }
     }
     let n_springs = spring_k.iter().filter(|&&k| k > 0.0).count();
+
+    // ---- 2c. 结点局部坐标轴：把**荷载**转到局部系（`f_local = R·f_global`）
+    //
+    // 荷载按**全局**分量给出（既有契约），但方程组建在局部系上，右端项必须是
+    // 局部分量。`f_applied` / `f_equiv` 的**全局**版本仍保留 —— 反力口径
+    // `R = Σf_int − F_applied` 是全局节点平衡，必须用全局分量。
+    //
+    // 无轴时两个局部向量为空，`rhs_load` / `load_rhs` 继续走旧分支（逐位不变）。
+    let (f_applied_local, f_equiv_local) = if has_axes {
+        let fa = rotate_dof_to_local(&rot, ndf, &f_applied);
+        let fe = rotate_dof_to_local(&rot, ndf, &f_equiv);
+        // 防御：旋转后的外荷载若落到"不进入方程组"的自由度上就会被静默丢掉，
+        // 显式报错（正常单元/弹簧的封闭分量集合不会触发）。
+        for (d, v) in fa.iter().enumerate() {
+            if *v != 0.0 && sys_of_dof[d] == usize::MAX {
+                let pos = d / ndf;
+                return Err(FemError::Invalid(format!(
+                    "荷载旋转到结点局部系后落在无效自由度上（节点 {} 局部分量 {}）：\
+                     该自由度被端部释放或无任何单元使用。请检查局部轴方向与单元覆盖的分量",
+                    model.node(pos).id,
+                    d % ndf
+                )));
+            }
+        }
+        (fa, fe)
+    } else {
+        (Vec::new(), Vec::new())
+    };
 
     let assembly_ms = t0.elapsed().as_secs_f64() * 1e3;
 
@@ -917,6 +1363,11 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
         mpc,
         mpc_rows,
         dof_in_system,
+        ndf,
+        rot,
+        has_axes,
+        f_applied_local,
+        f_equiv_local,
     })
 }
 
@@ -990,6 +1441,8 @@ fn solve_with_ldlt(model: &Model, assembly: &Assembly) -> Result<LinearResult> {
         mpc: _,
         mpc_rows: _,
         dof_in_system: _,
+        // 结点局部坐标轴相关的字段只经 `assembly.xxx` 读取（不在各求解路径里解构）
+        ..
     } = assembly;
     let (n, ns) = (*n, *ns);
     let t_total = Instant::now();
@@ -1044,6 +1497,8 @@ fn solve_with_ldlt(model: &Model, assembly: &Assembly) -> Result<LinearResult> {
     if let Some(red) = &assembly.mpc {
         red.expand(&mut solution);
     }
+    // 结点局部坐标轴：解是局部系的，恢复结果前逐结点旋回**全局**
+    assembly.expand_to_global(&mut solution);
 
     // 反力 / 弹簧力 / MPC 约束力 / 逐单元端力（统一口径，见 recover_results）
     let (reactions, spring_forces, element_forces, mpc_forces) =
@@ -1177,7 +1632,7 @@ impl FactoredSystem {
         for (d, e) in extra.iter().enumerate() {
             f_applied[d] += *e;
         }
-        let load_rhs = self.assembly.load_rhs(&extra);
+        let load_rhs = self.assembly.load_rhs(&extra)?;
         let mut rhs = vec![0.0f64; self.ns];
         for (si, &gi) in self.assembly.sys_to_dof.iter().enumerate() {
             rhs[si] = match self.assembly.prescribed[gi] {
@@ -1209,6 +1664,8 @@ impl FactoredSystem {
         if let Some(red) = &self.assembly.mpc {
             red.expand(&mut solution);
         }
+        // 结点局部坐标轴：解是局部系的，恢复结果前逐结点旋回**全局**
+        self.assembly.expand_to_global(&mut solution);
         self.solves.set(self.solves.get() + 1);
 
         // ---- 4. 反力 / 弹簧力 / MPC 约束力 / 逐单元端力
@@ -1314,6 +1771,8 @@ fn solve_with_block_amg(
         mpc: _,
         mpc_rows: _,
         dof_in_system: _,
+        // 结点局部坐标轴相关的字段只经 `assembly.xxx` 读取（不在各求解路径里解构）
+        ..
     } = assembly;
     let (n, ns) = (*n, *ns);
     let t_total = Instant::now();
@@ -1400,6 +1859,8 @@ fn solve_with_block_amg(
     for (si, &gi) in sys_to_dof.iter().enumerate() {
         solution[gi] = x[si];
     }
+    // 结点局部坐标轴：解是局部系的，恢复结果前逐结点旋回**全局**
+    assembly.expand_to_global(&mut solution);
 
     // 反力 / 弹簧力 / MPC 约束力 / 逐单元端力：与直接法完全一致
     let (reactions, spring_forces, element_forces, mpc_forces) =
@@ -1437,6 +1898,9 @@ fn solve_with_block_amg(
 /// 消元后的 `K'` 还改变了自由度个数，模态振型回代也需要额外展开。
 /// 因此模型含 MPC 时显式报 `NOT_IMPLEMENTED`，而不是静默忽略约束。
 pub fn assemble_for_modal(model: &Model) -> Result<crate::modal::ModalAssembly> {
+    // 结点局部坐标轴：模态 / 屈曲 / 瞬态 / P-Δ 的 K、M 都按**全局**振型建立，
+    // 局部轴会改变特征向量方向与几何刚度的一致性 —— fail-closed，显式拒绝。
+    ensure_no_node_axes(model)?;
     crate::mpc::ensure_no_mpc(model)?;
     let asm = assemble(model, &Loads::new(), 0.0)?;
     let Assembly {
@@ -1524,6 +1988,8 @@ fn solve_with_assembly(
         mpc: _,
         mpc_rows: _,
         dof_in_system: _,
+        // 结点局部坐标轴相关的字段只经 `assembly.xxx` 读取（不在各求解路径里解构）
+        ..
     } = assembly;
     let n = *n;
     let ns = *ns;
@@ -1697,6 +2163,8 @@ fn solve_with_assembly(
     if let Some(red) = &assembly.mpc {
         red.expand(&mut solution);
     }
+    // 结点局部坐标轴：解是局部系的，恢复结果前逐结点旋回**全局**
+    assembly.expand_to_global(&mut solution);
 
     // ---- 6. 反力 / 弹簧力 / MPC 约束力 / 逐单元端力（统一口径，见 recover_results）
     let (reactions, spring_forces, element_forces, mpc_forces) =

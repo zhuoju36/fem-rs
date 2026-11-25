@@ -580,6 +580,10 @@ fn solve_static_nonlinear_impl(
     let t0 = Instant::now();
     let n = model.n_dofs();
 
+    // 结点局部坐标轴：Newton 装配/残差写在**全局**自由度上，局部轴目前只在线性
+    // 静力里实现 —— 显式拒绝（fail-closed），绝不静默按全局轴算错。
+    crate::analysis::ensure_no_node_axes(model)?;
+
     // 弹簧支座 + 位移约束的防御性断言（Model API 已双向拒绝，这里守住求解入口）
     check_spring_constraint_conflicts(model)?;
 

@@ -129,6 +129,12 @@ pub struct Model {
     /// `constraint[node_position][comp]`：`Some(v)` 表示该自由度被约束为 `v`
     /// （`v = 0` 即普通固定；非零即**指定位移**，用于沉降/温度/patch test）
     constraint: Vec<Vec<Option<f64>>>,
+    /// **结点局部坐标轴**：`node_axes[pos] = Some(A)` 时，`A` 的三行分别是
+    /// 局部 `x / y / z` 轴在**全局**坐标系中的方向（单位、正交、右手）；
+    /// `None` = 该结点用全局坐标轴（缺省，既有模型逐位不变）。
+    ///
+    /// 语义与能力边界见 [`Model::set_node_axes`]。
+    node_axes: Vec<Option<[[f64; 3]; 3]>>,
     /// `spring[node_position][comp]`：该自由度到地面（支座）的弹簧刚度
     /// （平动 N/m，转动 N·m/rad）；`0` = 无弹簧。同一自由度多次添加按**并联**累加。
     spring: Vec<Vec<f64>>,
@@ -164,6 +170,7 @@ impl Model {
             nodal_mass: Vec::new(),
             constraint: Vec::new(),
             spring: Vec::new(),
+            node_axes: Vec::new(),
             mpcs: Vec::new(),
         }
     }
@@ -226,6 +233,7 @@ impl Model {
             nodal_mass: Vec::new(),
             constraint: Vec::new(),
             spring: Vec::new(),
+            node_axes: Vec::new(),
             mpcs: Vec::new(),
         })
     }
@@ -257,6 +265,7 @@ impl Model {
         self.nodal_mass.push(vec![0.0; self.ndf]);
         self.constraint.push(vec![None; self.ndf]);
         self.spring.push(vec![0.0; self.ndf]);
+        self.node_axes.push(None);
         Ok(())
     }
 
@@ -272,6 +281,120 @@ impl Model {
     pub fn node(&self, pos: usize) -> &Node {
         &self.nodes[pos]
     }
+
+    // ======================================================================
+    // 结点局部坐标轴（斜向约束 / 斜向弹簧 / 斜向结点荷载）
+    // ======================================================================
+
+    /// 设置结点的**局部坐标轴**：`axes` 的三行分别是局部 `x / y / z` 轴在
+    /// **全局**坐标系中的方向余弦。
+    ///
+    /// ```text
+    ///   axes[i] = 局部第 i 轴在全局中的单位方向向量
+    ///   u_local = axes · u_global       （投影：全局 → 局部）
+    ///   u_global = axesᵀ · u_local      （合成：局部 → 全局）
+    /// ```
+    ///
+    /// # 语义（只影响**线性静力**）
+    ///
+    /// 设置后该结点的以下量都按**局部系**解释：
+    ///
+    /// * [`Model::set_constraint`] / [`Model::fix`] 的 `comp` 与 `value`
+    ///   （`comp = 0/1/2` 分别是沿局部 `x/y/z` 方向）；
+    /// * [`Model::add_spring`] 的 `comp` 与 `k`（弹簧沿局部方向连到地面）；
+    /// * 装配时单元刚度块旋到局部系：`K_ab' = R_a·K_ab·R_bᵀ`。
+    ///
+    /// **结点集中荷载**（[`crate::analysis::Loads`]）仍按**全局**分量给出
+    /// （既有契约不变），装配时转成局部 `f_local = R·f_global`；**反力**仍按
+    /// **全局**分量输出。
+    ///
+    /// # 旋转块 `R`（按 `ndf` 与几何维数 `dim`）
+    ///
+    /// | 模型 | `R` |
+    /// |------|-----|
+    /// | `ndf = 2`（平面平动） | `axes` 左上 2×2 |
+    /// | `ndf = 3` 且 `dim = 2`（2D 框架 `(u,v,θz)`） | `diag(2×2, 1)`：转角不随平动转 |
+    /// | `ndf = 3` 且 `dim = 3`（3D 平动 / 桁架） | `axes` 3×3 |
+    /// | `ndf = 6`（3D 框架 / 壳） | `blockdiag(axes, axes)`：平动与转动一起转 |
+    ///
+    /// 其它 `ndf`（1、4、5、7…）没有确定的旋转语义，显式报 `INVALID_MODEL`。
+    ///
+    /// ⚠️ `Model::new(3)` 推得 `dim = 3`（旧行为），因此按 **3D 平动**处理
+    /// （与桁架 `comps = [0,1,2]` 一致）：旋转块是完整 3×3。2D 框架
+    /// `(u, v, θz)` 请用 [`Model::new_with_dim`]`(3, 2)` 显式声明 2D 几何，
+    /// 此时旋转块取 `diag(2×2, 1)`，`θz` 不随平移旋转（见上表）。
+    ///
+    /// # 校验（失败返回 `INVALID_MODEL`，消息含结点号与原因）
+    ///
+    /// * 9 个分量全部有限；
+    /// * 三行都是单位向量（`|‖r_i‖ − 1| ≤ 1e-9`）；
+    /// * 两两正交（`|r_i·r_j| ≤ 1e-9`）；
+    /// * 右手系（`det ≈ +1`，`|det − 1| ≤ 1e-9`）；左手系（`det ≈ −1`）被拒绝。
+    ///
+    /// # 能力边界（**fail-closed**）
+    ///
+    /// 局部轴只在**线性静力**（[`crate::analysis::solve_linear`] 及其 LDLᵀ /
+    /// 迭代 / 复用分解变体）里实现。模态、屈曲、瞬态、非线性、弧长法、施工
+    /// 阶段、P-Δ、影响线在检测到任一结点有局部轴时**显式报
+    /// `NOT_IMPLEMENTED`**，不会静默按全局轴算出错误结果。模型同时含 MPC 时
+    /// 线性静力也拒绝（MPC 方程写在全局自由度上，与局部系装配的自由度基不一致）。
+    ///
+    /// `axes` 恰为单位矩阵时在装配层等价于"全局轴"（跳过旋转，数值逐位不变），
+    /// 但 [`Model::has_node_axes`] 仍为 `true`，非静力路径仍会拒绝 —— 要恢复
+    /// 全部分析能力请用 [`Model::clear_node_axes`]。
+    ///
+    /// # 示例
+    ///
+    /// ```
+    /// # use fem_core::model::Model;
+    /// let mut m = Model::new(2);
+    /// m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    /// // 局部 x 轴转到 45°（斜面的法向），y 轴为其切向
+    /// let s = std::f64::consts::FRAC_1_SQRT_2;
+    /// m.set_node_axes(1, [[s, s, 0.0], [-s, s, 0.0], [0.0, 0.0, 1.0]])
+    ///     .unwrap();
+    /// assert!(m.has_node_axes());
+    /// assert_eq!(m.node_axes(0).unwrap()[0], [s, s, 0.0]);
+    /// m.clear_node_axes(1).unwrap();
+    /// assert!(!m.has_node_axes());
+    /// ```
+    pub fn set_node_axes(&mut self, node: u32, axes: [[f64; 3]; 3]) -> Result<()> {
+        let pos = self.node_pos(node)?;
+        if !matches!(self.ndf, 2 | 3 | 6) {
+            return Err(FemError::Invalid(format!(
+                "节点 {node} 的局部坐标轴目前只支持 ndf = 2（平面平动）/ 3（3D 平动或 \
+                 2D 框架）/ 6（3D 框架），当前模型 ndf = {}：该自由度配置无法表达\
+                 一个可旋转的结点坐标系",
+                self.ndf
+            )));
+        }
+        validate_node_axes(node, &axes)?;
+        self.node_axes[pos] = Some(axes);
+        Ok(())
+    }
+
+    /// 清除结点的局部坐标轴（恢复全局坐标轴）。
+    ///
+    /// 结点从未设置过局部轴时也返回 `Ok(())`（幂等）；结点不存在报
+    /// `UNKNOWN_NODE`。
+    pub fn clear_node_axes(&mut self, node: u32) -> Result<()> {
+        let pos = self.node_pos(node)?;
+        self.node_axes[pos] = None;
+        Ok(())
+    }
+
+    /// 按内部位置读取结点局部坐标轴（`None` = 全局；行 = 局部轴在全局中的方向）。
+    pub fn node_axes(&self, pos: usize) -> Option<[[f64; 3]; 3]> {
+        self.node_axes[pos]
+    }
+
+    /// 是否有**任何**结点设置了局部坐标轴。
+    ///
+    /// 非静力分析入口用它做 **fail-closed** 能力判断（见 [`Model::set_node_axes`]）。
+    pub fn has_node_axes(&self) -> bool {
+        self.node_axes.iter().any(|a| a.is_some())
+    }
+
 
     /// 添加单元。
     pub fn add_element(&mut self, element: Box<dyn Element>) -> Result<()> {
@@ -332,6 +455,10 @@ impl Model {
     /// 施加位移约束（约束值为 0）。`comps` 为该节点要约束的自由度分量。
     ///
     /// 等价于对每个分量调用 [`Model::set_constraint`]`(node, c, 0.0)`。
+    ///
+    /// 结点设了局部坐标轴（[`Model::set_node_axes`]）时，`comps` 按该结点
+    /// **局部系**解释：`comp = 0/1/2` 分别是沿局部 `x/y/z` 方向，斜向支座就用
+    /// 这一条表达（例如 45° 斜面滚动支座 = 约束局部 `x'`）。
     pub fn fix(&mut self, node: u32, comps: &[usize]) -> Result<()> {
         for &c in comps {
             self.set_constraint(node, c, 0.0)?;
@@ -344,6 +471,10 @@ impl Model {
     /// 语义：该自由度的位移被**强约束**为 `value`（沿该分量的**全局正方向**；
     /// 竖向沉降若定义"向下为正"，调用方需自行取负号 —— 例如全局 Z 向上时
     /// 沉降 `δ > 0`（向下）应传 `-δ`）。
+    ///
+    /// 结点设了局部坐标轴时（[`Model::set_node_axes`]），`comp` 与 `value` 都按
+    /// 该结点**局部系**解释（`value` 是沿局部方向的分量）。求解结果
+    /// `LinearResult::displacements` 仍按**全局**分量输出。
     ///
     /// `value = 0` 与 [`Model::fix`] 完全等价（`fix` 就是它的 `value = 0` 特例）。
     /// 同一自由度重复调用**覆盖**旧值（不是叠加）。
@@ -413,6 +544,10 @@ impl Model {
     /// 弹簧只增加刚度（装配时加到该自由度的对角），**不影响质量**；
     /// 它也不是单元，不产生 `f_int` —— 见 `LinearResult::reactions` /
     /// `LinearResult::spring_forces` 的符号说明。
+    ///
+    /// 结点设了局部坐标轴时（[`Model::set_node_axes`]），`comp` 与 `k` 按该结点
+    /// **局部系**解释：弹簧沿该局部方向连到地面（装配时加在局部系方程组的对角，
+    /// 等价于全局刚度 `K_s = Rᵀ·diag(k)·R`）。
     ///
     /// 与 **MPC** 的关系：允许同一自由度既挂弹簧又是 MPC 从自由度。消元时
     /// 弹簧刚度随该自由度一起被凝聚到主自由度（`TᵀKT` 里本来就有这一项），
@@ -599,4 +734,63 @@ impl Model {
         }
         Ok(())
     }
+}
+
+/// 结点局部坐标轴的**数值校验**（[`Model::set_node_axes`] 的唯一入口）。
+///
+/// 容差统一取 `1e-9`（单位、正交、右手同口径）：
+///
+/// * 任一分量非有限 → `INVALID_MODEL`（先查，避免 NaN 传染到模长/行列式）；
+/// * 某行模长偏离 1 超过 `1e-9` → `INVALID_MODEL`（缩放/未归一化方向）；
+/// * 两行点积的绝对值超过 `1e-9` → `INVALID_MODEL`（非正交，会扭曲刚度）；
+/// * 行列式（混合积 `r0·(r1×r2)`）偏离 `+1` 超过 `1e-9`：`≈ −1` 说明是
+///   **左手系**（镜像），其余说明三行不构成右手单位正交基。
+fn validate_node_axes(node: u32, axes: &[[f64; 3]; 3]) -> Result<()> {
+    const TOL: f64 = 1e-9;
+    const AXIS: [&str; 3] = ["x", "y", "z"];
+    for (i, row) in axes.iter().enumerate() {
+        for (j, v) in row.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(FemError::Invalid(format!(
+                    "节点 {node} 的局部坐标轴第 {i} 行（局部 {}）第 {j} 个分量不是有限值：{v}",
+                    AXIS[i]
+                )));
+            }
+        }
+    }
+    for (i, row) in axes.iter().enumerate() {
+        let n = (row[0] * row[0] + row[1] * row[1] + row[2] * row[2]).sqrt();
+        if (n - 1.0).abs() > TOL {
+            return Err(FemError::Invalid(format!(
+                "节点 {node} 的局部坐标轴第 {i} 行（局部 {}）不是单位向量：\
+                 模 = {n:.12e}，应为 1（容差 {TOL:.0e}）。请传方向余弦（单位向量）",
+                AXIS[i]
+            )));
+        }
+    }
+    for (i, j) in [(0usize, 1usize), (0, 2), (1, 2)] {
+        let d = axes[i][0] * axes[j][0] + axes[i][1] * axes[j][1] + axes[i][2] * axes[j][2];
+        if d.abs() > TOL {
+            return Err(FemError::Invalid(format!(
+                "节点 {node} 的局部坐标轴第 {i} 行（局部 {}）与第 {j} 行（局部 {}）\
+                 不正交：点积 = {d:.12e}，应为 0（容差 {TOL:.0e}）",
+                AXIS[i], AXIS[j]
+            )));
+        }
+    }
+    let det = axes[0][0] * (axes[1][1] * axes[2][2] - axes[1][2] * axes[2][1])
+        - axes[0][1] * (axes[1][0] * axes[2][2] - axes[1][2] * axes[2][0])
+        + axes[0][2] * (axes[1][0] * axes[2][1] - axes[1][1] * axes[2][0]);
+    if (det - 1.0).abs() > TOL {
+        let hint = if (det + 1.0).abs() <= TOL {
+            "这是**左手系**（镜像）。局部坐标轴必须是右手系：可把局部 y 或 z 轴反向"
+        } else {
+            "三行不构成右手单位正交基（行向量需两两正交且线性无关）"
+        };
+        return Err(FemError::Invalid(format!(
+            "节点 {node} 的局部坐标轴不是右手系：行列式 = {det:.12e}，应为 +1\
+             （容差 {TOL:.0e}）。{hint}"
+        )));
+    }
+    Ok(())
 }
