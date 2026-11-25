@@ -15,6 +15,11 @@ use crate::mpc::MpcReduction;
 
 /// 荷载集合：`(节点号, 自由度分量) -> 荷载值`。
 ///
+/// **方向口径**：`(node, comp)` 与数值始终是**全局**分量 —— 即使结点设了局部
+/// 坐标轴（[`crate::model::Model::set_node_axes`]），结点荷载也**不**按局部系
+/// 解释；装配时内核把它转成局部右端项（`f_local = R·f_global`），
+/// `LinearResult::displacements` / `reactions` 仍按全局分量输出。
+///
 /// ⚠️ 这是 `HashMap`：`insert` 是**覆盖**。要在同一自由度上表达多个来源的
 /// 荷载之和（内核装配口径就是 `f_applied[d] += value`），必须用
 /// `*loads.entry(key).or_insert(0.0) += v`，不要连续 `insert` 两次。
@@ -367,7 +372,10 @@ pub(crate) fn spring_forces(model: &Model, u: &[f64]) -> Vec<f64> {
 #[derive(Debug, Clone)]
 pub struct LinearResult {
     /// 全局位移（长度 = 总自由度数；被剔除的自由度置 0，其值无物理意义；
-    /// 指定位移（沉降）自由度上就是指定的约束值）
+    /// 指定位移（沉降）自由度上就是指定的约束值旋转到全局后的分量）。
+    ///
+    /// 结点局部坐标轴存在时，方程组建在结点局部系上；**这里已经旋回全局**
+    /// （`u_global = Rᵀ·u_local`），调用方无需自己转换。
     pub displacements: Vec<f64>,
     /// **支座对结构的作用力**（长度 = 总自由度数）。
     ///
@@ -375,6 +383,11 @@ pub struct LinearResult {
     /// * **弹簧支座自由度**：同样为 `R = Σ f_int − F_applied`，由节点平衡可化简为
     ///   `R = −k·u`（地面通过弹簧作用在结构上的力）；
     /// * 其余自由度为 0。
+    ///
+    /// **结点局部坐标轴**：反力按**全局分量**输出。约束/弹簧沿局部方向时，支座
+    /// 反力的全局分量会落在同一结点的**多个**自由度上（例如 45° 斜支座的反力
+    /// `(P, P, 0)`）。此时该结点只要有任何支座，整个结点的每个全局分量都是
+    /// `Σ f_int − F_applied`（自由分量上该差值理论上为 0）。
     ///
     /// ## `R = Σ f_int − F_applied` 的推导（含指定位移）
     ///
@@ -449,6 +462,10 @@ pub fn solve_linear(model: &Model, loads: &Loads) -> Result<LinearResult> {
 /// 静力线性分析。
 ///
 /// `gravity` > 0 时计入单元自重（按材料密度与截面面积）。
+///
+/// **结点局部坐标轴**是线性静力的唯一支持入口：约束/弹簧按局部系、结点荷载
+/// 按全局输入（装配转局部）、位移与反力按全局输出。其它分析类型在检测到局部轴
+/// 时显式 `NOT_IMPLEMENTED`（见 [`ensure_no_node_axes`]）。
 ///
 /// 流程：自由度状态分析（端部释放 / 无人使用的自由度剔除）→ 装配 COO →
 /// 施加约束 → 转 CSC → 稀疏 LU 符号分析 + 数值分解 → 回代 → 由单元内力计算反力。
@@ -928,6 +945,22 @@ pub(crate) fn ensure_no_node_axes(model: &Model) -> Result<()> {
 
 
 /// 装配：遍历单元，累加刚度、等效节点荷载、自重与集中质量。
+///
+/// # 结点局部坐标轴
+///
+/// 结点设了 [`crate::model::Model::set_node_axes`] 时，方程组建在**结点局部系**
+/// 上（否则斜向约束无法表达）：
+///
+/// ```text
+///   K_ab' = R_a · K_ab · R_bᵀ                  （单元刚度块旋到局部）
+///   f_local = R · f_global                     （结点荷载：全局输入 → 局部方程组）
+///   u_local = 局部解，求解后 u_global = Rᵀ·u_local 交给结果恢复
+///   K_s    = diag(k) 直接加到局部对角            （弹簧沿局部方向）
+/// ```
+///
+/// 无局部轴（或轴恰为单位矩阵）的结点 `R = I`：**跳过乘法而不是乘单位矩阵**，
+/// 保证既有模型装配值**逐位不变**。恢复结果（反力/弹簧力/单元端力）一律按
+/// **全局**分量输出。
 fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
     model.check_release_consistency()?;
     let n = model.n_dofs();

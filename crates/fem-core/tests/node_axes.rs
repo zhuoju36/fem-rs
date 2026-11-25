@@ -226,8 +226,9 @@ fn identity_axes_are_bitwise_identical_to_no_axes() {
 // 3. 轴线旋转等价性：构件沿 X + 45° 轴 ⟺ 整体转 45° + 全局轴
 // ==========================================================================
 
-/// 模型 A：构件沿 +X，结点 2 用 45° 局部轴 —— 约束**局部 x'**（斜支座），
-/// **局部 y'** 挂弹簧，全局荷载 `(0, −P, 0)`。
+/// 模型 A：构件沿 +X，**两个结点都用同一个 45° 局部轴**（两端都转，才能覆盖
+/// `K_ab' = R_a·K_ab·R_bᵀ` 的**双边**旋转块）—— 约束结点 2 的**局部 x'**
+/// （斜支座），**局部 y'** 挂弹簧，全局荷载 `(0, −P, 0)`。
 ///
 /// 模型 B：把模型 A **整体绕 Z 旋转**（几何 `x_B = R·x_A`、荷载 `f_B = R·f_A`、
 /// 支座/弹簧方向一起转）—— 局部轴恰好变成全局基，于是 `u_B = R·u_A`、
@@ -244,8 +245,11 @@ fn rotated_model_equivalence_45deg() {
     ma.add_node(2, [l, 0.0, 0.0]).unwrap();
     ma.add_element(Box::new(Frame2D::new(1, [1, 2], e, a, i)))
         .unwrap();
-    ma.fix(1, &[0, 1, 2]).unwrap();
+    // 两个结点都用 45° 轴：结点 1 全固定（对所有方向都是固定），但单元刚度块
+    // 在**两端**都旋到局部系，覆盖 K_ab' 的双边变换。
+    ma.set_node_axes(1, ax).unwrap();
     ma.set_node_axes(2, ax).unwrap();
+    ma.fix(1, &[0, 1, 2]).unwrap();
     ma.fix(2, &[0]).unwrap(); // 沿局部 x' 的斜支座
     ma.add_spring(2, 1, ks).unwrap(); // 沿局部 y' 的弹簧
     let mut la = Loads::new();
