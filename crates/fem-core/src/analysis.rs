@@ -637,16 +637,25 @@ impl Assembly {
     /// * 有 MPC：`f_mpc + Tᵀ·extra`（`f_mpc` 已含基准荷载的 `Tᵀ(f − K·g)`）。
     ///
     /// `extra` 始终按**全局**分量传入（既有契约）；旋转只发生在右端项组装处。
-    fn load_rhs(&self, extra: &[f64]) -> Vec<f64> {
+    fn load_rhs(&self, extra: &[f64]) -> Result<Vec<f64>> {
         if self.has_axes {
             let extra_local = rotate_dof_to_local(&self.rot, self.ndf, extra);
+            // 防御：旋转后的追加荷载若落到"不进入方程组"的自由度上会被静默丢掉
+            for (d, v) in extra_local.iter().enumerate() {
+                if *v != 0.0 && !self.dof_in_system[d] {
+                    return Err(FemError::Invalid(format!(
+                        "追加荷载旋转到结点局部系后落在无效自由度 d={d} 上：\
+                         该自由度被端部释放或无任何单元使用。请检查局部轴方向与单元覆盖的分量"
+                    )));
+                }
+            }
             let mut out = vec![0.0f64; self.n];
             for gi in 0..self.n {
                 out[gi] = self.f_applied_local[gi] + extra_local[gi] + self.f_equiv_local[gi];
             }
-            return out;
+            return Ok(out);
         }
-        match &self.mpc {
+        Ok(match &self.mpc {
             None => {
                 let mut out = vec![0.0f64; self.n];
                 for gi in 0..self.n {
@@ -667,7 +676,7 @@ impl Assembly {
                 }
                 out
             }
-        }
+        })
     }
 
     /// 把**局部系**解向量逐结点旋回**全局**（无轴时是空操作）。
@@ -1623,7 +1632,7 @@ impl FactoredSystem {
         for (d, e) in extra.iter().enumerate() {
             f_applied[d] += *e;
         }
-        let load_rhs = self.assembly.load_rhs(&extra);
+        let load_rhs = self.assembly.load_rhs(&extra)?;
         let mut rhs = vec![0.0f64; self.ns];
         for (si, &gi) in self.assembly.sys_to_dof.iter().enumerate() {
             rhs[si] = match self.assembly.prescribed[gi] {
