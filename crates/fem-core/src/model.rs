@@ -467,6 +467,24 @@ impl Model {
         Ok(())
     }
 
+    /// **P4.1 入口门禁**：模型含纯板/纯膜（`plate4` / `membrane4`）时拒绝
+    /// 非"线性静力 + 模态"的分析路径，并点名单元与替代方案。
+    ///
+    /// 返回 `NOT_IMPLEMENTED`（不是静默降级成 `shell4`，也不是到求解器才崩）。
+    pub(crate) fn ensure_no_plate_or_membrane(&self, analysis: &str) -> Result<()> {
+        for el in &self.elements {
+            if el.is_plate_or_membrane() {
+                return Err(crate::error::FemError::NotImplementedOwned(format!(
+                    "{analysis} 不支持 plate4/membrane4（单元 {}）：P4.1 只交付\
+                     轴对齐面的**线性静力与模态**。请改用 shell4（完整壳），或等待\
+                     P4.2（倾斜面方向约束 / 共旋板膜 / 屈曲 / 时程 / 非线性）",
+                    el.id()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// 设置指定单元的**局部线性分布荷载**（两端集度 `q1 → q2`）。
     ///
     /// 建模层用它实现"先添加单元、再设荷载"（如 wasm 的 `setFrameLoad`），
