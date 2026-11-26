@@ -14,6 +14,7 @@ pub mod frame3d_plastic;
 pub mod hex8_j2;
 pub mod hex8_tl;
 pub mod link;
+pub mod plate_membrane;
 pub mod shell3;
 pub mod shell4;
 pub mod shell4_corotational;
@@ -60,6 +61,25 @@ pub trait Element: std::fmt::Debug {
     /// 例如：2D 框架 `[0, 1, 2]`（u, v, θz）；2D 斜杆 `[0, 1]`；3D 框架 `[0..5]`。
     /// 允许不同单元在同一模型里使用不同的自由度集合（模型级 `ndf` 取最大值）。
     fn comps(&self) -> &[usize];
+
+    /// **被该单元声明为"无刚度"的全局自由度分量**（P4.1 纯板/纯膜）。
+    ///
+    /// 用于装配层的零刚度自动约束：返回的每个全局分量在该单元的局部系里
+    /// 精确没有刚度贡献。默认返回空（既有单元不触发自动约束，语义不变）。
+    ///
+    /// 只有轴对齐的纯板/纯膜返回非空；倾斜/翘曲面在单元构造/装配时显式报
+    /// `INCLINED_SURFACE_NOT_SUPPORTED`，不会走到这里。
+    fn suppressed_global_comps(&self, _ctx: &ElemCtx) -> Result<Vec<usize>> {
+        Ok(Vec::new())
+    }
+
+    /// 是否为 **P4.1 的纯板/纯膜**（`plate4` / `membrane4`）。
+    ///
+    /// 这类单元只支持**线性静力 + 模态**；非线性/屈曲/P-Δ/时程/施工阶段入口
+    /// 据此显式报 `NOT_IMPLEMENTED`（不静默降级为 shell4）。默认 `false`。
+    fn is_plate_or_membrane(&self) -> bool {
+        false
+    }
 
     /// 该单元对**模型**的语义要求（默认：无要求）。
     ///
