@@ -106,6 +106,18 @@ pub trait Element: std::fmt::Debug {
         false
     }
 
+    /// **实体单元应力恢复**（P5.1；默认 `None` = 该单元不是实体单元）。
+    ///
+    /// 由 [`crate::Model::solid_stresses`] 逐单元调用；只有 `Hex8` / `Tet4`
+    /// 返回 `Some`。分量顺序 `[σxx,σyy,σzz,τxy,τyz,τzx]`（Pa，拉为正）、
+    /// 积分点与 Jacobian 退化处理见 [`crate::solid_stress`]。
+    fn recover_solid_stress(
+        &self,
+        _ctx: &ElemCtx,
+    ) -> Result<Option<crate::solid_stress::SolidElementStress>> {
+        Ok(None)
+    }
+
     /// 该单元对**模型**的语义要求（默认：无要求）。
     ///
     /// 由 [`crate::model::Model::add_element`] 在添加单元时调用，实现**建模期早失败**。

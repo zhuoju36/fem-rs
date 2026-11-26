@@ -55,6 +55,30 @@ const GAUSS2: [(f64, f64, f64); 4] = [
     (-GP2, GP2, 1.0),
 ];
 
+/// hex8 的 8 个结点参数坐标 `(ξ,η,ζ)`（顺序 = `nodes` 顺序）。
+const HEX_SIGNS: [(f64, f64, f64); 8] = [
+    (-1.0, -1.0, -1.0),
+    (1.0, -1.0, -1.0),
+    (1.0, 1.0, -1.0),
+    (-1.0, 1.0, -1.0),
+    (-1.0, -1.0, 1.0),
+    (1.0, -1.0, 1.0),
+    (1.0, 1.0, 1.0),
+    (-1.0, 1.0, 1.0),
+];
+
+/// 2×2×2 Gauss 点（权重均为 1；**顺序必须与刚度积分一致**，应力恢复复用）。
+pub(crate) const HEX_GAUSS8: [(f64, f64, f64); 8] = [
+    (-GP2, -GP2, -GP2),
+    (-GP2, -GP2, GP2),
+    (-GP2, GP2, -GP2),
+    (-GP2, GP2, GP2),
+    (GP2, -GP2, -GP2),
+    (GP2, -GP2, GP2),
+    (GP2, GP2, -GP2),
+    (GP2, GP2, GP2),
+];
+
 /// 由行列式求逆（2×2）。
 #[inline]
 fn inv2(j11: f64, j12: f64, j21: f64, j22: f64) -> (f64, f64, f64, f64, f64) {
@@ -452,18 +476,8 @@ impl Hex8 {
     }
 
     fn jacobian(&self, ctx: &ElemCtx, xi: f64, eta: f64, zeta: f64) -> Result<([f64; 9], f64)> {
-        let signs = [
-            (-1.0, -1.0, -1.0),
-            (1.0, -1.0, -1.0),
-            (1.0, 1.0, -1.0),
-            (-1.0, 1.0, -1.0),
-            (-1.0, -1.0, 1.0),
-            (1.0, -1.0, 1.0),
-            (1.0, 1.0, 1.0),
-            (-1.0, 1.0, 1.0),
-        ];
         let mut j = [0.0f64; 9];
-        for (i, s) in signs.iter().enumerate() {
+        for (i, s) in HEX_SIGNS.iter().enumerate() {
             let dxi = s.0 * (1.0 + s.1 * eta) * (1.0 + s.2 * zeta) / 8.0;
             let deta = s.1 * (1.0 + s.0 * xi) * (1.0 + s.2 * zeta) / 8.0;
             let dzeta = s.2 * (1.0 + s.0 * xi) * (1.0 + s.1 * eta) / 8.0;
@@ -486,6 +500,41 @@ impl Hex8 {
             )));
         }
         Ok((inv, det.abs()))
+    }
+
+    /// 参数点 `(xi, eta, zeta)` 处的应变-位移矩阵 `B`（6×24，行主序）与
+    /// Jacobian 行列式 `|J|`（Gauss 权重因子）。
+    ///
+    /// **刚度装配与应力恢复共用本方法**：保证两者使用逐位相同的形函数导数，
+    /// 不会出现"刚度用一套 B、应力用另一套"的静默不一致。
+    pub(crate) fn b_matrix(
+        &self,
+        ctx: &ElemCtx,
+        xi: f64,
+        eta: f64,
+        zeta: f64,
+    ) -> Result<([f64; 144], f64)> {
+        let (inv, det) = self.jacobian(ctx, xi, eta, zeta)?;
+        let mut b = [0.0f64; 144];
+        for (i, s) in HEX_SIGNS.iter().enumerate() {
+            let dxi = s.0 * (1.0 + s.1 * eta) * (1.0 + s.2 * zeta) / 8.0;
+            let deta = s.1 * (1.0 + s.0 * xi) * (1.0 + s.2 * zeta) / 8.0;
+            let dzeta = s.2 * (1.0 + s.0 * xi) * (1.0 + s.1 * eta) / 8.0;
+            let dnx = inv[0] * dxi + inv[1] * deta + inv[2] * dzeta;
+            let dny = inv[3] * dxi + inv[4] * deta + inv[5] * dzeta;
+            let dnz = inv[6] * dxi + inv[7] * deta + inv[8] * dzeta;
+            let c = 3 * i;
+            b[0 * 24 + c] = dnx;
+            b[1 * 24 + c + 1] = dny;
+            b[2 * 24 + c + 2] = dnz;
+            b[3 * 24 + c] = dny;
+            b[3 * 24 + c + 1] = dnx;
+            b[4 * 24 + c + 1] = dnz;
+            b[4 * 24 + c + 2] = dny;
+            b[5 * 24 + c] = dnz;
+            b[5 * 24 + c + 2] = dnx;
+        }
+        Ok((b, det))
     }
 }
 
@@ -515,6 +564,13 @@ impl Element for Hex8 {
         true
     }
 
+    fn recover_solid_stress(
+        &self,
+        ctx: &ElemCtx,
+    ) -> Result<Option<crate::solid_stress::SolidElementStress>> {
+        Ok(Some(crate::solid_stress::hex8_stress(self, ctx)?))
+    }
+
     /// 实体单元只接受 `ndf = 3`（纯实体）或 `ndf = 6`（与框架/壳混合）。
     ///
     /// `ndf = 4/5` 无法表达实体（3 平动）或实体-框架混合（6 分量）的自由度
@@ -535,52 +591,17 @@ impl Element for Hex8 {
         let d = d_solid(self.e, self.nu);
         let n = 24;
         let mut k = vec![0.0; n * n];
-        let signs = [
-            (-1.0, -1.0, -1.0),
-            (1.0, -1.0, -1.0),
-            (1.0, 1.0, -1.0),
-            (-1.0, 1.0, -1.0),
-            (-1.0, -1.0, 1.0),
-            (1.0, -1.0, 1.0),
-            (1.0, 1.0, 1.0),
-            (-1.0, 1.0, 1.0),
-        ];
-        for &gx in &[-GP2, GP2] {
-            for &gy in &[-GP2, GP2] {
-                for &gz in &[-GP2, GP2] {
-                    let (inv, det) = self.jacobian(ctx, gx, gy, gz)?;
-                    // B（6×24）
-                    let mut b = [0.0f64; 144];
-                    for (i, s) in signs.iter().enumerate() {
-                        let dxi = s.0 * (1.0 + s.1 * gy) * (1.0 + s.2 * gz) / 8.0;
-                        let deta = s.1 * (1.0 + s.0 * gx) * (1.0 + s.2 * gz) / 8.0;
-                        let dzeta = s.2 * (1.0 + s.0 * gx) * (1.0 + s.1 * gy) / 8.0;
-                        let dnx = inv[0] * dxi + inv[1] * deta + inv[2] * dzeta;
-                        let dny = inv[3] * dxi + inv[4] * deta + inv[5] * dzeta;
-                        let dnz = inv[6] * dxi + inv[7] * deta + inv[8] * dzeta;
-                        let c = 3 * i;
-                        b[0 * 24 + c] = dnx;
-                        b[1 * 24 + c + 1] = dny;
-                        b[2 * 24 + c + 2] = dnz;
-                        b[3 * 24 + c] = dny;
-                        b[3 * 24 + c + 1] = dnx;
-                        b[4 * 24 + c + 1] = dnz;
-                        b[4 * 24 + c + 2] = dny;
-                        b[5 * 24 + c] = dnz;
-                        b[5 * 24 + c + 2] = dnx;
-                    }
-                    let wgt = det;
-                    for a in 0..n {
-                        for c in 0..n {
-                            let mut s = 0.0;
-                            for pp in 0..6 {
-                                for q in 0..6 {
-                                    s += b[pp * 24 + a] * d[pp * 6 + q] * b[q * 24 + c];
-                                }
-                            }
-                            k[a * n + c] += s * wgt;
+        for &(gx, gy, gz) in &HEX_GAUSS8 {
+            let (b, wgt) = self.b_matrix(ctx, gx, gy, gz)?;
+            for a in 0..n {
+                for c in 0..n {
+                    let mut s = 0.0;
+                    for pp in 0..6 {
+                        for q in 0..6 {
+                            s += b[pp * 24 + a] * d[pp * 6 + q] * b[q * 24 + c];
                         }
                     }
+                    k[a * n + c] += s * wgt;
                 }
             }
         }
@@ -655,6 +676,56 @@ impl Tet4 {
     }
 }
 
+impl Tet4 {
+    /// 常应变-位移矩阵 `B`（6×12，行主序）与单元体积。
+    ///
+    /// 常应变四面体只有一个积分点（重心），**刚度装配与应力恢复共用本方法**。
+    pub(crate) fn b_matrix(&self, ctx: &ElemCtx) -> Result<([f64; 72], f64)> {
+        let p = ctx.coords;
+        // Jacobian：列 = dN/dξ_i 对应的节点坐标差
+        let j = [
+            p[1][0] - p[0][0],
+            p[2][0] - p[0][0],
+            p[3][0] - p[0][0],
+            p[1][1] - p[0][1],
+            p[2][1] - p[0][1],
+            p[3][1] - p[0][1],
+            p[1][2] - p[0][2],
+            p[2][2] - p[0][2],
+            p[3][2] - p[0][2],
+        ];
+        let (inv, det) = inv3(&j);
+        if det.abs() < 1e-300 {
+            return Err(FemError::DegenerateElement(format!(
+                "tet4 {} has zero volume",
+                self.id
+            )));
+        }
+        let vol = det.abs() / 6.0;
+        // dN/dξ = [-1,1,0,0], dN/dη = [-1,0,1,0], dN/dζ = [-1,0,0,1]
+        let dxi = [-1.0, 1.0, 0.0, 0.0];
+        let deta = [-1.0, 0.0, 1.0, 0.0];
+        let dzeta = [-1.0, 0.0, 0.0, 1.0];
+        let mut b = [0.0f64; 72];
+        for i in 0..4 {
+            let dnx = inv[0] * dxi[i] + inv[1] * deta[i] + inv[2] * dzeta[i];
+            let dny = inv[3] * dxi[i] + inv[4] * deta[i] + inv[5] * dzeta[i];
+            let dnz = inv[6] * dxi[i] + inv[7] * deta[i] + inv[8] * dzeta[i];
+            let c = 3 * i;
+            b[0 * 12 + c] = dnx;
+            b[1 * 12 + c + 1] = dny;
+            b[2 * 12 + c + 2] = dnz;
+            b[3 * 12 + c] = dny;
+            b[3 * 12 + c + 1] = dnx;
+            b[4 * 12 + c + 1] = dnz;
+            b[4 * 12 + c + 2] = dny;
+            b[5 * 12 + c] = dnz;
+            b[5 * 12 + c + 2] = dnx;
+        }
+        Ok((b, vol))
+    }
+}
+
 impl Element for Tet4 {
     fn id(&self) -> u32 {
         self.id
@@ -678,6 +749,13 @@ impl Element for Tet4 {
         true
     }
 
+    fn recover_solid_stress(
+        &self,
+        ctx: &ElemCtx,
+    ) -> Result<Option<crate::solid_stress::SolidElementStress>> {
+        Ok(Some(crate::solid_stress::tet4_stress(self, ctx)?))
+    }
+
     /// 实体单元只接受 `ndf = 3` 或 `ndf = 6`，否则 `INVALID_MODEL` 点名单元与 ndf。
     fn validate_model(&self, model: &crate::model::Model) -> Result<()> {
         if !matches!(model.ndf, 3 | 6) {
@@ -692,48 +770,8 @@ impl Element for Tet4 {
     }
 
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
-        let p = ctx.coords;
-        // Jacobian：列 = dN/dξ_i 对应的节点坐标差
-        let j = [
-            p[1][0] - p[0][0],
-            p[2][0] - p[0][0],
-            p[3][0] - p[0][0],
-            p[1][1] - p[0][1],
-            p[2][1] - p[0][1],
-            p[3][1] - p[0][1],
-            p[1][2] - p[0][2],
-            p[2][2] - p[0][2],
-            p[3][2] - p[0][2],
-        ];
-        let (inv, det) = inv3(&j);
-        if det.abs() < 1e-300 {
-            return Err(FemError::DegenerateElement(format!(
-                "tet4 {} has zero volume",
-                self.id
-            )));
-        }
-        let vol = det.abs() / 6.0;
+        let (b, vol) = self.b_matrix(ctx)?;
         let d = d_solid(self.e, self.nu);
-        // dN/dξ = [-1,1,0,0], dN/dη = [-1,0,1,0], dN/dζ = [-1,0,0,1]
-        let dxi = [-1.0, 1.0, 0.0, 0.0];
-        let deta = [-1.0, 0.0, 1.0, 0.0];
-        let dzeta = [-1.0, 0.0, 0.0, 1.0];
-        let mut b = [0.0f64; 72];
-        for i in 0..4 {
-            let dnx = inv[0] * dxi[i] + inv[1] * deta[i] + inv[2] * dzeta[i];
-            let dny = inv[3] * dxi[i] + inv[4] * deta[i] + inv[5] * dzeta[i];
-            let dnz = inv[6] * dxi[i] + inv[7] * deta[i] + inv[8] * dzeta[i];
-            let c = 3 * i;
-            b[0 * 12 + c] = dnx;
-            b[1 * 12 + c + 1] = dny;
-            b[2 * 12 + c + 2] = dnz;
-            b[3 * 12 + c] = dny;
-            b[3 * 12 + c + 1] = dnx;
-            b[4 * 12 + c + 1] = dnz;
-            b[4 * 12 + c + 2] = dny;
-            b[5 * 12 + c] = dnz;
-            b[5 * 12 + c + 2] = dnx;
-        }
         let n = 12;
         let mut k = vec![0.0; n * n];
         for a in 0..n {

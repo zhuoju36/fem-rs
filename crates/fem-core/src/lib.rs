@@ -24,9 +24,11 @@ pub mod staged;
 pub mod transient;
 pub mod model;
 pub mod mpc;
+pub mod solid_stress;
 
 pub use error::{FemError, Result};
 pub use model::Model;
+pub use solid_stress::{SolidElementKind, SolidElementStress, SolidStressPoint};
 pub use mpc::{DiaphragmPlane, MultiPointConstraint};
 pub use staged::{
     solve_staged_nonlinear, StagedNonlinearOptions, StagedNonlinearResult,
