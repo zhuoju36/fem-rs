@@ -108,8 +108,8 @@ pub struct SolidElementStress {
 pub fn von_mises(sigma: &[f64; 6]) -> f64 {
     let (sx, sy, sz) = (sigma[0], sigma[1], sigma[2]);
     let (txy, tyz, tzx) = (sigma[3], sigma[4], sigma[5]);
-    0.5 * ((sx - sy).powi(2) + (sy - sz).powi(2) + (sz - sx).powi(2))
-        .mul_add(1.0, 3.0 * (txy * txy + tyz * tyz + tzx * tzx))
+    (0.5 * ((sx - sy).powi(2) + (sy - sz).powi(2) + (sz - sx).powi(2))
+        + 3.0 * (txy * txy + tyz * tyz + tzx * tzx))
         .sqrt()
 }
 
