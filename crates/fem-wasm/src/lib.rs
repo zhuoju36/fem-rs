@@ -645,6 +645,66 @@ impl FemModel {
             .map_err(to_js_error)
     }
 
+    /// **恢复所有实体单元（hex8 / tet4）的应力**（P5.1）。
+    ///
+    /// `disp` 是 [`Self::solve_static`] / [`Self::solve_static_with_gravity`] 等
+    /// 线性静力结果的 `displacements`（长度必须 = 模型总自由度数；否则
+    /// `DIMENSION_MISMATCH`）。返回 **JS 数组**，顺序 = 单元添加顺序，只含
+    /// 实体单元；字段为驼峰命名：
+    ///
+    /// ```js
+    /// const r = m.solveStatic();
+    /// const list = m.solidStresses(r.displacements);
+    /// // list[i] = {
+    /// //   element: 1,                 // 单元编号
+    /// //   kind: "hex8",               // "hex8" | "tet4"
+    /// //   points: [                   // 积分点
+    /// //     { xi, eta, zeta,          // 参数坐标（hex8 ∈ [-1,1]；
+    /// //       sigma: [σxx,σyy,σzz,τxy,τyz,τzx], // Pa，拉为正
+    /// //       vonMises },             // Pa
+    /// //     ...
+    /// //   ],
+    /// //   centroid: { xi:0, eta:0, zeta:0, sigma, vonMises }, // 参数原点代表值
+    /// // };
+    /// ```
+    ///
+    /// ## 积分点
+    ///
+    /// * `hex8`：`points.length === 8`，`2×2×2` Gauss（**与刚度积分同一套点与
+    ///   顺序**），非均匀应力下逐点不同；
+    /// * `tet4`：`points.length === 1`，常应变，参数坐标取体积重心
+    ///   `(1/4, 1/4, 1/4)`。
+    ///
+    /// `centroid` 是**另在参数原点 `(0,0,0)` 计算**的代表应力点；tet4 因常应变
+    /// 与积分点值相同。
+    ///
+    /// ## 分量与符号
+    ///
+    /// `sigma = [σxx, σyy, σzz, τxy, τyz, τzx]`，与材料矩阵的工程应变顺序
+    /// `[εx, εy, εz, γxy, γyz, γzx]` 一一对应；**拉为正**，单位 Pa（与 `e` 相同）。
+    /// von Mises：`√[½((σx−σy)²+(σy−σz)²+(σz−σx)²)+3(τxy²+τyz²+τzx²)]`。
+    ///
+    /// 退化 Jacobian（零/负体积、结点顺序写反）→ `DEGENERATE_ELEMENT`，点名单元；
+    /// 不静默返回 0 应力。
+    #[wasm_bindgen(js_name = solidStresses)]
+    pub fn solid_stresses(&self, disp: &[f64]) -> Result<js_sys::Array, wasm_bindgen::JsError> {
+        let stresses = self.inner.solid_stresses(disp).map_err(to_js_error)?;
+        let out = js_sys::Array::new();
+        for es in &stresses {
+            let obj = js_sys::Object::new();
+            js_set(&obj, "element", &JsValue::from_f64(es.element as f64))?;
+            js_set(&obj, "kind", &JsValue::from_str(es.kind.as_str()))?;
+            let points = js_sys::Array::new();
+            for p in &es.points {
+                points.push(&solid_stress_point_to_js(p)?);
+            }
+            js_set(&obj, "points", points.as_ref())?;
+            js_set(&obj, "centroid", &solid_stress_point_to_js(&es.centroid)?)?;
+            out.push(&obj);
+        }
+        Ok(out)
+    }
+
     /// 添加**空间框架单元**（2 节点，每节点 6 自由度）。
     ///
     /// 局部 x 轴沿杆轴，局部 y 轴取全局 x–y 平面内与杆轴垂直的方向。
@@ -3053,6 +3113,30 @@ fn unsupported(what: &str, hint: &str) -> wasm_bindgen::JsError {
     wasm_bindgen::JsError::new(&format!("[NOT_IMPLEMENTED] {what}；{hint}"))
 }
 
+/// 给普通 JS 对象设置一个驼峰字段（失败时转成 JsError，不 panic）。
+fn js_set(obj: &js_sys::Object, key: &str, value: &JsValue) -> Result<(), wasm_bindgen::JsError> {
+    js_sys::Reflect::set(obj, &JsValue::from_str(key), value)
+        .map(|_| ())
+        .map_err(|e| wasm_bindgen::JsError::new(&format!("设置 JS 字段 {key} 失败：{e:?}")))
+}
+
+/// 把一个实体应力点写成普通 JS 对象（驼峰字段，见 `solidStresses` 文档）。
+fn solid_stress_point_to_js(
+    p: &fem_core::SolidStressPoint,
+) -> Result<JsValue, wasm_bindgen::JsError> {
+    let obj = js_sys::Object::new();
+    js_set(&obj, "xi", &JsValue::from_f64(p.xi))?;
+    js_set(&obj, "eta", &JsValue::from_f64(p.eta))?;
+    js_set(&obj, "zeta", &JsValue::from_f64(p.zeta))?;
+    let sigma = js_sys::Array::new();
+    for v in p.sigma {
+        sigma.push(&JsValue::from_f64(v));
+    }
+    js_set(&obj, "sigma", sigma.as_ref())?;
+    js_set(&obj, "vonMises", &JsValue::from_f64(p.von_mises))?;
+    Ok(obj.into())
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(unused_imports)]
@@ -3061,6 +3145,165 @@ mod tests {
     /// wasm 与 native 走同一套内核：单杆解析解在两端一致。
     #[cfg(target_arch = "wasm32")]
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    /// **native 侧 P5.1 wasm 绑定冒烟**（`cargo test -p fem-wasm` 也会跑）：
+    ///
+    /// * `addHex8` / `addTet4` 的结尾 `density` 参数确实落到集中质量
+    ///   （Σm = ρV，density = 0 → 无质量）；
+    /// * 通过 wasm 绑定构造的实体单元，内核 `Model::solid_stresses` 给出
+    ///   单轴拉伸的精确应力（σzz = F/A，横向 ≈ 0）。
+    ///
+    /// 这里不碰 `js_sys::Array`（只能在 wasm32 里用）；JS 侧的数组/驼峰字段
+    /// 由 `scripts/smoke-solid.mjs` 端到端验证。
+    #[test]
+    fn solid_binding_density_and_stress() {
+        let (e, nu, a) = (200e9f64, 0.3f64, 1.0f64);
+        let rho = 7850.0f64;
+        let pts = [
+            [0.0, 0.0, 0.0],
+            [a, 0.0, 0.0],
+            [a, a, 0.0],
+            [0.0, a, 0.0],
+            [0.0, 0.0, a],
+            [a, 0.0, a],
+            [a, a, a],
+            [0.0, a, a],
+        ];
+        let build = |density: f64| -> FemModel {
+            let mut m = FemModel::new(3);
+            for (i, p) in pts.iter().enumerate() {
+                m.add_node(i as u32 + 1, p[0], p[1], p[2]).unwrap();
+            }
+            m.add_hex8(1, &[1, 2, 3, 4, 5, 6, 7, 8], e, nu, density)
+                .unwrap();
+            for n in 1..=4u32 {
+                m.fix_node(n, &[2]).unwrap();
+            }
+            m.fix_node(1, &[0, 1]).unwrap();
+            m.fix_node(2, &[1]).unwrap();
+            let force = 1.0e6; // σzz = F/A = 1 MPa
+            for n in 5..=8u32 {
+                m.add_load(n, 2, force / 4.0).unwrap();
+            }
+            m
+        };
+
+        let m = build(rho);
+        let r = fem_core::analysis::solve_linear(&m.inner, &m.loads).unwrap();
+        // 质量：每个平动方向的分量之和 = ρV = 7850×1（每个自由度分到 ρV/8）
+        let total_mass: f64 = r.mass.iter().step_by(3).sum();
+        let rel = (total_mass - rho * a * a * a).abs() / (rho * a * a * a);
+        assert!(
+            rel < 1e-12,
+            "hex8 质量 {total_mass} vs ρV {}",
+            rho * a * a * a
+        );
+        // 应力：σzz = 1 MPa，σxx/σyy ≈ 0
+        let s = m.inner.solid_stresses(&r.displacements).unwrap();
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].kind.as_str(), "hex8");
+        assert_eq!(s[0].points.len(), 8);
+        assert!(
+            (s[0].centroid.sigma[2] - 1.0e6).abs() / 1.0e6 < 1e-9,
+            "σzz = {}",
+            s[0].centroid.sigma[2]
+        );
+        assert!(
+            s[0].centroid.sigma[0].abs() < 1e-3 && s[0].centroid.sigma[1].abs() < 1e-3,
+            "横向应力应 ≈ 0：{:?}",
+            s[0].centroid.sigma
+        );
+
+        // density = 0 → 无质量（刚度不变）
+        let m0 = build(0.0);
+        let r0 = fem_core::analysis::solve_linear(&m0.inner, &m0.loads).unwrap();
+        assert!(r0.mass.iter().all(|&v| v == 0.0), "density=0 时质量应全 0");
+
+        // tet4：density 参数落到 ρV（V = 1/6）
+        let mut t = FemModel::new(3);
+        for (i, p) in [[0.0, 0.0, 0.0], [a, 0.0, 0.0], [0.0, a, 0.0], [0.0, 0.0, a]]
+            .iter()
+            .enumerate()
+        {
+            t.add_node(i as u32 + 1, p[0], p[1], p[2]).unwrap();
+        }
+        t.add_tet4(1, &[1, 2, 3, 4], e, nu, 3000.0).unwrap();
+        for n in 1..=4u32 {
+            t.fix_node(n, &[0, 1, 2]).unwrap();
+        }
+        let rt = fem_core::analysis::solve_linear(&t.inner, &t.loads).unwrap();
+        let total: f64 = rt.mass.iter().step_by(3).sum();
+        let expect = 3000.0 * a * a * a / 6.0;
+        assert!(
+            (total - expect).abs() / expect < 1e-12,
+            "tet4 质量 {total} vs ρV {expect}"
+        );
+        let st = t.inner.solid_stresses(&rt.displacements).unwrap();
+        assert_eq!(st[0].kind.as_str(), "tet4");
+        assert_eq!(st[0].points.len(), 1);
+        assert_eq!(st[0].points[0].xi, 0.25);
+    }
+
+    /// **wasm32 侧 solidStresses 冒烟**：返回普通 JS 数组 + 驼峰字段，
+    /// 数值与内核一致（σzz = F/A = 1 MPa）。
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test]
+    fn solid_stresses_js_array_via_wasm_api() {
+        let (e, nu, a) = (200e9f64, 0.3f64, 1.0f64);
+        let pts = [
+            [0.0, 0.0, 0.0],
+            [a, 0.0, 0.0],
+            [a, a, 0.0],
+            [0.0, a, 0.0],
+            [0.0, 0.0, a],
+            [a, 0.0, a],
+            [a, a, a],
+            [0.0, a, a],
+        ];
+        let mut m = FemModel::new(3);
+        for (i, p) in pts.iter().enumerate() {
+            m.add_node(i as u32 + 1, p[0], p[1], p[2]).unwrap();
+        }
+        m.add_hex8(1, &[1, 2, 3, 4, 5, 6, 7, 8], e, nu, 0.0)
+            .unwrap();
+        for n in 1..=4u32 {
+            m.fix_node(n, &[2]).unwrap();
+        }
+        m.fix_node(1, &[0, 1]).unwrap();
+        m.fix_node(2, &[1]).unwrap();
+        for n in 5..=8u32 {
+            m.add_load(n, 2, 2.5e5).unwrap();
+        }
+        let r = m.solve_static().unwrap();
+        let u = r.displacements().to_vec();
+        let list = m.solid_stresses(&u).unwrap();
+        assert_eq!(list.length(), 1);
+        let obj: JsValue = list.get(0);
+        let kind = js_sys::Reflect::get(&obj, &JsValue::from_str("kind")).unwrap();
+        assert_eq!(kind.as_string().as_deref(), Some("hex8"));
+        let points: js_sys::Array = js_sys::Reflect::get(&obj, &JsValue::from_str("points"))
+            .unwrap()
+            .into();
+        assert_eq!(points.length(), 8);
+        let p0: JsValue = points.get(0);
+        let sigma: js_sys::Array = js_sys::Reflect::get(&p0, &JsValue::from_str("sigma"))
+            .unwrap()
+            .into();
+        assert_eq!(sigma.length(), 6);
+        let szz = sigma.get(2).as_f64().unwrap();
+        assert!((szz - 1.0e6).abs() / 1.0e6 < 1e-9, "σzz = {szz}");
+        let vm = js_sys::Reflect::get(&p0, &JsValue::from_str("vonMises"))
+            .unwrap()
+            .as_f64()
+            .unwrap();
+        assert!((vm - 1.0e6).abs() / 1.0e6 < 1e-9, "von Mises = {vm}");
+        let centroid: JsValue = js_sys::Reflect::get(&obj, &JsValue::from_str("centroid")).unwrap();
+        let cxi = js_sys::Reflect::get(&centroid, &JsValue::from_str("xi"))
+            .unwrap()
+            .as_f64()
+            .unwrap();
+        assert_eq!(cxi, 0.0);
+    }
 
     /// **native 侧 wasm 绑定冒烟**（`cargo test -p fem-wasm` 也会跑）：
     ///
