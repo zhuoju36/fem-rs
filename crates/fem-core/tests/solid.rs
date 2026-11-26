@@ -1,7 +1,8 @@
 //! **P5.1 实体单元（hex8 / tet4）内核验收基准**。
 //!
 //! 覆盖：
-//! 1. 单轴拉伸 patch test（hex8 单单元误差 < 1e-9；tet4 常应变精确）；
+//! 1. 单轴拉伸 patch test（hex8 单单元误差 < 1e-9；tet4 常应变精确；
+//!    **tet4 畸变/旋转几何**用常应变解析场对拍，覆盖 Jacobian 转置回归）；
 //! 2. 静水压：σ = −p·I，体积模量 `K = E/(3(1−2ν))`；
 //! 3. 刚体平动 → 应力 0（**不**测刚体转动：线性 hex8/tet4 会虚假产生应变）；
 //! 4. ndf=6 混合模型：实体结点转动分量自动约束 / 转动荷载 INVALID_MODEL /
@@ -164,6 +165,165 @@ fn tet4_uniaxial_patch_stress() {
     assert!(p.sigma[1].abs() < 1e-3 && p.sigma[2].abs() < 1e-3);
     // centroid 另算于参数原点，与常应变值相同
     assert_eq!(s[0].centroid.sigma, p.sigma);
+}
+
+/// 各向同性 3D 材料矩阵下的解析应力 `σ = λ·tr(ε)·I + 2μ·ε`。
+///
+/// `a` 是**位移梯度** `u = A·x`（`a[c][d] = ∂u_c/∂x_d`）。常应变四面体里，
+/// 只要位移场是线性场，单元内应变就是 `sym(A)`——**与四面体的形状/朝向无关**，
+/// 正是用它做几何无关的对拍（旧的 Jacobian 转置缺陷只在这种非对角 J 下暴露）。
+fn analytic_stress(a: [[f64; 3]; 3]) -> [f64; 6] {
+    let lam = E * NU / ((1.0 + NU) * (1.0 - 2.0 * NU));
+    let mu = E / (2.0 * (1.0 + NU));
+    let ex = a[0][0];
+    let ey = a[1][1];
+    let ez = a[2][2];
+    let gxy = a[0][1] + a[1][0];
+    let gyz = a[1][2] + a[2][1];
+    let gzx = a[2][0] + a[0][2];
+    let div = ex + ey + ez;
+    [
+        lam * div + 2.0 * mu * ex,
+        lam * div + 2.0 * mu * ey,
+        lam * div + 2.0 * mu * ez,
+        mu * gxy,
+        mu * gyz,
+        mu * gzx,
+    ]
+}
+
+/// 按解析应力逐分量断言；分母取该组应力的最大幅值，避免小分量把误差放大。
+fn assert_stress_matches(actual: &[f64; 6], expected: &[f64; 6], what: &str) {
+    let scale = expected.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    for (k, (got, want)) in actual.iter().zip(expected.iter()).enumerate() {
+        let err = (got - want).abs() / scale;
+        assert!(
+            err < 1e-9,
+            "{what} σ[{k}]：实际 {got:.12e}，解析 {want:.12e}，相对 {err:.3e} > 1e-9"
+        );
+    }
+}
+
+#[test]
+fn tet4_skewed_patch_stress() {
+    // 畸变四面体：Jacobian 非对角。回归 `Tet4::b_matrix` 的 Jacobian 转置缺陷
+    // （曾按“行 = 坐标”存放却按转置约定用 `inv` 的行）：旧实现下本用例必然失败，
+    // 轴对齐标准四面体（Jacobian 对角）则碰巧通过，所以旧测试测不出来。
+    let pts = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.3, 1.0, 0.0],
+        [0.2, 0.4, 1.0],
+    ];
+    let a = [
+        [1.0e-3, 2.0e-4, 0.0],
+        [1.0e-4, -3.0e-4, 1.0e-4],
+        [0.0, 2.0e-4, -2.0e-4],
+    ];
+    let mut m = Model::new(3);
+    for (i, p) in pts.iter().enumerate() {
+        let id = i as u32 + 1;
+        m.add_node(id, *p).unwrap();
+        for c in 0..3 {
+            let u = a[c][0] * p[0] + a[c][1] * p[1] + a[c][2] * p[2];
+            m.prescribe(id, c, u).unwrap();
+        }
+    }
+    m.add_element(Box::new(Tet4::new(1, [1, 2, 3, 4], E, NU)))
+        .unwrap();
+    let r = solve_linear(&m, &Loads::new()).unwrap();
+    let s = m.solid_stresses(&r.displacements).unwrap();
+    assert_stress_matches(
+        &s[0].points[0].sigma,
+        &analytic_stress(a),
+        "tet4 畸变四面体",
+    );
+}
+
+#[test]
+fn tet4_rotated_geometry_matches_analytic_stress() {
+    // 同一线性位移场在**旋转后的几何**上必须给出旋转后的应力（各向同性材料）：
+    // x' = R·x，A' = R·A·Rᵀ，σ' = R·σ·Rᵀ。这条同时覆盖“旋转后 J 非对角”。
+    let axis = [1.0_f64, 1.0, 1.0];
+    let angle = 0.7_f64;
+    let n = {
+        let l = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+        [axis[0] / l, axis[1] / l, axis[2] / l]
+    };
+    let (s, c) = angle.sin_cos();
+    let t = 1.0 - c;
+    let r = [
+        [
+            c + n[0] * n[0] * t,
+            n[0] * n[1] * t - n[2] * s,
+            n[0] * n[2] * t + n[1] * s,
+        ],
+        [
+            n[1] * n[0] * t + n[2] * s,
+            c + n[1] * n[1] * t,
+            n[1] * n[2] * t - n[0] * s,
+        ],
+        [
+            n[2] * n[0] * t - n[1] * s,
+            n[2] * n[1] * t + n[0] * s,
+            c + n[2] * n[2] * t,
+        ],
+    ];
+    let base = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.3, 1.0, 0.0],
+        [0.2, 0.4, 1.0],
+    ];
+    let a = [
+        [1.0e-3, 2.0e-4, 0.0],
+        [1.0e-4, -3.0e-4, 1.0e-4],
+        [0.0, 2.0e-4, -2.0e-4],
+    ];
+    let mul = |m: &[[f64; 3]; 3], v: [f64; 3]| {
+        [
+            m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+            m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+            m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+        ]
+    };
+    let rt = [
+        [r[0][0], r[1][0], r[2][0]],
+        [r[0][1], r[1][1], r[2][1]],
+        [r[0][2], r[1][2], r[2][2]],
+    ];
+    // A' = R·A·Rᵀ
+    let mut a_rot = [[0.0_f64; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            let mut sum = 0.0;
+            for k in 0..3 {
+                for l in 0..3 {
+                    sum += r[i][k] * a[k][l] * rt[l][j];
+                }
+            }
+            a_rot[i][j] = sum;
+        }
+    }
+    let pts: Vec<[f64; 3]> = base.iter().map(|p| mul(&r, *p)).collect();
+    let mut m = Model::new(3);
+    for (i, p) in pts.iter().enumerate() {
+        let id = i as u32 + 1;
+        m.add_node(id, *p).unwrap();
+        for comp in 0..3 {
+            let u = a_rot[comp][0] * p[0] + a_rot[comp][1] * p[1] + a_rot[comp][2] * p[2];
+            m.prescribe(id, comp, u).unwrap();
+        }
+    }
+    m.add_element(Box::new(Tet4::new(1, [1, 2, 3, 4], E, NU)))
+        .unwrap();
+    let res = solve_linear(&m, &Loads::new()).unwrap();
+    let st = m.solid_stresses(&res.displacements).unwrap();
+    assert_stress_matches(
+        &st[0].points[0].sigma,
+        &analytic_stress(a_rot),
+        "tet4 旋转几何",
+    );
 }
 
 // ---------------------------------------------------------------------------
