@@ -12,6 +12,7 @@ use fem_core::element::frame2d::{Frame2D, Releases2D};
 use fem_core::element::frame3d::Frame3D;
 use fem_core::element::frame3d_plastic::Frame3DPlastic;
 use fem_core::element::link::Link;
+use fem_core::element::plate_membrane::{Membrane4, Plate4};
 use fem_core::element::shell3::Shell3;
 use fem_core::element::shell4::Shell4;
 use fem_core::element::truss::Truss;
@@ -418,6 +419,81 @@ impl FemModel {
         if let Some(q) = pressure {
             el = el.with_pressure(q);
         }
+        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+    }
+
+    /// 添加 **P4.1 纯板单元 `Plate4`**（4 节点，每节点 6 自由度）。
+    ///
+    /// 纯板**只有弯曲 + 横向剪切**：局部 `u/v` 与 `θz` 刚度为**精确 0**
+    /// （不是乘小系数）。被抑制的全局分量由内核的**零刚度自动约束**处理：
+    /// 轴对齐面上 `diag(K) == 0`、无弹簧/MPC、且无外荷载/等效荷载时隐式固定；
+    /// 有荷载则报 `INVALID_MODEL`（点名节点/分量/单元）。
+    ///
+    /// ## 能力边界（ADR-0029 / P4.1）
+    ///
+    /// * 面朝向：**仅轴对齐平面**（法向沿 ±X/±Y/±Z）；倾斜/翘曲面在
+    ///   `addPlate4` 就抛 `INCLINED_SURFACE_NOT_SUPPORTED`（P4.2）；
+    /// * 荷载：只接受法向压力 `pressure`（`q3`，正沿 +n）；`setShellMembraneLoad`
+    ///   （面内牵引 q1/q2）→ `INVALID_MODEL`；
+    /// * 温度：只接受梯度 `ΔT_g`；`setElementTemperature` 给非零均匀升温 →
+    ///   `INVALID_MODEL`；
+    /// * 分析：`solveStatic` / `solveModal`；非线性/屈曲/P-Δ/时程 →
+    ///   `NOT_IMPLEMENTED`；
+    /// * 质量：同 `addShell4`（平动集中质量 `ρtA/4`，无转动惯量）；
+    /// * 结果：`solveStatic().autoConstrained` / `solveModal().autoConstrained`
+    ///   列出被内核隐式固定的全局自由度。
+    ///
+    /// 参数与 [`Self::add_shell4`] 同口径：`id, nodes, e, nu, thickness,
+    /// density, pressure`。
+    #[wasm_bindgen(js_name = addPlate4)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_plate4(
+        &mut self,
+        id: u32,
+        nodes: &[u32],
+        e: f64,
+        nu: f64,
+        thickness: f64,
+        density: f64,
+        pressure: Option<f64>,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        let n: [u32; 4] = nodes
+            .try_into()
+            .map_err(|_| wasm_bindgen::JsError::new("[INVALID_MODEL] addPlate4 需要 4 个节点"))?;
+        let mut el = Plate4::new(id, n, e, nu, thickness).with_density(density);
+        if let Some(q) = pressure {
+            el = el.with_pressure(q);
+        }
+        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+    }
+
+    /// 添加 **P4.1 纯膜单元 `Membrane4`**（4 节点，每节点 6 自由度）。
+    ///
+    /// 纯膜**只有面内（膜）刚度**：局部 `w/θx/θy/θz` 刚度为**精确 0**。被抑制的
+    /// 全局分量由内核零刚度自动约束处理（规则同 `addPlate4`）。
+    ///
+    /// * 面朝向：**仅轴对齐平面**；倾斜/翘曲面 → `INCLINED_SURFACE_NOT_SUPPORTED`；
+    /// * 荷载：用 [`Self::set_shell_membrane_load`] 施加面内牵引 `q1/q2`；
+    ///   法向压力（`addMembrane4` 没有 pressure 参数）→ 纯膜无横向刚度，非法；
+    /// * 温度：只接受均匀升温 `Δt`；非零梯度 → `INVALID_MODEL`；
+    /// * 分析：`solveStatic` / `solveModal`；其它路径 → `NOT_IMPLEMENTED`；
+    /// * 质量：同 `addShell4`；
+    /// * 结果：`autoConstrained` 列出隐式固定的全局自由度。
+    #[wasm_bindgen(js_name = addMembrane4)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_membrane4(
+        &mut self,
+        id: u32,
+        nodes: &[u32],
+        e: f64,
+        nu: f64,
+        thickness: f64,
+        density: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        let n: [u32; 4] = nodes.try_into().map_err(|_| {
+            wasm_bindgen::JsError::new("[INVALID_MODEL] addMembrane4 需要 4 个节点")
+        })?;
+        let el = Membrane4::new(id, n, e, nu, thickness).with_density(density);
         self.inner.add_element(Box::new(el)).map_err(to_js_error)
     }
 
@@ -1975,6 +2051,12 @@ impl FemModel {
             participation_total_mass: ptm,
             participation_num_modes: pnm,
             participation_num_dirs: pnd,
+            auto_constrained: Uint32Array::from(
+                &r.auto_constrained
+                    .iter()
+                    .map(|&d| d as u32)
+                    .collect::<Vec<u32>>()[..],
+            ),
         })
     }
 
@@ -2034,6 +2116,12 @@ impl FemModel {
             element_end_displacement_offsets: Uint32Array::from(&ed_offsets[..]),
             element_ids: Uint32Array::from(&ids[..]),
             mass: Float64Array::from(&r.mass[..]),
+            auto_constrained: Uint32Array::from(
+                &r.auto_constrained
+                    .iter()
+                    .map(|&d| d as u32)
+                    .collect::<Vec<u32>>()[..],
+            ),
             n_dofs: r.n_dofs as u32,
             n_system_dofs: r.n_system_dofs as u32,
         })
@@ -2708,6 +2796,8 @@ pub struct StaticResult {
     element_end_displacement_offsets: Uint32Array,
     element_ids: Uint32Array,
     mass: Float64Array,
+    /// 被零刚度自动约束的全局自由度（P4.1 纯板/纯膜）
+    auto_constrained: Uint32Array,
     n_dofs: u32,
     n_system_dofs: u32,
 }
@@ -2793,6 +2883,17 @@ impl StaticResult {
     #[wasm_bindgen(getter)]
     pub fn mass(&self) -> Float64Array {
         self.mass.clone()
+    }
+
+    /// **被内核零刚度自动约束的全局自由度**（`Uint32Array`，升序；P4.1）。
+    ///
+    /// 这些**不是**用户显式加的支座：它们是相邻 `addPlate4` / `addMembrane4`
+    /// 声明无刚度、装配后 `diag(K) == 0`、无弹簧/MPC、且没有外荷载/等效荷载的
+    /// 全局分量。内核按隐式固定为 0 处理，反力口径与显式支座相同。
+    /// 全局自由度编号 `d = nodeIndex * ndf + comp`（`nodeIndex` 从 0 开始）。
+    #[wasm_bindgen(getter, js_name = autoConstrained)]
+    pub fn auto_constrained(&self) -> Uint32Array {
+        self.auto_constrained.clone()
     }
 
     /// 总自由度数（模型级）
@@ -3859,6 +3960,8 @@ pub struct ModalResultJs {
     participation_total_mass: Float64Array,
     participation_num_modes: u32,
     participation_num_dirs: u32,
+    /// 被零刚度自动约束的全局自由度（P4.1 纯板/纯膜）
+    auto_constrained: Uint32Array,
 }
 
 #[wasm_bindgen]
@@ -3891,6 +3994,15 @@ impl ModalResultJs {
     #[wasm_bindgen(getter)]
     pub fn converged(&self) -> bool {
         self.converged
+    }
+
+    /// **被内核零刚度自动约束的全局自由度**（`Uint32Array`，升序；P4.1）。
+    ///
+    /// 与 `solveStatic().autoConstrained` 同一口径；这些自由度在模态里不作为
+    /// 未知量，其上的集中质量随自由度一起消去（零刚度 + 有质量 = 无限频率方向）。
+    #[wasm_bindgen(getter, js_name = autoConstrained)]
+    pub fn auto_constrained(&self) -> Uint32Array {
+        self.auto_constrained.clone()
     }
 
     /// 参与系数 / 有效模态质量（见 [`ModalParticipationJs`]）。
