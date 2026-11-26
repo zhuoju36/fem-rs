@@ -485,6 +485,30 @@ impl Model {
         Ok(())
     }
 
+    /// **P5.1 入口门禁**：模型含线弹性实体单元（`Hex8` / `Tet4`）时拒绝
+    /// 非"线性静力 + 模态"的分析路径，并点名单元与替代方案。
+    ///
+    /// P5.1 的实体单元是**线性**单元：没有几何刚度、没有共旋、没有安装构形，
+    /// 因此非线性静力 / 弧长 / 屈曲 / P-Δ / 时程 / 施工阶段一律显式
+    /// `NOT_IMPLEMENTED`（不静默按线性算）。几何非线性请用 `hex8_tl`（P5.2）。
+    ///
+    /// 注意与 [`Model::ensure_no_plate_or_membrane`] 分开：两者消息文本各自
+    /// 固定、互不影响；模型同时含板与实体时先报板（调用顺序决定）。
+    pub(crate) fn ensure_no_solid(&self, analysis: &str) -> Result<()> {
+        for el in &self.elements {
+            if el.is_solid() {
+                return Err(crate::error::FemError::NotImplementedOwned(format!(
+                    "{analysis} 不支持实体单元 hex8/tet4（单元 {}）：P5.1 只交付**线性\
+                     静力与模态**；几何非线性用 hex8_tl 归 P5.2。请改用线性静力 \
+                     solveStatic / 模态 solveModal，或把实体部分替换为 hex8_tl 后走\
+                     非线性路径",
+                    el.id()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// 设置指定单元的**局部线性分布荷载**（两端集度 `q1 → q2`）。
     ///
     /// 建模层用它实现"先添加单元、再设荷载"（如 wasm 的 `setFrameLoad`），
