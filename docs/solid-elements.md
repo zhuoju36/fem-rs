@@ -243,16 +243,31 @@ node scripts/smoke-solid.mjs
 
 ## 11. 验证汇总
 
+**逐位回归探针**（临时文件，不提交）：在 `main@531b40d` 独立 worktree 与
+`feat-p5-kernel` 上分别运行同一探针，用 `to_bits` 输出逐字节 `cmp`：
+
+- 纯板（3×3 网格、pressure、密度）：`autoConstrained` + 全部位移/反力，
+  **193 行逐位相同**（证明 `suppressed_global_comps` 加 `ndf` 参数后
+  板/膜数值行为不变）；
+- `hex8`（畸变单单元，含 x/z 双向荷载）与 `tet4`：位移/反力/端力，
+  **96 行逐位相同**（证明 `b_matrix` 抽取后刚度与内力计算不变）。
+
+
 - `cargo test --workspace`：**576 passed / 0 failed / 2 ignored**
   （基线 559；新增 15 条 `tests/solid.rs` + 1 条 wasm native 绑定 +
   1 条 `solid_stress` 文档测试）；
-- `cargo clippy --workspace --all-targets -- -D warnings`：**基线本身不通过**。
-  `fem-linalg` 有 14 个既有 clippy error（`needless_range_loop` /
-  `field_reassign_with_default` 等，位于本任务未改动的文件），`fem-core` 的
-  `shell4.rs` 等也有既有 warning。本分支**新增文件**（`solid_stress.rs`、
-  `tests/solid.rs`、wasm 绑定）无 clippy warning；既存告警未在本任务中修改，
-  以免用大规模无关改动掩盖真实差异。
+- `cargo clippy --workspace --all-targets -- -D warnings`：**基线本身不通过**
+  （在 `main@531b40d` 的独立 worktree 上复现）：
+  - `fem-linalg`：14 个既有 error（`needless_range_loop` /
+    `field_reassign_with_default` / `diag_inv` 未读等，均在本次未改动文件）；
+  - `fem-core --no-deps`：**95** 个 lib error + **105** 个 test error
+    （`needless_range_loop` / `identity_op` / `too_many_arguments` 等）；
+  - 本分支 `fem-core --no-deps` 的 error 数**同为 95 / 105**，即没有新增
+    clippy 问题；`solid_stress.rs`、`tests/solid.rs`、wasm 绑定新代码无告警。
+  既存告警未在本任务中修改，以免用大规模无关改动掩盖真实差异。
 - wasm 构建 + node 冒烟：`scripts/smoke-solid.mjs` **ALL PASS**；
-- `cargo fmt --check`：**基线 `main@531b40d` 本身不通过**（约 40 个历史文件
-  未格式化，含 `fem-linalg`、多数 tests）。本分支只格式化新增/改动文件，
-  未对无关文件做全仓 reformat；详见任务报告。
+- `cargo fmt --check`：**基线 `main@531b40d` 本身不通过**：`cargo fmt --all --
+  --check` 在基线上报 **237** 处 diff（`fem-linalg`、多数 tests、`fem-cli` 等），
+  本分支为 **236** 处（少 1 处 = 本分支新格式化的 `analysis.rs` 闭包；新增
+  `solid_stress.rs` / `tests/solid.rs` / wasm 新代码均已格式化）。本分支**未**
+  对无关文件做全仓 reformat；详见任务报告。
