@@ -786,7 +786,10 @@ impl Shell4 {
     /// 平动子空间**（纯板）或**整个转动子空间**（纯膜），所以按全局轴取分量。
     ///
     /// 供装配层的零刚度自动约束使用；完整壳返回空（不改变既有语义）。
-    pub fn suppressed_global_comps(&self, ctx: &ElemCtx) -> Result<Vec<usize>> {
+    ///
+    /// `ndf` 是 [`Element::suppressed_global_comps`] 的模型级参数；纯板/纯膜
+    /// 只支持 `ndf == 6`，这里**忽略**它（返回值与 P4.1 逐位相同）。
+    pub fn suppressed_global_comps(&self, ctx: &ElemCtx, _ndf: usize) -> Result<Vec<usize>> {
         let (_, r) = self.local_frame(ctx)?;
         let Some(axis) = self.p4_axis(&r)? else {
             return Ok(Vec::new());
@@ -1187,8 +1190,8 @@ impl Element for Shell4 {
         &[0, 1, 2, 3, 4, 5]
     }
 
-    fn suppressed_global_comps(&self, ctx: &ElemCtx) -> Result<Vec<usize>> {
-        self.suppressed_global_comps(ctx)
+    fn suppressed_global_comps(&self, ctx: &ElemCtx, ndf: usize) -> Result<Vec<usize>> {
+        self.suppressed_global_comps(ctx, ndf)
     }
 
     fn is_plate_or_membrane(&self) -> bool {

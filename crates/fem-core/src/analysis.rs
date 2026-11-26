@@ -1140,13 +1140,73 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
              分析里分别施加",
         ));
     }
+    // ---- 0a. P4.1/P5.1：先收集"被单元声明为无刚度"的全局分量
+    //
+    // 为什么必须在**自由度分类之前**做：实体单元 `Hex8`/`Tet4` 的 `comps` 只有
+    // `[0,1,2]`，6 自由度模型里它们的转动分量在 `dof_states` 里是 `Unused`
+    // （没有任何单元使用），本来不会进入方程组，也就无法沿用"零对角自动约束"。
+    // 这里把声明过的分量先纳入系统自由度，再由步骤 3b 按同一规则处理：
+    // 无荷载 → 隐式固定并列入 `auto_constrained`；有荷载 → `INVALID_MODEL`。
+    //
+    // 没有纯板/纯膜、也没有 P5.1 实体单元时 `suppressed == None`，该段完全跳过，
+    // 既有模型（框架/壳/桁架…）的自由度映射与装配路径**逐位不变**。
+    let u_zero = vec![0.0f64; n];
+    let mut suppressed: Option<Vec<Vec<u32>>> = None;
+    if model
+        .elements
+        .iter()
+        .any(|e| e.is_plate_or_membrane() || e.is_solid())
+    {
+        let sup = suppressed.get_or_insert_with(|| vec![Vec::new(); n]);
+        for element in &model.elements {
+            let coords = model.element_coords(element.as_ref())?;
+            let dof_index = model.element_dof_indices(element.as_ref())?;
+            let ctx = ElemCtx {
+                coords: &coords,
+                u: &u_zero,
+                dof_index: &dof_index,
+            };
+            let comps = element.suppressed_global_comps(&ctx, ndf)?;
+            if comps.is_empty() {
+                continue;
+            }
+            let mut ids = Vec::new();
+            element.node_ids(&mut ids);
+            for node_id in ids {
+                let pos = model.node_pos(node_id)?;
+                for &c in &comps {
+                    sup[model.dof_index(pos, c)].push(element.id());
+                }
+            }
+        }
+        // 若没有任何单元真正声明（例如 `ndf = 3` 的纯实体：没有转动分量），
+        // 归一为 `None`：既跳过步骤 3b，也**不**触发"结点局部轴与自动约束
+        // 互斥"的拒绝 —— 纯实体 ndf=3 + 局部轴的线性静力本来就支持。
+        if suppressed
+            .as_ref()
+            .is_some_and(|s| s.iter().all(|v| v.is_empty()))
+        {
+            suppressed = None;
+        }
+    }
+
     let mut sys_of_dof = vec![usize::MAX; n];
     let mut sys_to_dof: Vec<usize> = Vec::new();
     for pos in 0..model.n_nodes() {
         for c in 0..model.ndf {
             let d = model.dof_index(pos, c);
             let in_mpc = mpc.as_ref().map(|m| m.is_mpc_dof(d)).unwrap_or(false);
-            if states[pos][c].contributes_stiffness() || model.has_spring(pos, c) || in_mpc {
+            // 被纯板/纯膜或实体单元声明为无刚度的分量也必须进入方程组：
+            // 这样零对角自动约束才能固定它，或在其上有荷载时点名报错。
+            let declared_zero = suppressed
+                .as_ref()
+                .map(|s| !s[d].is_empty())
+                .unwrap_or(false);
+            if states[pos][c].contributes_stiffness()
+                || model.has_spring(pos, c)
+                || in_mpc
+                || declared_zero
+            {
                 sys_of_dof[d] = sys_to_dof.len();
                 sys_to_dof.push(d);
             }
@@ -1192,11 +1252,7 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
     // ---- 2. 装配全局刚度、等效节点荷载、自重与集中质量
     let t0 = Instant::now();
     let mut asm = CooAssembler::new(ns);
-    let u_zero = vec![0.0f64; n];
     let mut mass = vec![0.0f64; n];
-    // P4.1：纯板/纯膜声明的"被抑制全局分量" → 相邻单元号。
-    // 没有任何纯板/纯膜时保持 `None`（不分配、不改变既有模型装配路径）。
-    let mut suppressed: Option<Vec<Vec<u32>>> = None;
 
     for element in &model.elements {
         let coords = model.element_coords(element.as_ref())?;
@@ -1207,20 +1263,6 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
             dof_index: &dof_index,
         };
         let (k_global, _) = element.tangent(&ctx)?;
-        // P4.1：收集纯板/纯膜的"被抑制全局分量"。默认实现返回空，
-        // 既有单元不触发，装配路径与旧版逐位一致。
-        let suppressed_comps = element.suppressed_global_comps(&ctx)?;
-        if !suppressed_comps.is_empty() {
-            let sup = suppressed.get_or_insert_with(|| vec![Vec::new(); n]);
-            let mut ids = Vec::new();
-            element.node_ids(&mut ids);
-            for node_id in ids {
-                let pos = model.node_pos(node_id)?;
-                for &c in &suppressed_comps {
-                    sup[model.dof_index(pos, c)].push(element.id());
-                }
-            }
-        }
         let nl = dof_index.len();
         if k_global.len() != nl * nl {
             return Err(FemError::Dimension(format!(
@@ -1369,26 +1411,30 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
             }
         }
     }
-    // ---- 3b. P4.1 零刚度自动约束（只由 plate4/membrane4 的声明触发）
+    // ---- 3b. P4.1/P5.1 零刚度自动约束（由 plate4/membrane4 或 Hex8/Tet4 声明触发）
     //
     // 规则（ADR-0029 §2.3）：
     //   若 diag(K)[d] == 0
-    //   且至少一个相邻纯板/纯膜声明该全局分量无刚度
+    //   且至少一个相邻纯板/纯膜（P4.1）或实体单元（P5.1）声明该全局分量无刚度
     //   且该自由度没有弹簧 / 不参与 MPC
     //   则：有外荷载或等效荷载 → INVALID_MODEL（荷载无传力路径）
     //       否则               → 隐式固定（与显式支座同口径，结果里标注）
     //
+    // 对实体单元，声明的是 6 自由度模型里的转动分量 `[3,4,5]`：实体没有转动
+    // 自由度，所以这些分量在实体结点上是"零刚度"的。与框架/壳共结点时后者
+    // 提供转动刚度 ⇒ diag != 0 ⇒ 不约束 ⇒ 铰接（刚接归 P5.2 的 MPC/刚性连接）。
+    //
     // 只对**轴对齐面**成立：纯板/纯膜的单元级校验已拒绝倾斜/翘曲面；
     // 结点局部坐标轴会改变全局自由度基，P4.1 显式拒绝（P4.2 方向约束）。
-    // 没有纯板/纯膜时 `suppressed == None`，整段跳过，既有模型逐位不变。
+    // 没有纯板/纯膜、也没有实体单元时 `suppressed == None`，整段跳过，既有模型逐位不变。
     let mut auto_constrained = vec![false; n];
     if let Some(sup) = suppressed.as_ref() {
         if has_axes {
             return Err(FemError::NotImplementedOwned(
                 concat!(
-                    "P4.1 的纯板/纯膜不支持结点局部坐标轴：\"零刚度自动约束\"按全局分量判定，",
-                    "局部轴会改变自由度基（倾斜面的方向约束归 P4.2）。请去掉结点局部轴、",
-                    "改用 shell4，或等 P4.2"
+                    "P4.1 的纯板/纯膜（以及 P5.1 实体单元的转动分量）不支持结点局部坐标轴：",
+                    "\"零刚度自动约束\"按全局分量判定，局部轴会改变自由度基（倾斜面的方向约束归 P4.2）。",
+                    "请去掉结点局部轴、改用 shell4，或等待 P4.2"
                 )
                 .into(),
             ));
@@ -1430,11 +1476,28 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
                     (true, false) => "外荷载（集中荷载/自重）",
                     _ => "等效节点荷载（面荷载/温度）",
                 };
+                // 实体单元与纯板/纯膜的错误消息分开：实体在 6 自由度模型里被
+                // 抑制的是**转动分量**（结点没有转角自由度），不是"无膜/弯曲刚度"。
+                let solid_owner = sup[d]
+                    .iter()
+                    .any(|id| model.elements.iter().any(|e| e.id() == *id && e.is_solid()));
+                let (owner_kind, why, hint) = if solid_owner {
+                    (
+                        "实体单元",
+                        "实体单元没有转动自由度（ndf=6 中的 θx/θy/θz 对本单元精确无刚度）",
+                        "请移走该转动荷载、改用能传递转动的单元（框架/壳），或显式约束该自由度",
+                    )
+                } else {
+                    (
+                        "纯板/纯膜单元",
+                        "纯板无膜刚度 / 纯膜无弯曲刚度",
+                        "请移走该荷载、改用能传递该分量的单元（如 shell4），或显式约束该自由度",
+                    )
+                };
                 return Err(FemError::Invalid(format!(
-                    "节点 {node} 的 {}（全局分量 {comp}）被纯板/纯膜单元 [{owners}] 声明为\
-                     无刚度（纯板无膜刚度 / 纯膜无弯曲刚度），但该自由度上有{kind} \
-                     {load}：荷载没有传力路径。请移走该荷载、改用能传递该分量的\
-                     单元（如 shell4），或显式约束该自由度 —— 内核不会为它补伪刚度",
+                    "节点 {node} 的 {}（全局分量 {comp}）被{owner_kind} [{owners}] 声明为\
+                     无刚度（{why}），但该自由度上有{kind} \
+                     {load}：荷载没有传力路径。{hint} —— 内核不会为它补伪刚度",
                     model.dof_name(comp)
                 )));
             }

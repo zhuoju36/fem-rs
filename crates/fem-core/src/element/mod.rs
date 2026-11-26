@@ -62,14 +62,30 @@ pub trait Element: std::fmt::Debug {
     /// 允许不同单元在同一模型里使用不同的自由度集合（模型级 `ndf` 取最大值）。
     fn comps(&self) -> &[usize];
 
-    /// **被该单元声明为"无刚度"的全局自由度分量**（P4.1 纯板/纯膜）。
+    /// **被该单元声明为"无刚度"的全局自由度分量**（P4.1 纯板/纯膜 + P5.1 实体）。
     ///
     /// 用于装配层的零刚度自动约束：返回的每个全局分量在该单元的局部系里
     /// 精确没有刚度贡献。默认返回空（既有单元不触发自动约束，语义不变）。
     ///
     /// 只有轴对齐的纯板/纯膜返回非空；倾斜/翘曲面在单元构造/装配时显式报
     /// `INCLINED_SURFACE_NOT_SUPPORTED`，不会走到这里。
-    fn suppressed_global_comps(&self, _ctx: &ElemCtx) -> Result<Vec<usize>> {
+    ///
+    /// ## `ndf` 参数（P5.1）
+    ///
+    /// 分量号只有在模型 `ndf` 已知时才能解释为物理方向：
+    ///
+    /// * `Hex8` / `Tet4`：`ndf == 6` 时返回 `[3, 4, 5]`（实体结点**没有转动
+    ///   自由度**，6 自由度模型里这 3 个转动分量对本单元精确无刚度）；
+    ///   `ndf == 3` 时返回空（纯实体模型只有平动）。
+    /// * 纯板/纯膜**忽略**该参数（只支持 `ndf == 6`，数值行为逐位不变）。
+    ///
+    /// ## 实体-框架共结点 = **铰接**（P5.1）
+    ///
+    /// 实体结点本无转动自由度。若该结点同时连接框架/壳，后者提供转动刚度，
+    /// 装配后 `diag(K)[3..6] != 0`，自动约束**不**触发 —— 实体与框架在结点处
+    /// 是**铰接**（实体不传递弯矩），不是刚接。**刚接**需要刚性连接/MPC，
+    /// 归 P5.2；不能用共结点近似。
+    fn suppressed_global_comps(&self, _ctx: &ElemCtx, _ndf: usize) -> Result<Vec<usize>> {
         Ok(Vec::new())
     }
 
@@ -79,6 +95,27 @@ pub trait Element: std::fmt::Debug {
     /// 据此显式报 `NOT_IMPLEMENTED`（不静默降级为 shell4）。默认 `false`。
     fn is_plate_or_membrane(&self) -> bool {
         false
+    }
+
+    /// 是否为 **P5.1 的三维实体单元**（`Hex8` / `Tet4`，线弹性）。
+    ///
+    /// 这类单元同样只支持**线性静力 + 模态**（`Hex8J2` / `Hex8TL` 有各自的
+    /// 非线性入口，**不**算在这里）；非线性/弧长/屈曲/P-Δ/时程/施工阶段入口
+    /// 据此显式报 `NOT_IMPLEMENTED`，消息点名单元与替代方案。默认 `false`。
+    fn is_solid(&self) -> bool {
+        false
+    }
+
+    /// **实体单元应力恢复**（P5.1；默认 `None` = 该单元不是实体单元）。
+    ///
+    /// 由 [`crate::Model::solid_stresses`] 逐单元调用；只有 `Hex8` / `Tet4`
+    /// 返回 `Some`。分量顺序 `[σxx,σyy,σzz,τxy,τyz,τzx]`（Pa，拉为正）、
+    /// 积分点与 Jacobian 退化处理见 [`crate::solid_stress`]。
+    fn recover_solid_stress(
+        &self,
+        _ctx: &ElemCtx,
+    ) -> Result<Option<crate::solid_stress::SolidElementStress>> {
+        Ok(None)
     }
 
     /// 该单元对**模型**的语义要求（默认：无要求）。

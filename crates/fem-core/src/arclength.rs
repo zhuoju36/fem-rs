@@ -931,6 +931,8 @@ pub fn solve_arc_length(
     crate::analysis::ensure_no_node_axes(model)?;
     // P4.1：纯板/纯膜只支持线性静力 + 模态（弧长法需要共旋板/膜，P4.2）。
     model.ensure_no_plate_or_membrane("弧长法")?;
+    // P5.1：实体单元只交付线性静力 + 模态（弧长法需要几何非线性实体，P5.2）。
+    model.ensure_no_solid("弧长法")?;
 
     // 弹簧支座 + 位移约束的防御性断言（Model API 已双向拒绝）
     check_spring_constraint_conflicts(model)?;

@@ -293,6 +293,8 @@ pub fn solve_staged_nonlinear(
         crate::analysis::ensure_no_node_axes(stage.model)?;
         // P4.1：纯板/纯膜不支持施工阶段（阶段化要求 2 结点/安装构形语义）。
         stage.model.ensure_no_plate_or_membrane("施工阶段分析")?;
+        // P5.1：实体单元只交付线性静力 + 模态（阶段化要求 2 结点/安装构形，P5.2）。
+        stage.model.ensure_no_solid("施工阶段分析")?;
     }
     validate(stages, options)?;
 

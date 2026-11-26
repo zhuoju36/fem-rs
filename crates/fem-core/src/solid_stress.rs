@@ -1,0 +1,245 @@
+//! 三维实体单元的**应力恢复**（P5.1）。
+//!
+//! ## 接口
+//!
+//! ```rust
+//! use fem_core::analysis::{solve_linear, Loads};
+//! # use fem_core::element::continuum::Hex8;
+//! # use fem_core::model::Model;
+//! # let mut m = Model::new(3);
+//! # for (i, p) in [[0.0,0.0,0.0],[1.0,0.0,0.0],[1.0,1.0,0.0],[0.0,1.0,0.0],
+//! #                [0.0,0.0,1.0],[1.0,0.0,1.0],[1.0,1.0,1.0],[0.0,1.0,1.0]]
+//! #     .iter().enumerate() { m.add_node(i as u32 + 1, *p).unwrap(); }
+//! # m.add_element(Box::new(Hex8::new(1, [1,2,3,4,5,6,7,8], 200e9, 0.3))).unwrap();
+//! # for n in 1..=4u32 { m.fix(n, &[0,1,2]).unwrap(); }
+//! # let r = solve_linear(&m, &Loads::new()).unwrap();
+//! let stresses = m.solid_stresses(&r.displacements).unwrap();
+//! let s = &stresses[0];
+//! // 分量为 [σxx, σyy, σzz, τxy, τyz, τzx]（Pa，拉为正）
+//! let sigma_xx = s.centroid.sigma[0];
+//! # let _ = sigma_xx;
+//! ```
+//!
+//! ## 约定
+//!
+//! * **分量顺序**：`[σxx, σyy, σzz, τxy, τyz, τzx]`，与材料矩阵
+//!   [`crate::material::d_solid`] 的工程应变顺序 `[εx, εy, εz, γxy, γyz, γzx]`
+//!   一一对应；**拉为正**，单位 Pa（与 `e` 同单位）。
+//! * **积分点**：
+//!   - `Hex8` —— `2×2×2` Gauss（**与刚度积分同一套点与顺序**，
+//!     即 `element::continuum` 的 `HEX_GAUSS8`），`xi/eta/zeta` 为参数坐标
+//!     （∈ [-1,1]）；
+//!   - `Tet4` —— 常应变单元只有 1 个值，`points` 长度为 1，参数坐标取体积
+//!     重心 `(1/4, 1/4, 1/4)`。
+//! * **`centroid`**：另在单元参数原点 `(0,0,0)` 处计算一次，供"每单元一个代表
+//!   应力"的云图/表格使用。`Hex8` 在非均匀应力下 `centroid` 是中心插值；
+//!   `Tet4` 因常应变与积分点值相同。
+//! * **von Mises**：
+//!   `σ_vm = √[½((σx−σy)²+(σy−σz)²+(σz−σx)²) + 3(τxy²+τyz²+τzx²)]`。
+//!
+//! ## 错误（显式，不静默）
+//!
+//! * 位移向量长度 ≠ `Model::n_dofs()` → `DIMENSION_MISMATCH`；
+//! * 退化 Jacobian（零/负体积、结点顺序写反）→ `DEGENERATE_ELEMENT`，点名单元。
+//!
+//! 应力恢复**只**对 `Hex8` / `Tet4` 生效；模型里其它单元被忽略（不产生条目），
+//! 返回顺序 = `Model::elements` 顺序。
+
+use crate::element::continuum::{Hex8, Tet4, HEX_GAUSS8};
+use crate::element::ElemCtx;
+use crate::error::{FemError, Result};
+use crate::material::{d_solid, sigma_solid};
+use crate::model::Model;
+
+/// 实体单元类型标签（与 `Model::elements` 中的具体单元对应）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SolidElementKind {
+    /// 8 节点六面体（2×2×2 Gauss）。
+    Hex8,
+    /// 4 节点常应变四面体（1 点）。
+    Tet4,
+}
+
+impl SolidElementKind {
+    /// 稳定字符串标签（wasm / 报表用）：`"hex8"` / `"tet4"`。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SolidElementKind::Hex8 => "hex8",
+            SolidElementKind::Tet4 => "tet4",
+        }
+    }
+}
+
+impl std::fmt::Display for SolidElementKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// 一个应力点。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SolidStressPoint {
+    /// 参数坐标 ξ（Hex8 ∈ [-1,1]；Tet4 体积坐标）。
+    pub xi: f64,
+    /// 参数坐标 η。
+    pub eta: f64,
+    /// 参数坐标 ζ。
+    pub zeta: f64,
+    /// `[σxx, σyy, σzz, τxy, τyz, τzx]`（Pa，拉为正）。
+    pub sigma: [f64; 6],
+    /// von Mises 等效应力（Pa）。
+    pub von_mises: f64,
+}
+
+/// 一个实体单元的应力恢复结果。
+#[derive(Debug, Clone, PartialEq)]
+pub struct SolidElementStress {
+    /// 单元编号（`Element::id()`）。
+    pub element: u32,
+    /// 单元类型。
+    pub kind: SolidElementKind,
+    /// 积分点应力（Hex8：8 个 Gauss 点；Tet4：1 个重心点）。
+    pub points: Vec<SolidStressPoint>,
+    /// 单元参数原点 `(0,0,0)` 处的代表应力。
+    pub centroid: SolidStressPoint,
+}
+
+/// von Mises 等效应力（Pa）。
+pub fn von_mises(sigma: &[f64; 6]) -> f64 {
+    let (sx, sy, sz) = (sigma[0], sigma[1], sigma[2]);
+    let (txy, tyz, tzx) = (sigma[3], sigma[4], sigma[5]);
+    (0.5 * ((sx - sy).powi(2) + (sy - sz).powi(2) + (sz - sx).powi(2))
+        + 3.0 * (txy * txy + tyz * tyz + tzx * tzx))
+        .sqrt()
+}
+
+/// `σ = D·ε` 并由 `ε = B·u` 计算（`n` = 单元自由度数）。
+fn stress_from_b(d: &[f64; 36], b: &[f64], n: usize, u_local: &[f64]) -> [f64; 6] {
+    let mut strain = [0.0f64; 6];
+    for (i, s) in strain.iter_mut().enumerate() {
+        let mut acc = 0.0;
+        for (j, &uj) in u_local.iter().enumerate().take(n) {
+            acc += b[i * n + j] * uj;
+        }
+        *s = acc;
+    }
+    sigma_solid(d, &strain)
+}
+
+/// `Hex8` 的应力恢复：8 个 Gauss 点 + 参数原点代表点。
+pub(crate) fn hex8_stress(hex: &Hex8, ctx: &ElemCtx) -> Result<SolidElementStress> {
+    let d = d_solid(hex.e, hex.nu);
+    let ul = ctx.local_u();
+    if ul.len() != 24 {
+        return Err(FemError::Dimension(format!(
+            "hex8 {} 的自由度数 {} 与 24 不符",
+            hex.id,
+            ul.len()
+        )));
+    }
+    let mut points = Vec::with_capacity(HEX_GAUSS8.len());
+    for &(xi, eta, zeta) in &HEX_GAUSS8 {
+        let (b, _det) = hex.b_matrix(ctx, xi, eta, zeta)?;
+        let sigma = stress_from_b(&d, &b, 24, &ul);
+        points.push(SolidStressPoint {
+            xi,
+            eta,
+            zeta,
+            sigma,
+            von_mises: von_mises(&sigma),
+        });
+    }
+    let (b0, _det) = hex.b_matrix(ctx, 0.0, 0.0, 0.0)?;
+    let sigma0 = stress_from_b(&d, &b0, 24, &ul);
+    let centroid = SolidStressPoint {
+        xi: 0.0,
+        eta: 0.0,
+        zeta: 0.0,
+        sigma: sigma0,
+        von_mises: von_mises(&sigma0),
+    };
+    Ok(SolidElementStress {
+        element: hex.id,
+        kind: SolidElementKind::Hex8,
+        points,
+        centroid,
+    })
+}
+
+/// `Tet4` 的应力恢复：常应变 1 点（体积重心）+ 参数原点代表点。
+pub(crate) fn tet4_stress(tet: &Tet4, ctx: &ElemCtx) -> Result<SolidElementStress> {
+    let d = d_solid(tet.e, tet.nu);
+    let ul = ctx.local_u();
+    if ul.len() != 12 {
+        return Err(FemError::Dimension(format!(
+            "tet4 {} 的自由度数 {} 与 12 不符",
+            tet.id,
+            ul.len()
+        )));
+    }
+    let (b, _vol) = tet.b_matrix(ctx)?;
+    let sigma = stress_from_b(&d, &b, 12, &ul);
+    let vm = von_mises(&sigma);
+    Ok(SolidElementStress {
+        element: tet.id,
+        kind: SolidElementKind::Tet4,
+        // 常应变：重心与参数原点相同；按约定 points 放体积重心 (1/4,1/4,1/4)。
+        points: vec![SolidStressPoint {
+            xi: 0.25,
+            eta: 0.25,
+            zeta: 0.25,
+            sigma,
+            von_mises: vm,
+        }],
+        centroid: SolidStressPoint {
+            xi: 0.0,
+            eta: 0.0,
+            zeta: 0.0,
+            sigma,
+            von_mises: vm,
+        },
+    })
+}
+
+impl Model {
+    /// 由**全局位移**恢复所有实体单元（`Hex8` / `Tet4`）的应力。
+    ///
+    /// 返回顺序 = [`Model::elements`] 顺序，只包含实体单元（其它单元被跳过）。
+    /// 位移长度必须等于 [`Model::n_dofs`]；长度不符 / 单元退化显式报错。
+    ///
+    /// 典型用法：
+    ///
+    /// ```text
+    /// let r = solve_linear(&model, &loads)?;
+    /// let stresses = model.solid_stresses(&r.displacements)?;
+    /// for s in stresses {
+    ///     println!("单元 {} 重心 σxx = {:.3e} Pa，σ_vm = {:.3e} Pa",
+    ///              s.element, s.centroid.sigma[0], s.centroid.von_mises);
+    /// }
+    /// ```
+    ///
+    /// 分量顺序与单位见模块文档；拉为正。
+    pub fn solid_stresses(&self, u: &[f64]) -> Result<Vec<SolidElementStress>> {
+        let n = self.n_dofs();
+        if u.len() != n {
+            return Err(FemError::Dimension(format!(
+                "实体应力恢复：位移向量长度 {} 与模型自由度数 {n} 不符",
+                u.len()
+            )));
+        }
+        let mut out = Vec::new();
+        for element in &self.elements {
+            let coords = self.element_coords(element.as_ref())?;
+            let dof_index = self.element_dof_indices(element.as_ref())?;
+            let ctx = ElemCtx {
+                coords: &coords,
+                u,
+                dof_index: &dof_index,
+            };
+            if let Some(s) = element.recover_solid_stress(&ctx)? {
+                out.push(s);
+            }
+        }
+        Ok(out)
+    }
+}

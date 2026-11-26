@@ -12,6 +12,34 @@
 //! * `Tet4`  —— 4 节点常应变，1 点积分
 //!
 //! 自由度分量：二维用 `[0,1]`（u,v），三维用 `[0,1,2]`（u,v,w）。
+//!
+//! ## 结点顺序约定（`Hex8` / `Tet4`）
+//!
+//! * `Hex8`：**底面**结点 `[n0,n1,n2,n3]` 自底面外法向看**逆时针**；**顶面**
+//!   `[n4,n5,n6,n7]` 与底面同名结点沿厚度方向一一对应。顺序即本文件的
+//!   `signs` 表：节点 `i` 的参数坐标 `(ξ,η,ζ)` 依次为
+//!   `(-,-,-), (+,-,-), (+,+,-), (-,+,-), (-,-,+), (+,-,+), (+,+,+), (-,+,+)`。
+//! * `Tet4`：**基面** `[n0,n1,n2]` 自顶点 `n3` 看**逆时针**（基面外法向背离
+//!   顶点 4）；`n3` 与基面构成右手四面体。
+//!
+//! ## P5.1 能力边界（线弹性实体）
+//!
+//! `Hex8` / `Tet4` 只交付**线性静力 + 模态**（外加自重、集中质量、应力恢复）。
+//! **不**支持面压力、温度、初始应变、几何非线性；材料非线性另有 `Hex8J2`，
+//! 几何非线性另有 `Hex8TL`。非线性静力 / 弧长 / 屈曲 / P-Δ / 时程 / 施工阶段
+//! 入口对这两个单元显式报 `NOT_IMPLEMENTED`（见 [`Element::is_solid`]）。
+//!
+//! ### 实体-框架共结点 = 铰接（不是刚接）
+//!
+//! 实体结点没有转动自由度（`comps = [0,1,2]`）。在 `ndf = 6` 的混合模型里：
+//!
+//! * 实体结点**没有**连接框架/壳时，转动分量 `[3,4,5]` 由
+//!   [`Element::suppressed_global_comps`] 声明为无刚度，装配层按 P4.1 的
+//!   "零对角 + 无荷载 → 隐式固定"规则处理，并列入 `autoConstrained`；
+//! * 实体结点**连接**框架/壳时，后者提供转动刚度 ⇒ 不自动约束 ⇒ 实体与
+//!   框架在该结点处**铰接**（实体不传递弯矩）。
+//!
+//! **刚接**需要刚性连接 / MPC，归 P5.2；用共结点近似刚接会少传弯矩。
 
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
@@ -25,6 +53,30 @@ const GAUSS2: [(f64, f64, f64); 4] = [
     (GP2, -GP2, 1.0),
     (GP2, GP2, 1.0),
     (-GP2, GP2, 1.0),
+];
+
+/// hex8 的 8 个结点参数坐标 `(ξ,η,ζ)`（顺序 = `nodes` 顺序）。
+const HEX_SIGNS: [(f64, f64, f64); 8] = [
+    (-1.0, -1.0, -1.0),
+    (1.0, -1.0, -1.0),
+    (1.0, 1.0, -1.0),
+    (-1.0, 1.0, -1.0),
+    (-1.0, -1.0, 1.0),
+    (1.0, -1.0, 1.0),
+    (1.0, 1.0, 1.0),
+    (-1.0, 1.0, 1.0),
+];
+
+/// 2×2×2 Gauss 点（权重均为 1；**顺序必须与刚度积分一致**，应力恢复复用）。
+pub(crate) const HEX_GAUSS8: [(f64, f64, f64); 8] = [
+    (-GP2, -GP2, -GP2),
+    (-GP2, -GP2, GP2),
+    (-GP2, GP2, -GP2),
+    (-GP2, GP2, GP2),
+    (GP2, -GP2, -GP2),
+    (GP2, -GP2, GP2),
+    (GP2, GP2, -GP2),
+    (GP2, GP2, GP2),
 ];
 
 /// 由行列式求逆（2×2）。
@@ -424,18 +476,8 @@ impl Hex8 {
     }
 
     fn jacobian(&self, ctx: &ElemCtx, xi: f64, eta: f64, zeta: f64) -> Result<([f64; 9], f64)> {
-        let signs = [
-            (-1.0, -1.0, -1.0),
-            (1.0, -1.0, -1.0),
-            (1.0, 1.0, -1.0),
-            (-1.0, 1.0, -1.0),
-            (-1.0, -1.0, 1.0),
-            (1.0, -1.0, 1.0),
-            (1.0, 1.0, 1.0),
-            (-1.0, 1.0, 1.0),
-        ];
         let mut j = [0.0f64; 9];
-        for (i, s) in signs.iter().enumerate() {
+        for (i, s) in HEX_SIGNS.iter().enumerate() {
             let dxi = s.0 * (1.0 + s.1 * eta) * (1.0 + s.2 * zeta) / 8.0;
             let deta = s.1 * (1.0 + s.0 * xi) * (1.0 + s.2 * zeta) / 8.0;
             let dzeta = s.2 * (1.0 + s.0 * xi) * (1.0 + s.1 * eta) / 8.0;
@@ -459,6 +501,41 @@ impl Hex8 {
         }
         Ok((inv, det.abs()))
     }
+
+    /// 参数点 `(xi, eta, zeta)` 处的应变-位移矩阵 `B`（6×24，行主序）与
+    /// Jacobian 行列式 `|J|`（Gauss 权重因子）。
+    ///
+    /// **刚度装配与应力恢复共用本方法**：保证两者使用逐位相同的形函数导数，
+    /// 不会出现"刚度用一套 B、应力用另一套"的静默不一致。
+    pub(crate) fn b_matrix(
+        &self,
+        ctx: &ElemCtx,
+        xi: f64,
+        eta: f64,
+        zeta: f64,
+    ) -> Result<([f64; 144], f64)> {
+        let (inv, det) = self.jacobian(ctx, xi, eta, zeta)?;
+        let mut b = [0.0f64; 144];
+        for (i, s) in HEX_SIGNS.iter().enumerate() {
+            let dxi = s.0 * (1.0 + s.1 * eta) * (1.0 + s.2 * zeta) / 8.0;
+            let deta = s.1 * (1.0 + s.0 * xi) * (1.0 + s.2 * zeta) / 8.0;
+            let dzeta = s.2 * (1.0 + s.0 * xi) * (1.0 + s.1 * eta) / 8.0;
+            let dnx = inv[0] * dxi + inv[1] * deta + inv[2] * dzeta;
+            let dny = inv[3] * dxi + inv[4] * deta + inv[5] * dzeta;
+            let dnz = inv[6] * dxi + inv[7] * deta + inv[8] * dzeta;
+            let c = 3 * i;
+            b[0 * 24 + c] = dnx;
+            b[1 * 24 + c + 1] = dny;
+            b[2 * 24 + c + 2] = dnz;
+            b[3 * 24 + c] = dny;
+            b[3 * 24 + c + 1] = dnx;
+            b[4 * 24 + c + 1] = dnz;
+            b[4 * 24 + c + 2] = dny;
+            b[5 * 24 + c] = dnz;
+            b[5 * 24 + c + 2] = dnx;
+        }
+        Ok((b, det))
+    }
 }
 
 impl Element for Hex8 {
@@ -474,56 +551,57 @@ impl Element for Hex8 {
         &[0, 1, 2]
     }
 
+    /// `ndf == 6` 时实体结点没有转动自由度，转动分量 `[3,4,5]` 精确无刚度；
+    /// `ndf == 3` 时没有转动分量，返回空。
+    ///
+    /// 6 自由度模型里这些分量沿用 P4.1 的零对角自动约束；与框架共结点时由框架
+    /// 提供转动刚度 ⇒ 不自动约束 ⇒ **铰接**（不是刚接，刚接归 P5.2）。
+    fn suppressed_global_comps(&self, _ctx: &ElemCtx, ndf: usize) -> Result<Vec<usize>> {
+        Ok(if ndf == 6 { vec![3, 4, 5] } else { Vec::new() })
+    }
+
+    fn is_solid(&self) -> bool {
+        true
+    }
+
+    fn recover_solid_stress(
+        &self,
+        ctx: &ElemCtx,
+    ) -> Result<Option<crate::solid_stress::SolidElementStress>> {
+        Ok(Some(crate::solid_stress::hex8_stress(self, ctx)?))
+    }
+
+    /// 实体单元只接受 `ndf = 3`（纯实体）或 `ndf = 6`（与框架/壳混合）。
+    ///
+    /// `ndf = 4/5` 无法表达实体（3 平动）或实体-框架混合（6 分量）的自由度
+    /// 语义，`comps = [0,1,2]` 不会越界却会静默算错，因此在建模期显式拒绝。
+    fn validate_model(&self, model: &crate::model::Model) -> Result<()> {
+        if !matches!(model.ndf, 3 | 6) {
+            return Err(FemError::Invalid(format!(
+                "hex8 {} 需要模型 ndf = 3（纯实体，每结点 u,v,w）或 6（实体与框架/壳\
+                 混合的 3D 模型），当前模型 ndf = {}：ndf = 4/5 无法表达实体的平动\
+                 或与框架混合的转动分量，实体单元不能装配到该模型",
+                self.id, model.ndf
+            )));
+        }
+        Ok(())
+    }
+
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
         let d = d_solid(self.e, self.nu);
         let n = 24;
         let mut k = vec![0.0; n * n];
-        let signs = [
-            (-1.0, -1.0, -1.0),
-            (1.0, -1.0, -1.0),
-            (1.0, 1.0, -1.0),
-            (-1.0, 1.0, -1.0),
-            (-1.0, -1.0, 1.0),
-            (1.0, -1.0, 1.0),
-            (1.0, 1.0, 1.0),
-            (-1.0, 1.0, 1.0),
-        ];
-        for &gx in &[-GP2, GP2] {
-            for &gy in &[-GP2, GP2] {
-                for &gz in &[-GP2, GP2] {
-                    let (inv, det) = self.jacobian(ctx, gx, gy, gz)?;
-                    // B（6×24）
-                    let mut b = [0.0f64; 144];
-                    for (i, s) in signs.iter().enumerate() {
-                        let dxi = s.0 * (1.0 + s.1 * gy) * (1.0 + s.2 * gz) / 8.0;
-                        let deta = s.1 * (1.0 + s.0 * gx) * (1.0 + s.2 * gz) / 8.0;
-                        let dzeta = s.2 * (1.0 + s.0 * gx) * (1.0 + s.1 * gy) / 8.0;
-                        let dnx = inv[0] * dxi + inv[1] * deta + inv[2] * dzeta;
-                        let dny = inv[3] * dxi + inv[4] * deta + inv[5] * dzeta;
-                        let dnz = inv[6] * dxi + inv[7] * deta + inv[8] * dzeta;
-                        let c = 3 * i;
-                        b[0 * 24 + c] = dnx;
-                        b[1 * 24 + c + 1] = dny;
-                        b[2 * 24 + c + 2] = dnz;
-                        b[3 * 24 + c] = dny;
-                        b[3 * 24 + c + 1] = dnx;
-                        b[4 * 24 + c + 1] = dnz;
-                        b[4 * 24 + c + 2] = dny;
-                        b[5 * 24 + c] = dnz;
-                        b[5 * 24 + c + 2] = dnx;
-                    }
-                    let wgt = det;
-                    for a in 0..n {
-                        for c in 0..n {
-                            let mut s = 0.0;
-                            for pp in 0..6 {
-                                for q in 0..6 {
-                                    s += b[pp * 24 + a] * d[pp * 6 + q] * b[q * 24 + c];
-                                }
-                            }
-                            k[a * n + c] += s * wgt;
+        for &(gx, gy, gz) in &HEX_GAUSS8 {
+            let (b, wgt) = self.b_matrix(ctx, gx, gy, gz)?;
+            for a in 0..n {
+                for c in 0..n {
+                    let mut s = 0.0;
+                    for pp in 0..6 {
+                        for q in 0..6 {
+                            s += b[pp * 24 + a] * d[pp * 6 + q] * b[q * 24 + c];
                         }
                     }
+                    k[a * n + c] += s * wgt;
                 }
             }
         }
@@ -598,20 +676,11 @@ impl Tet4 {
     }
 }
 
-impl Element for Tet4 {
-    fn id(&self) -> u32 {
-        self.id
-    }
-
-    fn node_ids(&self, out: &mut Vec<u32>) {
-        out.extend_from_slice(&self.nodes);
-    }
-
-    fn comps(&self) -> &[usize] {
-        &[0, 1, 2]
-    }
-
-    fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
+impl Tet4 {
+    /// 常应变-位移矩阵 `B`（6×12，行主序）与单元体积。
+    ///
+    /// 常应变四面体只有一个积分点（重心），**刚度装配与应力恢复共用本方法**。
+    pub(crate) fn b_matrix(&self, ctx: &ElemCtx) -> Result<([f64; 72], f64)> {
         let p = ctx.coords;
         // Jacobian：列 = dN/dξ_i 对应的节点坐标差
         let j = [
@@ -633,7 +702,6 @@ impl Element for Tet4 {
             )));
         }
         let vol = det.abs() / 6.0;
-        let d = d_solid(self.e, self.nu);
         // dN/dξ = [-1,1,0,0], dN/dη = [-1,0,1,0], dN/dζ = [-1,0,0,1]
         let dxi = [-1.0, 1.0, 0.0, 0.0];
         let deta = [-1.0, 0.0, 1.0, 0.0];
@@ -654,6 +722,56 @@ impl Element for Tet4 {
             b[5 * 12 + c] = dnz;
             b[5 * 12 + c + 2] = dnx;
         }
+        Ok((b, vol))
+    }
+}
+
+impl Element for Tet4 {
+    fn id(&self) -> u32 {
+        self.id
+    }
+
+    fn node_ids(&self, out: &mut Vec<u32>) {
+        out.extend_from_slice(&self.nodes);
+    }
+
+    fn comps(&self) -> &[usize] {
+        &[0, 1, 2]
+    }
+
+    /// 同 [`Hex8`]：`ndf == 6` 返回 `[3,4,5]`（实体无转动自由度），`ndf == 3` 返回空。
+    /// 与框架共结点时框架提供转动刚度 ⇒ 不自动约束 ⇒ **铰接**（刚接归 P5.2）。
+    fn suppressed_global_comps(&self, _ctx: &ElemCtx, ndf: usize) -> Result<Vec<usize>> {
+        Ok(if ndf == 6 { vec![3, 4, 5] } else { Vec::new() })
+    }
+
+    fn is_solid(&self) -> bool {
+        true
+    }
+
+    fn recover_solid_stress(
+        &self,
+        ctx: &ElemCtx,
+    ) -> Result<Option<crate::solid_stress::SolidElementStress>> {
+        Ok(Some(crate::solid_stress::tet4_stress(self, ctx)?))
+    }
+
+    /// 实体单元只接受 `ndf = 3` 或 `ndf = 6`，否则 `INVALID_MODEL` 点名单元与 ndf。
+    fn validate_model(&self, model: &crate::model::Model) -> Result<()> {
+        if !matches!(model.ndf, 3 | 6) {
+            return Err(FemError::Invalid(format!(
+                "tet4 {} 需要模型 ndf = 3（纯实体，每结点 u,v,w）或 6（实体与框架/壳\
+                 混合的 3D 模型），当前模型 ndf = {}：ndf = 4/5 无法表达实体的平动\
+                 或与框架混合的转动分量，实体单元不能装配到该模型",
+                self.id, model.ndf
+            )));
+        }
+        Ok(())
+    }
+
+    fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
+        let (b, vol) = self.b_matrix(ctx)?;
+        let d = d_solid(self.e, self.nu);
         let n = 12;
         let mut k = vec![0.0; n * n];
         for a in 0..n {
