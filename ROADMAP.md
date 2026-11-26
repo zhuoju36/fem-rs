@@ -458,6 +458,24 @@ console.log(mo.modes);              // Float64Array (nDof × nModes, 列主序)
 
 **并行可能性（两人）**：P3（模态）与 P4（非线性）可在 P2 完成后并行；P7 的接口设计可在 P4 开始时就并行冻结。
 
+### 8a. 已交付的单元内核补丁：P4.1 板膜 / P5.1 实体（2026-11-26）
+
+> 上表的 P2 只列到"连续体单元线性静力 MVP"。此后为"上层建模平台可安全使用"
+> 补了两个**收敛范围**的内核交付；它们复用同一套 `Element` 接口与零刚度自动约束，
+> 不改变既有单元语义。
+
+| 交付 | 内容 | 能力边界 | 文档 |
+|---|---|---|---|
+| **P4.1** 纯板/纯膜 | `plate4` / `membrane4`（共享 shell4 积分、被抑制项精确 0）；零刚度自动约束；`autoConstrained` 输出 | 只支持轴对齐面的线性静力 + 模态；倾斜面/非线性/屈曲/时程 → 显式报错 | [docs/plate-membrane.md](./docs/plate-membrane.md) |
+| **P5.1** 实体单元 | `hex8` / `tet4` 的 `density`、6 自由度混合模型（实体-框架 = **铰接**）、应力恢复 `solidStresses`、分析路径门禁 | 只支持线性静力 + 模态；几何非线性用 `hex8_tl`（P5.2）、材料非线性用 `Hex8J2`（P5b） | [docs/solid-elements.md](./docs/solid-elements.md) |
+
+**接口一致性**：两个交付共用 `Element::suppressed_global_comps(&ctx, ndf)`、
+`analysis::assemble` §3b 的"零对角 + 无荷载 → 隐式固定"规则、`autoConstrained`
+结果出口与 `NOT_IMPLEMENTED` 门禁模式；各自用 `is_plate_or_membrane()` /
+`is_solid()` 区分，消息文本互不覆盖。实体在 `ndf=6` 时声明转动分量
+`[3,4,5]` 无刚度；与框架/壳共结点时由后者提供转动刚度 ⇒ **铰接**
+（刚接需要刚性连接/MPC，归 P5.2）。
+
 ---
 
 ## 8b. 性能基线与 WASM 适用性（2026-11-18 实测）
