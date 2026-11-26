@@ -28,6 +28,18 @@ pub enum FemError {
     InvalidOptions(String),
     /// 尚未实现的能力（避免静默降级）
     NotImplemented(&'static str),
+    /// 尚未实现、但需要携带**运行期上下文**（单元号 / 分析类型 / 替代方案）的能力。
+    ///
+    /// 与 [`FemError::NotImplemented`] 同一错误码 `NOT_IMPLEMENTED`，区别只是
+    /// 消息不是 `&'static str`。用于 P4.1：纯板/纯膜在非线性、屈曲、时程等入口
+    /// 需要点名具体单元，静态字符串无法表达。
+    NotImplementedOwned(String),
+    /// **倾斜面（P4.1 未支持）**：纯板/纯膜要求面法向沿全局轴。
+    ///
+    /// 错误码 `INCLINED_SURFACE_NOT_SUPPORTED`。P4.2 会用结点局部轴/MPC
+    /// 实现方向约束；在此之前内核显式拒绝，绝不按"零对角自动约束"糊过去
+    /// （倾斜面对角非零但秩亏，见 ADR-0029 §1.3）。
+    InclinedSurface(String),
 }
 
 impl FemError {
@@ -44,6 +56,8 @@ impl FemError {
             FemError::Invalid(_) => "INVALID_MODEL",
             FemError::InvalidOptions(_) => "INVALID_OPTIONS",
             FemError::NotImplemented(_) => "NOT_IMPLEMENTED",
+            FemError::NotImplementedOwned(_) => "NOT_IMPLEMENTED",
+            FemError::InclinedSurface(_) => "INCLINED_SURFACE_NOT_SUPPORTED",
         }
     }
 }
@@ -61,6 +75,8 @@ impl fmt::Display for FemError {
             FemError::Invalid(m) => write!(f, "invalid model: {m}"),
             FemError::InvalidOptions(m) => write!(f, "invalid options: {m}"),
             FemError::NotImplemented(m) => write!(f, "not implemented: {m}"),
+            FemError::NotImplementedOwned(m) => write!(f, "not implemented: {m}"),
+            FemError::InclinedSurface(m) => write!(f, "inclined surface not supported: {m}"),
         }
     }
 }

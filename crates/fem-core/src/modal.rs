@@ -159,6 +159,12 @@ pub struct ModalResult {
     pub participation: Option<ModalParticipation>,
     /// 分析耗时（ms）
     pub total_ms: f64,
+    /// **被零刚度自动约束的全局自由度**（升序；P4.1 纯板/纯膜）。
+    ///
+    /// 与 [`crate::analysis::LinearResult::auto_constrained`] 同一口径：这些
+    /// 自由度在模态里不作为未知量，其上质量随自由度一起消去（零刚度 + 有质量
+    /// 是无限频率方向，本就不参与有限模态）。
+    pub auto_constrained: Vec<usize>,
 }
 
 /// 对称矩阵 Jacobi 特征分解（小规模 `p×p`，确定性）。
@@ -395,6 +401,7 @@ pub fn solve_modal(model: &Model, opts: &ModalOptions) -> Result<ModalResult> {
         converged,
         participation,
         total_ms: t0.elapsed().as_secs_f64() * 1e3,
+        auto_constrained: asm.auto_constrained.clone(),
     })
 }
 
@@ -470,6 +477,8 @@ pub struct ModalAssembly {
     pub mass: Vec<f64>,
     /// 自由自由度 → 全局自由度
     pub free_global: Vec<usize>,
+    /// 被零刚度自动约束的全局自由度（P4.1 纯板/纯膜）
+    pub auto_constrained: Vec<usize>,
     /// 排序（`perm[new] = old`）
     pub perm: Vec<usize>,
 }

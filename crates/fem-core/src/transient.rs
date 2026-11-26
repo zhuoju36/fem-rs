@@ -307,6 +307,8 @@ pub fn solve_transient(
     if opts.dt <= 0.0 || opts.steps == 0 {
         return Err(FemError::Invalid("瞬态分析：dt 必须 > 0 且 steps > 0".into()));
     }
+    // P4.1：纯板/纯膜只交付线性静力 + 模态；时程未做动力基准，显式拒绝。
+    model.ensure_no_plate_or_membrane("时程分析")?;
     let t0 = Instant::now();
     let asm = crate::analysis::assemble_for_modal(model)?;
     let nf = asm.n_free;

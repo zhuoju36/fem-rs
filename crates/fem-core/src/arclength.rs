@@ -929,6 +929,8 @@ pub fn solve_arc_length(
     // 结点局部坐标轴：弧长法自建装配、约束处理写在**全局**自由度上，局部轴目前
     // 只在线性静力里实现 —— 显式拒绝（fail-closed）。
     crate::analysis::ensure_no_node_axes(model)?;
+    // P4.1：纯板/纯膜只支持线性静力 + 模态（弧长法需要共旋板/膜，P4.2）。
+    model.ensure_no_plate_or_membrane("弧长法")?;
 
     // 弹簧支座 + 位移约束的防御性断言（Model API 已双向拒绝）
     check_spring_constraint_conflicts(model)?;

@@ -190,6 +190,79 @@ use crate::error::{FemError, Result};
 const GP: f64 = 0.577_350_269_189_625_8;
 const SHEAR_FACTOR: f64 = 5.0 / 6.0;
 
+/// **轴对齐容差**（P4.1 纯板/纯膜）。
+///
+/// 法向 `e3` 的非主分量必须 `≤ 1e-9`；平面性 `|e1·e3|` 也必须 `≤ 1e-9`
+/// （纯板/纯膜的零刚度子空间要精确落在全局分量上，翘曲/斜面不满足）。
+const AXIS_ALIGN_TOL: f64 = 1e-9;
+
+/// **刚度构成**：完整壳 / 纯板（只弯曲）/ 纯膜（只面内）。
+///
+/// 三者在**同一个**刚度积分里按项组装，被抑制的部分**完全不参与积分**
+/// （不是乘一个小系数）：纯板的膜刚度精确为 0，纯膜的弯曲/剪切刚度精确为 0，
+/// 纯板/纯膜不保留人工钻孔刚度。
+///
+/// 自由度布局**不**随行为变化：仍是每节点 6 个 `(u,v,w,θx,θy,θz)`。
+/// 被抑制的局部自由度在轴对齐面上映射到确定的全局分量（见 ADR-0029 §2.2），
+/// 由装配层"零对角自动约束"处理（仅当该全局自由度没有任何其他刚度来源时）。
+///
+/// P4.1 的**行为变体**只在**轴对齐平面四边形**上可用（法向沿 `±X/±Y/±Z`，
+/// 面内 `e1/e2` 任意）。倾斜/翘曲面显式报
+/// [`FemError::InclinedSurface`]（`INCLINED_SURFACE_NOT_SUPPORTED`），归 P4.2。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellBehavior {
+    /// 完整平壳：膜 + 弯曲（含横向剪切）+ 钻孔。
+    Shell,
+    /// 纯板：只有弯曲（含横向剪切），**没有**膜刚度与钻孔刚度。
+    Plate,
+    /// 纯膜：只有面内刚度，**没有**弯曲、横向剪切与钻孔刚度。
+    Membrane,
+}
+
+impl ShellBehavior {
+    /// 是否含膜刚度项（完整壳 / 纯膜）。
+    pub fn has_membrane(self) -> bool {
+        matches!(self, ShellBehavior::Shell | ShellBehavior::Membrane)
+    }
+
+    /// 是否含弯曲 + 横向剪切项（完整壳 / 纯板）。
+    pub fn has_bending(self) -> bool {
+        matches!(self, ShellBehavior::Shell | ShellBehavior::Plate)
+    }
+
+    /// 是否含人工钻孔刚度。只有完整壳；纯板/纯膜的 θz 物理刚度为 0。
+    pub fn has_drilling(self) -> bool {
+        matches!(self, ShellBehavior::Shell)
+    }
+
+    /// 是否为 P4.1 的纯板/纯膜（非完整壳）。
+    pub fn is_pure(self) -> bool {
+        !matches!(self, ShellBehavior::Shell)
+    }
+
+    /// 可读名字（错误消息 / 诊断）。
+    pub fn label(self) -> &'static str {
+        match self {
+            ShellBehavior::Shell => "shell4",
+            ShellBehavior::Plate => "plate4",
+            ShellBehavior::Membrane => "membrane4",
+        }
+    }
+
+    /// 轴对齐时，被抑制的**局部**自由度编号（`0..5`）。
+    ///
+    /// * 纯板：局部 `u, v, θz`（`0, 1, 5`）；
+    /// * 纯膜：局部 `w, θx, θy, θz`（`2, 3, 4, 5`）；
+    /// * 完整壳：无。
+    fn suppressed_local(self) -> &'static [usize] {
+        match self {
+            ShellBehavior::Shell => &[],
+            ShellBehavior::Plate => &[0, 1, 5],
+            ShellBehavior::Membrane => &[2, 3, 4, 5],
+        }
+    }
+}
+
 /// 节点局部参数坐标（与节点编号 1..4 对应）。
 const NODE_XI: [f64; 4] = [-1.0, 1.0, 1.0, -1.0];
 const NODE_ETA: [f64; 4] = [-1.0, -1.0, 1.0, 1.0];
@@ -219,6 +292,11 @@ pub struct Shell4 {
     /// 厚度
     pub thickness: f64,
     pub density: f64,
+    /// **刚度构成**（缺省 [`ShellBehavior::Shell`] = 完整平壳，与旧行为逐位一致）。
+    ///
+    /// `Plate` / `Membrane` 只在**轴对齐平面**上可用（P4.1）；倾斜/翘曲面在
+    /// 单元构造/装配时显式报 `INCLINED_SURFACE_NOT_SUPPORTED`。
+    pub behavior: ShellBehavior,
     /// **法向均布压力**（力/面积）。
     ///
     /// 装配时由 [`Element::equivalent_nodal_loads`] 折算为 4 个角点的
@@ -273,6 +351,7 @@ impl Shell4 {
             nu,
             thickness,
             density: 0.0,
+            behavior: ShellBehavior::Shell,
             pressure: None,
             membrane: None,
             drilling_factor: 1e-4,
@@ -284,6 +363,16 @@ impl Shell4 {
 
     pub fn with_density(mut self, density: f64) -> Self {
         self.density = density;
+        self
+    }
+
+    /// 设置**刚度构成**：完整壳 / 纯板 / 纯膜。
+    ///
+    /// 缺省 [`ShellBehavior::Shell`] 时 `local_stiffness` 的三项全部执行，与引入
+    /// 本开关前**逐位一致**；`Plate` / `Membrane` 只是把对应的 B 矩阵项跳过
+    /// （精确 0，不缩放）。几何轴对齐校验见模块文档 / ADR-0029。
+    pub fn with_behavior(mut self, behavior: ShellBehavior) -> Self {
+        self.behavior = behavior;
         self
     }
 
@@ -524,6 +613,9 @@ impl Shell4 {
     /// 三项相互独立、线性相加；`membrane` / 温度未生效时**逐项跳过**
     /// （不执行额外浮点运算 ⇒ 与旧实现的 `to_bits` 逐位一致）。
     fn equivalent_load_global(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        // P4.1：荷载/温度分量按行为**在装配前**显式拒绝，绝不静默忽略。
+        self.check_load_support()?;
+        self.check_temperature_components(self.dt_uniform, self.dt_gradient)?;
         let mut f = self.pressure_load_global(ctx)?;
         if self.membrane_active() {
             let m = self.membrane_load_global(ctx)?;
@@ -629,9 +721,175 @@ impl Shell4 {
         [c, c * self.nu, 0.0, c * self.nu, c, 0.0, 0.0, 0.0, c * g]
     }
 
+    /// **P4.1 轴对齐平面校验**：返回法向对应的全局轴 `0/1/2`。
+    ///
+    /// * 完整壳（[`ShellBehavior::Shell`]）：返回 `None`，不做任何检查（既有行为
+    ///   逐位不变，倾斜壳继续支持）；
+    /// * 纯板/纯膜：法向 `e3` 必须沿 `±X/±Y/±Z`（非主分量 `≤ 1e-9`），且
+    ///   `|e1·e3| ≤ 1e-9`（平面四边形）。否则显式报
+    ///   [`FemError::InclinedSurface`]（`INCLINED_SURFACE_NOT_SUPPORTED`）。
+    ///
+    /// 为什么纯板/纯膜必须轴对齐：被抑制的局部自由度只有精确落在确定的全局
+    /// 分量上，"对角为零"才是零刚度的充分判据；倾斜面的对角不为零但平移块
+    /// 秩亏（ADR-0029 §1.3），零对角自动约束抓不到零能方向。
+    fn p4_axis(&self, r: &[[f64; 3]; 3]) -> Result<Option<usize>> {
+        if !self.behavior.is_pure() {
+            return Ok(None);
+        }
+        let e3 = r[2];
+        let mut axis: Option<usize> = None;
+        for (k, &ek) in e3.iter().enumerate() {
+            let mut ok = ek.abs() >= 1.0 - AXIS_ALIGN_TOL;
+            for (j, &ej) in e3.iter().enumerate() {
+                if j != k && ej.abs() > AXIS_ALIGN_TOL {
+                    ok = false;
+                }
+            }
+            if ok {
+                axis = Some(k);
+                break;
+            }
+        }
+        let Some(axis) = axis else {
+            return Err(FemError::InclinedSurface(format!(
+                "{} {} 的法向不沿全局轴：e3 = ({:.6e}, {:.6e}, {:.6e})，\
+                 非主分量必须 ≤ {AXIS_ALIGN_TOL:.0e}。P4.1 的纯板/纯膜只支持\
+                 法向沿 ±X/±Y/±Z 的轴对齐面；倾斜面需要方向约束（结点局部轴/MPC），\
+                 归 P4.2。请改用 shell4（完整壳，支持倾斜面），或把面转成轴对齐",
+                self.behavior.label(),
+                self.id,
+                e3[0],
+                e3[1],
+                e3[2]
+            )));
+        };
+        // 平面性：纯板/纯膜按"零刚度子空间精确落在全局分量上"判定，翘曲面
+        // 的 e1 有法向分量，不满足。完整壳的翘曲理想化不在这里管。
+        let dot = e3[0] * r[0][0] + e3[1] * r[0][1] + e3[2] * r[0][2];
+        if dot.abs() > AXIS_ALIGN_TOL {
+            return Err(FemError::InclinedSurface(format!(
+                "{} {} 不是平面四边形（|e1·e3| = {:.6e} > {AXIS_ALIGN_TOL:.0e}）：\
+                 P4.1 的纯板/纯膜只支持轴对齐平面；翘曲面请用 shell4 或细分网格，\
+                 倾斜/曲面方向约束归 P4.2",
+                self.behavior.label(),
+                self.id,
+                dot.abs()
+            )));
+        }
+        Ok(Some(axis))
+    }
+
+    /// **轴对齐时被抑制的全局自由度分量**（长度 0 = 完整壳）。
+    ///
+    /// 纯板：面内两个平动分量 + 绕法向的转动；纯膜：法向平动 + 三个转动。
+    /// 映射规则见 ADR-0029 §2.2；面内 `e1/e2` 任意时，被抑制的是**整个面内
+    /// 平动子空间**（纯板）或**整个转动子空间**（纯膜），所以按全局轴取分量。
+    ///
+    /// 供装配层的零刚度自动约束使用；完整壳返回空（不改变既有语义）。
+    pub fn suppressed_global_comps(&self, ctx: &ElemCtx) -> Result<Vec<usize>> {
+        let (_, r) = self.local_frame(ctx)?;
+        let Some(axis) = self.p4_axis(&r)? else {
+            return Ok(Vec::new());
+        };
+        let mut out: Vec<usize> = match self.behavior {
+            ShellBehavior::Shell => unreachable!("p4_axis 对 Shell 返回 None"),
+            ShellBehavior::Plate => (0..3).filter(|&k| k != axis).collect(),
+            ShellBehavior::Membrane => vec![axis],
+        };
+        if self.behavior == ShellBehavior::Plate {
+            out.push(3 + axis);
+        } else {
+            out.extend_from_slice(&[3, 4, 5]);
+        }
+        out.sort_unstable();
+        debug_assert_eq!(out.len(), self.behavior.suppressed_local().len());
+        Ok(out)
+    }
+
+    /// 是否属于 P4.1 的纯板/纯膜（非完整壳）。
+    ///
+    /// 非线性/屈曲/时程等分析入口据此显式拒绝（P4.1 只交付线性静力 + 模态）。
+    pub fn is_pure_behavior(&self) -> bool {
+        self.behavior.is_pure()
+    }
+
+    /// 检核当前行为的**荷载能力**（在装配/求解前显式拒绝非法分量）。
+    ///
+    /// * 纯板只接受法向压力 `pressure`（局部 `q3`）；面内牵引 `q1/q2` 无膜刚度，
+    ///   没有传力路径 → `INVALID_MODEL`；
+    /// * 纯膜只接受面内牵引 `q1/q2`；法向压力 `q3` 无横向刚度 → `INVALID_MODEL`；
+    /// * 完整壳两者都接受（既有行为）。
+    fn check_load_support(&self) -> Result<()> {
+        match self.behavior {
+            ShellBehavior::Shell => Ok(()),
+            ShellBehavior::Plate => {
+                if self.membrane_active() {
+                    Err(FemError::Invalid(format!(
+                        "plate4 {} 不支持面内牵引 q1/q2：纯板没有膜刚度，面内牵引\
+                         没有传力路径。纯板只接受法向压力 q3（pressure）",
+                        self.id
+                    )))
+                } else {
+                    Ok(())
+                }
+            }
+            ShellBehavior::Membrane => {
+                if matches!(self.pressure, Some(q) if q != 0.0) {
+                    Err(FemError::Invalid(format!(
+                        "membrane4 {} 不支持法向压力 q3：纯膜没有弯曲/横向刚度，\
+                         法向压力没有传力路径。纯膜只接受面内牵引 q1/q2",
+                        self.id
+                    )))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    /// 检核**温度分量**能力（P4.1 裁决 5）：
+    ///
+    /// * 纯板只接受沿板厚的梯度 `ΔT_g`（均匀升温 `Δt` 无膜刚度、不产生应力）→
+    ///   非零均匀升温显式拒绝；
+    /// * 纯膜只接受均匀升温 `Δt`（梯度需要弯曲刚度）→ 非零梯度显式拒绝；
+    /// * 完整壳两者都接受（既有行为）。
+    ///
+    /// 按**分量是否非零**判断，与 `α` 是否为零无关：用户写了非法分量就报错，
+    /// 不能因为 `α = 0` 而静默接受。
+    fn check_temperature_components(&self, dt_uniform: f64, dt_gradient: f64) -> Result<()> {
+        match self.behavior {
+            ShellBehavior::Shell => Ok(()),
+            ShellBehavior::Plate => {
+                if dt_uniform != 0.0 {
+                    Err(FemError::Invalid(format!(
+                        "plate4 {} 只接受温度梯度 ΔT_g，不接受均匀升温 Δt = {dt_uniform:.6e} K：\
+                         纯板没有膜刚度，均匀升温不产生应力（接受但无效果会误导）。\
+                         纯板温度请只给 ΔT_g（沿板厚梯度）",
+                        self.id
+                    )))
+                } else {
+                    Ok(())
+                }
+            }
+            ShellBehavior::Membrane => {
+                if dt_gradient != 0.0 {
+                    Err(FemError::Invalid(format!(
+                        "membrane4 {} 只接受均匀升温 Δt，不接受温度梯度 ΔT_g = {dt_gradient:.6e} K：\
+                         纯膜没有弯曲刚度，温度梯度不产生热弯矩。\
+                         纯膜温度请只给 Δt（沿板厚均匀）",
+                        self.id
+                    )))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
     /// 局部 2D 坐标与面积。
     fn local_xy(&self, ctx: &ElemCtx) -> Result<([[f64; 2]; 4], [[f64; 3]; 3])> {
         let (_, r) = self.local_frame(ctx)?;
+        self.p4_axis(&r)?;
         let mut lxy = [[0.0f64; 2]; 4];
         for i in 0..4 {
             let p = ctx.coords[i];
@@ -699,6 +957,7 @@ impl Shell4 {
             _ => return Ok(f),
         };
         let (_, r) = self.local_frame(ctx)?;
+        self.p4_axis(&r)?;
         let e3 = r[2];
         for &gx in &[-GP, GP] {
             for &gy in &[-GP, GP] {
@@ -767,9 +1026,15 @@ impl Shell4 {
         let dp = self.d_plane();
         let f3 = t * t * t / 12.0;
         let db = [
-            dp[0] * f3, dp[1] * f3, 0.0,
-            dp[3] * f3, dp[4] * f3, 0.0,
-            0.0, 0.0, dp[8] * f3,
+            dp[0] * f3,
+            dp[1] * f3,
+            0.0,
+            dp[3] * f3,
+            dp[4] * f3,
+            0.0,
+            0.0,
+            0.0,
+            dp[8] * f3,
         ];
         let g_shear = self.e / (2.0 * (1.0 + self.nu));
         let ds = SHEAR_FACTOR * g_shear * t;
@@ -831,18 +1096,16 @@ impl Shell4 {
                 for i in 0..4 {
                     let c12 = 3 * i;
                     let c24 = 6 * i;
-                    let gxi = 0.5 * (1.0 - gy) * bxi_a[c12]
-                        + 0.5 * (1.0 + gy) * bxi_c[c12];
-                    let gxi1 = 0.5 * (1.0 - gy) * bxi_a[c12 + 1]
-                        + 0.5 * (1.0 + gy) * bxi_c[c12 + 1];
-                    let gxi2 = 0.5 * (1.0 - gy) * bxi_a[c12 + 2]
-                        + 0.5 * (1.0 + gy) * bxi_c[c12 + 2];
-                    let geta = 0.5 * (1.0 - gx) * beta_d[c12]
-                        + 0.5 * (1.0 + gx) * beta_b[c12];
-                    let geta1 = 0.5 * (1.0 - gx) * beta_d[c12 + 1]
-                        + 0.5 * (1.0 + gx) * beta_b[c12 + 1];
-                    let geta2 = 0.5 * (1.0 - gx) * beta_d[c12 + 2]
-                        + 0.5 * (1.0 + gx) * beta_b[c12 + 2];
+                    let gxi = 0.5 * (1.0 - gy) * bxi_a[c12] + 0.5 * (1.0 + gy) * bxi_c[c12];
+                    let gxi1 =
+                        0.5 * (1.0 - gy) * bxi_a[c12 + 1] + 0.5 * (1.0 + gy) * bxi_c[c12 + 1];
+                    let gxi2 =
+                        0.5 * (1.0 - gy) * bxi_a[c12 + 2] + 0.5 * (1.0 + gy) * bxi_c[c12 + 2];
+                    let geta = 0.5 * (1.0 - gx) * beta_d[c12] + 0.5 * (1.0 + gx) * beta_b[c12];
+                    let geta1 =
+                        0.5 * (1.0 - gx) * beta_d[c12 + 1] + 0.5 * (1.0 + gx) * beta_b[c12 + 1];
+                    let geta2 =
+                        0.5 * (1.0 - gx) * beta_d[c12 + 2] + 0.5 * (1.0 + gx) * beta_b[c12 + 2];
                     // [γxz; γyz] = J⁻¹ [γξz; γηz]
                     bs[0 * n + c24 + 2] = i11 * gxi + i12 * geta;
                     bs[0 * n + c24 + 3] = i11 * gxi1 + i12 * geta1;
@@ -869,9 +1132,15 @@ impl Shell4 {
                         }
                     }
                 };
-                add_term(&bm, &dp, 3, n, wgt * t);
-                add_term(&bb, &db, 3, n, wgt);
-                add_term(&bs, &[ds, 0.0, 0.0, ds], 2, n, wgt);
+                // 被抑制项**不参与积分**（精确 0，不是乘小系数）。
+                // `Shell` 行为三项都执行，顺序与引入行为开关前逐位一致。
+                if self.behavior.has_membrane() {
+                    add_term(&bm, &dp, 3, n, wgt * t);
+                }
+                if self.behavior.has_bending() {
+                    add_term(&bb, &db, 3, n, wgt);
+                    add_term(&bs, &[ds, 0.0, 0.0, ds], 2, n, wgt);
+                }
                 for a in 0..n * n {
                     k[a] += kloc[a];
                 }
@@ -879,13 +1148,19 @@ impl Shell4 {
         }
 
         // ---- 钻孔刚度（θz 无物理刚度，人工小量避免奇异）
-        let mut scale = 0.0f64;
-        for i in 0..n {
-            scale = scale.max(k[i * n + i].abs());
-        }
-        let kd = scale * self.drilling_factor;
-        for i in 0..4 {
-            k[(6 * i + 5) * n + 6 * i + 5] += kd;
+        //
+        // 只对完整壳加：纯板/纯膜里 θz 的物理刚度**精确为 0**（裁决 4），
+        // 由装配层的零刚度自动约束处理；加人工小量会把零刚度自由度伪装成
+        // 有刚度，掩盖真实零能模式。
+        if self.behavior.has_drilling() {
+            let mut scale = 0.0f64;
+            for i in 0..n {
+                scale = scale.max(k[i * n + i].abs());
+            }
+            let kd = scale * self.drilling_factor;
+            for i in 0..4 {
+                k[(6 * i + 5) * n + 6 * i + 5] += kd;
+            }
         }
         // 对称化
         for a in 0..n {
@@ -910,6 +1185,48 @@ impl Element for Shell4 {
 
     fn comps(&self) -> &[usize] {
         &[0, 1, 2, 3, 4, 5]
+    }
+
+    fn suppressed_global_comps(&self, ctx: &ElemCtx) -> Result<Vec<usize>> {
+        self.suppressed_global_comps(ctx)
+    }
+
+    fn is_plate_or_membrane(&self) -> bool {
+        self.is_pure_behavior()
+    }
+
+    /// 纯板/纯膜在**加入模型时**早失败：`ndf` 必须是 6，且必须是轴对齐平面四边形。
+    ///
+    /// 完整壳不做任何检查（既有行为逐位不变）。
+    fn validate_model(&self, model: &crate::model::Model) -> Result<()> {
+        if !self.behavior.is_pure() {
+            return Ok(());
+        }
+        if model.ndf != 6 {
+            return Err(FemError::Invalid(format!(
+                "{} {} 需要 ndf = 6（每节点 u,v,w,θx,θy,θz），当前模型 ndf = {}",
+                self.behavior.label(),
+                self.id,
+                model.ndf
+            )));
+        }
+        let mut coords = Vec::with_capacity(4);
+        for id in &self.nodes {
+            let pos = model.node_pos(*id)?;
+            coords.push(model.node(pos).xyz);
+        }
+        let u = vec![0.0f64; 24];
+        let dofs: Vec<usize> = (0..24).collect();
+        let ctx = ElemCtx {
+            coords: &coords,
+            u: &u,
+            dof_index: &dofs,
+        };
+        let (_, r) = self.local_frame(&ctx)?;
+        self.p4_axis(&r)?;
+        self.check_load_support()?;
+        self.check_temperature_components(self.dt_uniform, self.dt_gradient)?;
+        Ok(())
     }
 
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
@@ -970,6 +1287,16 @@ impl Element for Shell4 {
     }
 
     fn geometric_stiffness(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        // P4.1：纯板没有膜内力、纯膜没有横向位移，`K_g` 物理上为 0；返回零矩阵
+        // 会让屈曲/P-Δ 得到一个"零特征值/不放大"的假结果，因此显式拒绝。
+        if self.behavior.is_pure() {
+            return Err(FemError::NotImplementedOwned(format!(
+                "{} {} 没有几何刚度 K_g（纯板无膜内力、纯膜无横向位移）：\
+                 P4.1 不支持屈曲/P-Δ；请改用 shell4，或等待 P4.2 的共旋板/膜",
+                self.behavior.label(),
+                self.id
+            )));
+        }
         // 板壳几何刚度：由**膜内力**（Nx, Ny, Nxy，单位宽度）作用在横向位移 w 上
         //
         //   K_g = ∫ [∂w/∂x, ∂w/∂y]·[Nx Nxy; Nxy Ny]·[∂w/∂x; ∂w/∂y] dV
@@ -1081,6 +1408,7 @@ impl Element for Shell4 {
             return Ok(f);
         }
         let (_, r) = self.local_frame(ctx)?;
+        self.p4_axis(&r)?;
         // 面积（局部 2D 的 4 点 Gauss）
         let mut lxy = [[0.0f64; 2]; 4];
         for i in 0..4 {
@@ -1116,6 +1444,7 @@ impl Element for Shell4 {
             return Ok(m);
         }
         let (_, r) = self.local_frame(ctx)?;
+        self.p4_axis(&r)?;
         let mut lxy = [[0.0f64; 2]; 4];
         for i in 0..4 {
             let p = ctx.coords[i];
@@ -1157,6 +1486,7 @@ impl Element for Shell4 {
     }
 
     fn set_temperature(&mut self, dt_uniform: f64, dt_gradient: f64) -> Result<()> {
+        self.check_temperature_components(dt_uniform, dt_gradient)?;
         if !dt_uniform.is_finite() || !dt_gradient.is_finite() {
             return Err(FemError::Invalid(format!(
                 "shell4 {} 的温度必须是有限值：dt_uniform = {dt_uniform}, \
@@ -1174,6 +1504,13 @@ impl Element for Shell4 {
     /// 非有限值显式报 `INVALID_MODEL`（不把可疑数值带进单元状态）；重复调用
     /// **覆盖**。与 `pressure` 相互独立（膜荷载不会清掉压力）。
     fn set_membrane_load(&mut self, q1: f64, q2: f64) -> Result<()> {
+        if self.behavior == ShellBehavior::Plate {
+            return Err(FemError::Invalid(format!(
+                "plate4 {} 不支持面内牵引 q1/q2：纯板没有膜刚度，面内牵引没有传力路径。\
+                 纯板只接受法向压力 q3（pressure）",
+                self.id
+            )));
+        }
         if !q1.is_finite() || !q2.is_finite() {
             return Err(FemError::Invalid(format!(
                 "shell4 {} 的面内牵引必须是有限值（N/m²）：q1 = {q1}, q2 = {q2}",
@@ -1248,10 +1585,7 @@ mod conventions {
 
     fn assert_unit(v: [f64; 3], label: &str) {
         let n = norm3(v);
-        assert!(
-            (n - 1.0).abs() < 1e-12,
-            "{label}: |v| = {n:.16e}，期望 1"
-        );
+        assert!((n - 1.0).abs() < 1e-12, "{label}: |v| = {n:.16e}，期望 1");
     }
 
     /// 平面四边形：`e1/e2/e3` 单位正交、`det R = +1`（右手），且
@@ -1304,10 +1638,7 @@ mod conventions {
         );
         // e3 = normalize((p3−p1) × (p4−p2))，e2 = e3 × e1
         let e3_ref = {
-            let d = cross3(
-                sub3(square[2], square[0]),
-                sub3(square[3], square[1]),
-            );
+            let d = cross3(sub3(square[2], square[0]), sub3(square[3], square[1]));
             let n = norm3(d);
             [d[0] / n, d[1] / n, d[2] / n]
         };
@@ -1371,10 +1702,7 @@ mod conventions {
         let r = frame(&warped);
         assert_unit(r[2], "翘曲四边形 e3");
         let e3_ref = {
-            let d = cross3(
-                sub3(warped[2], warped[0]),
-                sub3(warped[3], warped[1]),
-            );
+            let d = cross3(sub3(warped[2], warped[0]), sub3(warped[3], warped[1]));
             let n = norm3(d);
             [d[0] / n, d[1] / n, d[2] / n]
         };

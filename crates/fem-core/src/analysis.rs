@@ -515,6 +515,13 @@ pub struct LinearResult {
     ///
     /// 无 MPC 时全零。公式与推导见 [`crate::mpc`] §3。
     pub mpc_forces: Vec<f64>,
+    /// **被零刚度自动约束的全局自由度**（升序；P4.1 纯板/纯膜）。
+    ///
+    /// 这些自由度**不是**用户显式加的支座：它们是某个相邻 `plate4`/`membrane4`
+    /// 声明为"无刚度"、装配后 `diag(K) == 0`、无弹簧/MPC、且**没有外荷载/等效
+    /// 荷载**的全局分量。内核按隐式固定为 0 处理，反力口径与显式支座相同。
+    /// 用户可据此区分"我加的约束"与"内核补的约束"。
+    pub auto_constrained: Vec<usize>,
     /// **弹簧力** `k·u`（长度 = 总自由度数；仅弹簧支座自由度非零）。
     ///
     /// 符号：**与位移同号**，即**结构作用在弹簧/地面上**的力
@@ -654,6 +661,12 @@ struct Assembly {
     sys_to_dof: Vec<usize>,
     /// 被约束的全局自由度
     fixed: Vec<bool>,
+    /// **被零刚度自动约束**的全局自由度（P4.1 纯板/纯膜）。
+    ///
+    /// 只对"至少一个相邻纯板/纯膜声明该全局分量无刚度 + `diag(K) == 0` +
+    /// 无弹簧/MPC + 无外荷载/等效荷载"的自由度为 `true`。结果里这些自由度
+    /// 与显式支座同样输出反力，但会在 `LinearResult::auto_constrained` 中列出。
+    auto_constrained: Vec<bool>,
     /// 全局自由度上的真实外荷载（集中 + 自重）
     f_applied: Vec<f64>,
     /// 全局自由度上的等效节点荷载（分布荷载的离散化，不参与反力平衡）
@@ -807,6 +820,15 @@ impl Assembly {
         }
         rotate_dof_to_global(&self.rot, self.ndf, &f_local)
     }
+}
+
+/// 把自动约束标记转成升序全局自由度列表（结果 / wasm 出口）。
+fn auto_constrained_dofs(flags: &[bool]) -> Vec<usize> {
+    flags
+        .iter()
+        .enumerate()
+        .filter_map(|(d, &b)| b.then_some(d))
+        .collect()
 }
 
 /// 结点旋转块（`ndf × ndf`，行主序，**全局 → 局部**）；`None` = 该 `ndf` 没有
@@ -1172,6 +1194,9 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
     let mut asm = CooAssembler::new(ns);
     let u_zero = vec![0.0f64; n];
     let mut mass = vec![0.0f64; n];
+    // P4.1：纯板/纯膜声明的"被抑制全局分量" → 相邻单元号。
+    // 没有任何纯板/纯膜时保持 `None`（不分配、不改变既有模型装配路径）。
+    let mut suppressed: Option<Vec<Vec<u32>>> = None;
 
     for element in &model.elements {
         let coords = model.element_coords(element.as_ref())?;
@@ -1182,6 +1207,20 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
             dof_index: &dof_index,
         };
         let (k_global, _) = element.tangent(&ctx)?;
+        // P4.1：收集纯板/纯膜的"被抑制全局分量"。默认实现返回空，
+        // 既有单元不触发，装配路径与旧版逐位一致。
+        let suppressed_comps = element.suppressed_global_comps(&ctx)?;
+        if !suppressed_comps.is_empty() {
+            let sup = suppressed.get_or_insert_with(|| vec![Vec::new(); n]);
+            let mut ids = Vec::new();
+            element.node_ids(&mut ids);
+            for node_id in ids {
+                let pos = model.node_pos(node_id)?;
+                for &c in &suppressed_comps {
+                    sup[model.dof_index(pos, c)].push(element.id());
+                }
+            }
+        }
         let nl = dof_index.len();
         if k_global.len() != nl * nl {
             return Err(FemError::Dimension(format!(
@@ -1330,6 +1369,81 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
             }
         }
     }
+    // ---- 3b. P4.1 零刚度自动约束（只由 plate4/membrane4 的声明触发）
+    //
+    // 规则（ADR-0029 §2.3）：
+    //   若 diag(K)[d] == 0
+    //   且至少一个相邻纯板/纯膜声明该全局分量无刚度
+    //   且该自由度没有弹簧 / 不参与 MPC
+    //   则：有外荷载或等效荷载 → INVALID_MODEL（荷载无传力路径）
+    //       否则               → 隐式固定（与显式支座同口径，结果里标注）
+    //
+    // 只对**轴对齐面**成立：纯板/纯膜的单元级校验已拒绝倾斜/翘曲面；
+    // 结点局部坐标轴会改变全局自由度基，P4.1 显式拒绝（P4.2 方向约束）。
+    // 没有纯板/纯膜时 `suppressed == None`，整段跳过，既有模型逐位不变。
+    let mut auto_constrained = vec![false; n];
+    if let Some(sup) = suppressed.as_ref() {
+        if has_axes {
+            return Err(FemError::NotImplementedOwned(
+                concat!(
+                    "P4.1 的纯板/纯膜不支持结点局部坐标轴：\"零刚度自动约束\"按全局分量判定，",
+                    "局部轴会改变自由度基（倾斜面的方向约束归 P4.2）。请去掉结点局部轴、",
+                    "改用 shell4，或等 P4.2"
+                )
+                .into(),
+            ));
+        }
+        // 装配后的对角线（已含弹簧；下三角装配的对角项完好）
+        let mut diag = vec![0.0f64; n];
+        for &(i, j, v) in asm.entries.iter() {
+            if i == j {
+                diag[sys_to_dof[i]] = v;
+            }
+        }
+        for d in 0..n {
+            if sup[d].is_empty() || fixed[d] || sys_of_dof[d] == usize::MAX {
+                continue;
+            }
+            if spring_k[d] != 0.0 {
+                continue;
+            }
+            if mpc.as_ref().map(|m| m.is_mpc_dof(d)).unwrap_or(false) {
+                continue;
+            }
+            // 严格要求精确 0：若因其他单元/数值有微小非零对角，不能自动固定
+            // （宁可让求解器报奇异，也不静默钉住一个有刚度的自由度）。
+            if diag[d] != 0.0 {
+                continue;
+            }
+            let load = f_applied[d] + f_equiv[d];
+            if load != 0.0 {
+                let pos = d / model.ndf;
+                let comp = d % model.ndf;
+                let node = model.node(pos).id;
+                let owners = sup[d]
+                    .iter()
+                    .map(|id| id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let kind = match (f_applied[d] != 0.0, f_equiv[d] != 0.0) {
+                    (true, true) => "外荷载 + 等效节点荷载",
+                    (true, false) => "外荷载（集中荷载/自重）",
+                    _ => "等效节点荷载（面荷载/温度）",
+                };
+                return Err(FemError::Invalid(format!(
+                    "节点 {node} 的 {}（全局分量 {comp}）被纯板/纯膜单元 [{owners}] 声明为\
+                     无刚度（纯板无膜刚度 / 纯膜无弯曲刚度），但该自由度上有{kind} \
+                     {load}：荷载没有传力路径。请移走该荷载、改用能传递该分量的\
+                     单元（如 shell4），或显式约束该自由度 —— 内核不会为它补伪刚度",
+                    model.dof_name(comp)
+                )));
+            }
+            fixed[d] = true;
+            auto_constrained[d] = true;
+            n_fixed += 1;
+        }
+    }
+
     if n_fixed == 0 && n_springs == 0 {
         return Err(FemError::SingularMatrix(
             "model has no constraints: the stiffness matrix is singular".into(),
@@ -1371,6 +1485,13 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
             if let Some(v) = model.constraint_value(pos, c) {
                 prescribed[model.dof_index(pos, c)] = Some(v);
             }
+        }
+    }
+    // 自动约束是"隐式固定为 0"：与显式 fix 同口径（prescribed = Some(0.0)），
+    // 反力、指定位移耦合修正、复用分解路径全部沿用同一套逻辑。
+    for (d, &is_auto) in auto_constrained.iter().enumerate() {
+        if is_auto {
+            prescribed[d] = Some(0.0);
         }
     }
 
@@ -1487,6 +1608,7 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
         prescribed,
         sys_to_dof,
         fixed,
+        auto_constrained,
         f_applied,
         f_equiv,
         spring_k,
@@ -1900,6 +2022,7 @@ fn solve_with_ldlt(model: &Model, assembly: &Assembly) -> Result<LinearResult> {
         element_forces,
         element_end_displacements,
         mass: mass.clone(),
+        auto_constrained: auto_constrained_dofs(&assembly.auto_constrained),
         n_dofs: n,
         n_system_dofs: ns,
         timing: Timing {
@@ -2015,6 +2138,16 @@ impl FactoredSystem {
                      未释放的自由度、加支座/弹簧，或改用可以传力的单元"
                 )));
             }
+            // P4.1：装配时的荷载检查已保证自动约束自由度上没有荷载；复用分解
+            // 路径追加的集中荷载必须再查一次，否则会被隐式固定静默丢掉。
+            if self.assembly.auto_constrained[d] && value != 0.0 {
+                return Err(FemError::Invalid(format!(
+                    "节点 {node} 的 {}（全局分量 {comp}）是零刚度自动约束自由度\
+                     （相邻纯板/纯膜没有该分量的刚度）：追加荷载 {value:.6e} 没有传力\
+                     路径，不能静默甩给隐式约束",
+                    model.dof_name(comp)
+                )));
+            }
             extra[d] += value;
         }
 
@@ -2071,6 +2204,7 @@ impl FactoredSystem {
             element_forces,
             element_end_displacements,
             mass: self.assembly.mass.clone(),
+            auto_constrained: auto_constrained_dofs(&self.assembly.auto_constrained),
             n_dofs: n,
             n_system_dofs: self.ns,
             timing: Timing {
@@ -2266,6 +2400,7 @@ fn solve_with_block_amg(
         element_forces,
         element_end_displacements,
         mass: mass.clone(),
+        auto_constrained: auto_constrained_dofs(&assembly.auto_constrained),
         n_dofs: n,
         n_system_dofs: ns,
         timing: Timing {
@@ -2354,6 +2489,7 @@ pub fn assemble_for_modal(model: &Model) -> Result<crate::modal::ModalAssembly> 
         mass: mass_free,
         free_global,
         perm,
+        auto_constrained: auto_constrained_dofs(&asm.auto_constrained),
     })
 }
 
@@ -2562,6 +2698,7 @@ fn solve_with_assembly(
         element_forces,
         element_end_displacements,
         mass: mass.clone(),
+        auto_constrained: auto_constrained_dofs(&assembly.auto_constrained),
         n_dofs: n,
         n_system_dofs: ns,
         timing: Timing {

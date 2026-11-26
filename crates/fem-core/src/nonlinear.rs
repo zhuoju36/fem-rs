@@ -582,6 +582,8 @@ fn solve_static_nonlinear_impl(
     // 结点局部坐标轴：Newton 装配/残差写在**全局**自由度上，局部轴目前只在线性
     // 静力里实现 —— 显式拒绝（fail-closed），绝不静默按全局轴算错。
     crate::analysis::ensure_no_node_axes(model)?;
+    // P4.1：纯板/纯膜只支持线性静力 + 模态（非线性需要共旋板/膜，P4.2）。
+    model.ensure_no_plate_or_membrane("非线性静力")?;
 
     // 弹簧支座 + 位移约束的防御性断言（Model API 已双向拒绝，这里守住求解入口）
     check_spring_constraint_conflicts(model)?;
