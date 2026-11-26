@@ -550,7 +550,42 @@ impl FemModel {
         self.inner.add_element(Box::new(el)).map_err(to_js_error)
     }
 
-    /// 添加**六面体实体单元**（8 节点，3 自由度/节点）。
+    /// 添加**六面体实体单元 `hex8`**（8 节点三线性，2×2×2 Gauss 完全积分）。
+    ///
+    /// ## 结点顺序（右手系，与内核 `Hex8` 一致）
+    ///
+    /// * **底面**：结点 `1-2-3-4` 依次围成四边形，**自底面外法向看逆时针**；
+    /// * **顶面**：结点 `5-6-7-8` 与底面**同名结点沿厚度方向一一对应**
+    ///   （`5` 在 `1` 的正上方、`6` 在 `2` 的正上方，依此类推）；
+    /// * 底面结点编号在前、顶面在后。顺序反了会导致负 Jacobian，装配/应力恢复
+    ///   显式报 `DEGENERATE_ELEMENT`（不静默得到负体积）。
+    ///
+    /// ## P5.1 能力边界（只交付**线性静力 + 模态**）
+    ///
+    /// | 能力 | hex8 | 说明 |
+    /// |---|---|---|
+    /// | 线性静力 `solveStatic` | ✅ | 3 自由度/结点（u,v,w） |
+    /// | 模态 `solveModal` | ✅ | 需要 `density > 0`；集中质量 `ρV/8`/结点 |
+    /// | 自重 | ✅ | 需要 `density > 0`，`solveStaticWithGravity` |
+    /// | 应力恢复 | ✅ | `solidStresses(disp)`：2×2×2 Gauss + 单元重心 |
+    /// | 面压力 / 温度 / 初始应变 | ❌ | 无对应入口（P5.2） |
+    /// | 几何非线性 | ❌ | 本单元是**线性**单元；几何非线性用 `hex8_tl`（P5.2） |
+    /// | 材料非线性 | ❌ | 用 `Hex8J2`（P5b） |
+    /// | 非线性静力 / 弧长 / 屈曲 / P-Δ / 时程 / 施工阶段 | ❌ | 入口显式 `NOT_IMPLEMENTED` |
+    ///
+    /// ## 实体-框架共结点 = **铰接**
+    ///
+    /// 实体结点本身**没有转动自由度**（`comps = [0,1,2]`）。在 `ndf = 6` 的混合
+    /// 模型里，未被任何框架/壳连接的实体结点，其转动分量 `[3,4,5]` 由内核按
+    /// P4.1 规则**隐式固定**并列入 `autoConstrained`；一旦该结点同时连接框架，
+    /// 框架提供转动刚度，内核不自动约束它 —— 这表示实体与框架在结点处**铰接**
+    /// （实体不传递弯矩）。**刚接**需要刚性连接/MPC，归 P5.2，不能用共结点近似。
+    ///
+    /// * `id` —— 单元编号；
+    /// * `nodes` —— 8 个结点号（顺序见上）；
+    /// * `e` / `nu` —— 弹性模量（Pa）与泊松比；
+    /// * `density` —— 质量密度（kg/m³），`0` = 无质量（与 `addShell4` 同语义：
+    ///   只影响自重与集中质量，不影响刚度）。
     #[wasm_bindgen(js_name = addHex8)]
     pub fn add_hex8(
         &mut self,
@@ -558,16 +593,41 @@ impl FemModel {
         nodes: &[u32],
         e: f64,
         nu: f64,
+        density: f64,
     ) -> Result<(), wasm_bindgen::JsError> {
         let n: [u32; 8] = nodes
             .try_into()
             .map_err(|_| wasm_bindgen::JsError::new("[INVALID_MODEL] addHex8 需要 8 个节点"))?;
         self.inner
-            .add_element(Box::new(Hex8::new(id, n, e, nu)))
+            .add_element(Box::new(Hex8::new(id, n, e, nu).with_density(density)))
             .map_err(to_js_error)
     }
 
-    /// 添加**四面体实体单元**（4 节点，常应变）。
+    /// 添加**四面体实体单元 `tet4`**（4 节点常应变，1 点积分，重心即积分点）。
+    ///
+    /// ## 结点顺序（右手系，与内核 `Tet4` 一致）
+    ///
+    /// * **基面**：结点 `1-2-3` 自顶点 `4` 看**逆时针**（基面外法向背离顶点 4）；
+    /// * **顶点**：结点 `4` 与基面 `1-2-3` 构成右手四面体（体积为正）。
+    ///
+    /// ## P5.1 能力边界（只交付**线性静力 + 模态**）
+    ///
+    /// | 能力 | tet4 | 说明 |
+    /// |---|---|---|
+    /// | 线性静力 `solveStatic` | ✅ | 3 自由度/结点（u,v,w） |
+    /// | 模态 `solveModal` | ✅ | 需要 `density > 0`；集中质量 `ρV/4`/结点 |
+    /// | 自重 | ✅ | 需要 `density > 0` |
+    /// | 应力恢复 | ✅ | `solidStresses(disp)`：常应变 1 点（重心）+ 单元重心 |
+    /// | 面压力 / 温度 / 初始应变 | ❌ | 无对应入口（P5.2） |
+    /// | 几何 / 材料非线性 | ❌ | 几何非线性归 P5.2；材料非线性用 `Hex8J2`（P5b） |
+    /// | 非线性静力 / 弧长 / 屈曲 / P-Δ / 时程 / 施工阶段 | ❌ | 入口显式 `NOT_IMPLEMENTED` |
+    ///
+    /// ## 实体-框架共结点 = **铰接**（同 `addHex8`）
+    ///
+    /// * `id` —— 单元编号；
+    /// * `nodes` —— 4 个结点号（顺序见上）；
+    /// * `e` / `nu` —— 弹性模量（Pa）与泊松比；
+    /// * `density` —— 质量密度（kg/m³），`0` = 无质量。
     #[wasm_bindgen(js_name = addTet4)]
     pub fn add_tet4(
         &mut self,
@@ -575,12 +635,13 @@ impl FemModel {
         nodes: &[u32],
         e: f64,
         nu: f64,
+        density: f64,
     ) -> Result<(), wasm_bindgen::JsError> {
         let n: [u32; 4] = nodes
             .try_into()
             .map_err(|_| wasm_bindgen::JsError::new("[INVALID_MODEL] addTet4 需要 4 个节点"))?;
         self.inner
-            .add_element(Box::new(Tet4::new(id, n, e, nu)))
+            .add_element(Box::new(Tet4::new(id, n, e, nu).with_density(density)))
             .map_err(to_js_error)
     }
 
