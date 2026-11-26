@@ -12,6 +12,34 @@
 //! * `Tet4`  —— 4 节点常应变，1 点积分
 //!
 //! 自由度分量：二维用 `[0,1]`（u,v），三维用 `[0,1,2]`（u,v,w）。
+//!
+//! ## 结点顺序约定（`Hex8` / `Tet4`）
+//!
+//! * `Hex8`：**底面**结点 `[n0,n1,n2,n3]` 自底面外法向看**逆时针**；**顶面**
+//!   `[n4,n5,n6,n7]` 与底面同名结点沿厚度方向一一对应。顺序即本文件的
+//!   `signs` 表：节点 `i` 的参数坐标 `(ξ,η,ζ)` 依次为
+//!   `(-,-,-), (+,-,-), (+,+,-), (-,+,-), (-,-,+), (+,-,+), (+,+,+), (-,+,+)`。
+//! * `Tet4`：**基面** `[n0,n1,n2]` 自顶点 `n3` 看**逆时针**（基面外法向背离
+//!   顶点 4）；`n3` 与基面构成右手四面体。
+//!
+//! ## P5.1 能力边界（线弹性实体）
+//!
+//! `Hex8` / `Tet4` 只交付**线性静力 + 模态**（外加自重、集中质量、应力恢复）。
+//! **不**支持面压力、温度、初始应变、几何非线性；材料非线性另有 `Hex8J2`，
+//! 几何非线性另有 `Hex8TL`。非线性静力 / 弧长 / 屈曲 / P-Δ / 时程 / 施工阶段
+//! 入口对这两个单元显式报 `NOT_IMPLEMENTED`（见 [`Element::is_solid`]）。
+//!
+//! ### 实体-框架共结点 = 铰接（不是刚接）
+//!
+//! 实体结点没有转动自由度（`comps = [0,1,2]`）。在 `ndf = 6` 的混合模型里：
+//!
+//! * 实体结点**没有**连接框架/壳时，转动分量 `[3,4,5]` 由
+//!   [`Element::suppressed_global_comps`] 声明为无刚度，装配层按 P4.1 的
+//!   "零对角 + 无荷载 → 隐式固定"规则处理，并列入 `autoConstrained`；
+//! * 实体结点**连接**框架/壳时，后者提供转动刚度 ⇒ 不自动约束 ⇒ 实体与
+//!   框架在该结点处**铰接**（实体不传递弯矩）。
+//!
+//! **刚接**需要刚性连接 / MPC，归 P5.2；用共结点近似刚接会少传弯矩。
 
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
@@ -474,6 +502,35 @@ impl Element for Hex8 {
         &[0, 1, 2]
     }
 
+    /// `ndf == 6` 时实体结点没有转动自由度，转动分量 `[3,4,5]` 精确无刚度；
+    /// `ndf == 3` 时没有转动分量，返回空。
+    ///
+    /// 6 自由度模型里这些分量沿用 P4.1 的零对角自动约束；与框架共结点时由框架
+    /// 提供转动刚度 ⇒ 不自动约束 ⇒ **铰接**（不是刚接，刚接归 P5.2）。
+    fn suppressed_global_comps(&self, _ctx: &ElemCtx, ndf: usize) -> Result<Vec<usize>> {
+        Ok(if ndf == 6 { vec![3, 4, 5] } else { Vec::new() })
+    }
+
+    fn is_solid(&self) -> bool {
+        true
+    }
+
+    /// 实体单元只接受 `ndf = 3`（纯实体）或 `ndf = 6`（与框架/壳混合）。
+    ///
+    /// `ndf = 4/5` 无法表达实体（3 平动）或实体-框架混合（6 分量）的自由度
+    /// 语义，`comps = [0,1,2]` 不会越界却会静默算错，因此在建模期显式拒绝。
+    fn validate_model(&self, model: &crate::model::Model) -> Result<()> {
+        if !matches!(model.ndf, 3 | 6) {
+            return Err(FemError::Invalid(format!(
+                "hex8 {} 需要模型 ndf = 3（纯实体，每结点 u,v,w）或 6（实体与框架/壳\
+                 混合的 3D 模型），当前模型 ndf = {}：ndf = 4/5 无法表达实体的平动\
+                 或与框架混合的转动分量，实体单元不能装配到该模型",
+                self.id, model.ndf
+            )));
+        }
+        Ok(())
+    }
+
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
         let d = d_solid(self.e, self.nu);
         let n = 24;
@@ -609,6 +666,29 @@ impl Element for Tet4 {
 
     fn comps(&self) -> &[usize] {
         &[0, 1, 2]
+    }
+
+    /// 同 [`Hex8`]：`ndf == 6` 返回 `[3,4,5]`（实体无转动自由度），`ndf == 3` 返回空。
+    /// 与框架共结点时框架提供转动刚度 ⇒ 不自动约束 ⇒ **铰接**（刚接归 P5.2）。
+    fn suppressed_global_comps(&self, _ctx: &ElemCtx, ndf: usize) -> Result<Vec<usize>> {
+        Ok(if ndf == 6 { vec![3, 4, 5] } else { Vec::new() })
+    }
+
+    fn is_solid(&self) -> bool {
+        true
+    }
+
+    /// 实体单元只接受 `ndf = 3` 或 `ndf = 6`，否则 `INVALID_MODEL` 点名单元与 ndf。
+    fn validate_model(&self, model: &crate::model::Model) -> Result<()> {
+        if !matches!(model.ndf, 3 | 6) {
+            return Err(FemError::Invalid(format!(
+                "tet4 {} 需要模型 ndf = 3（纯实体，每结点 u,v,w）或 6（实体与框架/壳\
+                 混合的 3D 模型），当前模型 ndf = {}：ndf = 4/5 无法表达实体的平动\
+                 或与框架混合的转动分量，实体单元不能装配到该模型",
+                self.id, model.ndf
+            )));
+        }
+        Ok(())
     }
 
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {

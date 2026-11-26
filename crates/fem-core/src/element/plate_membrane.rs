@@ -98,8 +98,8 @@ impl Element for Plate4 {
     fn validate_model(&self, model: &crate::model::Model) -> Result<()> {
         self.inner.validate_model(model)
     }
-    fn suppressed_global_comps(&self, ctx: &ElemCtx) -> Result<Vec<usize>> {
-        self.inner.suppressed_global_comps(ctx)
+    fn suppressed_global_comps(&self, ctx: &ElemCtx, ndf: usize) -> Result<Vec<usize>> {
+        self.inner.suppressed_global_comps(ctx, ndf)
     }
     fn is_plate_or_membrane(&self) -> bool {
         true
@@ -205,8 +205,8 @@ impl Element for Membrane4 {
     fn validate_model(&self, model: &crate::model::Model) -> Result<()> {
         self.inner.validate_model(model)
     }
-    fn suppressed_global_comps(&self, ctx: &ElemCtx) -> Result<Vec<usize>> {
-        self.inner.suppressed_global_comps(ctx)
+    fn suppressed_global_comps(&self, ctx: &ElemCtx, ndf: usize) -> Result<Vec<usize>> {
+        self.inner.suppressed_global_comps(ctx, ndf)
     }
     fn is_plate_or_membrane(&self) -> bool {
         true
