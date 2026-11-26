@@ -22,7 +22,7 @@
 | 建模校验 | `Hex8`/`Tet4` 的 `validate_model`：`ndf` 只接受 3 或 6，否则 `INVALID_MODEL` 点名单元与 ndf |
 | 应力恢复 | `Model::solid_stresses(&u)`；wasm `solidStresses(disp)`；hex8 8 个 Gauss 点、tet4 常应变 1 点 + 各单元重心代表值 |
 | 分析门禁 | 含实体单元时非线性静力/弧长/屈曲/P-Δ/时程/施工阶段 → `NOT_IMPLEMENTED`（点名单元与 `hex8_tl`） |
-| 基准 | `crates/fem-core/tests/solid.rs`（15 条）+ wasm native/wasm32 绑定冒烟 + `scripts/smoke-solid.mjs` |
+| 基准 | `crates/fem-core/tests/solid.rs`（16 条）+ wasm native/wasm32 绑定冒烟 + `scripts/smoke-solid.mjs` |
 
 ## 2. 单元与结点顺序
 
@@ -192,7 +192,7 @@ node scripts/smoke-solid.mjs      # 需要先 wasm-pack build（见 §8）
 | 版本 | `pkg/femrs_bg.wasm` |
 |---|---|
 | 基线 `main@531b40d`（本次构建前） | **1,171,231 B** |
-| P5.1 交付 | **1,182,871 B**（+11,640 B，**+0.99%**） |
+| P5.1 交付 | **1,182,975 B**（+11,744 B，**+1.00%**） |
 
 `pkg/` 由 `wasm-pack` 生成且被 `.gitignore` 忽略（与 P4.1 文档一致），
 不进入版本控制；复现命令见 §8。
@@ -253,8 +253,8 @@ node scripts/smoke-solid.mjs
   **96 行逐位相同**（证明 `b_matrix` 抽取后刚度与内力计算不变）。
 
 
-- `cargo test --workspace`：**576 passed / 0 failed / 2 ignored**
-  （基线 559；新增 15 条 `tests/solid.rs` + 1 条 wasm native 绑定 +
+- `cargo test --workspace`：**577 passed / 0 failed / 2 ignored**
+  （基线 559；新增 16 条 `tests/solid.rs` + 1 条 wasm native 绑定 +
   1 条 `solid_stress` 文档测试）；
 - `cargo clippy --workspace --all-targets -- -D warnings`：**基线本身不通过**
   （在 `main@531b40d` 的独立 worktree 上复现）：

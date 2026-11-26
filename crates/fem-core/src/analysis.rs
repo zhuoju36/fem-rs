@@ -1179,6 +1179,15 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
                 }
             }
         }
+        // 若没有任何单元真正声明（例如 `ndf = 3` 的纯实体：没有转动分量），
+        // 归一为 `None`：既跳过步骤 3b，也**不**触发"结点局部轴与自动约束
+        // 互斥"的拒绝 —— 纯实体 ndf=3 + 局部轴的线性静力本来就支持。
+        if suppressed
+            .as_ref()
+            .is_some_and(|s| s.iter().all(|v| v.is_empty()))
+        {
+            suppressed = None;
+        }
     }
 
     let mut sys_of_dof = vec![usize::MAX; n];

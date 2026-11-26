@@ -528,6 +528,27 @@ fn ndf3_pure_solid_solves() {
     assert_rel(r.displacements[3], eps, 1e-10, "ndf=3 纯实体 u_x");
 }
 
+/// `ndf = 3` 纯实体没有"被抑制的转动分量"，因此**不应**触发
+/// "结点局部轴与零刚度自动约束互斥"的拒绝 —— 局部轴在线性静力里本来支持。
+#[test]
+fn ndf3_solid_with_node_axes_still_solves() {
+    let mut m = cube_model(3, 0.0);
+    let (sin, cos) = 30f64.to_radians().sin_cos();
+    let axes = [[cos, -sin, 0.0], [sin, cos, 0.0], [0.0, 0.0, 1.0]];
+    for n in 1..=8u32 {
+        m.set_node_axes(n, axes).unwrap();
+    }
+    for n in 1..=8u32 {
+        m.fix(n, &[0, 1, 2]).unwrap();
+    }
+    let r = solve_linear(&m, &Loads::new()).unwrap();
+    assert!(r.displacements.iter().all(|&v| v == 0.0));
+    assert!(
+        r.auto_constrained.is_empty(),
+        "ndf=3 实体不应有自动约束自由度"
+    );
+}
+
 #[test]
 fn ndf4_and_ndf5_reject_solid() {
     for ndf in [4usize, 5] {
