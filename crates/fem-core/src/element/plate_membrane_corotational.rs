@@ -34,6 +34,8 @@
 //! 数值差分（相对 `1e-6`），只影响收敛路径不影响收敛终点。详见
 //! [`Shell4Corotational`](super::shell4_corotational::Shell4Corotational) 模块文档。
 
+use super::shell3::Shell3Behavior;
+use super::shell3_corotational::Shell3Corotational;
 use super::shell4::ShellBehavior;
 use super::shell4_corotational::Shell4Corotational;
 use super::{ElemCtx, Element};
@@ -222,6 +224,214 @@ impl Element for Membrane4Corotational {
             "{} {} 不支持温度荷载：共旋框架下温度自由应变的客观性尚未实现，\
              内核不静默忽略。请用线性 membrane4 的均匀升温（唯一支持的纯膜温度分量）\
              做热分析，面内非均匀温度/温度梯度对纯膜本来就没有传力路径",
+            self.inner.behavior.label(),
+            self.inner.id
+        )))
+    }
+    fn set_temperature(&mut self, _dt_uniform: f64, _dt_gradient: f64) -> Result<()> {
+        Err(FemError::NotImplementedOwned(format!(
+            "{} {} 不支持温度荷载：共旋框架下温度自由应变未实现（不静默忽略）",
+            self.inner.behavior.label(),
+            self.inner.id
+        )))
+    }
+}
+
+// ==========================================================================
+// P4.2b：共旋三角板 `Plate3Corotational` / 共旋三角膜 `Membrane3Corotational`
+// ==========================================================================
+
+/// **共旋三角板（P4.2b）**：3 节点，每节点 6 自由度；几何非线性下只有
+/// **DKT 弯曲**（局部膜刚度为精确 0，由零刚度自动约束处理）。
+///
+/// 与 [`Plate4Corotational`] 的关系：同一套共旋框架
+/// （[`Shell3Corotational`] 复用 `shell4_corotational` 的参考系 / 四元数平均 /
+/// 矩阵对数 / `J_l⁻¹` 助手），只把局部刚度换成 **DKT 三角弯曲**；分析路径、
+/// 荷载（死荷载）、质量与门禁与 [`Plate4Corotational`] 完全一致。
+///
+/// * 线性静力（零构形切线）≈ 线性 `plate3`；
+/// * 非线性静力 / 弧长法 ✅；模态/屈曲/P-Δ/时程/施工阶段 ❌；
+/// * 温度 ❌ `NOT_IMPLEMENTED`（共旋下温度自由应变的客观性未实现）；
+/// * 倾斜面：自动结点局部基（局部 `u,v,θz` 零刚度分量隐式固定）。
+#[derive(Debug, Clone)]
+pub struct Plate3Corotational {
+    inner: Shell3Corotational,
+}
+
+impl Plate3Corotational {
+    /// 新建共旋三角板（`nodes` 按 1→2→3 右手定则给出法向）。
+    pub fn new(id: u32, nodes: [u32; 3], e: f64, nu: f64, thickness: f64) -> Self {
+        Self {
+            inner: Shell3Corotational::new(id, nodes, e, nu, thickness)
+                .with_behavior(Shell3Behavior::Plate),
+        }
+    }
+
+    /// 材料密度（自重 / 集中质量用；按参考构形面积分配）。
+    pub fn with_density(mut self, density: f64) -> Self {
+        self.inner = self.inner.with_density(density);
+        self
+    }
+
+    /// 法向均布压力 `q3`（N/m²，正沿**初始**局部 `+n`；死荷载）。
+    pub fn with_pressure(mut self, q: f64) -> Self {
+        self.inner = self.inner.with_pressure(q);
+        self
+    }
+
+    /// 钻孔人工刚度因子（纯板不保留钻孔刚度；保留接口与共旋壳一致）。
+    pub fn with_drilling_factor(mut self, f: f64) -> Self {
+        self.inner = self.inner.with_drilling_factor(f);
+        self
+    }
+
+    /// 内层共旋实现（诊断/测试用；`behavior` 固定为 `Plate`）。
+    pub fn shell(&self) -> &Shell3Corotational {
+        &self.inner
+    }
+}
+
+impl Element for Plate3Corotational {
+    fn id(&self) -> u32 {
+        self.inner.id()
+    }
+    fn node_ids(&self, out: &mut Vec<u32>) {
+        self.inner.node_ids(out)
+    }
+    fn comps(&self) -> &[usize] {
+        self.inner.comps()
+    }
+    fn is_plate_or_membrane(&self) -> bool {
+        true
+    }
+    fn is_corotational_plate_or_membrane(&self) -> bool {
+        true
+    }
+    fn face_frame(&self, ctx: &ElemCtx) -> Result<Option<[[f64; 3]; 3]>> {
+        self.inner.face_frame(ctx)
+    }
+    fn suppressed_global_comps(&self, ctx: &ElemCtx, ndf: usize) -> Result<Vec<usize>> {
+        self.inner.suppressed_global_comps(ctx, ndf)
+    }
+    fn validate_model(&self, model: &crate::model::Model) -> Result<()> {
+        self.inner.check_pure_model(model)
+    }
+    fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
+        self.inner.tangent(ctx)
+    }
+    fn equivalent_nodal_loads(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        self.inner.equivalent_nodal_loads(ctx)
+    }
+    fn nonlinear_equivalent_nodal_loads(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        self.inner.nonlinear_equivalent_nodal_loads(ctx)
+    }
+    fn self_weight(&self, ctx: &ElemCtx, g: f64) -> Result<Vec<f64>> {
+        self.inner.self_weight(ctx, g)
+    }
+    fn lumped_mass(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        self.inner.lumped_mass(ctx)
+    }
+    fn set_membrane_load(&mut self, q1: f64, q2: f64) -> Result<()> {
+        self.inner.set_membrane_load(q1, q2)
+    }
+    fn set_thermal_expansion(&mut self, _alpha: f64) -> Result<()> {
+        Err(FemError::NotImplementedOwned(format!(
+            "{} {} 不支持温度荷载：共旋框架下温度自由应变的客观性尚未实现，内核不静默\
+             忽略。请用线性 plate3 的温度梯度做热分析，或等待后续阶段",
+            self.inner.behavior.label(),
+            self.inner.id
+        )))
+    }
+    fn set_temperature(&mut self, _dt_uniform: f64, _dt_gradient: f64) -> Result<()> {
+        Err(FemError::NotImplementedOwned(format!(
+            "{} {} 不支持温度荷载：共旋框架下温度自由应变未实现（不静默忽略）",
+            self.inner.behavior.label(),
+            self.inner.id
+        )))
+    }
+}
+
+/// **共旋三角膜（P4.2b）**：3 节点，每节点 6 自由度；几何非线性下只有
+/// **CST 面内**刚度（局部弯曲/钻孔刚度为精确 0，由零刚度自动约束处理）。
+#[derive(Debug, Clone)]
+pub struct Membrane3Corotational {
+    inner: Shell3Corotational,
+}
+
+impl Membrane3Corotational {
+    /// 新建共旋三角膜（`nodes` 按 1→2→3 右手定则给出法向）。
+    pub fn new(id: u32, nodes: [u32; 3], e: f64, nu: f64, thickness: f64) -> Self {
+        Self {
+            inner: Shell3Corotational::new(id, nodes, e, nu, thickness)
+                .with_behavior(Shell3Behavior::Membrane),
+        }
+    }
+
+    /// 材料密度（自重 / 集中质量用）。
+    pub fn with_density(mut self, density: f64) -> Self {
+        self.inner = self.inner.with_density(density);
+        self
+    }
+
+    /// 局部面内均布牵引 `(q1, q2)`（N/m²，沿初始局部 `e1/e2`；死荷载）。
+    pub fn with_membrane_load(mut self, q1: f64, q2: f64) -> Self {
+        self.inner = self.inner.with_membrane_load(q1, q2);
+        self
+    }
+
+    /// 内层共旋实现（诊断/测试用；`behavior` 固定为 `Membrane`）。
+    pub fn shell(&self) -> &Shell3Corotational {
+        &self.inner
+    }
+}
+
+impl Element for Membrane3Corotational {
+    fn id(&self) -> u32 {
+        self.inner.id()
+    }
+    fn node_ids(&self, out: &mut Vec<u32>) {
+        self.inner.node_ids(out)
+    }
+    fn comps(&self) -> &[usize] {
+        self.inner.comps()
+    }
+    fn is_plate_or_membrane(&self) -> bool {
+        true
+    }
+    fn is_corotational_plate_or_membrane(&self) -> bool {
+        true
+    }
+    fn face_frame(&self, ctx: &ElemCtx) -> Result<Option<[[f64; 3]; 3]>> {
+        self.inner.face_frame(ctx)
+    }
+    fn suppressed_global_comps(&self, ctx: &ElemCtx, ndf: usize) -> Result<Vec<usize>> {
+        self.inner.suppressed_global_comps(ctx, ndf)
+    }
+    fn validate_model(&self, model: &crate::model::Model) -> Result<()> {
+        self.inner.check_pure_model(model)
+    }
+    fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
+        self.inner.tangent(ctx)
+    }
+    fn equivalent_nodal_loads(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        self.inner.equivalent_nodal_loads(ctx)
+    }
+    fn nonlinear_equivalent_nodal_loads(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        self.inner.nonlinear_equivalent_nodal_loads(ctx)
+    }
+    fn self_weight(&self, ctx: &ElemCtx, g: f64) -> Result<Vec<f64>> {
+        self.inner.self_weight(ctx, g)
+    }
+    fn lumped_mass(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        self.inner.lumped_mass(ctx)
+    }
+    fn set_membrane_load(&mut self, q1: f64, q2: f64) -> Result<()> {
+        self.inner.set_membrane_load(q1, q2)
+    }
+    fn set_thermal_expansion(&mut self, _alpha: f64) -> Result<()> {
+        Err(FemError::NotImplementedOwned(format!(
+            "{} {} 不支持温度荷载：共旋框架下温度自由应变的客观性尚未实现，内核不静默\
+             忽略。请用线性 membrane3 的均匀升温做热分析",
             self.inner.behavior.label(),
             self.inner.id
         )))

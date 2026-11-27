@@ -118,7 +118,7 @@ impl Shell3Behavior {
     /// * 纯板：局部 `u, v, θz`（`0, 1, 5`）；
     /// * 纯膜：局部 `w, θx, θy, θz`（`2, 3, 4, 5`）；
     /// * 完整壳：无。
-    fn suppressed_local(self) -> &'static [usize] {
+    pub(crate) fn suppressed_local(self) -> &'static [usize] {
         match self {
             Shell3Behavior::Shell => &[],
             Shell3Behavior::Plate => &[0, 1, 5],
