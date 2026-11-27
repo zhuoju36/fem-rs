@@ -22,12 +22,46 @@
 //! * `Tet4`：**基面** `[n0,n1,n2]` 自顶点 `n3` 看**逆时针**（基面外法向背离
 //!   顶点 4）；`n3` 与基面构成右手四面体。
 //!
-//! ## P5.1 能力边界（线弹性实体）
+//! ## 能力边界（线弹性实体，P5.1 + P5.2）
 //!
-//! `Hex8` / `Tet4` 只交付**线性静力 + 模态**（外加自重、集中质量、应力恢复）。
-//! **不**支持面压力、温度、初始应变、几何非线性；材料非线性另有 `Hex8J2`，
-//! 几何非线性另有 `Hex8TL`。非线性静力 / 弧长 / 屈曲 / P-Δ / 时程 / 施工阶段
-//! 入口对这两个单元显式报 `NOT_IMPLEMENTED`（见 [`Element::is_solid`]）。
+//! `Hex8` / `Tet4` 交付**线性静力 + 模态**（外加自重、集中质量、应力恢复、
+//! **面压力**、**均匀温度**，P5.2）。**不**支持几何非线性（另有 `Hex8TL`，
+//! 总 Lagrangian）与材料非线性（另有 `Hex8J2`）。非线性静力 / 弧长 / 屈曲 /
+//! P-Δ / 时程 / 施工阶段入口对这两个单元显式报 `NOT_IMPLEMENTED`
+//! （见 [`Element::is_solid`]）；几何非线性单元 `Hex8TL` 只接入非线性静力 /
+//! 弧长（见 [`Element::is_geometric_solid`]）。
+//!
+//! ### 面编号与面压力（P5.2）
+//!
+//! 结点顺序见上文（`HEX_SIGNS`）。**面编号从 1 开始**，每个面的结点顺序都
+//! 满足"右手定则指向**外法向**"，因此 `q > 0` 恒为**从单元内部压向外部**
+//! （体受拉为正的反面：外法向方向推该面）：
+//!
+//! ```text
+//!   hex8 面 1：ζ = −1，结点 [n0, n3, n2, n1]（外法向 −ζ）
+//!   hex8 面 2：ζ = +1，结点 [n4, n5, n6, n7]（外法向 +ζ）
+//!   hex8 面 3：η = −1，结点 [n0, n1, n5, n4]（外法向 −η）
+//!   hex8 面 4：η = +1，结点 [n3, n7, n6, n2]（外法向 +η）
+//!   hex8 面 5：ξ = −1，结点 [n0, n4, n7, n3]（外法向 −ξ）
+//!   hex8 面 6：ξ = +1，结点 [n1, n2, n6, n5]（外法向 +ξ）
+//!
+//!   tet4 面 1：对顶点 n0，结点 [n1, n2, n3]（外法向背离 n0）
+//!   tet4 面 2：对顶点 n1，结点 [n0, n3, n2]
+//!   tet4 面 3：对顶点 n2，结点 [n0, n1, n3]
+//!   tet4 面 4：对顶点 n3，结点 [n0, n2, n1]
+//! ```
+//!
+//! `n0..n7` 是**单元结点数组的下标**（0 基），不是节点号。等效结点荷载为
+//! `f_i = ∫_face N_i·q·(外法向面积向量)`，`hex8` 面用 2×2 Gauss（双线性面
+//! 精确到几何精度，平面面上恰为 `q·A/4` 每结点），`tet4` 面为常法向（`q·A/3`）。
+//! 退化面 / 零面积在**装配前**显式报 `DEGENERATE_ELEMENT`（不静默给零荷载）。
+//!
+//! ### 温度（P5.2）
+//!
+//! 只支持**均匀升温** `Δt`：自由应变 `ε0 = α·Δt·[1,1,1,0,0,0]`，等效结点
+//! 荷载 `f = ∫ Bᵀ·D·ε0 dV`；应力恢复扣掉同一份 `ε0`（自由膨胀 ⇒ 零应力）。
+//! 温度梯度对实体没有唯一截面高度定义，`set_temperature` 给非零梯度时显式报
+//! `INVALID_MODEL`（与 `plate4` 拒绝非零均匀升温的约定一致）。
 //!
 //! ### 实体-框架共结点 = 铰接（不是刚接）
 //!
@@ -43,7 +77,7 @@
 
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
-use crate::material::{d_plane, d_solid, PlaneKind};
+use crate::material::{d_plane, d_solid, sigma_solid, PlaneKind};
 
 const GP2: f64 = 0.577_350_269_189_625_8; // 1/√3
 
@@ -78,6 +112,185 @@ pub(crate) const HEX_GAUSS8: [(f64, f64, f64); 8] = [
     (GP2, GP2, -GP2),
     (GP2, GP2, GP2),
 ];
+
+/// `hex8` 的 6 个面（元素内结点**下标** 0..7）：每个面的结点顺序满足右手定则
+/// ⇒ `r,u × r,v` 指向**外法向**。面编号 = 下标 + 1（见模块文档）。
+pub(crate) const HEX_FACES: [[usize; 4]; 6] = [
+    [0, 3, 2, 1], // 面 1：ζ = −1
+    [4, 5, 6, 7], // 面 2：ζ = +1
+    [0, 1, 5, 4], // 面 3：η = −1
+    [3, 7, 6, 2], // 面 4：η = +1
+    [0, 4, 7, 3], // 面 5：ξ = −1
+    [1, 2, 6, 5], // 面 6：ξ = +1
+];
+
+/// `tet4` 的 4 个面（元素内结点**下标** 0..3）；面 `i` 的对顶点是结点 `i`，
+/// 结点顺序的右手定则 `(b−a)×(c−a)` 指向**外法向**。
+pub(crate) const TET_FACES: [[usize; 3]; 4] = [
+    [1, 2, 3], // 面 1：对顶点 n0
+    [0, 3, 2], // 面 2：对顶点 n1
+    [0, 1, 3], // 面 3：对顶点 n2
+    [0, 2, 1], // 面 4：对顶点 n3
+];
+
+/// `hex8` 的结点坐标**尺度²**（包围盒对角线平方；零面积判据的基准）。
+fn hex_scale_sq(coords: &[[f64; 3]]) -> f64 {
+    let mut s = 0.0f64;
+    for a in 0..coords.len() {
+        for b in (a + 1)..coords.len() {
+            let d = [
+                coords[b][0] - coords[a][0],
+                coords[b][1] - coords[a][1],
+                coords[b][2] - coords[a][2],
+            ];
+            s = s.max(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        }
+    }
+    s
+}
+
+/// 一个 4 结点双线性面（`hex8` 的一个面）在 `q` 下的**等效结点荷载**
+/// （长度 = 24，按元素结点下标 × 3 分量累加）。
+///
+/// `f_i = ∫ N_i·q·(r,u × r,v) du dv`，2×2 Gauss；结点顺序必须使
+/// `r,u × r,v` 为**外法向**（`HEX_FACES` 已满足）。平面矩形面上 `Σ_gp N_i = 1`、
+/// 面积向量为常数 ⇒ `f_i = q·A/4`。退化面（零面积）显式报错。
+pub(crate) fn hex_face_pressure(
+    coords: &[[f64; 3]],
+    element: u32,
+    face: usize,
+    q: f64,
+) -> Result<[f64; 24]> {
+    let nodes = &HEX_FACES[face];
+    let mut f = [0.0f64; 24];
+    let mut area = 0.0f64;
+    for &gu in &[-GP2, GP2] {
+        for &gv in &[-GP2, GP2] {
+            let n = [
+                0.25 * (1.0 - gu) * (1.0 - gv),
+                0.25 * (1.0 + gu) * (1.0 - gv),
+                0.25 * (1.0 + gu) * (1.0 + gv),
+                0.25 * (1.0 - gu) * (1.0 + gv),
+            ];
+            let dnu = [
+                -0.25 * (1.0 - gv),
+                0.25 * (1.0 - gv),
+                0.25 * (1.0 + gv),
+                -0.25 * (1.0 + gv),
+            ];
+            let dnv = [
+                -0.25 * (1.0 - gu),
+                -0.25 * (1.0 + gu),
+                0.25 * (1.0 + gu),
+                0.25 * (1.0 - gu),
+            ];
+            let mut ru = [0.0f64; 3];
+            let mut rv = [0.0f64; 3];
+            for k in 0..4 {
+                let p = coords[nodes[k]];
+                for c in 0..3 {
+                    ru[c] += dnu[k] * p[c];
+                    rv[c] += dnv[k] * p[c];
+                }
+            }
+            // 外法向面积向量 a = r,u × r,v（大小 = 面积微元，方向 = 外法向）
+            let a = [
+                ru[1] * rv[2] - ru[2] * rv[1],
+                ru[2] * rv[0] - ru[0] * rv[2],
+                ru[0] * rv[1] - ru[1] * rv[0],
+            ];
+            area += (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+            for k in 0..4 {
+                let c = 3 * nodes[k];
+                f[c] += q * n[k] * a[0];
+                f[c + 1] += q * n[k] * a[1];
+                f[c + 2] += q * n[k] * a[2];
+            }
+        }
+    }
+    if area <= 1e-14 * hex_scale_sq(coords).max(1e-300) {
+        return Err(FemError::DegenerateElement(format!(
+            "hex8 {} 的面 {} 退化（零面积，结点 {} 共线/重合）：面压力没有传力面积，\
+             不能施加 q = {q:.6e}",
+            element,
+            face + 1,
+            nodes
+                .iter()
+                .map(|&i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        )));
+    }
+    Ok(f)
+}
+
+/// 一个 3 结点三角形面（`tet4` 的一个面）在 `q` 下的等效结点荷载。
+///
+/// 常应变四面体的面是平面三角形：`n = (b−a)×(c−a)`，`|n| = 2A`，故
+/// `f_i = q·n/6`（每结点 `q·A/3`，沿外法向）。退化面显式报错。
+pub(crate) fn tet_face_pressure(
+    coords: &[[f64; 3]],
+    element: u32,
+    face: usize,
+    q: f64,
+) -> Result<[f64; 12]> {
+    let nodes = &TET_FACES[face];
+    let a = coords[nodes[0]];
+    let b = coords[nodes[1]];
+    let c = coords[nodes[2]];
+    let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    // 外法向面积向量（右手定则；见 TET_FACES）
+    let n = [
+        e1[1] * e2[2] - e1[2] * e2[1],
+        e1[2] * e2[0] - e1[0] * e2[2],
+        e1[0] * e2[1] - e1[1] * e2[0],
+    ];
+    let twice_area = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+    let mut scale2 = 0.0f64;
+    for i in 0..coords.len() {
+        for j in (i + 1)..coords.len() {
+            let d = [
+                coords[j][0] - coords[i][0],
+                coords[j][1] - coords[i][1],
+                coords[j][2] - coords[i][2],
+            ];
+            scale2 = scale2.max(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        }
+    }
+    if twice_area <= 1e-14 * scale2.max(1e-300) {
+        return Err(FemError::DegenerateElement(format!(
+            "tet4 {} 的面 {} 退化（零面积，结点 {} 共线/重合）：面压力没有传力面积，\
+             不能施加 q = {q:.6e}",
+            element,
+            face + 1,
+            nodes
+                .iter()
+                .map(|&i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        )));
+    }
+    // f_i = q·A/3·n̂ = q·(n/2)/3 = q·n/6
+    let mut f = [0.0f64; 12];
+    for k in 0..3 {
+        let c = 3 * nodes[k];
+        f[c] = q * n[0] / 6.0;
+        f[c + 1] = q * n[1] / 6.0;
+        f[c + 2] = q * n[2] / 6.0;
+    }
+    Ok(f)
+}
+
+/// 实体温度应变 `ε0 = α·Δt·[1,1,1,0,0,0]`（分量为 `[εx,εy,εz,γxy,γyz,γzx]`）。
+fn thermal_strain(alpha: f64, dt_uniform: f64) -> [f64; 6] {
+    let e0 = alpha * dt_uniform;
+    if e0 == 0.0 {
+        [0.0; 6]
+    } else {
+        [e0, e0, e0, 0.0, 0.0, 0.0]
+    }
+}
 
 /// 由行列式求逆（2×2）。
 #[inline]
@@ -435,6 +648,11 @@ impl Element for Tri3 {
 // ---------------------------------------------------------------------------
 
 /// 8 节点六面体（三线性），2×2×2 Gauss。
+///
+/// P5.2 起支持**面压力**（`face_pressure`，6 个面，见模块文档）与**均匀温度**
+/// （`alpha` / `dt_uniform`，只均匀升温）。两者都是**单元属性**：装配时进入
+/// 等效结点荷载，`tangent()` 的内力扣掉同一份等效荷载（`f_int = K·u − f_eq`），
+/// 与 `shell4` / `frame3d` 的口径一致。
 #[derive(Debug, Clone)]
 pub struct Hex8 {
     pub id: u32,
@@ -442,6 +660,13 @@ pub struct Hex8 {
     pub e: f64,
     pub nu: f64,
     pub density: f64,
+    /// 6 个面的压力（`face_pressure[k]` = 面 `k+1`，正 = 沿该面**外法向**）。
+    /// 面编号与结点顺序见模块文档"面编号与面压力"。
+    pub face_pressure: [f64; 6],
+    /// 线膨胀系数 `α`（1/K）；`0` = 不参与温度荷载。
+    pub alpha: f64,
+    /// 均匀升温 `Δt`（K）。
+    pub dt_uniform: f64,
 }
 
 impl Hex8 {
@@ -452,12 +677,107 @@ impl Hex8 {
             e,
             nu,
             density: 0.0,
+            face_pressure: [0.0; 6],
+            alpha: 0.0,
+            dt_uniform: 0.0,
         }
     }
 
     pub fn with_density(mut self, density: f64) -> Self {
         self.density = density;
         self
+    }
+
+    /// 设置某面压力（builder；`face` 从 1 开始）。
+    pub fn with_face_pressure(mut self, face: usize, q: f64) -> Self {
+        if (1..=6).contains(&face) {
+            self.face_pressure[face - 1] = q;
+        }
+        self
+    }
+
+    /// 设置**均匀温度**荷载（builder）：`α` + `Δt`。只支持均匀升温。
+    pub fn with_temperature(mut self, dt_uniform: f64, alpha: f64) -> Self {
+        self.alpha = alpha;
+        self.dt_uniform = dt_uniform;
+        self
+    }
+
+    /// 温度荷载是否**生效**（α 与 Δt 都非零）；`false` 时热分支完全跳过。
+    pub fn thermal_active(&self) -> bool {
+        self.alpha != 0.0 && self.dt_uniform != 0.0
+    }
+
+    /// 温度自由应变 `ε0 = α·Δt·[1,1,1,0,0,0]`（应力恢复要扣掉它）。
+    pub fn thermal_strain(&self) -> [f64; 6] {
+        thermal_strain(self.alpha, self.dt_uniform)
+    }
+
+    /// 校验温度参数（有限值）。
+    fn check_thermal(&self) -> Result<()> {
+        if !self.alpha.is_finite() || !self.dt_uniform.is_finite() {
+            return Err(FemError::Invalid(format!(
+                "hex8 {} 的温度参数必须是有限值：alpha = {}, dt_uniform = {}",
+                self.id, self.alpha, self.dt_uniform
+            )));
+        }
+        Ok(())
+    }
+
+    /// 温度荷载的**一致等效结点荷载**：`f = ∫ Bᵀ·D·ε0 dV`（全局分量，长度 24）。
+    ///
+    /// 与刚度积分同一套 Gauss 点与 `B`（`Hex8::b_matrix`）。未生效时返回全零
+    /// 且**不执行任何浮点运算**（逐位兼容无温度模型）。
+    pub fn thermal_load(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        let mut f = vec![0.0f64; 24];
+        if !self.thermal_active() {
+            return Ok(f);
+        }
+        self.check_thermal()?;
+        let e0 = self.thermal_strain();
+        let d = d_solid(self.e, self.nu);
+        let sig0 = sigma_solid(&d, &e0);
+        for &(gx, gy, gz) in &HEX_GAUSS8 {
+            let (b, wgt) = self.b_matrix(ctx, gx, gy, gz)?;
+            for a in 0..24 {
+                let mut acc = 0.0;
+                for r in 0..6 {
+                    acc += b[r * 24 + a] * sig0[r];
+                }
+                f[a] += acc * wgt;
+            }
+        }
+        Ok(f)
+    }
+
+    /// **面压力**的等效结点荷载（6 个面之和，全局分量，长度 24）。
+    ///
+    /// 每个面按 `hex_face_pressure` 的 2×2 Gauss 积分；`q = 0` 的面完全跳过
+    /// （退化面在 `q = 0` 时不报错 —— 没有荷载就没有传力路径问题）。
+    pub fn face_load(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        let mut f = vec![0.0f64; 24];
+        for (k, &q) in self.face_pressure.iter().enumerate() {
+            if q == 0.0 {
+                continue;
+            }
+            let fl = hex_face_pressure(ctx.coords, self.id, k, q)?;
+            for (a, b) in f.iter_mut().zip(fl.iter()) {
+                *a += b;
+            }
+        }
+        Ok(f)
+    }
+
+    /// 面压力 + 温度的**总等效结点荷载**（两项独立相加，未生效项跳过）。
+    pub fn equivalent_load_global(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        let mut f = self.face_load(ctx)?;
+        if self.thermal_active() {
+            let th = self.thermal_load(ctx)?;
+            for (a, b) in f.iter_mut().zip(th.iter()) {
+                *a += b;
+            }
+        }
+        Ok(f)
     }
 
     /// 单元体积（诊断用）。
@@ -614,7 +934,76 @@ impl Element for Hex8 {
             }
             f[a] = s;
         }
+        // f_int = K·u − f_eq（面压力 + 温度）。等效荷载进入 RHS，必须从内力扣掉，
+        // 否则反力/端力会多算一份（与 shell4 / frame3d 同一口径）。
+        let f_eq = self.equivalent_load_global(ctx)?;
+        if f_eq.iter().any(|&v| v != 0.0) {
+            for a in 0..n {
+                f[a] -= f_eq[a];
+            }
+        }
         Ok((k, f))
+    }
+
+    fn equivalent_nodal_loads(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        self.equivalent_load_global(ctx)
+    }
+
+    /// 设置某面的压力（`face` 从 **1** 开始；6 个面见模块文档）。
+    ///
+    /// 越界 / 非有限值显式报 `INVALID_MODEL`；重复调用**覆盖**。
+    fn set_face_pressure(&mut self, face: usize, q: f64) -> Result<()> {
+        if !(1..=6).contains(&face) {
+            return Err(FemError::Invalid(format!(
+                "hex8 {} 的面编号必须是 1..=6（面 1 = ζ−，面 2 = ζ+，面 3 = η−，\
+                 面 4 = η+，面 5 = ξ−，面 6 = ξ+），实际 {face}",
+                self.id
+            )));
+        }
+        if !q.is_finite() {
+            return Err(FemError::Invalid(format!(
+                "hex8 {} 的面 {face} 压力必须是有限值，实际 {q}",
+                self.id
+            )));
+        }
+        self.face_pressure[face - 1] = q;
+        Ok(())
+    }
+
+    fn set_thermal_expansion(&mut self, alpha: f64) -> Result<()> {
+        if !alpha.is_finite() {
+            return Err(FemError::Invalid(format!(
+                "hex8 {} 的线膨胀系数必须是有限值，实际 {alpha}",
+                self.id
+            )));
+        }
+        self.alpha = alpha;
+        Ok(())
+    }
+
+    /// 设置温度状态：**只支持均匀升温** `dt_uniform`。
+    ///
+    /// 实体没有唯一的"温度梯度方向/截面高度"，非零 `dt_gradient` 显式报
+    /// `INVALID_MODEL`（与 `plate4` 拒绝非零均匀升温的约定一致 —— 不支持的分量
+    /// 绝不静默忽略）。
+    fn set_temperature(&mut self, dt_uniform: f64, dt_gradient: f64) -> Result<()> {
+        if !dt_uniform.is_finite() || !dt_gradient.is_finite() {
+            return Err(FemError::Invalid(format!(
+                "hex8 {} 的温度必须是有限值：dt_uniform = {dt_uniform}, \
+                 dt_gradient = {dt_gradient}",
+                self.id
+            )));
+        }
+        if dt_gradient != 0.0 {
+            return Err(FemError::Invalid(format!(
+                "hex8 {} 只支持**均匀升温** Δt，不支持温度梯度 ΔT_g = {dt_gradient:.6e} K：\
+                 实体没有唯一的梯度方向（沿厚度/高度需要截面高度定义），温度梯度请用 \
+                 shell4 / frame3d，或把实体网格沿温度方向离散后按均匀升温分段施加",
+                self.id
+            )));
+        }
+        self.dt_uniform = dt_uniform;
+        Ok(())
     }
 
     fn self_weight(&self, ctx: &ElemCtx, g: f64) -> Result<Vec<f64>> {
@@ -650,6 +1039,8 @@ impl Element for Hex8 {
 // ---------------------------------------------------------------------------
 
 /// 4 节点常应变四面体。
+///
+/// P5.2 起支持**面压力**（4 个面，见模块文档）与**均匀温度**（只均匀升温）。
 #[derive(Debug, Clone)]
 pub struct Tet4 {
     pub id: u32,
@@ -657,6 +1048,12 @@ pub struct Tet4 {
     pub e: f64,
     pub nu: f64,
     pub density: f64,
+    /// 4 个面的压力（`face_pressure[k]` = 面 `k+1`，正 = 沿该面**外法向**）。
+    pub face_pressure: [f64; 4],
+    /// 线膨胀系数 `α`（1/K）；`0` = 不参与温度荷载。
+    pub alpha: f64,
+    /// 均匀升温 `Δt`（K）。
+    pub dt_uniform: f64,
 }
 
 impl Tet4 {
@@ -667,12 +1064,101 @@ impl Tet4 {
             e,
             nu,
             density: 0.0,
+            face_pressure: [0.0; 4],
+            alpha: 0.0,
+            dt_uniform: 0.0,
         }
     }
 
     pub fn with_density(mut self, density: f64) -> Self {
         self.density = density;
         self
+    }
+
+    /// 设置某面压力（builder；`face` 从 1 开始）。
+    pub fn with_face_pressure(mut self, face: usize, q: f64) -> Self {
+        if (1..=4).contains(&face) {
+            self.face_pressure[face - 1] = q;
+        }
+        self
+    }
+
+    /// 设置**均匀温度**荷载（builder）：`α` + `Δt`。只支持均匀升温。
+    pub fn with_temperature(mut self, dt_uniform: f64, alpha: f64) -> Self {
+        self.alpha = alpha;
+        self.dt_uniform = dt_uniform;
+        self
+    }
+
+    /// 温度荷载是否**生效**（α 与 Δt 都非零）；`false` 时热分支完全跳过。
+    pub fn thermal_active(&self) -> bool {
+        self.alpha != 0.0 && self.dt_uniform != 0.0
+    }
+
+    /// 温度自由应变 `ε0 = α·Δt·[1,1,1,0,0,0]`（应力恢复要扣掉它）。
+    pub fn thermal_strain(&self) -> [f64; 6] {
+        thermal_strain(self.alpha, self.dt_uniform)
+    }
+
+    /// 校验温度参数（有限值）。
+    fn check_thermal(&self) -> Result<()> {
+        if !self.alpha.is_finite() || !self.dt_uniform.is_finite() {
+            return Err(FemError::Invalid(format!(
+                "tet4 {} 的温度参数必须是有限值：alpha = {}, dt_uniform = {}",
+                self.id, self.alpha, self.dt_uniform
+            )));
+        }
+        Ok(())
+    }
+
+    /// 温度荷载的**一致等效结点荷载**：`f = vol·Bᵀ·D·ε0`（全局分量，长度 12）。
+    ///
+    /// 常应变单元：`B` 与 `ε0` 都是常数，故一次乘法即精确。未生效时返回全零
+    /// 且不执行浮点运算。
+    pub fn thermal_load(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        let mut f = vec![0.0f64; 12];
+        if !self.thermal_active() {
+            return Ok(f);
+        }
+        self.check_thermal()?;
+        let (b, vol) = self.b_matrix(ctx)?;
+        let d = d_solid(self.e, self.nu);
+        let sig0 = sigma_solid(&d, &self.thermal_strain());
+        for a in 0..12 {
+            let mut acc = 0.0;
+            for r in 0..6 {
+                acc += b[r * 12 + a] * sig0[r];
+            }
+            f[a] = acc * vol;
+        }
+        Ok(f)
+    }
+
+    /// **面压力**的等效结点荷载（4 个面之和，全局分量，长度 12）。
+    pub fn face_load(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        let mut f = vec![0.0f64; 12];
+        for (k, &q) in self.face_pressure.iter().enumerate() {
+            if q == 0.0 {
+                continue;
+            }
+            let fl = tet_face_pressure(ctx.coords, self.id, k, q)?;
+            for (a, b) in f.iter_mut().zip(fl.iter()) {
+                *a += b;
+            }
+        }
+        Ok(f)
+    }
+
+    /// 面压力 + 温度的**总等效结点荷载**（两项独立相加，未生效项跳过）。
+    pub fn equivalent_load_global(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        let mut f = self.face_load(ctx)?;
+        if self.thermal_active() {
+            let th = self.thermal_load(ctx)?;
+            for (a, b) in f.iter_mut().zip(th.iter()) {
+                *a += b;
+            }
+        }
+        Ok(f)
     }
 }
 
@@ -803,7 +1289,68 @@ impl Element for Tet4 {
             }
             f[a] = s;
         }
+        // f_int = K·u − f_eq（面压力 + 温度），口径同 Hex8 / shell4。
+        let f_eq = self.equivalent_load_global(ctx)?;
+        if f_eq.iter().any(|&v| v != 0.0) {
+            for a in 0..n {
+                f[a] -= f_eq[a];
+            }
+        }
         Ok((k, f))
+    }
+
+    fn equivalent_nodal_loads(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        self.equivalent_load_global(ctx)
+    }
+
+    /// 设置某面的压力（`face` 从 **1** 开始；面 `i` 的对顶点是结点 `i`）。
+    fn set_face_pressure(&mut self, face: usize, q: f64) -> Result<()> {
+        if !(1..=4).contains(&face) {
+            return Err(FemError::Invalid(format!(
+                "tet4 {} 的面编号必须是 1..=4（面 i 的对顶点是结点 i，结点顺序见内核文档），\
+                 实际 {face}",
+                self.id
+            )));
+        }
+        if !q.is_finite() {
+            return Err(FemError::Invalid(format!(
+                "tet4 {} 的面 {face} 压力必须是有限值，实际 {q}",
+                self.id
+            )));
+        }
+        self.face_pressure[face - 1] = q;
+        Ok(())
+    }
+
+    fn set_thermal_expansion(&mut self, alpha: f64) -> Result<()> {
+        if !alpha.is_finite() {
+            return Err(FemError::Invalid(format!(
+                "tet4 {} 的线膨胀系数必须是有限值，实际 {alpha}",
+                self.id
+            )));
+        }
+        self.alpha = alpha;
+        Ok(())
+    }
+
+    /// 同 [`Hex8`]：**只支持均匀升温**，非零梯度显式报 `INVALID_MODEL`。
+    fn set_temperature(&mut self, dt_uniform: f64, dt_gradient: f64) -> Result<()> {
+        if !dt_uniform.is_finite() || !dt_gradient.is_finite() {
+            return Err(FemError::Invalid(format!(
+                "tet4 {} 的温度必须是有限值：dt_uniform = {dt_uniform}, \
+                 dt_gradient = {dt_gradient}",
+                self.id
+            )));
+        }
+        if dt_gradient != 0.0 {
+            return Err(FemError::Invalid(format!(
+                "tet4 {} 只支持**均匀升温** Δt，不支持温度梯度 ΔT_g = {dt_gradient:.6e} K：\
+                 实体没有唯一的梯度方向，温度梯度请用 shell4 / frame3d",
+                self.id
+            )));
+        }
+        self.dt_uniform = dt_uniform;
+        Ok(())
     }
 
     fn self_weight(&self, ctx: &ElemCtx, g: f64) -> Result<Vec<f64>> {

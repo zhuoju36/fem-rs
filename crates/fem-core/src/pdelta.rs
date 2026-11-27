@@ -296,7 +296,7 @@ pub fn solve_p_delta(model: &Model, loads: &Loads, opts: &PDeltaOptions) -> Resu
     // P4.1：纯板/纯膜没有几何刚度（K_g 物理上为 0），不在 P-Δ 范围。
     model.ensure_no_plate_or_membrane("P-Δ 二阶分析")?;
     // P5.1：实体单元只交付线性静力 + 模态（P-Δ 需要几何刚度，实体归 P5.2）。
-    model.ensure_no_solid("P-Δ 二阶分析")?;
+    model.ensure_no_any_solid("P-Δ 二阶分析")?;
     // 混合释放（Conflict）是线性静力的合法铰接节点，但 P-Δ 的几何刚度没有做
     // 释放凝聚（`geometric_stiffness` 不知端部释放），混合释放会给出错误的
     // 二阶刚度分配 —— fail-closed（拆节点或改用线性静力）。

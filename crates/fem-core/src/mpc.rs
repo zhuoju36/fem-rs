@@ -805,6 +805,68 @@ impl Model {
         }
         Ok(cid)
     }
+
+    /// **刚性连接**便利接口（P5.2）：把 `slave` 的 **6 个自由度**全部绑到
+    /// `master` 的同名自由度上：`u_slave = u_master`（平动 3 + 转动 3）。
+    ///
+    /// 等价于对 `c = 0..5` 各调用一次
+    /// [`Model::add_mpc`]`(slave.c ← 1.0·master.c)`；内核的成环 / 已约束 /
+    /// 重复从自由度校验全部沿用，错误码一致（`INVALID_MODEL` /
+    /// `UNKNOWN_NODE` / `DIMENSION_MISMATCH`）。
+    ///
+    /// ## 语义：零长度的**刚接**，不是铰接
+    ///
+    /// * 两个节点**坐标通常重合**（把两段构件在同一个物理点连成刚接）；
+    ///   坐标不同时它仍只是"自由度相等"的约束（不是带刚臂的 rigid link，
+    ///   因为本接口不引入 `θ × r` 项）。
+    /// * 用于**框架-框架**：两段梁/柱在重合节点处由它连成**连续构件**
+    ///   （弯矩可传），结果与"共用同一个节点"的整根梁一致。
+    /// * 用于**实体-框架**：只能约束平动（约束式里包含的实体转动自由度本身
+    ///   没有刚度），因此**不会**把框架弯矩传给实体 —— 见
+    ///   [`crate::element::continuum`] 模块文档"实体-框架共结点 = 铰接"。
+    ///   真正的实体-框架刚接需要把框架的转角写成两个实体结点平动的
+    ///   `(u_a − u_b)/h` 组合（用 `add_mpc` 直接构造），或用刚性梁单元。
+    ///
+    /// ## 前提与错误（全部 fail-closed）
+    ///
+    /// * 模型 `ndf >= 6`（`u,v,w,θx,θy,θz`）；2D / 纯平动模型没有转角自由度
+    ///   → `DIMENSION_MISMATCH`；
+    /// * `master != slave`；两个节点必须存在；
+    /// * 从自由度不能已被 `fix` / 另一条 MPC 占用（内核规则）；
+    /// * **成环**（例如先 `3←2` 再 `2←3`）→ `INVALID_MODEL`，消息列出环路径；
+    /// * 6 条 MPC 是**原子**的：任何一条失败都会回滚已加的 5 条，不留半条约束。
+    pub fn add_rigid_link(&mut self, master: u32, slave: u32) -> Result<()> {
+        if master == slave {
+            return Err(FemError::Invalid(format!(
+                "刚性连接的主、从节点不能是同一个节点（{master}）：\
+                 请给出两个节点，或直接用共结点建模"
+            )));
+        }
+        if self.ndf < 6 {
+            return Err(FemError::Dimension(format!(
+                "刚性连接 addRigidLink 需要 6 自由度模型 (u,v,w,θx,θy,θz)，当前每节点 \
+                 ndf = {}：平动模型没有转角自由度，无法表达刚接（请用共结点 / 桁架建模）",
+                self.ndf
+            )));
+        }
+        // 节点存在性（错误码 UNKNOWN_NODE，与其他 MPC 入口一致）
+        self.node_pos(master)?;
+        self.node_pos(slave)?;
+        // 原子性：任何一条失败都把已加的 MPC 回滚（用户原始输入只有这 6 条）
+        let n_before = self.mpcs.len();
+        for c in 0..6 {
+            let res = self.add_mpc(
+                DofRef::new(slave, c),
+                &[(DofRef::new(master, c), 1.0)],
+                0.0,
+            );
+            if let Err(e) = res {
+                self.mpcs.truncate(n_before);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// 检查新增约束是否让既有链**成环**。

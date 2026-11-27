@@ -485,12 +485,13 @@ impl Model {
         Ok(())
     }
 
-    /// **P5.1 入口门禁**：模型含线弹性实体单元（`Hex8` / `Tet4`）时拒绝
-    /// 非"线性静力 + 模态"的分析路径，并点名单元与替代方案。
+    /// **P5.1/P5.2 入口门禁**：模型含**线性**实体单元（`Hex8` / `Tet4`）时拒绝
+    /// 非线性路径，并点名单元与替代方案。
     ///
-    /// P5.1 的实体单元是**线性**单元：没有几何刚度、没有共旋、没有安装构形，
-    /// 因此非线性静力 / 弧长 / 屈曲 / P-Δ / 时程 / 施工阶段一律显式
-    /// `NOT_IMPLEMENTED`（不静默按线性算）。几何非线性请用 `hex8_tl`（P5.2）。
+    /// 线性实体没有几何刚度、没有共旋、没有安装构形，因此非线性静力 / 弧长法
+    /// 一律显式 `NOT_IMPLEMENTED`（不静默按线性算）。**几何非线性请用
+    /// `hex8_tl`**（P5.2 已接入非线性静力 / 弧长，见
+    /// [`Model::ensure_no_geometric_solid`]）。
     ///
     /// 注意与 [`Model::ensure_no_plate_or_membrane`] 分开：两者消息文本各自
     /// 固定、互不影响；模型同时含板与实体时先报板（调用顺序决定）。
@@ -498,15 +499,50 @@ impl Model {
         for el in &self.elements {
             if el.is_solid() {
                 return Err(crate::error::FemError::NotImplementedOwned(format!(
-                    "{analysis} 不支持实体单元 hex8/tet4（单元 {}）：P5.1 只交付**线性\
-                     静力与模态**；几何非线性用 hex8_tl 归 P5.2。请改用线性静力 \
-                     solveStatic / 模态 solveModal，或把实体部分替换为 hex8_tl 后走\
-                     非线性路径",
+                    "{analysis} 不支持线性实体单元 hex8/tet4（单元 {}）：P5.1 的实体只\
+                     交付**线性静力与模态**，没有几何刚度 / 共旋 / 安装构形。几何非线性\
+                     请改用 hex8_tl（P5.2，走 solveNonlinear / solveArcLength），或把分析\
+                     降为线性静力 solveStatic / 模态 solveModal",
                     el.id()
                 )));
             }
         }
         Ok(())
+    }
+
+    /// **P5.2 入口门禁**：`hex8_tl`（总 Lagrangian 几何非线性实体）在不支持它的
+    /// 路径上显式拒绝（不静默按线性算）。
+    ///
+    /// P5.2 的 `hex8_tl` **只**接入：
+    ///
+    /// * 非线性静力（`solve_static_nonlinear` / `solve_static_nonlinear_from`）；
+    /// * 弧长法（`solve_arc_length`）；
+    /// * 线性静力（`solve_linear`：在零构形取切线）。
+    ///
+    /// 模态 / 屈曲 / P-Δ / 时程 / 施工阶段仍显式 `NOT_IMPLEMENTED`：
+    /// 集中质量没有与 TL 一致性质量、屈曲/P-Δ 没有几何刚度 `K_g` 出口、
+    /// 时程没有实体动力基准、施工阶段没有实体的安装构形 `u_act` 语义。
+    pub(crate) fn ensure_no_geometric_solid(&self, analysis: &str) -> Result<()> {
+        for el in &self.elements {
+            if el.is_geometric_solid() {
+                return Err(crate::error::FemError::NotImplementedOwned(format!(
+                    "{analysis} 不支持几何非线性实体单元 hex8_tl（单元 {}）：P5.2 的 \
+                     hex8_tl 只接入**非线性静力**（solveNonlinear / \
+                     solveNonlinearIncremental）、**弧长法**（solveArcLength）与线性静力\
+                     （solveStatic，零构形切线）。模态没有 TL 一致质量、屈曲/P-Δ 没有\
+                     几何刚度 K_g 出口、时程与施工阶段没有实体的动力/安装构形语义",
+                    el.id()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// `ensure_no_solid` + [`Model::ensure_no_geometric_solid`] 的组合门禁
+    /// （屈曲 / P-Δ / 时程 / 施工阶段：任何实体都不支持）。
+    pub(crate) fn ensure_no_any_solid(&self, analysis: &str) -> Result<()> {
+        self.ensure_no_solid(analysis)?;
+        self.ensure_no_geometric_solid(analysis)
     }
 
     /// 设置指定单元的**局部线性分布荷载**（两端集度 `q1 → q2`）。

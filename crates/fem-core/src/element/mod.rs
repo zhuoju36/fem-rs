@@ -97,12 +97,29 @@ pub trait Element: std::fmt::Debug {
         false
     }
 
-    /// 是否为 **P5.1 的三维实体单元**（`Hex8` / `Tet4`，线弹性）。
+    /// 是否为 **P5.1 的三维线性实体单元**（`Hex8` / `Tet4`，线弹性）。
     ///
-    /// 这类单元同样只支持**线性静力 + 模态**（`Hex8J2` / `Hex8TL` 有各自的
-    /// 非线性入口，**不**算在这里）；非线性/弧长/屈曲/P-Δ/时程/施工阶段入口
-    /// 据此显式报 `NOT_IMPLEMENTED`，消息点名单元与替代方案。默认 `false`。
+    /// 这类单元只支持**线性静力 + 模态**；非线性/弧长/屈曲/P-Δ/时程/施工阶段
+    /// 入口据此显式报 `NOT_IMPLEMENTED`，消息点名单元与替代方案（几何非线性用
+    /// [`Element::is_geometric_solid`] 的 `Hex8TL`）。默认 `false`。
+    ///
+    /// `Hex8J2` / `Hex8TL` **不**算在这里（它们有各自的非线性入口）。
     fn is_solid(&self) -> bool {
+        false
+    }
+
+    /// 是否为 **P5.2 的几何非线性实体单元**（`Hex8TL`，总 Lagrangian）。
+    ///
+    /// 与 [`Element::is_solid`] 分开是为了**分路径门禁**（P5.2 的判定表）：
+    ///
+    /// | 路径 | 线性 `hex8`/`tet4` | `hex8_tl` |
+    /// |---|---|---|
+    /// | 线性静力 `solve_linear` | ✅ | ✅（在零构形取切线） |
+    /// | 非线性静力 / 弧长 | ❌ | ✅ |
+    /// | 模态 / 屈曲 / P-Δ / 时程 / 施工阶段 | 模态 ✅（其余 ❌） | ❌ |
+    ///
+    /// 入口据此显示拒绝并点名单元与可用路径。默认 `false`。
+    fn is_geometric_solid(&self) -> bool {
         false
     }
 
@@ -236,6 +253,25 @@ pub trait Element: std::fmt::Debug {
     /// 之后设置；默认实现显式返回 `NOT_IMPLEMENTED`。
     fn set_temperature(&mut self, _dt_uniform: f64, _dt_gradient: f64) -> Result<()> {
         Err(FemError::NotImplemented("该单元不支持温度荷载"))
+    }
+
+    /// 设置单元的**实体面压力**（P5.2）：`face` 从 **1** 开始，`q` 沿该面
+    /// **外法向**为正（单位：力/面积，与压力同量纲）。
+    ///
+    /// 面编号与结点顺序由单元定义，`hex8` / `hex8_tl` 为 6 个面、`tet4` 为 4 个面，
+    /// 具体约定见 [`crate::element::continuum`] 模块文档"面编号与面压力"。
+    ///
+    /// 语义与 [`Element::set_local_distributed_load`] / [`Element::set_temperature`]
+    /// 相同：供建模层（wasm 的 `setHex8FacePressure` / `setTet4FacePressure`）在
+    /// 单元添加**之后**设置；重复调用**覆盖**该面的压力（不是叠加）。
+    ///
+    /// 默认实现显式返回 `NOT_IMPLEMENTED`（不静默忽略）：只有实体类单元有面压
+    /// 入口；`face` 越界 / 面退化（零面积）由实现方显式报错。
+    fn set_face_pressure(&mut self, _face: usize, _q: f64) -> Result<()> {
+        Err(FemError::NotImplemented(
+            "该单元不支持实体面压力：只有 hex8 / hex8_tl（6 个面）与 tet4（4 个面）\
+             有面压入口；壳/板的面压力请用 addShell4 / addPlate4 的 pressure 参数",
+        ))
     }
 
     /// 设置单元的**均匀初始（无应力）应变** `ε0`（无量纲），即**预应力**。

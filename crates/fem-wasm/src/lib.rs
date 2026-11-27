@@ -11,6 +11,7 @@ use fem_core::element::continuum::{Hex8, Quad4, Tet4, Tri3};
 use fem_core::element::frame2d::{Frame2D, Releases2D};
 use fem_core::element::frame3d::Frame3D;
 use fem_core::element::frame3d_plastic::Frame3DPlastic;
+use fem_core::element::hex8_tl::Hex8TL;
 use fem_core::element::link::Link;
 use fem_core::element::plate_membrane::{Membrane4, Plate4};
 use fem_core::element::shell3::Shell3;
@@ -642,6 +643,53 @@ impl FemModel {
             .map_err(|_| wasm_bindgen::JsError::new("[INVALID_MODEL] addTet4 需要 4 个节点"))?;
         self.inner
             .add_element(Box::new(Tet4::new(id, n, e, nu).with_density(density)))
+            .map_err(to_js_error)
+    }
+
+    /// 添加**几何非线性六面体实体单元 `hex8_tl`**（8 节点，总 Lagrangian /
+    /// Green–Lagrange 应变，线性弹性材料）。
+    ///
+    /// ## 结点顺序（与内核 `Hex8` / `Hex8TL` 完全一致）
+    ///
+    /// 同 [`Self::add_hex8`]：底面 `1-2-3-4` 自底面外法向看逆时针，顶面
+    /// `5-6-7-8` 与底面同名结点一一对应。
+    ///
+    /// ## 能力边界（P5.2）
+    ///
+    /// | 能力 | hex8_tl | 说明 |
+    /// |---|---|---|
+    /// | 非线性静力 `solveNonlinear` | ✅ | 大位移 / 大转动 / 有限应变；Newton + 载荷增量 |
+    /// | 弧长法 `solveArcLength` | ✅ | 越过极限点跟踪完整路径 |
+    /// | 线性静力 `solveStatic` | ✅ | 零构形切线 = 线性 `hex8`（小变形极限） |
+    /// | 面压力 `setHex8FacePressure` | ✅ | 6 个面，按**初始构形**面积（死荷载） |
+    /// | 自重 / 集中质量 | ✅ | 按初始体积 `ρV₀`（`density > 0`） |
+    /// | 温度 / 材料非线性 | ❌ | 温度用 `hex8`，材料非线性用 `Hex8J2`（P5b） |
+    /// | 模态 / 屈曲 / P-Δ / 时程 / 施工阶段 | ❌ | 入口显式 `NOT_IMPLEMENTED` |
+    ///
+    /// ## 为什么必须用 `hex8_tl` 而不是线性 `hex8`
+    ///
+    /// 线性 `hex8` 用**小应变张量**：刚体转动会虚假产生应变与应力，大位移下
+    /// 结果无意义。`hex8_tl` 用 **Green–Lagrange 应变**（客观），刚体转动零内力，
+    /// 且切线包含**几何刚度**（`∫GᵀSG`），能捕捉大变形下的软化/硬化。
+    ///
+    /// * `id` —— 单元编号；
+    /// * `nodes` —— 8 个结点号；
+    /// * `e` / `nu` —— 弹性模量（Pa）与泊松比；
+    /// * `density` —— 质量密度（kg/m³），`0` = 无质量（只影响自重/集中质量）。
+    #[wasm_bindgen(js_name = addHex8TL)]
+    pub fn add_hex8_tl(
+        &mut self,
+        id: u32,
+        nodes: &[u32],
+        e: f64,
+        nu: f64,
+        density: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        let n: [u32; 8] = nodes
+            .try_into()
+            .map_err(|_| wasm_bindgen::JsError::new("[INVALID_MODEL] addHex8TL 需要 8 个节点"))?;
+        self.inner
+            .add_element(Box::new(Hex8TL::new(id, n, e, nu).with_density(density)))
             .map_err(to_js_error)
     }
 
@@ -1757,6 +1805,124 @@ impl FemModel {
         self.set_element_temperature(id, dt_uniform, dt_gradient, alpha)
     }
 
+    /// 设置**实体单元（hex8 / hex8_tl）的面压力**（P5.2）：`face` 从 **1** 开始，
+    /// `q` 的**正方向是该面的外法向**（压力从单元内部指向外部）；单位与 `e` 一致
+    /// （力/面积，如 Pa = N/m²）。
+    ///
+    /// ## 面编号（`hex8` / `hex8_tl`，6 个面）
+    ///
+    /// `n0..n7` 是**单元结点数组的下标**（0 基，添加时 `nodes` 的顺序），不是节点号：
+    ///
+    /// | face | 参数面 | 结点（下标） | 外法向 |
+    /// |---|---|---|---|
+    /// | 1 | ζ = −1（底面） | `n0, n3, n2, n1` | −ζ |
+    /// | 2 | ζ = +1（顶面） | `n4, n5, n6, n7` | +ζ |
+    /// | 3 | η = −1 | `n0, n1, n5, n4` | −η |
+    /// | 4 | η = +1 | `n3, n7, n6, n2` | +η |
+    /// | 5 | ξ = −1 | `n0, n4, n7, n3` | −ξ |
+    /// | 6 | ξ = +1 | `n1, n2, n6, n5` | +ξ |
+    ///
+    /// 每个面的结点顺序都满足右手定则 ⇒ 外法向（与前文 `addHex8` 的结点顺序一致）。
+    ///
+    /// ## 等效结点荷载
+    ///
+    /// `f_i = ∫_face N_i·q·(外法向面积向量)`：`hex8` 用 2×2 Gauss（双线性面精确到
+    /// 几何精度；**平面矩形面上恰为每结点 `q·A/4`**，合力 `= q·A` 沿外法向、
+    /// 作用线过面心），`hex8_tl` 按**初始构形**（死荷载）。退化面 / 零面积显式报
+    /// `DEGENERATE_ELEMENT`（不静默给零荷载）。
+    ///
+    /// 重复调用**覆盖**该面的压力；`q = 0` 等价于清除该面。错误：单元不存在 →
+    /// `UNKNOWN_ELEMENT`；面编号越界 / 非有限 `q` → `INVALID_MODEL`；单元不支持
+    /// 面压力（框架/壳/板…）→ `NOT_IMPLEMENTED`。
+    ///
+    /// 例（立方体 x=1 面 1 MPa 外压 → 合力 +1e6 N 沿 +x）：
+    ///
+    /// ```js
+    /// m.addHex8(1, [1,2,3,4,5,6,7,8], 200e9, 0.3, 0.0);
+    /// m.setHex8FacePressure(1, 6, 1e6);   // 面 6 = ξ=+1 面
+    /// ```
+    #[wasm_bindgen(js_name = setHex8FacePressure)]
+    pub fn set_hex8_face_pressure(
+        &mut self,
+        id: u32,
+        face: u32,
+        q: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        self.set_face_pressure_impl("setHex8FacePressure", id, face, q)
+    }
+
+    /// 设置 **`tet4` 的面压力**（P5.2）：`face` 从 **1** 开始，正 `q` 沿该面
+    /// **外法向**。
+    ///
+    /// ## 面编号（`tet4`，4 个面；面 `i` 的对顶点是结点 `i`）
+    ///
+    /// `n0..n3` 是**单元结点数组的下标**（0 基）：
+    ///
+    /// | face | 对顶点 | 结点（下标） | 外法向 |
+    /// |---|---|---|---|
+    /// | 1 | n0 | `n1, n2, n3` | 背离 n0 |
+    /// | 2 | n1 | `n0, n3, n2` | 背离 n1 |
+    /// | 3 | n2 | `n0, n1, n3` | 背离 n2 |
+    /// | 4 | n3 | `n0, n2, n1` | 背离 n3 |
+    ///
+    /// 常应变四面体的面是平面三角形：等效结点荷载 `= q·A/3` 每结点沿外法向，
+    /// 合力 `= q·A`。退化面（零面积）→ `DEGENERATE_ELEMENT`；重复调用**覆盖**。
+    #[wasm_bindgen(js_name = setTet4FacePressure)]
+    pub fn set_tet4_face_pressure(
+        &mut self,
+        id: u32,
+        face: u32,
+        q: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        self.set_face_pressure_impl("setTet4FacePressure", id, face, q)
+    }
+
+    /// 设置**实体单元（hex8 / tet4）的均匀温度荷载**（P5.2）：`Δt = dtUniform`（K）
+    /// 与线膨胀系数 `alpha`（1/K）。**只支持均匀升温**（实体没有唯一的温度梯度
+    /// 方向 / 截面高度）。
+    ///
+    /// ## 物理语义（与 `setElementTemperature` 完全一致）
+    ///
+    /// 温度是**约束应变（初应变）**而不是外力：自由应变 `ε0 = α·Δt·[1,1,1,0,0,0]`，
+    /// 等效结点荷载 `f = ∫ Bᵀ·D·ε0 dV`。
+    ///
+    /// * **自由膨胀**：内力 / 应力为 0（`solidStresses` 已扣掉 `ε0`）；
+    /// * **全约束**：`σxx = σyy = σzz = −E·α·Δt/(1−2ν)`（三向应力状态）；
+    /// * **单轴约束**（只固定一个方向）：`σ = −E·α·Δt`（单轴应力）。
+    ///
+    /// 与 [`Self::set_element_temperature`] 的差别只是**没有 `dtGradient` 参数**：
+    /// 实体不支持梯度；若走 `setElementTemperature(id, Δt, ΔT_g≠0, α)` 会显式报
+    /// `INVALID_MODEL`（点名单元与"只支持均匀升温"），绝不静默忽略梯度。
+    ///
+    /// 重复调用**覆盖**此前的温度状态（含 `alpha`）。错误：单元不存在 →
+    /// `UNKNOWN_ELEMENT`；参数非有限 → `INVALID_MODEL`；单元类型不支持温度
+    /// （`hex8_tl` / 框架以外的单元…）→ `NOT_IMPLEMENTED`。
+    #[wasm_bindgen(js_name = setSolidTemperature)]
+    pub fn set_solid_temperature(
+        &mut self,
+        id: u32,
+        dt_uniform: f64,
+        alpha: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        if !dt_uniform.is_finite() || !alpha.is_finite() {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[INVALID_MODEL] setSolidTemperature: dtUniform = {dt_uniform},                  alpha = {alpha} 必须都是有限值"
+            )));
+        }
+        let el = self
+            .inner
+            .elements
+            .iter_mut()
+            .find(|e| e.id() == id)
+            .ok_or_else(|| {
+                wasm_bindgen::JsError::new(&format!(
+                    "[UNKNOWN_ELEMENT] setSolidTemperature: 未知单元 {id}"
+                ))
+            })?;
+        el.set_thermal_expansion(alpha).map_err(to_js_error)?;
+        el.set_temperature(dt_uniform, 0.0).map_err(to_js_error)
+    }
+
     /// 设置单元的**均匀初始（无应力）应变** `ε0`（无量纲），即**预应力**。
     ///
     /// 语义与温度荷载的均匀分量力学等价（`ε0 ↔ α·Δt`），但**不经过线膨胀
@@ -2424,6 +2590,53 @@ impl FemModel {
         let plane = DiaphragmPlane::parse(plane).map_err(to_js_error)?;
         self.inner
             .add_rigid_diaphragm(nodes, plane, center_node)
+            .map_err(to_js_error)
+    }
+
+    /// **刚性连接（刚接）便利接口**（P5.2）：`u_slave = u_master`，
+    /// 即从节点的 **6 个自由度**（`u,v,w,θx,θy,θz`）全部等于主节点的同名自由度。
+    ///
+    /// 内部等价于对 `c = 0..5` 各调用一次
+    /// [`Self::add_mpc`]`(slave, c, [master], [c], [1], 0)`；内核的成环 / 已约束 /
+    /// 重复从自由度校验全部沿用（错误码一致），并且 6 条约束是**原子**的 ——
+    /// 任何一条失败都会回滚，不会留下半条约束。
+    ///
+    /// ## 典型用途 1：框架-框架刚接（零长度刚接 / 重合节点合并）
+    ///
+    /// 两段梁柱在**坐标重合**的两个节点上由它连成刚接：弯矩/剪力/轴力全部可传，
+    /// 结果与"共用同一个节点"的整根构件一致（`mpcForces`/端力可验证）。
+    ///
+    /// ```js
+    /// m.addNode(2, L/2, 0, 0);
+    /// m.addNode(3, L/2, 0, 0);      // 与节点 2 重合
+    /// m.addFrame3D(1, 1, 2, ...);
+    /// m.addFrame3D(2, 3, 4, ...);
+    /// m.addRigidLink(2, 3);         // 节点 3 的 6 个自由度 = 节点 2
+    /// ```
+    ///
+    /// ## 典型用途 2：实体-框架
+    ///
+    /// ⚠️ **只能约束平动**：实体结点没有转动刚度，因此把框架节点与一个重合的
+    /// 实体节点"刚接"并不产生**弯矩传递** —— 实体-框架在共结点处仍等价于**铰接**
+    /// （见 `addHex8` 文档）。真正的实体-框架刚接需要把框架转角写成两个实体结点
+    /// 平动的 `(u_a − u_b)/h` 组合（直接用 `addMPC`），或用刚性梁单元。
+    ///
+    /// ## 前提 / 错误（全部 fail-closed）
+    ///
+    /// * 模型 `ndf >= 6`；2D / 纯平动模型 → `DIMENSION_MISMATCH`；
+    /// * `master === slave` / 节点不存在 → `INVALID_MODEL` / `UNKNOWN_NODE`；
+    /// * 从自由度已被 `fixNode` / 另一条 MPC 占用 → `INVALID_MODEL`；
+    /// * 成环（先 `3←2` 再 `2←3`，含更长链）→ `INVALID_MODEL`，列出环路径；
+    /// * 只在**静力线性**路径生效（与 `addMPC` 相同：模态/瞬态/屈曲/P-Δ/
+    ///   非线性/弧长法显式 `NOT_IMPLEMENTED`，绝不静默忽略约束）。
+    #[wasm_bindgen(js_name = addRigidLink)]
+    pub fn add_rigid_link(
+        &mut self,
+        master: u32,
+        slave: u32,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        self.inner
+            .add_rigid_link(master, slave)
             .map_err(to_js_error)
     }
 
@@ -3106,6 +3319,33 @@ fn check_load_value(node: u32, comp: u32, value: f64) -> Result<(), wasm_bindgen
     Err(wasm_bindgen::JsError::new(&format!(
         "[INVALID_MODEL] 节点 {node} 分量 {comp} 的集中荷载必须是有限值，实际 {value}"
     )))
+}
+
+/// `setHex8FacePressure` / `setTet4FacePressure` 的公共实现（按 `id` 找单元，
+/// 面编号/面数/退化面由内核 `Element::set_face_pressure` 校验）。
+impl FemModel {
+    fn set_face_pressure_impl(
+        &mut self,
+        api: &str,
+        id: u32,
+        face: u32,
+        q: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        if !q.is_finite() {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[INVALID_MODEL] {api}: 面 {face} 的压力 q = {q} 必须是有限值"
+            )));
+        }
+        let el = self
+            .inner
+            .elements
+            .iter_mut()
+            .find(|e| e.id() == id)
+            .ok_or_else(|| {
+                wasm_bindgen::JsError::new(&format!("[UNKNOWN_ELEMENT] {api}: 未知单元 {id}"))
+            })?;
+        el.set_face_pressure(face as usize, q).map_err(to_js_error)
+    }
 }
 
 /// 内核**能力边界**的显式报错（不静默忽略参数）。
