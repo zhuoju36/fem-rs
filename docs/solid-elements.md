@@ -330,7 +330,7 @@ node scripts/smoke-solid-p52.mjs
 | 版本 | `pkg/femrs_bg.wasm` |
 |---|---|
 | 基线 `main@1ea5de7`（独立 worktree 重建） | **1,182,987 B** |
-| P5.2 交付 | **1,217,521 B**（+34,534 B，**+2.92%**） |
+| P5.2 交付 | **1,217,583 B**（+34,596 B，**+2.92%**） |
 
 `pkg/` 由 `wasm-pack` 生成且被 `.gitignore` 忽略，不进入版本控制。
 
@@ -354,13 +354,21 @@ node scripts/smoke-solid-p52.mjs
 - `cargo test --workspace`：**600 passed / 0 failed / 2 ignored**
   （基线 579；新增 18 条 `tests/solid_p52.rs` + 2 条 `tests/geometric_tl.rs`
   变分一致性回归 + 1 条 wasm native 绑定冒烟）；
-- `cargo clippy --workspace --all-targets -- -D warnings`：**基线本身不通过**
-  （P5.1 记录：`fem-linalg` 14 个、`fem-core --no-deps` 95 lib + 105 test error
-  均为既有 `needless_range_loop` / `identity_op` / `too_many_arguments` 等）；
-  本分支新增代码（`hex8_tl`、`continuum`、`model`、`mpc`、`tests/solid_p52.rs`、
-  wasm 绑定）**无新增 clippy 问题**（error 数与基线一致，见任务报告）；
-- `cargo fmt --check`：**基线本身不通过**（P5.1 记录 237 处 diff）；本分支
-  新增/修改文件已格式化，未对无关文件做全仓 reformat；
+- `cargo clippy --workspace --all-targets -- -D warnings`：**基线本身不通过**。
+  逐 crate 实测（`--no-deps`，`-D warnings`）：
+  - `fem-linalg`：**14** 个既有 error（`needless_range_loop` / `field_reassign_with_default` 等）；
+  - `fem-core`：lib **86** / test **96** 个 error（基线 `main@1ea5de7`：95 / 105）。
+    **比基线少**是因为本轮改写了 `Hex8TL` 的内积循环，消掉了
+    `0 * 24 + c` 形式的 `identity_op` / `erasing_op`；
+  - `fem-wasm`：**11** 个既有 error（`map_or` 简化 / 参数过多 / 文档缩进），
+    全部在既有代码里；
+  - **本分支新增代码**（`hex8_tl` 切线、面压力/温度辅助函数、
+    `Model::set_element_*`、`add_rigid_link`、`tests/solid_p52.rs`、
+    `tests/geometric_tl.rs`、wasm 绑定与 native 测试）**零 clippy error**
+    （首版引入的 4 处 `needless_range_loop` / `iter_skip_zero` 已在本轮修掉）；
+- `cargo fmt --all -- --check`：**基线本身不通过**（P5.1 记录 237 处 diff）；
+  本分支 **226** 处（-11，因为本轮格式化了被修改的文件），**没有一处**落在
+  本轮改动/新增的文件里；未对无关文件做全仓 reformat；
 - wasm 构建 + `scripts/smoke-solid-p52.mjs`：**ALL PASS**；
 - 既有 P5.1 基准（`tests/solid.rs` 16 条）继续通过（面压力/温度为**新增字段**，
   未改动无荷载模型的浮点路径：`f_eq == 0` 时 `tangent()` 不做减法）。
