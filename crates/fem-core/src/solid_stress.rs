@@ -113,15 +113,19 @@ pub fn von_mises(sigma: &[f64; 6]) -> f64 {
         .sqrt()
 }
 
-/// `σ = D·ε` 并由 `ε = B·u` 计算（`n` = 单元自由度数）。
-fn stress_from_b(d: &[f64; 36], b: &[f64], n: usize, u_local: &[f64]) -> [f64; 6] {
+/// `σ = D·(ε − ε0)` 由 `ε = B·u` 计算（`n` = 单元自由度数）。
+///
+/// `eps0` 是**无应力应变**（P5.2 的均匀温度 `α·Δt·[1,1,1,0,0,0]`）；机械应变
+/// 要扣掉它，否则自由膨胀会报出虚假应力。无温度时 `eps0` 全零 ⇒ 结果与 P5.1
+/// **逐位一致**。
+fn stress_from_b(d: &[f64; 36], b: &[f64], n: usize, u_local: &[f64], eps0: &[f64; 6]) -> [f64; 6] {
     let mut strain = [0.0f64; 6];
     for (i, s) in strain.iter_mut().enumerate() {
         let mut acc = 0.0;
         for (j, &uj) in u_local.iter().enumerate().take(n) {
             acc += b[i * n + j] * uj;
         }
-        *s = acc;
+        *s = acc - eps0[i];
     }
     sigma_solid(d, &strain)
 }
@@ -137,10 +141,12 @@ pub(crate) fn hex8_stress(hex: &Hex8, ctx: &ElemCtx) -> Result<SolidElementStres
             ul.len()
         )));
     }
+    // 均匀温度的自由应变（无温度时全零，逐位兼容）
+    let eps0 = hex.thermal_strain();
     let mut points = Vec::with_capacity(HEX_GAUSS8.len());
     for &(xi, eta, zeta) in &HEX_GAUSS8 {
         let (b, _det) = hex.b_matrix(ctx, xi, eta, zeta)?;
-        let sigma = stress_from_b(&d, &b, 24, &ul);
+        let sigma = stress_from_b(&d, &b, 24, &ul, &eps0);
         points.push(SolidStressPoint {
             xi,
             eta,
@@ -150,7 +156,7 @@ pub(crate) fn hex8_stress(hex: &Hex8, ctx: &ElemCtx) -> Result<SolidElementStres
         });
     }
     let (b0, _det) = hex.b_matrix(ctx, 0.0, 0.0, 0.0)?;
-    let sigma0 = stress_from_b(&d, &b0, 24, &ul);
+    let sigma0 = stress_from_b(&d, &b0, 24, &ul, &eps0);
     let centroid = SolidStressPoint {
         xi: 0.0,
         eta: 0.0,
@@ -178,7 +184,8 @@ pub(crate) fn tet4_stress(tet: &Tet4, ctx: &ElemCtx) -> Result<SolidElementStres
         )));
     }
     let (b, _vol) = tet.b_matrix(ctx)?;
-    let sigma = stress_from_b(&d, &b, 12, &ul);
+    let eps0 = tet.thermal_strain();
+    let sigma = stress_from_b(&d, &b, 12, &ul, &eps0);
     let vm = von_mises(&sigma);
     Ok(SolidElementStress {
         element: tet.id,

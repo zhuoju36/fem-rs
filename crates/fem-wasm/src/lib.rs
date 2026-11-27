@@ -11,6 +11,7 @@ use fem_core::element::continuum::{Hex8, Quad4, Tet4, Tri3};
 use fem_core::element::frame2d::{Frame2D, Releases2D};
 use fem_core::element::frame3d::Frame3D;
 use fem_core::element::frame3d_plastic::Frame3DPlastic;
+use fem_core::element::hex8_tl::Hex8TL;
 use fem_core::element::link::Link;
 use fem_core::element::plate_membrane::{Membrane4, Plate4};
 use fem_core::element::shell3::Shell3;
@@ -642,6 +643,53 @@ impl FemModel {
             .map_err(|_| wasm_bindgen::JsError::new("[INVALID_MODEL] addTet4 需要 4 个节点"))?;
         self.inner
             .add_element(Box::new(Tet4::new(id, n, e, nu).with_density(density)))
+            .map_err(to_js_error)
+    }
+
+    /// 添加**几何非线性六面体实体单元 `hex8_tl`**（8 节点，总 Lagrangian /
+    /// Green–Lagrange 应变，线性弹性材料）。
+    ///
+    /// ## 结点顺序（与内核 `Hex8` / `Hex8TL` 完全一致）
+    ///
+    /// 同 [`Self::add_hex8`]：底面 `1-2-3-4` 自底面外法向看逆时针，顶面
+    /// `5-6-7-8` 与底面同名结点一一对应。
+    ///
+    /// ## 能力边界（P5.2）
+    ///
+    /// | 能力 | hex8_tl | 说明 |
+    /// |---|---|---|
+    /// | 非线性静力 `solveNonlinear` | ✅ | 大位移 / 大转动 / 有限应变；Newton + 载荷增量 |
+    /// | 弧长法 `solveArcLength` | ✅ | 越过极限点跟踪完整路径 |
+    /// | 线性静力 `solveStatic` | ✅ | 零构形切线 = 线性 `hex8`（小变形极限） |
+    /// | 面压力 `setHex8FacePressure` | ✅ | 6 个面，按**初始构形**面积（死荷载） |
+    /// | 自重 / 集中质量 | ✅ | 按初始体积 `ρV₀`（`density > 0`） |
+    /// | 温度 / 材料非线性 | ❌ | 温度用 `hex8`，材料非线性用 `Hex8J2`（P5b） |
+    /// | 模态 / 屈曲 / P-Δ / 时程 / 施工阶段 | ❌ | 入口显式 `NOT_IMPLEMENTED` |
+    ///
+    /// ## 为什么必须用 `hex8_tl` 而不是线性 `hex8`
+    ///
+    /// 线性 `hex8` 用**小应变张量**：刚体转动会虚假产生应变与应力，大位移下
+    /// 结果无意义。`hex8_tl` 用 **Green–Lagrange 应变**（客观），刚体转动零内力，
+    /// 且切线包含**几何刚度**（`∫GᵀSG`），能捕捉大变形下的软化/硬化。
+    ///
+    /// * `id` —— 单元编号；
+    /// * `nodes` —— 8 个结点号；
+    /// * `e` / `nu` —— 弹性模量（Pa）与泊松比；
+    /// * `density` —— 质量密度（kg/m³），`0` = 无质量（只影响自重/集中质量）。
+    #[wasm_bindgen(js_name = addHex8TL)]
+    pub fn add_hex8_tl(
+        &mut self,
+        id: u32,
+        nodes: &[u32],
+        e: f64,
+        nu: f64,
+        density: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        let n: [u32; 8] = nodes
+            .try_into()
+            .map_err(|_| wasm_bindgen::JsError::new("[INVALID_MODEL] addHex8TL 需要 8 个节点"))?;
+        self.inner
+            .add_element(Box::new(Hex8TL::new(id, n, e, nu).with_density(density)))
             .map_err(to_js_error)
     }
 
@@ -1757,6 +1805,120 @@ impl FemModel {
         self.set_element_temperature(id, dt_uniform, dt_gradient, alpha)
     }
 
+    /// 设置**实体单元（hex8 / hex8_tl）的面压力**（P5.2）：`face` 从 **1** 开始，
+    /// `q` 的**正方向是该面的外法向**（压力从单元内部指向外部）；单位与 `e` 一致
+    /// （力/面积，如 Pa = N/m²）。
+    ///
+    /// ## 面编号（`hex8` / `hex8_tl`，6 个面）
+    ///
+    /// `n0..n7` 是**单元结点数组的下标**（0 基，添加时 `nodes` 的顺序），不是节点号：
+    ///
+    /// | face | 参数面 | 结点（下标） | 外法向 |
+    /// |---|---|---|---|
+    /// | 1 | ζ = −1（底面） | `n0, n3, n2, n1` | −ζ |
+    /// | 2 | ζ = +1（顶面） | `n4, n5, n6, n7` | +ζ |
+    /// | 3 | η = −1 | `n0, n1, n5, n4` | −η |
+    /// | 4 | η = +1 | `n3, n7, n6, n2` | +η |
+    /// | 5 | ξ = −1 | `n0, n4, n7, n3` | −ξ |
+    /// | 6 | ξ = +1 | `n1, n2, n6, n5` | +ξ |
+    ///
+    /// 每个面的结点顺序都满足右手定则 ⇒ 外法向（与前文 `addHex8` 的结点顺序一致）。
+    ///
+    /// ## 等效结点荷载
+    ///
+    /// `f_i = ∫_face N_i·q·(外法向面积向量)`：`hex8` 用 2×2 Gauss（双线性面精确到
+    /// 几何精度；**平面矩形面上恰为每结点 `q·A/4`**，合力 `= q·A` 沿外法向、
+    /// 作用线过面心），`hex8_tl` 按**初始构形**（死荷载）。退化面 / 零面积显式报
+    /// `DEGENERATE_ELEMENT`（不静默给零荷载）。
+    ///
+    /// 重复调用**覆盖**该面的压力；`q = 0` 等价于清除该面。错误：单元不存在 →
+    /// `UNKNOWN_ELEMENT`；面编号越界 / 非有限 `q` → `INVALID_MODEL`；单元不支持
+    /// 面压力（框架/壳/板…）→ `NOT_IMPLEMENTED`。
+    ///
+    /// 例（立方体 x=1 面 1 MPa 外压 → 合力 +1e6 N 沿 +x）：
+    ///
+    /// ```js
+    /// m.addHex8(1, [1,2,3,4,5,6,7,8], 200e9, 0.3, 0.0);
+    /// m.setHex8FacePressure(1, 6, 1e6);   // 面 6 = ξ=+1 面
+    /// ```
+    #[wasm_bindgen(js_name = setHex8FacePressure)]
+    pub fn set_hex8_face_pressure(
+        &mut self,
+        id: u32,
+        face: u32,
+        q: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        self.set_face_pressure_impl("setHex8FacePressure", id, face, q)
+    }
+
+    /// 设置 **`tet4` 的面压力**（P5.2）：`face` 从 **1** 开始，正 `q` 沿该面
+    /// **外法向**。
+    ///
+    /// ## 面编号（`tet4`，4 个面；面 `i` 的对顶点是结点 `i`）
+    ///
+    /// `n0..n3` 是**单元结点数组的下标**（0 基）：
+    ///
+    /// | face | 对顶点 | 结点（下标） | 外法向 |
+    /// |---|---|---|---|
+    /// | 1 | n0 | `n1, n2, n3` | 背离 n0 |
+    /// | 2 | n1 | `n0, n3, n2` | 背离 n1 |
+    /// | 3 | n2 | `n0, n1, n3` | 背离 n2 |
+    /// | 4 | n3 | `n0, n2, n1` | 背离 n3 |
+    ///
+    /// 常应变四面体的面是平面三角形：等效结点荷载 `= q·A/3` 每结点沿外法向，
+    /// 合力 `= q·A`。退化面（零面积）→ `DEGENERATE_ELEMENT`；重复调用**覆盖**。
+    #[wasm_bindgen(js_name = setTet4FacePressure)]
+    pub fn set_tet4_face_pressure(
+        &mut self,
+        id: u32,
+        face: u32,
+        q: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        self.set_face_pressure_impl("setTet4FacePressure", id, face, q)
+    }
+
+    /// 设置**实体单元（hex8 / tet4）的均匀温度荷载**（P5.2）：`Δt = dtUniform`（K）
+    /// 与线膨胀系数 `alpha`（1/K）。**只支持均匀升温**（实体没有唯一的温度梯度
+    /// 方向 / 截面高度）。
+    ///
+    /// ## 物理语义（与 `setElementTemperature` 完全一致）
+    ///
+    /// 温度是**约束应变（初应变）**而不是外力：自由应变 `ε0 = α·Δt·[1,1,1,0,0,0]`，
+    /// 等效结点荷载 `f = ∫ Bᵀ·D·ε0 dV`。
+    ///
+    /// * **自由膨胀**：内力 / 应力为 0（`solidStresses` 已扣掉 `ε0`）；
+    /// * **全约束**：`σxx = σyy = σzz = −E·α·Δt/(1−2ν)`（三向应力状态）；
+    /// * **单轴约束**（只固定一个方向）：`σ = −E·α·Δt`（单轴应力）。
+    ///
+    /// 与 [`Self::set_element_temperature`] 的差别只是**没有 `dtGradient` 参数**：
+    /// 实体不支持梯度；若走 `setElementTemperature(id, Δt, ΔT_g≠0, α)` 会显式报
+    /// `INVALID_MODEL`（点名单元与"只支持均匀升温"），绝不静默忽略梯度。
+    ///
+    /// 重复调用**覆盖**此前的温度状态（含 `alpha`）。错误：单元不存在 →
+    /// `UNKNOWN_ELEMENT`；参数非有限 → `INVALID_MODEL`；单元类型不支持温度
+    /// （`hex8_tl` / 框架以外的单元…）→ `NOT_IMPLEMENTED`。
+    #[wasm_bindgen(js_name = setSolidTemperature)]
+    pub fn set_solid_temperature(
+        &mut self,
+        id: u32,
+        dt_uniform: f64,
+        alpha: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        if !dt_uniform.is_finite() || !alpha.is_finite() {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[INVALID_MODEL] setSolidTemperature: dtUniform = {dt_uniform},                  alpha = {alpha} 必须都是有限值"
+            )));
+        }
+        if !self.inner.elements.iter().any(|e| e.id() == id) {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[UNKNOWN_ELEMENT] setSolidTemperature: 未知单元 {id}"
+            )));
+        }
+        self.inner
+            .set_element_temperature(id, dt_uniform, 0.0, alpha)
+            .map_err(to_js_error)
+    }
+
     /// 设置单元的**均匀初始（无应力）应变** `ε0`（无量纲），即**预应力**。
     ///
     /// 语义与温度荷载的均匀分量力学等价（`ε0 ↔ α·Δt`），但**不经过线膨胀
@@ -2424,6 +2586,49 @@ impl FemModel {
         let plane = DiaphragmPlane::parse(plane).map_err(to_js_error)?;
         self.inner
             .add_rigid_diaphragm(nodes, plane, center_node)
+            .map_err(to_js_error)
+    }
+
+    /// **刚性连接（刚接）便利接口**（P5.2）：`u_slave = u_master`，
+    /// 即从节点的 **6 个自由度**（`u,v,w,θx,θy,θz`）全部等于主节点的同名自由度。
+    ///
+    /// 内部等价于对 `c = 0..5` 各调用一次
+    /// [`Self::add_mpc`]`(slave, c, [master], [c], [1], 0)`；内核的成环 / 已约束 /
+    /// 重复从自由度校验全部沿用（错误码一致），并且 6 条约束是**原子**的 ——
+    /// 任何一条失败都会回滚，不会留下半条约束。
+    ///
+    /// ## 典型用途 1：框架-框架刚接（零长度刚接 / 重合节点合并）
+    ///
+    /// 两段梁柱在**坐标重合**的两个节点上由它连成刚接：弯矩/剪力/轴力全部可传，
+    /// 结果与"共用同一个节点"的整根构件一致（`mpcForces`/端力可验证）。
+    ///
+    /// ```js
+    /// m.addNode(2, L/2, 0, 0);
+    /// m.addNode(3, L/2, 0, 0);      // 与节点 2 重合
+    /// m.addFrame3D(1, 1, 2, ...);
+    /// m.addFrame3D(2, 3, 4, ...);
+    /// m.addRigidLink(2, 3);         // 节点 3 的 6 个自由度 = 节点 2
+    /// ```
+    ///
+    /// ## 典型用途 2：实体-框架
+    ///
+    /// ⚠️ **只能约束平动**：实体结点没有转动刚度，因此把框架节点与一个重合的
+    /// 实体节点"刚接"并不产生**弯矩传递** —— 实体-框架在共结点处仍等价于**铰接**
+    /// （见 `addHex8` 文档）。真正的实体-框架刚接需要把框架转角写成两个实体结点
+    /// 平动的 `(u_a − u_b)/h` 组合（直接用 `addMPC`），或用刚性梁单元。
+    ///
+    /// ## 前提 / 错误（全部 fail-closed）
+    ///
+    /// * 模型 `ndf >= 6`；2D / 纯平动模型 → `DIMENSION_MISMATCH`；
+    /// * `master === slave` / 节点不存在 → `INVALID_MODEL` / `UNKNOWN_NODE`；
+    /// * 从自由度已被 `fixNode` / 另一条 MPC 占用 → `INVALID_MODEL`；
+    /// * 成环（先 `3←2` 再 `2←3`，含更长链）→ `INVALID_MODEL`，列出环路径；
+    /// * 只在**静力线性**路径生效（与 `addMPC` 相同：模态/瞬态/屈曲/P-Δ/
+    ///   非线性/弧长法显式 `NOT_IMPLEMENTED`，绝不静默忽略约束）。
+    #[wasm_bindgen(js_name = addRigidLink)]
+    pub fn add_rigid_link(&mut self, master: u32, slave: u32) -> Result<(), wasm_bindgen::JsError> {
+        self.inner
+            .add_rigid_link(master, slave)
             .map_err(to_js_error)
     }
 
@@ -3108,6 +3313,32 @@ fn check_load_value(node: u32, comp: u32, value: f64) -> Result<(), wasm_bindgen
     )))
 }
 
+/// `setHex8FacePressure` / `setTet4FacePressure` 的公共实现（按 `id` 找单元，
+/// 面编号/面数/退化面由内核 `Element::set_face_pressure` 校验）。
+impl FemModel {
+    fn set_face_pressure_impl(
+        &mut self,
+        api: &str,
+        id: u32,
+        face: u32,
+        q: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        if !q.is_finite() {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[INVALID_MODEL] {api}: 面 {face} 的压力 q = {q} 必须是有限值"
+            )));
+        }
+        if !self.inner.elements.iter().any(|e| e.id() == id) {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[UNKNOWN_ELEMENT] {api}: 未知单元 {id}"
+            )));
+        }
+        self.inner
+            .set_element_face_pressure(id, face as usize, q)
+            .map_err(to_js_error)
+    }
+}
+
 /// 内核**能力边界**的显式报错（不静默忽略参数）。
 fn unsupported(what: &str, hint: &str) -> wasm_bindgen::JsError {
     wasm_bindgen::JsError::new(&format!("[NOT_IMPLEMENTED] {what}；{hint}"))
@@ -3242,6 +3473,259 @@ mod tests {
         assert_eq!(st[0].kind.as_str(), "tet4");
         assert_eq!(st[0].points.len(), 1);
         assert_eq!(st[0].points[0].xi, 0.25);
+    }
+
+    /// **native 侧 P5.2 wasm 绑定冒烟**（`cargo test -p fem-wasm` 也会跑）：
+    ///
+    /// * `addHex8TL`：零构形线性静力与 `addHex8` 一致，非线性静力给出大挠度；
+    /// * `setHex8FacePressure` / `setTet4FacePressure`：合力 = `q·A` 沿外法向；
+    /// * `setSolidTemperature`：全约束 `σ = −E·α·Δt/(1−2ν)`；
+    /// * `addRigidLink`：两段框架刚接 = 连续梁；
+    /// * 错误码：未知单元 `UNKNOWN_ELEMENT`、梯度 `INVALID_MODEL`。
+    ///
+    /// JS 侧的端到端由 `scripts/smoke-solid-p52.mjs` 验证（`solidStresses` 等
+    /// JS 数组/驼峰字段只能在 wasm32 里构造）。
+    #[test]
+    fn solid_p52_bindings() {
+        let (e, nu) = (200e9f64, 0.3f64);
+        let cube = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+        ];
+        // ---- 1) hex8_tl：线性静力与 hex8 一致 ----
+        let build = |tl: bool| -> FemModel {
+            let mut m = FemModel::new(3);
+            for (i, p) in cube.iter().enumerate() {
+                m.add_node(i as u32 + 1, p[0], p[1], p[2]).unwrap();
+            }
+            if tl {
+                m.add_hex8_tl(1, &[1, 2, 3, 4, 5, 6, 7, 8], e, nu, 0.0)
+                    .unwrap();
+            } else {
+                m.add_hex8(1, &[1, 2, 3, 4, 5, 6, 7, 8], e, nu, 0.0)
+                    .unwrap();
+            }
+            m.fix_node(1, &[0, 1, 2]).unwrap();
+            m.fix_node(2, &[1, 2]).unwrap();
+            m.fix_node(5, &[1]).unwrap();
+            m.fix_node(4, &[0]).unwrap();
+            m.fix_node(8, &[0]).unwrap();
+            for n in [2u32, 3, 6, 7] {
+                m.add_load(n, 0, 2.5e5).unwrap();
+            }
+            m
+        };
+        // 结果走内核直接入口：`solveStatic()` 返回的 Float64Array 只能在 wasm32 构造
+        let m_tl = build(true);
+        let m_lin = build(false);
+        let r_tl = fem_core::analysis::solve_linear(&m_tl.inner, &m_tl.loads).unwrap();
+        let r_lin = fem_core::analysis::solve_linear(&m_lin.inner, &m_lin.loads).unwrap();
+        let u_tl = &r_tl.displacements;
+        let u_lin = &r_lin.displacements;
+        let scale = u_lin.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+        for i in 0..u_lin.len() {
+            assert!(
+                (u_tl[i] - u_lin[i]).abs() <= 1e-12 * scale,
+                "addHex8TL 线性静力应与 hex8 一致：分量 {i}"
+            );
+        }
+
+        // ---- 2) 面压力：x=1 面 1 MPa → 反力 −q·A ----
+        let mut m = FemModel::new(3);
+        for (i, p) in cube.iter().enumerate() {
+            m.add_node(i as u32 + 1, p[0], p[1], p[2]).unwrap();
+        }
+        m.add_hex8(1, &[1, 2, 3, 4, 5, 6, 7, 8], e, nu, 0.0)
+            .unwrap();
+        m.set_hex8_face_pressure(1, 6, 1.0e6).unwrap();
+        for n in [1u32, 4, 5, 8] {
+            m.fix_node(n, &[0]).unwrap();
+        }
+        m.fix_node(1, &[1, 2]).unwrap();
+        m.fix_node(2, &[2]).unwrap();
+        let r = fem_core::analysis::solve_linear(&m.inner, &m.loads).unwrap();
+        let rx: f64 = r.reactions.iter().step_by(3).sum();
+        assert!(
+            (rx + 1.0e6).abs() < 1e-6,
+            "setHex8FacePressure 面 6 反力合计 {rx:.6e} 应 = −q·A"
+        );
+        // tet4：面 1（斜面）合力 q·A 沿 (1,1,1)/√3
+        let mut t = FemModel::new(3);
+        for (i, p) in [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ]
+        .iter()
+        .enumerate()
+        {
+            t.add_node(i as u32 + 1, p[0], p[1], p[2]).unwrap();
+        }
+        t.add_tet4(1, &[1, 2, 3, 4], e, nu, 0.0).unwrap();
+        t.set_tet4_face_pressure(1, 1, 3.0e6).unwrap();
+        for n in 1..=4u32 {
+            t.fix_node(n, &[0, 1, 2]).unwrap();
+        }
+        let rt = fem_core::analysis::solve_linear(&t.inner, &t.loads).unwrap();
+        // 反力合力 = −q·A·n̂，A = √3/2，q·A = 3e6·√3/2
+        let f = 3.0e6 * 3.0f64.sqrt() / 2.0;
+        for c in 0..3 {
+            let sum: f64 = rt.reactions.iter().skip(c).step_by(3).sum();
+            let expect = -f / 3.0f64.sqrt();
+            assert!(
+                (sum - expect).abs() < 1e-6 * f,
+                "setTet4FacePressure 分量 {c}：{sum:.6e} vs {expect:.6e}"
+            );
+        }
+
+        // ---- 3) setSolidTemperature：全约束 σ = −E·α·Δt/(1−2ν) ----
+        let mut mt = FemModel::new(3);
+        for (i, p) in cube.iter().enumerate() {
+            mt.add_node(i as u32 + 1, p[0], p[1], p[2]).unwrap();
+        }
+        mt.add_hex8(1, &[1, 2, 3, 4, 5, 6, 7, 8], e, nu, 0.0)
+            .unwrap();
+        mt.set_solid_temperature(1, 25.0, 1.2e-5).unwrap();
+        for n in 1..=8u32 {
+            mt.fix_node(n, &[0, 1, 2]).unwrap();
+        }
+        let rt = fem_core::analysis::solve_linear(&mt.inner, &mt.loads).unwrap();
+        let sigma = -e * 1.2e-5 * 25.0 / (1.0 - 2.0 * 0.3);
+        // x=1 面 4 个结点的 x 反力之和 = σ·A
+        let reactions = &rt.reactions;
+        let rx: f64 = [2u32, 3, 6, 7]
+            .iter()
+            .map(|&n| reactions[(n - 1) as usize * 3])
+            .sum();
+        assert!(
+            (rx - sigma).abs() / sigma.abs() < 1e-9,
+            "setSolidTemperature 全约束反力 {rx:.6e} vs {sigma:.6e}"
+        );
+        // 错误码（INVALID_MODEL / UNKNOWN_ELEMENT）在内核层
+        // `tests/solid_p52.rs` 与 `scripts/smoke-solid-p52.mjs` 里验证：
+        // native 下 `JsError::new` 是 wasm-bindgen 导入函数，不能调用。
+
+        // ---- 4) addRigidLink：两段框架刚接 = 连续梁 ----
+        let (a, iy, iz, j) = (0.01, 1.0e-4, 1.0e-4, 2.0e-4);
+        let l = 10.0;
+        let p = 1.0e5;
+        let mut cont = FemModel::new(6);
+        cont.add_node(1, 0.0, 0.0, 0.0).unwrap();
+        cont.add_node(2, l * 0.5, 0.0, 0.0).unwrap();
+        cont.add_node(3, l, 0.0, 0.0).unwrap();
+        for (id, n1, n2) in [(1u32, 1u32, 2u32), (2, 2, 3)] {
+            cont.add_frame3d(
+                id, n1, n2, e, a, iy, iz, j, false, false, None, None, None, None, None, None,
+                None, None, None, None, None, None, None, None, None,
+            )
+            .unwrap();
+        }
+        cont.fix_node(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+        cont.add_load(3, 2, -p).unwrap();
+        let r_cont = fem_core::analysis::solve_linear(&cont.inner, &cont.loads).unwrap();
+        let mut split = FemModel::new(6);
+        split.add_node(1, 0.0, 0.0, 0.0).unwrap();
+        split.add_node(2, l * 0.5, 0.0, 0.0).unwrap();
+        split.add_node(3, l * 0.5, 0.0, 0.0).unwrap();
+        split.add_node(4, l, 0.0, 0.0).unwrap();
+        for (id, n1, n2) in [(1u32, 1u32, 2u32), (2, 3, 4)] {
+            split
+                .add_frame3d(
+                    id, n1, n2, e, a, iy, iz, j, false, false, None, None, None, None, None, None,
+                    None, None, None, None, None, None, None, None, None,
+                )
+                .unwrap();
+        }
+        split.fix_node(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+        split.add_rigid_link(2, 3).unwrap();
+        split.add_load(4, 2, -p).unwrap();
+        let r_split = fem_core::analysis::solve_linear(&split.inner, &split.loads).unwrap();
+        // 端部竖向位移：连续梁 3 → 拆分梁 4
+        let w_cont = -r_cont.displacements[(3 - 1) * 6 + 2];
+        let w_split = -r_split.displacements[(4 - 1) * 6 + 2];
+        assert!(
+            (w_split - w_cont).abs() / w_cont < 1e-10,
+            "addRigidLink 刚接悬臂：{w_split:.6e} vs 连续梁 {w_cont:.6e}"
+        );
+
+        // ---- 5) hex8_tl 非线性：粗网格悬臂大挠度（PL²/EI = 3，nx = 8）----
+        // 截面 1（y）×1（z）分 1×2 个单元（8×1×2 = 16 个单元，与内核基准同网格）
+        let mut nl = FemModel::new(3);
+        let (nx, ny, nz) = (8usize, 1usize, 2usize);
+        let nid = |i: usize, j: usize, k: usize| -> u32 {
+            (1 + i * (ny + 1) * (nz + 1) + j * (nz + 1) + k) as u32
+        };
+        for i in 0..=nx {
+            for j in 0..=ny {
+                for k in 0..=nz {
+                    nl.add_node(
+                        nid(i, j, k),
+                        l * i as f64 / nx as f64,
+                        j as f64,
+                        k as f64 / nz as f64,
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        let mut eid = 1u32;
+        for i in 0..nx {
+            for j in 0..ny {
+                for k in 0..nz {
+                    let n = [
+                        nid(i, j, k),
+                        nid(i + 1, j, k),
+                        nid(i + 1, j + 1, k),
+                        nid(i, j + 1, k),
+                        nid(i, j, k + 1),
+                        nid(i + 1, j, k + 1),
+                        nid(i + 1, j + 1, k + 1),
+                        nid(i, j + 1, k + 1),
+                    ];
+                    nl.add_hex8_tl(eid, &n, e, nu, 0.0).unwrap();
+                    eid += 1;
+                }
+            }
+        }
+        let mut tip = Vec::new();
+        for j in 0..=ny {
+            for k in 0..=nz {
+                tip.push(nid(nx, j, k));
+                nl.fix_node(nid(0, j, k), &[0, 1, 2]).unwrap();
+            }
+        }
+        let ei = e / 12.0;
+        let force = 3.0 * ei / (l * l);
+        for &n in &tip {
+            nl.add_load(n, 2, -force / tip.len() as f64).unwrap();
+        }
+        // 非线性结果走内核直接入口：`NonlinearResultJs` 的 Float64Array 构造
+        // 只在 wasm32 可用（native 测试不能调 js-sys 导入函数）
+        let opts = fem_core::nonlinear::NonlinearOptions {
+            max_iter: 20,
+            load_steps: 5,
+            ..Default::default()
+        };
+        let r = fem_core::nonlinear::solve_static_nonlinear(&nl.inner, &nl.loads, &opts).unwrap();
+        assert!(r.converged, "hex8_tl 非线性应收敛");
+        let disp = &r.displacements;
+        let w = tip
+            .iter()
+            .map(|&n| -disp[(n - 1) as usize * 3 + 2])
+            .sum::<f64>()
+            / tip.len() as f64;
+        // 内核基准（tests/solid_p52.rs，8×1×2 网格）= 4.6243 m
+        assert!(
+            (w - 4.6243).abs() / 4.6243 < 0.01,
+            "addHex8TL 大挠度绑定：w = {w:.4e}（基准 4.6243 m）"
+        );
     }
 
     /// **wasm32 侧 solidStresses 冒烟**：返回普通 JS 数组 + 驼峰字段，

@@ -1155,7 +1155,7 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
     if model
         .elements
         .iter()
-        .any(|e| e.is_plate_or_membrane() || e.is_solid())
+        .any(|e| e.is_plate_or_membrane() || e.is_solid() || e.is_geometric_solid())
     {
         let sup = suppressed.get_or_insert_with(|| vec![Vec::new(); n]);
         for element in &model.elements {
@@ -1478,9 +1478,12 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
                 };
                 // 实体单元与纯板/纯膜的错误消息分开：实体在 6 自由度模型里被
                 // 抑制的是**转动分量**（结点没有转角自由度），不是"无膜/弯曲刚度"。
-                let solid_owner = sup[d]
-                    .iter()
-                    .any(|id| model.elements.iter().any(|e| e.id() == *id && e.is_solid()));
+                let solid_owner = sup[d].iter().any(|id| {
+                    model
+                        .elements
+                        .iter()
+                        .any(|e| e.id() == *id && (e.is_solid() || e.is_geometric_solid()))
+                });
                 let (owner_kind, why, hint) = if solid_owner {
                     (
                         "实体单元",

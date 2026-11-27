@@ -243,6 +243,10 @@ pub(crate) fn jacobi_eigen(a: &mut [f64], n: usize) -> (Vec<f64>, Vec<f64>) {
 /// 质量来自：单元自重（材料密度）+ `Model::add_nodal_mass` 指定的节点集中质量。
 pub fn solve_modal(model: &Model, opts: &ModalOptions) -> Result<ModalResult> {
     let t0 = Instant::now();
+    // P5.2：几何非线性实体（hex8_tl）不接入模态 —— 集中质量按初始体积给出，
+    // 没有 TL 一致质量/TL 刚度线性化的语义，预应力模态也未实现。线性
+    // hex8/tet4 的模态（P5.1）不受影响。
+    model.ensure_no_geometric_solid("模态分析")?;
     let asm = crate::analysis::assemble_for_modal(model)?;
     let nf = asm.n_free;
     if nf == 0 {

@@ -81,7 +81,7 @@ pub fn solve_buckling(
     // P4.1：纯板无膜内力、纯膜无横向位移，K_g 为 0；返回零特征值会误导。
     model.ensure_no_plate_or_membrane("线性特征值屈曲")?;
     // P5.1：实体单元只交付线性静力 + 模态（几何刚度/屈曲归 P5.2）。
-    model.ensure_no_solid("线性特征值屈曲")?;
+    model.ensure_no_any_solid("线性特征值屈曲")?;
     // 1) 参考工况静力分析
     let stat = solve_linear(model, loads)?;
     solve_buckling_with_displacements(model, &stat.displacements, opts)
@@ -100,7 +100,7 @@ pub fn solve_buckling_with_displacements(
     // P4.1：纯板/纯膜明确不在屈曲范围（见 solve_buckling）。
     model.ensure_no_plate_or_membrane("线性特征值屈曲")?;
     // P5.1：实体单元只交付线性静力 + 模态（几何刚度/屈曲归 P5.2）。
-    model.ensure_no_solid("线性特征值屈曲")?;
+    model.ensure_no_any_solid("线性特征值屈曲")?;
     let t0 = Instant::now();
     if reference_displacements.len() != model.n_dofs() {
         return Err(FemError::Dimension(
