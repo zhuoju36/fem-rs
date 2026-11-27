@@ -243,7 +243,8 @@ impl Hex8TL {
         let mut b = [0.0f64; 144];
         for i in 0..8 {
             for r in 0..3 {
-                dn[i][r] = inv[r * 3] * dxi[i] + inv[r * 3 + 1] * deta[i] + inv[r * 3 + 2] * dzeta[i];
+                dn[i][r] =
+                    inv[r * 3] * dxi[i] + inv[r * 3 + 1] * deta[i] + inv[r * 3 + 2] * dzeta[i];
             }
             let c = 3 * i;
             let (dx, dy, dz) = (dn[i][0], dn[i][1], dn[i][2]);
@@ -402,9 +403,8 @@ impl Element for Hex8TL {
             strain[5] += ht_h[2];
 
             // 补全 B = B_L + B_NL(u)（δE = B·δu）
-            for j in 0..8 {
+            for (j, dnj) in dn.iter().enumerate() {
                 let c = 3 * j;
-                let dnj = [dn[j][0], dn[j][1], dn[j][2]];
                 // g = Hᵀ·dN_j（g[c] = Σ_m H[m][c]·dN_j[m]）
                 let g = [
                     h[0] * dnj[0] + h[3] * dnj[1] + h[6] * dnj[2],
@@ -457,9 +457,7 @@ impl Element for Hex8TL {
             }
             // K_geo = ∫ (∇N_i·∇N_j)·S_pq（3×3 全块；见上面公式）
             let tau = [
-                svec[0], svec[3], svec[5],
-                svec[3], svec[1], svec[4],
-                svec[5], svec[4], svec[2],
+                svec[0], svec[3], svec[5], svec[3], svec[1], svec[4], svec[5], svec[4], svec[2],
             ];
             let mut w = [[0.0f64; 8]; 8];
             for i in 0..8 {

@@ -186,8 +186,8 @@ pub(crate) fn hex_face_pressure(
             ];
             let mut ru = [0.0f64; 3];
             let mut rv = [0.0f64; 3];
-            for k in 0..4 {
-                let p = coords[nodes[k]];
+            for (k, &node) in nodes.iter().enumerate() {
+                let p = coords[node];
                 for c in 0..3 {
                     ru[c] += dnu[k] * p[c];
                     rv[c] += dnv[k] * p[c];
@@ -200,8 +200,8 @@ pub(crate) fn hex_face_pressure(
                 ru[0] * rv[1] - ru[1] * rv[0],
             ];
             area += (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
-            for k in 0..4 {
-                let c = 3 * nodes[k];
+            for (k, &node) in nodes.iter().enumerate() {
+                let c = 3 * node;
                 f[c] += q * n[k] * a[0];
                 f[c + 1] += q * n[k] * a[1];
                 f[c + 2] += q * n[k] * a[2];
@@ -273,8 +273,8 @@ pub(crate) fn tet_face_pressure(
     }
     // f_i = q·A/3·n̂ = q·(n/2)/3 = q·n/6
     let mut f = [0.0f64; 12];
-    for k in 0..3 {
-        let c = 3 * nodes[k];
+    for &node in nodes.iter() {
+        let c = 3 * node;
         f[c] = q * n[0] / 6.0;
         f[c + 1] = q * n[1] / 6.0;
         f[c + 2] = q * n[2] / 6.0;
@@ -344,7 +344,14 @@ pub struct Quad4 {
 }
 
 impl Quad4 {
-    pub fn new(id: u32, nodes: [u32; 4], e: f64, nu: f64, thickness: f64, plane: PlaneKind) -> Self {
+    pub fn new(
+        id: u32,
+        nodes: [u32; 4],
+        e: f64,
+        nu: f64,
+        thickness: f64,
+        plane: PlaneKind,
+    ) -> Self {
         Self {
             id,
             nodes: nodes.to_vec(),
@@ -374,7 +381,12 @@ impl Quad4 {
 
     fn jacobian_det(&self, ctx: &ElemCtx, xi: f64, eta: f64) -> Result<f64> {
         let (mut j11, mut j12, mut j21, mut j22) = (0.0, 0.0, 0.0, 0.0);
-        for (i, sign) in [(0usize, (-1.0, -1.0)), (1, (1.0, -1.0)), (2, (1.0, 1.0)), (3, (-1.0, 1.0))] {
+        for (i, sign) in [
+            (0usize, (-1.0, -1.0)),
+            (1, (1.0, -1.0)),
+            (2, (1.0, 1.0)),
+            (3, (-1.0, 1.0)),
+        ] {
             let dxi = sign.0 * (1.0 + sign.1 * eta) / 4.0;
             let deta = sign.1 * (1.0 + sign.0 * xi) / 4.0;
             let p = ctx.coords[i];
@@ -523,7 +535,14 @@ pub struct Tri3 {
 }
 
 impl Tri3 {
-    pub fn new(id: u32, nodes: [u32; 3], e: f64, nu: f64, thickness: f64, plane: PlaneKind) -> Self {
+    pub fn new(
+        id: u32,
+        nodes: [u32; 3],
+        e: f64,
+        nu: f64,
+        thickness: f64,
+        plane: PlaneKind,
+    ) -> Self {
         Self {
             id,
             nodes: nodes.to_vec(),

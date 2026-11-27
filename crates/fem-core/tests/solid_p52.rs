@@ -154,8 +154,8 @@ fn hex8_tl_rigid_rotation_has_zero_reactions() {
         }
         m
     };
-    let r_tl = solve_static_nonlinear(&build(true), &Loads::new(), &NonlinearOptions::default())
-        .unwrap();
+    let r_tl =
+        solve_static_nonlinear(&build(true), &Loads::new(), &NonlinearOptions::default()).unwrap();
     assert!(r_tl.converged);
     let fmax = r_tl.reactions.iter().fold(0.0f64, |a, v| a.max(v.abs()));
     assert!(
@@ -317,7 +317,11 @@ fn hex8_face_pressure_resultants_point_outward() {
         }
         for (i, p) in f.chunks(3).enumerate() {
             for c in 0..3 {
-                let expect = if nodes.contains(&i) { q * n[c] / 4.0 } else { 0.0 };
+                let expect = if nodes.contains(&i) {
+                    q * n[c] / 4.0
+                } else {
+                    0.0
+                };
                 assert!(
                     (p[c] - expect).abs() <= 1e-12 * q,
                     "面 {face} 结点 {i} 分量 {c}：{} vs {}",
@@ -349,7 +353,10 @@ fn hex8_opposite_face_pressure_cancels() {
         let f = el.equivalent_nodal_loads(&ctx).unwrap();
         for c in 0..3 {
             let s: f64 = f.iter().skip(c).step_by(3).sum();
-            assert!(s.abs() <= 1e-9 * q, "面 {a}+{b} 合力分量 {c} 应 0，实际 {s}");
+            assert!(
+                s.abs() <= 1e-9 * q,
+                "面 {a}+{b} 合力分量 {c} 应 0，实际 {s}"
+            );
         }
     }
     let mut el = Hex8::new(1, [1, 2, 3, 4, 5, 6, 7, 8], E, NU);
@@ -384,7 +391,10 @@ fn hex8_face_pressure_model_reactions_and_stress() {
     let ry: f64 = r.reactions.iter().skip(1).step_by(3).sum();
     let rz: f64 = r.reactions.iter().skip(2).step_by(3).sum();
     assert_rel(rx, -1.0e6, 1e-12, "x 向反力合力");
-    assert!(ry.abs() < 1e-6 && rz.abs() < 1e-6, "y/z 反力应≈0：{ry}, {rz}");
+    assert!(
+        ry.abs() < 1e-6 && rz.abs() < 1e-6,
+        "y/z 反力应≈0：{ry}, {rz}"
+    );
     let s = m.solid_stresses(&r.displacements).unwrap();
     assert_rel(s[0].centroid.sigma[0], 1.0e6, 1e-9, "σxx");
     assert!(s[0].centroid.sigma[1].abs() < 1e-3, "σyy 应≈0");
@@ -406,7 +416,12 @@ fn tet4_face_pressure_resultants_point_outward() {
     let ctx = cube_ctx(&coords, &u, &dofs);
     let q = 3.0e6;
     let faces = [
-        (1usize, [1.0f64, 1.0, 1.0], 3.0f64.sqrt() / 2.0, [1usize, 2, 3]),
+        (
+            1usize,
+            [1.0f64, 1.0, 1.0],
+            3.0f64.sqrt() / 2.0,
+            [1usize, 2, 3],
+        ),
         (2, [-1.0f64, 0.0, 0.0], 0.5f64, [0, 3, 2]),
         (3, [0.0f64, -1.0, 0.0], 0.5f64, [0, 1, 3]),
         (4, [0.0f64, 0.0, -1.0], 0.5f64, [0, 2, 1]),
@@ -449,7 +464,10 @@ fn tet4_face_pressure_resultants_point_outward() {
     let f = all.equivalent_nodal_loads(&ctx).unwrap();
     for c in 0..3 {
         let sum: f64 = f.iter().skip(c).step_by(3).sum();
-        assert!(sum.abs() <= 1e-9 * q, "tet4 四面同压合力 {c} 应 0，实际 {sum}");
+        assert!(
+            sum.abs() <= 1e-9 * q,
+            "tet4 四面同压合力 {c} 应 0，实际 {sum}"
+        );
     }
 }
 
@@ -517,7 +535,9 @@ fn hex8_tl_face_pressure_is_dead_load() {
         u2[3 * i] = 0.1 * i as f64;
         u2[3 * i + 2] = 0.05 * i as f64;
     }
-    let f2 = tl.equivalent_nodal_loads(&cube_ctx(&coords, &u2, &dofs)).unwrap();
+    let f2 = tl
+        .equivalent_nodal_loads(&cube_ctx(&coords, &u2, &dofs))
+        .unwrap();
     for a in 0..24 {
         assert_rel(f2[a], f_tl[a], 1e-15, "死荷载不随变形改变");
     }
@@ -732,7 +752,9 @@ fn solid_temperature_rejects_gradient_and_nonfinite() {
         .set_element_temperature(1, f64::INFINITY, 0.0, ALPHA)
         .unwrap_err();
     assert_eq!(err.code(), "INVALID_MODEL");
-    let err = m.set_element_temperature(1, 10.0, 0.0, f64::NAN).unwrap_err();
+    let err = m
+        .set_element_temperature(1, 10.0, 0.0, f64::NAN)
+        .unwrap_err();
     assert_eq!(err.code(), "INVALID_MODEL");
 
     m.set_element_temperature(1, 10.0, 0.0, ALPHA).unwrap();
@@ -928,7 +950,12 @@ fn solid_analysis_gates_p52() {
         lin_ref.fix(n, &[0, 1, 2]).unwrap();
     }
     let rl = solve_linear(&lin_ref, &loads).unwrap();
-    assert_rel(r.displacements[14], rl.displacements[14], 1e-5, "TL/线性 u_z");
+    assert_rel(
+        r.displacements[14],
+        rl.displacements[14],
+        1e-5,
+        "TL/线性 u_z",
+    );
 
     let check = |e: fem_core::FemError, what: &str| {
         assert_eq!(e.code(), "NOT_IMPLEMENTED", "{what}");
@@ -939,7 +966,10 @@ fn solid_analysis_gates_p52() {
         );
     };
     let empty = Loads::new();
-    check(solve_modal(&tl, &ModalOptions::default()).unwrap_err(), "模态");
+    check(
+        solve_modal(&tl, &ModalOptions::default()).unwrap_err(),
+        "模态",
+    );
     check(
         solve_buckling(&tl, &loads, &BucklingOptions::default()).unwrap_err(),
         "屈曲",
@@ -1038,7 +1068,12 @@ fn hex8_tl_arc_length_matches_nonlinear_at_lambda_one() {
     }
     let (w_arc, _) = tip_deflection(&m, &tip, &u);
     let (w_nl, _) = tip_deflection(&m, &tip, &nl.displacements);
-    assert_rel(w_arc, w_nl, 1e-2, "弧长法 λ=1 端部位移 vs 非线性静力（路径插值）");
+    assert_rel(
+        w_arc,
+        w_nl,
+        1e-2,
+        "弧长法 λ=1 端部位移 vs 非线性静力（路径插值）",
+    );
     println!(
         "弧长法：{} 步，λ=1 处 w = {w_arc:.6e} m（非线性静力 {w_nl:.6e} m）",
         arc.steps

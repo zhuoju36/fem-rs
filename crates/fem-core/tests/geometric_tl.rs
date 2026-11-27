@@ -72,10 +72,7 @@ fn tl_rigid_rotation_has_zero_force() {
     assert!(fmax < 1e-6 * scale, "刚体转动下出现内力 {fmax:.3e}");
     // 应变能也必须为零（客观性）
     let w = el.strain_energy(&c0).unwrap();
-    assert!(
-        w.abs() < 1e-12 * E * 1.0,
-        "刚体转动下应变能 {w:.3e} 应为零"
-    );
+    assert!(w.abs() < 1e-12 * E * 1.0, "刚体转动下应变能 {w:.3e} 应为零");
 }
 
 /// 小变形极限：与线性 Hex8 一致（ε = 1e-8 时 TL 的 `(1+ε)` 修正可忽略）。

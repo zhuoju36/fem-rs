@@ -1,32 +1,34 @@
-# P5.1 实体单元内核（hex8 / tet4 + 应力恢复）
+# P5.2 实体单元内核（几何非线性 / 面压力 / 温度 / 刚接）
 
-- **状态**：已实现（P5.1）
-- **日期**：2026-11-26
-- **基线**：femrs `main@531b40d`（P4.1 纯板/纯膜已合并）；分支 `feat-p5-kernel`
-- **范围**：把既有线弹性 `Hex8` / `Tet4` 补齐为上层建模平台可安全使用的能力：
-  wasm `density` 参数、6 自由度混合模型的转动分量语义、实体应力恢复、
-  分析路径门禁、wasm `solidStresses`、单元/模型级基准与文档。
-  **不接 bio**（IR/派生/适配是下一任务），不实现几何非线性/面压力/温度（P5.2）。
+- **状态**：已实现（P5.2，接续 P5.1 线弹性实体）
+- **日期**：2026-11-27
+- **基线**：femrs `main@1ea5de7`（P5.1 实体 + tet4 Jacobian 修正已合并）；
+  分支 `feat-p52-kernel`
+- **范围**：把 `hex8_tl`（总 Lagrangian）接入非线性静力 / 弧长法；实体**面压力**
+  （`hex8` / `hex8_tl` / `tet4`）；实体**均匀温度**（`hex8` / `tet4`）；
+  实体-框架**刚接**的通用入口 `addRigidLink`；六条分析路径门禁重排；
+  wasm 绑定、node 冒烟、基准与文档。
+- **不在本轮**：`hex8_j2` 材料非线性接线、`tet4_tl`、实体动力基准、
+  `hex8_tl` 的应力恢复（第二 PK / 柯西）与温度、实体网格生成。
 
-> **命名说明**：本文件沿用任务编号 **P5.1**。ROADMAP §8 里的 **P5**
-> 指"材料非线性"（`Plastic1D` / J2，对应 `Hex8J2`、`P5a/P5b`），
-> 两者不是同一件事；P5.1 交付的是**线弹性实体**与**应力恢复**。
+> **命名**：`P5.2` 是**实体单元内核深化**的任务编号；`ROADMAP §8` 的 `P5`
+> 指材料非线性（`Plastic1D` / J2），两者不是同一件事。
 
 ## 1. 交付内容
 
 | 层 | 内容 |
 |---|---|
-| 单元 | 复用既有 `Hex8`（三线性、2×2×2 Gauss）与 `Tet4`（常应变、1 点）；不复制刚度代码 |
-| wasm 参数 | `addHex8` / `addTet4` 末位新增 `density: f64`（同 `Shell4::with_density`，`0` = 无质量） |
-| 自由度语义 | `ndf = 6` 时实体结点的转动分量 `[3,4,5]` 由内核按 P4.1 规则隐式固定；与框架共结点 = **铰接** |
-| 建模校验 | `Hex8`/`Tet4` 的 `validate_model`：`ndf` 只接受 3 或 6，否则 `INVALID_MODEL` 点名单元与 ndf |
-| 应力恢复 | `Model::solid_stresses(&u)`；wasm `solidStresses(disp)`；hex8 8 个 Gauss 点、tet4 常应变 1 点 + 各单元重心代表值 |
-| 分析门禁 | 含实体单元时非线性静力/弧长/屈曲/P-Δ/时程/施工阶段 → `NOT_IMPLEMENTED`（点名单元与 `hex8_tl`） |
-| 基准 | `crates/fem-core/tests/solid.rs`（16 条）+ wasm native/wasm32 绑定冒烟 + `scripts/smoke-solid.mjs` |
+| 单元 | `hex8_tl` 接入非线性路径（`validate_model` ndf=3/6、转动分量语义、密度/自重/集中质量、面压力死荷载）；`hex8` / `tet4` 增加面压力与均匀温度；**修正 `hex8_tl` 的变分一致性缺陷**（见 §6） |
+| wasm | `addHex8TL(id, nodes[8], e, nu, density)`、`setHex8FacePressure(id, face, q)`、`setTet4FacePressure(id, face, q)`、`setSolidTemperature(id, dtUniform, alpha)`、`addRigidLink(master, slave)` |
+| 面压力 | `hex8` / `hex8_tl` 6 个面、`tet4` 4 个面；正 `q` 沿**外法向**；2×2 Gauss（`hex8` 双线性面）/ 常法向（`tet4` 三角形面）；退化面显式报错 |
+| 温度 | 只**均匀升温**：自由应变 `ε0 = α·Δt·[1,1,1,0,0,0]`，等效结点荷载 `∫BᵀDε0 dV`；应力恢复扣掉 `ε0`；梯度显式拒绝 |
+| 刚接 | `Model::add_rigid_link(master, slave)`：`u_slave = u_master` 的 6 个自由度（原子回滚、成环/已约束/低维显式报错）；wasm `addRigidLink` |
+| 门禁 | 线性静力：`hex8`/`tet4`/`hex8_tl` ✅；非线性/弧长：**只有 `hex8_tl`**（线性实体拒绝并点名 `hex8_tl`）；模态：线性实体 ✅、`hex8_tl` ❌；屈曲/P-Δ/时程/施工阶段：任何实体 ❌ |
+| 基准 | `crates/fem-core/tests/solid_p52.rs`（18 条）+ `tests/geometric_tl.rs`（5 条，含 2 条变分一致性回归）+ wasm native 绑定冒烟 + `scripts/smoke-solid-p52.mjs` |
 
 ## 2. 单元与结点顺序
 
-### 2.1 `hex8`
+### 2.1 `hex8` / `hex8_tl`
 
 - **底面**：结点 `1-2-3-4` 自底面外法向看**逆时针**；
 - **顶面**：结点 `5-6-7-8` 与底面同名结点沿厚度方向一一对应；
@@ -34,6 +36,7 @@
   `(-,-,-), (+,-,-), (+,+,-), (-,+,-), (-,-,+), (+,-,+), (+,+,+), (-,+,+)`。
 
 顺序写反会使 `|J| < 0`，装配/应力恢复显式报 `DEGENERATE_ELEMENT`。
+`hex8_tl` 的参考构形与 `hex8` 完全相同（同一套结点顺序、同一套 `B_L`）。
 
 ### 2.2 `tet4`
 
@@ -44,18 +47,64 @@
 `j` 按「行 = 参数方向 ξ/η/ζ、列 = 空间坐标 x/y/z」存放，`inv3` 返回的逆的第 `r`
 行就是 `∂ξ_r/∂x_vec`，因此 `∇_x N = J^{-T}·∇_ξ N` 直接用 `inv` 的行即可。
 
-> ⚠️ **已修复的缺陷（P5.1 首版）**：曾按「行 = 空间坐标、列 = 参数方向」（标准 J）
-> 存放，却仍按转置约定用 `inv` 的行 —— 只有 Jacobian 为对角（轴对齐标准四面体）
-> 时两者碰巧相同，**任何旋转 / 畸变四面体的刚度与应力都是错的**；原单轴测试用
-> 标准四面体（J 对角）因此测不出来。回归测试：`tet4_skewed_patch_stress`、
-> `tet4_rotated_geometry_matches_analytic_stress`（旧代码下两条都会失败）。
+> ⚠️ **P5.1 已修复的缺陷**：曾按标准 `J` 存放却按转置约定使用，只有轴对齐
+> 四面体碰巧正确。回归测试：`tet4_skewed_patch_stress`、
+> `tet4_rotated_geometry_matches_analytic_stress`。
 
-### 2.3 常应变位移场（tet4 的解析判据）
+### 2.3 面编号与面压力（P5.2）
 
-对**任意形状/朝向**的四面体，位移场取线性场 `u = A·x`（`A` 为常位移梯度）时，
-单元内应变恒为 `sym(A)`、应力恒为 `σ = λ·tr(ε)·I + 2μ·ε` —— 与几何无关。
-这正是回归测试的判据来源（也是 `hex8` 只在单 Gauss 点精确的原因）。
+**面编号从 1 开始**；每个面的结点顺序都满足「右手定则指向**外法向**」，因此
+`q > 0` 恒为把该面向**外**推（拉为正的口径）。`n0..n7` 是**单元结点数组的
+下标**（0 基），不是节点号：
 
+```text
+hex8 / hex8_tl（6 个面）
+  面 1：ζ = −1  [n0, n3, n2, n1]   外法向 −ζ
+  面 2：ζ = +1  [n4, n5, n6, n7]   外法向 +ζ
+  面 3：η = −1  [n0, n1, n5, n4]   外法向 −η
+  面 4：η = +1  [n3, n7, n6, n2]   外法向 +η
+  面 5：ξ = −1  [n0, n4, n7, n3]   外法向 −ξ
+  面 6：ξ = +1  [n1, n2, n6, n5]   外法向 +ξ
+
+tet4（4 个面；面 i 的对顶点是结点 i）
+  面 1：对 n0  [n1, n2, n3]   外法向背离 n0
+  面 2：对 n1  [n0, n3, n2]
+  面 3：对 n2  [n0, n1, n3]
+  面 4：对 n3  [n0, n2, n1]
+```
+
+等效结点荷载：`f_i = ∫_face N_i·q·(外法向面积向量)`。
+
+* `hex8` / `hex8_tl`：双线性面 + 2×2 Gauss（权重 1）。平面矩形面上
+  `∫N_i dA = A/4`，因此**每结点 `q·A/4`、合力 `q·A`**；平面梯形面因 2×2 Gauss
+  对每个变量 3 次以内精确，同样得到 `q·A/4`；翘曲面用真实面积向量（一致到几何精度）。
+* `hex8_tl`：面积向量按**初始构形**计算 ⇒ **死荷载**（方向与大小不随变形改变），
+  与 `Element::equivalent_nodal_loads` 的常数语义一致。
+* `tet4`：平面三角形、常法向，`f_i = q·n/6`（`|n| = 2A`，即每结点 `q·A/3`）。
+
+退化面（零面积：四点共线/重合、三角形共线）在**装配前**显式报
+`DEGENERATE_ELEMENT`，点名单元与面号；`q = 0` 的面完全跳过（不报错、不做浮点运算）。
+
+### 2.4 均匀温度（P5.2）
+
+只支持**均匀升温** `Δt`：自由应变 `ε0 = α·Δt·[1,1,1,0,0,0]`（工程剪应变分量为 0），
+等效结点荷载 `f = ∫ Bᵀ·D·ε0 dV`（与刚度同一套 Gauss 点与 `B`）。
+应力恢复扣掉同一份 `ε0`：**自由膨胀 ⇒ 零应力**，受约束才有应力。
+
+温度梯度对实体没有唯一的「方向 / 截面高度」定义，`setElementTemperature` 给
+非零梯度时显式报 `INVALID_MODEL`（与 `plate4` 拒绝非零均匀升温同一约定）。
+
+### 2.5 实体-框架共结点 = **铰接**（不是刚接）
+
+实体结点没有转动自由度（`comps = [0,1,2]`）。在 `ndf = 6` 的混合模型里：
+
+* 实体结点**没有**连接框架/壳时，转动分量 `[3,4,5]` 由
+  `Element::suppressed_global_comps` 声明为无刚度，装配层按 P4.1 的
+  「零对角 + 无荷载 → 隐式固定」处理，并列入 `autoConstrained`；
+* 实体结点**连接**框架/壳时，后者提供转动刚度 ⇒ 不自动约束 ⇒ 实体与框架在该
+  结点处**铰接**（实体不传递弯矩）。
+
+**刚接**用 `addRigidLink`（或 `addMPC`），见 §5。
 
 ## 3. 接口
 
@@ -64,229 +113,254 @@
 ```rust
 use fem_core::analysis::{solve_linear, Loads};
 use fem_core::element::continuum::{Hex8, Tet4};
+use fem_core::element::hex8_tl::Hex8TL;
 use fem_core::model::Model;
 
-let mut m = Model::new(3);                       // 纯实体；混合模型用 6
+let mut m = Model::new(3);
 // ... add_node ...
 m.add_element(Box::new(
-    Hex8::new(1, [1,2,3,4,5,6,7,8], 200e9, 0.3)
-        .with_density(7850.0),                  // 自重 / 集中质量
+    Hex8::new(1, [1,2,3,4,5,6,7,8], 200e9, 0.3).with_density(7850.0),
 ))?;
-// ... 约束 / 荷载 ...
-let r = solve_linear(&m, &loads)?;
+// P5.2：面压力（6 个面，正 = 外法向）与均匀温度
+m.set_element_face_pressure(1, 6, 1.0e6)?;            // 面 6 = ξ=+1
+m.set_element_temperature(1, 50.0, 0.0, 1.2e-5)?;     // Δt=50K, α=1.2e-5
+let r = solve_linear(&m, &Loads::new())?;
+let stresses = m.solid_stresses(&r.displacements)?;   // 已扣掉热应变
 
-// 应力恢复：分量 [σxx,σyy,σzz,τxy,τyz,τzx]，Pa，拉为正
-let stresses = m.solid_stresses(&r.displacements)?;
-for s in &stresses {
-    println!("{} {}：σxx={:.3e} Pa，von Mises={:.3e} Pa",
-             s.kind, s.element, s.centroid.sigma[0], s.centroid.von_mises);
-}
+// 几何非线性实体（大位移 / 大转动 / 有限应变）
+let mut nl = Model::new(3);
+// ... add_node ...
+nl.add_element(Box::new(Hex8TL::new(1, [1,2,3,4,5,6,7,8], 200e9, 0.3)))?;
+nl.set_element_face_pressure(1, 2, 1.0e6)?;           // 初始构形上的死荷载
+let r = fem_core::nonlinear::solve_static_nonlinear(&nl, &Loads::new(), &opts)?;
 ```
 
-`Element::suppressed_global_comps(&self, ctx, ndf)` 返回实体在 `ndf = 6`
-时无刚度的转动分量 `[3,4,5]`；`Element::is_solid()` 供分析入口门禁使用。
-`Element::recover_solid_stress()` 由 `Model::solid_stresses` 逐单元调用，
-非实体单元返回 `None`（被跳过）。
+`Element::is_solid()`（线性实体）/ `Element::is_geometric_solid()`（`hex8_tl`）
+供各分析入口门禁；`Element::set_face_pressure()` 与
+`Element::set_temperature()` / `set_thermal_expansion()` 是单元级入口，
+`Model::set_element_face_pressure()` / `set_element_temperature()` 是对应的模型级入口。
 
 ### 3.2 wasm
 
 ```js
-const m = new FemModel(6);
+const m = new FemModel(3);
 m.addNode(1, 0, 0, 0);
 // ...
-m.addHex8(1, [1,2,3,4,5,6,7,8], 200e9, 0.3, 7850.0); // 末位 density
+// 几何非线性实体：大变形用 solveNonlinear / solveArcLength
+m.addHex8TL(1, [1,2,3,4,5,6,7,8], 200e9, 0.3, 7850.0);
+// 线性实体
+m.addHex8(2, [1,2,3,4,5,6,7,8], 200e9, 0.3, 7850.0);
+m.addTet4(3, [1,2,3,4], 200e9, 0.3, 0.0);
 
-const r = m.solveStatic();
-const list = m.solidStresses(r.displacements);
-// list[i] = {
-//   element: 1,
-//   kind: "hex8",                    // | "tet4"
-//   points: [{ xi, eta, zeta,
-//              sigma: [σxx,σyy,σzz,τxy,τyz,τzx], // Pa，拉为正
-//              vonMises }],
-//   centroid: { xi: 0, eta: 0, zeta: 0, sigma, vonMises },
-// }
+// 面压力：face 从 1 开始，正 q 沿外法向；重复调用覆盖该面
+m.setHex8FacePressure(2, 6, 1.0e6);
+m.setTet4FacePressure(3, 1, 2.0e5);
+
+// 均匀温度（hex8 / tet4；hex8_tl 不支持）
+m.setSolidTemperature(2, 50.0, 1.2e-5);
+
+// 刚接：slave 的 6 个自由度 = master（只在静力线性路径）
+m.addRigidLink(10, 11);
 ```
 
-`solidStresses` 返回**普通 JS 数组**、**驼峰字段**；顺序 = 单元添加顺序，
-只含实体单元。位移长度不符 → `DIMENSION_MISMATCH`；退化 Jacobian →
-`DEGENERATE_ELEMENT`（点名单元），不静默返回 0 应力。
+`solidStresses(disp)` 的 `sigma` 是**机械应力**（已扣掉热应变）；`hex8_tl` 不在
+`solidStresses` 范围内（见 §8）。
 
 ## 4. 能力表
 
-| 能力 | hex8 | tet4 | 说明 |
-|---|---|---|---|
-| 线性静力 `solveStatic` | ✅ | ✅ | `ndf = 3` 纯实体 / `ndf = 6` 与框架/壳混合 |
-| 模态 `solveModal` | ✅ | ✅ | 需要 `density > 0`；平动集中质量 `ρV/8`、`ρV/4`（每分量） |
-| 自重 | ✅ | ✅ | `solveStaticWithGravity`，需 `density > 0` |
-| 应力恢复 | ✅ | ✅ | hex8：8 个 Gauss 点；tet4：常应变 1 点；另给参数原点代表值 |
-| 面压力 / 温度 / 初始应变 | ❌ | ❌ | 无对应入口（P5.2） |
-| 几何非线性 | ❌ | ❌ | 用 `hex8_tl`（P5.2） |
-| 材料非线性 | ❌ | ❌ | 用 `Hex8J2`（P5b） |
-| 非线性静力 / 弧长 / 屈曲 / P-Δ / 时程 / 施工阶段 | ❌ | ❌ | 入口 `NOT_IMPLEMENTED` |
+| 能力 | hex8 | tet4 | hex8_tl | 说明 |
+|---|---|---|---|---|
+| 线性静力 `solveStatic` | ✅ | ✅ | ✅ | `hex8_tl` 在零构形取切线，结果与 `hex8` 一致（< 1e-11） |
+| 非线性静力 `solveNonlinear` | ❌ | ❌ | ✅ | 大位移 / 大转动 / 有限应变；线性实体拒绝并点名 `hex8_tl` |
+| 弧长法 `solveArcLength` | ❌ | ❌ | ✅ | 与非线性静力在 λ = 1 处一致（路径插值误差 < 1%） |
+| 模态 `solveModal` | ✅ | ✅ | ❌ | `hex8_tl` 无 TL 一致质量/预应力模态语义 |
+| 屈曲 / P-Δ / 时程 / 施工阶段 | ❌ | ❌ | ❌ | 入口显式 `NOT_IMPLEMENTED` |
+| 自重 / 集中质量 | ✅ | ✅ | ✅ | `hex8_tl` 按**初始**体积 `ρV₀`（每结点 `ρV₀/8`） |
+| 面压力 | ✅ | ✅ | ✅ | 6 / 4 / 6 个面；正 q 外法向；`hex8_tl` 为初始构形死荷载 |
+| 均匀温度 | ✅ | ✅ | ❌ | 实体只支持均匀升温；梯度 → `INVALID_MODEL` |
+| 温度梯度 | ❌ | ❌ | ❌ | 需要截面高度定义，归壳/框架 |
+| 应力恢复 `solidStresses` | ✅ | ✅ | ❌ | 见 §7；`hex8_tl` 的第二 PK/柯西应力恢复未接 |
+| 材料非线性（J2） | ❌ | ❌ | ❌ | `Hex8J2` 已存在但未接线（见 §9） |
+| 刚接（MPC） | — | — | — | `addRigidLink`：只在静力线性；见 §5 |
 
-### 4.1 实体-框架共结点 = **铰接**
+> 「实体」在模态/屈曲/P-Δ/时程/施工阶段的语义：
+> **线性** `hex8`/`tet4` 的模态（P5.1）保持不变；`hex8_tl` 与任何实体的
+> 屈曲/P-Δ/时程/施工阶段都显式拒绝（`ensure_no_solid` / `ensure_no_geometric_solid`
+> / `ensure_no_any_solid`）。
 
-实体结点没有转动自由度。`ndf = 6` 模型里：
+## 5. 刚接：`addRigidLink(master, slave)`
 
-- 实体结点**未连接**框架/壳 → 转动分量 `[3,4,5]` 精确无刚度 → 按 P4.1
-  的"零对角 + 无弹簧/MPC + 无荷载 → 隐式固定"规则处理，并列入
-  `autoConstrained`；
-- 实体结点**连接**框架/壳 → 后者提供转动刚度 ⇒ 不自动约束 ⇒ **铰接**
-  （实体不传递弯矩）；
-- 在该结点转动分量上施加集中力矩 → `INVALID_MODEL`，点名节点/分量/单元。
+语义：把 `slave` 的 **6 个自由度**全部绑到 `master` 同名自由度上
+（`u_slave = u_master`，平动 3 + 转动 3），内部等价于 6 条 `addMPC`。
 
-**刚接**需要刚性连接 / MPC，归 **P5.2**；用共结点近似刚接会少传弯矩。
+* **框架-框架**（零长度刚接 / 重合结点合并）：两段梁在重合结点处连成**刚接**，
+  弯矩/剪力/轴力全传。基准：两段 `Frame3D` + `addRigidLink` 与「共用同一结点」
+  的连续梁**位移逐分量一致（< 1e-12）、单元端力一致（< 1e-9）**，
+  端部位移 = 梁理论 `PL³/(3EI) + PL/(GA_s)`（< 5%，含剪切）。
+* **实体-框架**：⚠️ **只能约束平动**。实体结点没有转动刚度，把框架结点与一个
+  重合的实体结点「刚接」并不产生**弯矩传递**——仍等价于铰接。真正的
+  实体-框架刚接需要把框架转角写成两个实体结点平动的 `(u_a − u_b)/h`
+  （直接用 `addMPC`），或用刚性梁单元。
+* 两个结点**坐标应重合**；坐标不同时它只是「自由度相等」，不含刚臂 `θ × r` 项
+  （不是带刚臂的 rigid link）。
+* 前提/错误（全部 fail-closed）：`ndf >= 6` 否则 `DIMENSION_MISMATCH`；
+  `master === slave` / 未知节点 / 从自由度已被 `fix` 或另一条 MPC /
+  **成环** → `INVALID_MODEL`（列出环路径）。6 条约束是**原子**的：
+  任何一条失败会回滚已加的约束，不留半条。
+* 只在**静力线性**路径生效（与 `addMPC` 相同）：模态/瞬态/屈曲/P-Δ/非线性/弧长
+  一律 `NOT_IMPLEMENTED`。
 
-## 5. 与 P4.1 的接口一致性
+## 6. `hex8_tl`：几何非线性实体（总 Lagrangian）
 
-P5.1 刻意复用 P4.1（纯板/纯膜）的同一套机制，不另起炉灶：
+公式（`F = I + ∂u/∂X`，`E = ½(FᵀF − I)`，`S = D:E`）：
 
-| 机制 | P4.1 | P5.1 实体 | 一致性 |
-|---|---|---|---|
-| 声明接口 | `suppressed_global_comps(&ctx)` | `suppressed_global_comps(&ctx, ndf)` | 统一签名；板/膜**忽略** ndf，返回值逐位不变 |
-| 判定规则 | `diag(K)[d]==0` + 无弹簧/MPC + 无荷载 → 隐式固定 | 同 | 完全同一段代码（`analysis::assemble` §3b） |
-| 有荷载 | `INVALID_MODEL` 点名节点/分量/单元 | 同，消息说明"实体无转动自由度" | 同一错误码与出口 |
-| 结果出口 | `autoConstrained`（静力/模态） | 同 | 同一字段，无需新 API |
-| 路径门禁 | `is_plate_or_membrane()` | `is_solid()` | 各自独立的消息文本，互不覆盖 |
-| 自由度纳入 | 板/膜 `comps` 已含全部 6 分量 | 实体 `comps` 只含平动，转动分量由装配层**预收集**后纳入 | 新增预处理，既有模型不受影响 |
-| 节点局部轴 | 与自动约束同时出现 → `NOT_IMPLEMENTED` | 同 | 同一分支；消息补"实体转动分量" |
+```text
+  f_int = ∫ Bᵀ·S dV₀                     B = B_L + B_NL(u)（δE = B·δu）
+  K     = ∫ Bᵀ·D·B dV₀ + K_geo
+  K_geo[(i,p)][(j,q)] = (∫ ∇N_i·∇N_j dV₀)·S_pq     （S 的 3×3 全块）
+```
 
-> **`ndf` 参数为什么必须加**：分量号只有结合模型 `ndf` 才有物理含义
-> （`ndf=3` 时没有转动分量，`ndf=6` 时 3/4/5 才是 θx/θy/θz）。板/膜只支持
-> `ndf=6`，所以忽略该参数；实体同时支持 3 与 6。
+### ⚠️ 本轮修复的缺陷（P5.2 首版发现）
 
-## 6. 应力恢复约定
+旧实现（P4b 引入）只算 `f_int = ∫B_LᵀS`、`K = ∫B_LᵀDB_L + K_geo^{diag}`，
+其中旧几何刚度是 `δ_pq·(∇N_iᵀS∇N_j)`（分量对角）。这两处**都不是弱形式的导数**：
+
+| 判据（`tests/geometric_tl.rs`） | 旧实现相对差 | 修正后 |
+|---|---|---|
+| 内力 vs 应变能梯度（中心差分） | **1.8e-1** | **< 1e-8** |
+| 切线 vs 内力中心差分 | **6e-2** | **< 1e-8** |
+
+后果：内力的轴向分量缺 `(1+ε)` 因子（第二 PK 应力 → 参考构形真实轴力），
+Newton 退化为拟牛顿——实测每增量步 **15+ 次迭代**、细网格甚至反复折半；
+修正后每步 **5–7 次**（二次收敛）。
+
+单轴大变形判据随之更新：`f = (1+ε)·S_zz·A`（旧判据漏了 `(1+ε)`）。
+
+### 计算实现（性能）
+
+`K_mat = B_Lᵀ·(D·B_L)` 先算 `D·B_L`，`K_geo` 用 `(∇N_i·∇N_j)·S_pq` 的 3 个
+8×8 块（不再显式构造 9×24 的 `G`）。公式不变，debug 下单单元切线
+**13.2 ms → 1.26 ms**（约 10 倍），让大变形基准在 `cargo test` 里可跑。
+
+### 与线性 `hex8` 的关系
+
+零构形处 `B_NL = 0`、`S = 0` ⇒ `K = B_LᵀDB_L`，与线性 `hex8` 逐位相同：
+`solve_linear` 用 `hex8_tl` 与 `hex8` 的位移一致（实测 < 1e-11）。
+
+## 7. 应力恢复约定
 
 - **分量顺序**：`[σxx, σyy, σzz, τxy, τyz, τzx]`，与 `d_solid` 的工程应变顺序
   `[εx, εy, εz, γxy, γyz, γzx]` 一一对应；**拉为正**，单位 Pa。
-- **von Mises**：
-  `√[½((σx−σy)²+(σy−σz)²+(σz−σx)²) + 3(τxy²+τyz²+τzx²)]`。
-- **积分点**：`hex8` 用 `2×2×2` Gauss，**与刚度积分同一套点、同一 `B` 矩阵**
-  （`Hex8::b_matrix` 被刚度与应力共用）；`tet4` 常应变，1 个点，参数坐标取
-  体积重心 `(1/4,1/4,1/4)`。
-- **`centroid`**：另在参数原点 `(0,0,0)` 计算；`tet4` 因常应变与积分点相同。
-- **线性单元的刚体转动**：线性 `hex8`/`tet4` 的小应变张量在刚体转动下**会**
-  虚假产生应变与应力（几何非线性单元 `hex8_tl` 才用 Green 应变）。因此本
-  交付的刚体不变性基准只测**平动**，不测转动。
+- **von Mises**：`√[½((σx−σy)²+(σy−σz)²+(σz−σx)²) + 3(τxy²+τyz²+τzx²)]`。
+- **积分点**：`hex8` 用 `2×2×2` Gauss（**与刚度积分同一套点、同一 `B`**）；
+  `tet4` 常应变 1 点，参数坐标取体积重心 `(1/4,1/4,1/4)`；另有参数原点
+  `(0,0,0)` 的 `centroid` 代表值。
+- **温度**：应力恢复扣掉 `ε0 = α·Δt·[1,1,1,0,0,0]`（自由膨胀 ⇒ 零应力）。
+- **线性单元的刚体转动**：小应变张量在刚体转动下**会**虚假产生应变与应力；
+  有限转动请用 `hex8_tl`（Green 应变，客观）。
+- **`hex8_tl` 不在 `solidStresses` 范围**：它的应力是第二 PK / 柯西应力，
+  需要 push-forward 与旋转处理，本轮未接（见 §9）。
 
-## 7. 实测基准（2026-11-26）
+## 8. 实测基准（2026-11-27）
 
 命令：
 
 ```bash
-cd /home/zhuoju36/software-automation/femrs
+cd /home/zhuoju36/software-automation/fem-wt/p52
 export PATH=$HOME/.cargo/bin:$PATH
-cargo test -p fem-core --test solid -- --nocapture
-node scripts/smoke-solid.mjs      # 需要先 wasm-pack build（见 §8）
+cargo test -p fem-core --test solid_p52 -- --nocapture
+cargo test -p fem-core --test geometric_tl -- --nocapture
+node scripts/smoke-solid-p52.mjs        # 需先 wasm-pack build（见 §10）
 ```
 
 | # | 基准 | 实测 | 判据 |
 |---|---|---|---|
-| 1 | hex8 单轴拉伸 patch（单单元） | σxx = **1.000000000000e6 Pa**（期望 1e6，相对 **0.000e0**）；横向 < 1e-3 Pa；u_x=εa、u_y=−νεa、u_z=−νεa | < 1e-9 |
-| 2 | tet4 单轴拉伸 | σxx = Eε（相对 **0.000e0**）；横向 < 1e-3 Pa；重心 `(0.25,0.25,0.25)` | < 1e-9 |
-| 2a | tet4 畸变四面体（Jacobian 非对角） | `u = A·x`（含剪切）→ 6 个应力分量与解析式 `λ·tr(ε)·I + 2μ·ε` 一致，相对 **< 1e-9**（旧代码下失败） | < 1e-9 |
-| 2b | tet4 旋转几何 | 同一线性场在 `R·x` 几何上给出 `R·σ·Rᵀ`，相对 **< 1e-9**（旧代码下失败） | < 1e-9 |
-| 3 | 静水压 p = 1 MPa | σxx=σyy=σzz=−p（相对 **0**），剪应力 0，von Mises **8.5e-11 Pa**；反算 K = **1.666666667e11 Pa** = E/(3(1−2ν)) | 1e-9 |
-| 4 | 刚体平动 | max\|σ\| = **2.402e-6 Pa**（参考 E·u/L ≈ 2.2e10） | < 1e-3 Pa |
-| 5 | ndf=6 纯实体自动约束 | **24** 个转动分量（8 结点 × [3,4,5]），位移=0、反力=0 | 精确 |
-| 6 | 实体结点转动荷载 | `INVALID_MODEL`，点名节点 8 / 分量 3 / 单元 [1] / "实体单元" | 错误码 |
-| 7 | 实体 + 框架共结点 | autoConstrained = **21**（结点 8 的转动由框架提供，不约束） | 精确 |
-| 8 | 悬臂立方体一阶频率（L=B=H=1） | n=2 **545.042 Hz**、n=3 **546.680 Hz**、n=4 **544.994 Hz**；n=2→n=4 相对差 **0.009%** | < 1% |
-| 9 | 细长悬臂一阶频率（L=10，截面 1×1） | 粗(10×2×2) **9.7168 Hz**、中(20×4×4) **8.5749 Hz**、细(30×6×6) **8.3355 Hz**；Euler 梁 **8.1538 Hz** → 相对 **19.2% → 5.2% → 2.2%** | 单调 + < 3% |
-| 10 | 质量 / 自重 | hex8：每平动方向 Σm = **7850.0 kg** = ρV，ΣWz = **−77008.5 N** = −ρVg；tet4：每平动方向 Σm = **1308.3 kg** = ρV（V=1/6），ΣWz = −ρVg | 1e-12 |
-| 11 | ndf=3 纯实体 | 可解，u_x(x=a) = ε·a（相对误差 < 1e-10） | 1e-10 |
-| 12 | ndf=4 / 5 | `INVALID_MODEL` 点名 `hex8 7` 与 `ndf = 4/5` | 错误码 |
-| 13 | 六条分析路径门禁 | 全部 `NOT_IMPLEMENTED`，点名单元 7 与 `hex8_tl` | 错误码 |
-| 14 | 应力恢复错误路径 | 长度不符 `DIMENSION_MISMATCH`；共面退化 `DEGENERATE_ELEMENT`（点名 hex8 3） | 错误码 |
-| 15 | wasm 冒烟（nodejs） | 单轴 σzz 相对 **2.33e-16**、von Mises 1 MPa、静水压 K 相对 **0**、刚体平动 max\|σ\|=2.4e-6 Pa、tet4 质量 ρV、ndf=4/自动约束/转动荷载/门禁全部通过 | 全部 |
+| 1 | `hex8_tl` 模型级刚体转动 30°（全指定位移） | TL `max|R| = 1.0e-5 N`；**线性** `hex8` 同构形 `max|R| = 4.808e10 N`（4.8e15 倍） | TL < 1e-6·E |
+| 2 | `hex8_tl` 零构形线性静力 vs `hex8` | 位移逐分量一致（< 1e-11） | 1e-9 |
+| 3 | 悬臂大挠度 `PL²/EI = 3`（L=10、截面 1×1）vs elastica | elastica `w = 6.032534 m`、`θ_tip = 0.986017 rad`；FE：`nx=8` **4.624292 m（23.34%）**、`nx=12` **5.276948 m（12.53%）**、`nx=16` **5.541159 m（8.15%）**；实测收敛阶 **p = 1.50**，Richardson 外推 **6.032534 m（0.00%）** | 单调 + 最细 < 12% + 外推 < 2% |
+| 4 | 大挠度 Newton | 每增量步 **5–7** 次迭代（5 增量步收敛） | ≤ 10 |
+| 5 | 面压力 `hex8` 6 个面 | 每个面合力 = `q·A` 沿外法向（相对 **0**），平面面每结点 `q·A/4`；内力 `= −f_eq`（相对 < 1e-12） | 1e-12 |
+| 6 | 反对称面压力 | 面 1+2、3+4、5+6 各自合力 **< 1e-9·q**；六面同压合力 0 | 1e-9·q |
+| 7 | 面压力模型级 | 立方体 x=1 面 1 MPa：反力 `Rx = −1.000000e6 N`（相对 **1.2e-16**），Ry=Rz≈0，σxx = 1 MPa，u_x = q/E | 1e-9 |
+| 8 | `tet4` 4 个面 | 斜面（A=√3/2）与三个直角面：合力 = `q·A` 沿外法向（相对 **0**），每结点 `q·A/3` | 1e-12 |
+| 9 | 退化面 / 越界 | 零面积面 → `DEGENERATE_ELEMENT`（点名单元与面号）；面 0/7 → `INVALID_MODEL`（点名 1..=6）；`q=0` 不报错 | 错误码 |
+| 10 | 均匀温度：自由膨胀（2³ 单元 patch） | 位移 = `ε0·x`（相对 < 1e-10），`max|σ| < 1e-9·Eε0`，`max|R| = 2.4e-7 N` | 1e-9 |
+| 11 | 均匀温度：单轴约束 | `σxx = −9.600000e7 Pa = −E·α·Δt`（ε0=4.8e-4，E=200 GPa），σyy=σzz≈0，`u_y=(1+ν)ε0·y` | 1e-9 |
+| 12 | 均匀温度：全约束 | `σ = −1.500000e8 Pa = −E·α·Δt/(1−2ν)`（三向），x=1 面反力 = σ·A | 1e-9 |
+| 13 | 温度梯度 | `setElementTemperature(id, Δt, ΔT_g≠0, α)` → `INVALID_MODEL`（点名单元 + "均匀升温"） | 错误码 |
+| 14 | `tet4` 温度 | 自由膨胀零应力、单轴 `σxx = −E·α·Δt` | 1e-9 |
+| 15 | 刚接 = 连续梁 | 位移逐分量一致（**0**），反力一致，单元端力一致；MPC 弯矩 `5.000e5 N·m = P·L/2`；端部挠度 = 梁理论（0%） | 1e-9 |
+| 16 | 刚接错误 | 自连接 / 从自由度被 fix（前 4 条成功也必须回滚）/ 成环 → `INVALID_MODEL`；`ndf=3` → `DIMENSION_MISMATCH`；失败后 `mpcs.len()` 不变 | 错误码 |
+| 17 | 门禁 | `hex8_tl`：非线性/弧长 ✅；模态/屈曲/P-Δ/时程/施工阶段 → `NOT_IMPLEMENTED` 且点名 `hex8_tl`、单元号；线性 `hex8` 进非线性仍拒绝并点名 `hex8_tl` | 错误码 |
+| 18 | 弧长法接线 | 30 步、λ 越过 1；λ=1 处 `w = 1.907021 m` vs 非线性静力 `1.911014 m`（路径插值 0.2%） | < 1% |
+| 19 | wasm 冒烟（nodejs） | 大变形 `w = 4.624292 m`（相对基准 1.7e-6）、面压合力、温度应力、刚接 = 连续梁、门禁与错误码全部通过 | 全部 |
 
-**频率说明**：立方体 L/B=1 是**深梁**，Euler 梁理论（815 Hz）只作量级参考，
-不是精度判据；真正的收敛证据用细长悬臂（L/B=10）三级网格对拍，误差单调
-从 19.2% 降到 2.2%。完全积分六面体在弯曲下仍偏刚（无 incompatible modes /
-减缩积分），这是已知特性。
+**关于大挠度的离散误差**：完全积分 `hex8` 在弯曲下偏刚（无 incompatible
+modes / 减缩积分），误差 ∝ 单元尺寸（实测 p≈1.5）。因此基准判据用
+**h-收敛 + Richardson 外推**，而不是「粗网格对 elastica 的绝对误差」——
+外推值与解析解相差 0.00%，说明收敛到正确的解。
+
+## 9. 未做项与触发条件
+
+| 项 | 状态 | 触发条件 |
+|---|---|---|
+| `hex8_j2` 材料非线性接入 wasm / 分析路径 | **未接线**（单元与 Newton 已存在于 `Hex8J2`、`tests/j2_plasticity.rs`） | 需要「实体塑性」需求（如钢结构节点域、混凝土压溃）：把 `Hex8J2` 纳入非线性静力（`is_geometric_solid`-类标记 + `set_trial/commit` 已具备），补单轴/循环基准与 `solidStresses` 的塑性应力恢复 |
+| `tet4_tl`（几何非线性四面体） | 未实现 | 需要四面体网格的大变形分析（`hex8_tl` 只覆盖六面体） |
+| `hex8_tl` 应力恢复（第二 PK / 柯西） | 未接 `solidStresses` | 需要大变形应力云图：push-forward `σ = F·S·Fᵀ/J`、按单元输出 |
+| `hex8_tl` 温度 / 材料非线性 | 不支持 | 需要热-力耦合或弹塑性大变形实体 |
+| 实体动力时程 / 施工阶段 | 保持现状（拒绝） | 需要实体动力基准（TL 一致质量、阶段化安装构形）与 `staged_supported` 语义 |
+| 面压力**随动**（follower pressure） | 未实现（死荷载） | 需要流固/大变形压力跟随（如气囊、橡胶密封） |
+| 实体-框架**弯矩**刚接的自动转换 | 未实现（`addRigidLink` 只做自由度相等） | 需要「实体-框架刚接」建模入口时，用多结点运动学（`θ = (u_a−u_b)/h`）构造 MPC 或引入刚性梁单元 |
+| 应力恢复的节点平均 / 云图插值 / 截面内力积分 | 上层建模平台（bio） | — |
+
+## 10. 复现命令与体积
+
+```bash
+cd /home/zhuoju36/software-automation/fem-wt/p52
+export PATH=$HOME/.cargo/bin:$PATH
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+wasm-pack build crates/fem-wasm --target nodejs --release --no-opt \
+    --out-dir pkg --out-name femrs
+node scripts/smoke-solid-p52.mjs
+```
 
 ### wasm 体积
 
 | 版本 | `pkg/femrs_bg.wasm` |
 |---|---|
-| 基线 `main@531b40d`（本次构建前） | **1,171,231 B** |
-| P5.1 交付 | **1,182,975 B**（+11,744 B，**+1.00%**） |
+| 基线 `main@1ea5de7`（独立 worktree 重建） | **1,182,987 B** |
+| P5.2 交付 | **1,217,521 B**（+34,534 B，**+2.92%**） |
 
-`pkg/` 由 `wasm-pack` 生成且被 `.gitignore` 忽略（与 P4.1 文档一致），
-不进入版本控制；复现命令见 §8。
+`pkg/` 由 `wasm-pack` 生成且被 `.gitignore` 忽略，不进入版本控制。
 
-## 8. 复现命令
+## 11. 风险与已知特性
 
-```bash
-cd /home/zhuoju36/software-automation/femrs
-export PATH=$HOME/.cargo/bin:$PATH
+1. **完全积分 hex8 弯曲偏刚**：大变形基准需要细网格；工程大弯曲问题建议
+   `hex8_tl` + 足够细的网格，或等待减缩积分/incompatible modes 单元。
+2. **线性实体不能做有限转动**：刚体转动会虚假产生应力（`hex8_tl` 才客观）。
+3. **`hex8_tl` 的面压力是死荷载**：方向/大小固定，不随变形转动；大转动下
+   与随动压力的差别可能显著。
+4. **`hex8_tl` 只有非线性静力/弧长 + 线性静力**：模态/屈曲/P-Δ/时程/施工阶段
+   显式拒绝，不做静默降级。
+5. **`addRigidLink` 不是带刚臂的刚性杆**：结点应重合；实体-框架刚接仍需多结点
+   运动学（见 §5）。
+6. **实体温度只有均匀升温**：非零梯度显式拒绝；沿厚度的温度梯度请用壳。
+7. **`ndf=6` 纯实体模型的转动自由度全部被隐式固定**（P5.1 行为不变），
+   `autoConstrained` 会包含大量转动自由度，上层界面应识别并折叠。
 
-# 内核：全量测试 + clippy
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
+## 12. 验证汇总
 
-# wasm（必须 nodejs target：bio 的 node-loader 依赖）
-/home/zhuoju36/.cargo/bin/wasm-pack build crates/fem-wasm \
-    --target nodejs --release --no-opt --out-dir pkg --out-name femrs
-node scripts/smoke-solid.mjs
-```
-
-## 9. 遗留 / 不在 P5.1
-
-| 项 | 归属 |
-|---|---|
-| 几何非线性实体（大位移/大转动/有限应变） | P5.2（`hex8_tl` 已存在；建议补 `tet4_tl`） |
-| 实体-框架**刚接**（刚性连接 / MPC） | P5.2 |
-| 面压力、温度、初始应变 | P5.2 |
-| 实体动力时程（质量已就绪，但未做实体动力基准） | P5.2 |
-| 材料非线性实体（J2） | `Hex8J2`（P5b，已存在） |
-| 应力恢复的节点平均 / 云图插值 / 截面内力积分 | 上层建模平台（bio） |
-| 实体网格生成 / 八叉树 / 自适应 | 不在本仓库范围 |
-
-## 10. 风险与已知特性
-
-1. **完全积分 hex8 弯曲偏刚 / shear locking**：网格足够细才收敛；工程上大
-   弯曲问题建议 `hex8_tl` 或减缩积分单元（未交付）。
-2. **线性单元刚体转动虚假应变**：不要用 `hex8`/`tet4` 做有限转动基准；
-   有限转动用 `hex8_tl`。
-3. **实体-框架铰接容易被误用**：共结点不会传递弯矩，需要刚接时必须用
-   MPC/刚性连接（P5.2）；当前内核**没有**"实体-框架刚接"的自动转换。
-4. **ndf=6 纯实体模型的转动自由度全部被隐式固定**：这是正确行为（实体没有
-   转动刚度），但 `autoConstrained` 会包含大量转动自由度，上层界面应识别
-   并隐藏/折叠这些自由度，避免误以为是用户支座。
-5. **应力恢复只给积分点**：跨单元不平均；节点云图与峰值包络由上层处理。
-6. **裸四结点四面体（tet4）刚度过高**：常应变单元在弯曲下很差，工程网格
-   应使用六面体或高阶四面体（未交付）。本任务只保证线性静力/模态的
-   patch 与常应变精确性。
-
-## 11. 验证汇总
-
-**逐位回归探针**（临时文件，不提交）：在 `main@531b40d` 独立 worktree 与
-`feat-p5-kernel` 上分别运行同一探针，用 `to_bits` 输出逐字节 `cmp`：
-
-- 纯板（3×3 网格、pressure、密度）：`autoConstrained` + 全部位移/反力，
-  **193 行逐位相同**（证明 `suppressed_global_comps` 加 `ndf` 参数后
-  板/膜数值行为不变）；
-- `hex8`（畸变单单元，含 x/z 双向荷载）与 `tet4`：位移/反力/端力，
-  **96 行逐位相同**（证明 `b_matrix` 抽取后刚度与内力计算不变）。
-
-
-- `cargo test --workspace`：**577 passed / 0 failed / 2 ignored**
-  （基线 559；新增 16 条 `tests/solid.rs` + 1 条 wasm native 绑定 +
-  1 条 `solid_stress` 文档测试）；
+- `cargo test --workspace`：**600 passed / 0 failed / 2 ignored**
+  （基线 579；新增 18 条 `tests/solid_p52.rs` + 2 条 `tests/geometric_tl.rs`
+  变分一致性回归 + 1 条 wasm native 绑定冒烟）；
 - `cargo clippy --workspace --all-targets -- -D warnings`：**基线本身不通过**
-  （在 `main@531b40d` 的独立 worktree 上复现）：
-  - `fem-linalg`：14 个既有 error（`needless_range_loop` /
-    `field_reassign_with_default` / `diag_inv` 未读等，均在本次未改动文件）；
-  - `fem-core --no-deps`：**95** 个 lib error + **105** 个 test error
-    （`needless_range_loop` / `identity_op` / `too_many_arguments` 等）；
-  - 本分支 `fem-core --no-deps` 的 error 数**同为 95 / 105**，即没有新增
-    clippy 问题；`solid_stress.rs`、`tests/solid.rs`、wasm 绑定新代码无告警。
-  既存告警未在本任务中修改，以免用大规模无关改动掩盖真实差异。
-- wasm 构建 + node 冒烟：`scripts/smoke-solid.mjs` **ALL PASS**；
-- `cargo fmt --check`：**基线 `main@531b40d` 本身不通过**：`cargo fmt --all --
-  --check` 在基线上报 **237** 处 diff（`fem-linalg`、多数 tests、`fem-cli` 等），
-  本分支为 **236** 处（少 1 处 = 本分支新格式化的 `analysis.rs` 闭包；新增
-  `solid_stress.rs` / `tests/solid.rs` / wasm 新代码均已格式化）。本分支**未**
-  对无关文件做全仓 reformat；详见任务报告。
+  （P5.1 记录：`fem-linalg` 14 个、`fem-core --no-deps` 95 lib + 105 test error
+  均为既有 `needless_range_loop` / `identity_op` / `too_many_arguments` 等）；
+  本分支新增代码（`hex8_tl`、`continuum`、`model`、`mpc`、`tests/solid_p52.rs`、
+  wasm 绑定）**无新增 clippy 问题**（error 数与基线一致，见任务报告）；
+- `cargo fmt --check`：**基线本身不通过**（P5.1 记录 237 处 diff）；本分支
+  新增/修改文件已格式化，未对无关文件做全仓 reformat；
+- wasm 构建 + `scripts/smoke-solid-p52.mjs`：**ALL PASS**；
+- 既有 P5.1 基准（`tests/solid.rs` 16 条）继续通过（面压力/温度为**新增字段**，
+  未改动无荷载模型的浮点路径：`f_eq == 0` 时 `tangent()` 不做减法）。

@@ -855,11 +855,7 @@ impl Model {
         // 原子性：任何一条失败都把已加的 MPC 回滚（用户原始输入只有这 6 条）
         let n_before = self.mpcs.len();
         for c in 0..6 {
-            let res = self.add_mpc(
-                DofRef::new(slave, c),
-                &[(DofRef::new(master, c), 1.0)],
-                0.0,
-            );
+            let res = self.add_mpc(DofRef::new(slave, c), &[(DofRef::new(master, c), 1.0)], 0.0);
             if let Err(e) = res {
                 self.mpcs.truncate(n_before);
                 return Err(e);
