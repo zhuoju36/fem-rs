@@ -1909,18 +1909,14 @@ impl FemModel {
                 "[INVALID_MODEL] setSolidTemperature: dtUniform = {dt_uniform},                  alpha = {alpha} 必须都是有限值"
             )));
         }
-        let el = self
-            .inner
-            .elements
-            .iter_mut()
-            .find(|e| e.id() == id)
-            .ok_or_else(|| {
-                wasm_bindgen::JsError::new(&format!(
-                    "[UNKNOWN_ELEMENT] setSolidTemperature: 未知单元 {id}"
-                ))
-            })?;
-        el.set_thermal_expansion(alpha).map_err(to_js_error)?;
-        el.set_temperature(dt_uniform, 0.0).map_err(to_js_error)
+        if !self.inner.elements.iter().any(|e| e.id() == id) {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[UNKNOWN_ELEMENT] setSolidTemperature: 未知单元 {id}"
+            )));
+        }
+        self.inner
+            .set_element_temperature(id, dt_uniform, 0.0, alpha)
+            .map_err(to_js_error)
     }
 
     /// 设置单元的**均匀初始（无应力）应变** `ε0`（无量纲），即**预应力**。
@@ -3336,15 +3332,14 @@ impl FemModel {
                 "[INVALID_MODEL] {api}: 面 {face} 的压力 q = {q} 必须是有限值"
             )));
         }
-        let el = self
-            .inner
-            .elements
-            .iter_mut()
-            .find(|e| e.id() == id)
-            .ok_or_else(|| {
-                wasm_bindgen::JsError::new(&format!("[UNKNOWN_ELEMENT] {api}: 未知单元 {id}"))
-            })?;
-        el.set_face_pressure(face as usize, q).map_err(to_js_error)
+        if !self.inner.elements.iter().any(|e| e.id() == id) {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[UNKNOWN_ELEMENT] {api}: 未知单元 {id}"
+            )));
+        }
+        self.inner
+            .set_element_face_pressure(id, face as usize, q)
+            .map_err(to_js_error)
     }
 }
 

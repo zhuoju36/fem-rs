@@ -70,6 +70,61 @@ impl Hex8TL {
         self
     }
 
+    /// **Green 应变能** `Π = ∫ ½E:D:E dV₀`（P5.2，诊断 / 基准用）。
+    ///
+    /// 与 [`Element::tangent`] 严格配套：`f_int = ∂Π/∂u`、
+    /// `K = ∂²Π/∂u²`（几何刚度的 `S:δ²E` 项也来自它）。测试
+    /// `geometric_tl.rs::tl_internal_force_is_energy_gradient` 用中心差分钉住
+    /// 这条关系（旧实现缺 `B_NL` 项，相对差 1.8e-1）。
+    pub fn strain_energy(&self, ctx: &ElemCtx) -> Result<f64> {
+        let u = ctx.local_u();
+        let d = d_solid(self.e, self.nu);
+        let mut w = 0.0f64;
+        for &(gx, gy, gz) in &HEX_GAUSS8 {
+            let (dn, _b, det) = self.gauss_b(ctx, gx, gy, gz)?;
+            let mut h = [0.0f64; 9];
+            for i in 0..8 {
+                let (ux, uy, uz) = (u[3 * i], u[3 * i + 1], u[3 * i + 2]);
+                for r in 0..3 {
+                    let dnr = dn[i][r];
+                    h[r * 3] += ux * dnr;
+                    h[r * 3 + 1] += uy * dnr;
+                    h[r * 3 + 2] += uz * dnr;
+                }
+            }
+            let mut strain = [0.0f64; 6];
+            strain[0] = h[0];
+            strain[1] = h[4];
+            strain[2] = h[8];
+            strain[3] = h[1] + h[3];
+            strain[4] = h[5] + h[7];
+            strain[5] = h[2] + h[6];
+            let mut ht_h = [0.0f64; 9];
+            for i in 0..3 {
+                for j in 0..3 {
+                    let mut acc = 0.0;
+                    for m in 0..3 {
+                        acc += h[m * 3 + i] * h[m * 3 + j];
+                    }
+                    ht_h[i * 3 + j] = acc;
+                }
+            }
+            strain[0] += 0.5 * ht_h[0];
+            strain[1] += 0.5 * ht_h[4];
+            strain[2] += 0.5 * ht_h[8];
+            strain[3] += ht_h[1];
+            strain[4] += ht_h[5];
+            strain[5] += ht_h[2];
+            let s = sigma_solid(&d, &strain);
+            let mut e2 = 0.0;
+            for r in 0..6 {
+                e2 += strain[r] * s[r];
+            }
+            w += 0.5 * e2 * det;
+        }
+        Ok(w)
+    }
+
     /// **初始构形**体积（`∫ dV₀`，2×2×2 Gauss；自重/集中质量用）。
     ///
     /// 与 `tangent()` 的参考雅可比同一套 `HEX_GAUSS8` 点，退化参考构形返回
@@ -267,27 +322,49 @@ impl Element for Hex8TL {
         Ok(())
     }
 
-    /// **一致切线**：`K = K_mat + K_geo`、`f_int = ∫B_LᵀS dV₀ − f_eq`。
+    /// **一致切线**与**内力**（总 Lagrangian）。
     ///
-    /// ## 计算顺序（等价改写，2026-11 性能优化）
+    /// ## 公式（2026-11 修正：补全非线性应变-位移项）
     ///
-    /// * 材料刚度 `K_mat = B_Lᵀ·(D·B_L)`：先算 `D·B_L`（6×24），不再做
-    ///   `24×24×36` 的四重循环（运算量降 5 倍）；
-    /// * 几何刚度 `K_geo` 不再显式构造 9×24 的 `G`：由 `G[(dir,comp)][(i,p)] =
-    ///   δ_{comp,p}·dN_i/dX_dir` 可得
-    ///   `K_geo[(i,p)][(j,q)] = δ_{pq}·T[i][j]`，
-    ///   `T = dn·τ·dnᵀ`（8×8，`τ` = 对称的第二 PK 应力张量）。
-    ///   即 3 个**相同**的 8×8 块，运算量降约 60 倍。
+    /// 弱形式 `∫ S : δE dV₀ = δuᵀ·f_int` 要求 `f_int = ∫ Bᵀ·S dV₀`，
+    /// 其中 `B = B_L + B_NL(u)` 是**完整**的应变-位移矩阵（`δE = B·δu`）。
     ///
-    /// 两种写法在精确算术下逐项相同（`T` 对称），节 `tests/geometric_tl.rs`
-    /// 的有限差分切线一致性测试钉住等价性。
+    /// * 线性部分 `B_L`：与线性 `Hex8` 的 `B` 逐位相同；
+    /// * 非线性部分 `B_NL`（Green 应变二次项 `½HᵀH` 的导数），对结点 `j` 的
+    ///   分量 `a`：`g_j = Hᵀ·(dN_j/dX)`，
+    ///
+    ///   ```text
+    ///     B_NL[E_aa][(j,a)] = g_j[a]
+    ///     B_NL[γ_ab][(j,b)] = g_j[a]，B_NL[γ_ab][(j,a)] = g_j[b]
+    ///   ```
+    ///
+    /// 因此
+    ///
+    /// ```text
+    ///   f_int = ∫ BᵀS dV₀
+    ///   K     = ∫ Bᵀ·D·B dV₀ + K_geo
+    ///   K_geo[(i,p)][(j,q)] = (∫ ∇N_i·∇N_j dV₀)·S_pq        （S 的 3×3 全块）
+    /// ```
+    ///
+    /// ## ⚠️ 已修复的缺陷（P5.2 首版发现）
+    ///
+    /// 旧实现只算 `f_int = ∫B_LᵀS`、`K = ∫B_LᵀDB_L + K_geo^{diag}`，其中旧几何
+    /// 刚度是 `δ_pq·(∇N_iᵀ S ∇N_j)`（分量对角）。这两处都**不是**弱形式的导数：
+    ///
+    /// * 内力缺 `B_NLᵀS` ⇒ 大应变下轴向力少 `(1+ε)` 因子、Newton 只剩拟牛顿
+    ///   收敛（实测每增量步 15+ 次迭代，且网格越细越差）；
+    /// * 几何刚度块结构错（应为 `S_pq` 全 3×3 块，不是分量对角）。
+    ///
+    /// 用**能量二阶差分**判定（`tests/geometric_tl.rs::tl_tangent_matches_energy_hessian`）：
+    /// 修正后 `K` 与能量 Hessian 相对差 **< 1e-7**，旧实现 **> 6e-2**。
+    /// 内力与能量梯度相对差：修正后 **< 1e-10**，旧实现 **1.8e-1**。
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
         let u = ctx.local_u();
         let d = d_solid(self.e, self.nu);
         let mut k = vec![0.0f64; 24 * 24];
         let mut f = vec![0.0f64; 24];
         for &(gx, gy, gz) in &HEX_GAUSS8 {
-            let (dn, b, det) = self.gauss_b(ctx, gx, gy, gz)?;
+            let (dn, mut b, det) = self.gauss_b(ctx, gx, gy, gz)?;
             // 位移梯度 H[r][c] = ∂u_c/∂X_r
             let mut h = [0.0f64; 9];
             for i in 0..8 {
@@ -299,7 +376,7 @@ impl Element for Hex8TL {
                     h[r * 3 + 2] += uz * dnr;
                 }
             }
-            // Green 应变 E = ½(H + Hᵀ + HᵀH)
+            // Green 应变（Voigt：E_aa 与工程剪应变 γ_ab = 2E_ab）
             let mut strain = [0.0f64; 6];
             strain[0] = h[0];
             strain[1] = h[4];
@@ -324,9 +401,33 @@ impl Element for Hex8TL {
             strain[4] += ht_h[5];
             strain[5] += ht_h[2];
 
+            // 补全 B = B_L + B_NL(u)（δE = B·δu）
+            for j in 0..8 {
+                let c = 3 * j;
+                let dnj = [dn[j][0], dn[j][1], dn[j][2]];
+                // g = Hᵀ·dN_j（g[c] = Σ_m H[m][c]·dN_j[m]）
+                let g = [
+                    h[0] * dnj[0] + h[3] * dnj[1] + h[6] * dnj[2],
+                    h[1] * dnj[0] + h[4] * dnj[1] + h[7] * dnj[2],
+                    h[2] * dnj[0] + h[5] * dnj[1] + h[8] * dnj[2],
+                ];
+                b[c] += g[0];
+                b[24 + c + 1] += g[1];
+                b[2 * 24 + c + 2] += g[2];
+                // γ_xy = u_y + v_x + (g_x·u_y + g_y·u_x)
+                b[3 * 24 + c + 1] += g[0];
+                b[3 * 24 + c] += g[1];
+                // γ_yz = v_z + w_y + (g_y·u_z + g_z·u_y)
+                b[4 * 24 + c + 2] += g[1];
+                b[4 * 24 + c + 1] += g[2];
+                // γ_zx = w_x + u_z + (g_z·u_x + g_x·u_z)
+                b[5 * 24 + c] += g[2];
+                b[5 * 24 + c + 2] += g[0];
+            }
+
             // 第二 Piola–Kirchhoff 应力 S = D:E
             let svec = sigma_solid(&d, &strain);
-            // f_int = ∫ B_Lᵀ·S dV₀
+            // f_int = ∫ Bᵀ·S dV₀
             for a in 0..24 {
                 let mut acc = 0.0;
                 for r in 0..6 {
@@ -334,7 +435,7 @@ impl Element for Hex8TL {
                 }
                 f[a] += acc * det;
             }
-            // K_mat = ∫ B_Lᵀ·(D·B_L) dV₀
+            // K_mat = ∫ Bᵀ·(D·B) dV₀
             let mut db = [0.0f64; 6 * 24];
             for r in 0..6 {
                 for c in 0..24 {
@@ -354,39 +455,38 @@ impl Element for Hex8TL {
                     k[a * 24 + c] += acc * det;
                 }
             }
-            // K_geo = ∫ K_geo[(i,p)][(j,q)] = δ_{pq}·T[i][j]，T = dn·τ·dnᵀ
+            // K_geo = ∫ (∇N_i·∇N_j)·S_pq（3×3 全块；见上面公式）
             let tau = [
                 svec[0], svec[3], svec[5],
                 svec[3], svec[1], svec[4],
                 svec[5], svec[4], svec[2],
             ];
-            let mut dn_tau = [[0.0f64; 3]; 8];
-            for i in 0..8 {
-                for c in 0..3 {
-                    let mut acc = 0.0;
-                    for r in 0..3 {
-                        acc += dn[i][r] * tau[r * 3 + c];
-                    }
-                    dn_tau[i][c] = acc;
-                }
-            }
+            let mut w = [[0.0f64; 8]; 8];
             for i in 0..8 {
                 for j in 0..8 {
                     let mut acc = 0.0;
                     for c in 0..3 {
-                        acc += dn_tau[i][c] * dn[j][c];
+                        acc += dn[i][c] * dn[j][c];
                     }
-                    if acc != 0.0 {
-                        let t = acc * det;
-                        for p in 0..3 {
-                            k[(3 * i + p) * 24 + (3 * j + p)] += t;
+                    w[i][j] = acc * det;
+                }
+            }
+            for i in 0..8 {
+                for j in 0..8 {
+                    let wij = w[i][j];
+                    if wij == 0.0 {
+                        continue;
+                    }
+                    for p in 0..3 {
+                        for q in 0..3 {
+                            k[(3 * i + p) * 24 + (3 * j + q)] += wij * tau[p * 3 + q];
                         }
                     }
                 }
             }
         }
-        // f_int = f_int(S) − f_eq：面压力是死荷载，装配时进入 RHS，必须从内力
-        // 扣掉（trait 约定 `f_int = K·u − f_eq`；无非零面压时不做任何浮点运算）。
+        // f_int = ∫BᵀS − f_eq：面压力是死荷载，装配时进入 RHS，必须从内力扣掉
+        //（trait 约定 `f_int = K·u − f_eq`；无非零面压时不做任何浮点运算）。
         let f_eq = self.face_load(ctx)?;
         if f_eq.iter().any(|&v| v != 0.0) {
             for a in 0..24 {

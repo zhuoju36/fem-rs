@@ -570,6 +570,45 @@ impl Model {
         el.set_local_distributed_load(comp, q1, q2)
     }
 
+    /// 设置指定单元的**温度荷载状态**：均匀升温 `dt_uniform`、温度梯度
+    /// `dt_gradient` 与线膨胀系数 `alpha`（P5.1/P5.2 的模型级入口）。
+    ///
+    /// 与 wasm 的 `setElementTemperature` 同一套语义：先设 `α` 再设温度，
+    /// 单元按自身能力校验（`Frame2D`/`Frame3D`/`Shell4` 支持梯度；实体
+    /// `Hex8`/`Tet4` 只支持均匀升温，非零梯度 → `INVALID_MODEL`；不支持的单元
+    /// → `NOT_IMPLEMENTED`）。
+    ///
+    /// 错误：单元不存在 → `UNKNOWN_ELEMENT`。
+    pub fn set_element_temperature(
+        &mut self,
+        id: u32,
+        dt_uniform: f64,
+        dt_gradient: f64,
+        alpha: f64,
+    ) -> Result<()> {
+        let el = self
+            .elements
+            .iter_mut()
+            .find(|e| e.id() == id)
+            .ok_or(FemError::UnknownElement(id))?;
+        el.set_thermal_expansion(alpha)?;
+        el.set_temperature(dt_uniform, dt_gradient)
+    }
+
+    /// 设置指定**实体单元**的面压力（`face` 从 1 开始，正沿该面外法向）。
+    ///
+    /// 语义见 [`Element::set_face_pressure`]；重复调用**覆盖**该面。
+    /// 错误：单元不存在 → `UNKNOWN_ELEMENT`；面号越界 / 非有限 `q` →
+    /// `INVALID_MODEL`；单元不支持面压力 → `NOT_IMPLEMENTED`。
+    pub fn set_element_face_pressure(&mut self, id: u32, face: usize, q: f64) -> Result<()> {
+        let el = self
+            .elements
+            .iter_mut()
+            .find(|e| e.id() == id)
+            .ok_or(FemError::UnknownElement(id))?;
+        el.set_face_pressure(face, q)
+    }
+
     /// 施加位移约束（约束值为 0）。`comps` 为该节点要约束的自由度分量。
     ///
     /// 等价于对每个分量调用 [`Model::set_constraint`]`(node, c, 0.0)`。
