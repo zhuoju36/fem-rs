@@ -458,7 +458,7 @@ console.log(mo.modes);              // Float64Array (nDof × nModes, 列主序)
 
 **并行可能性（两人）**：P3（模态）与 P4（非线性）可在 P2 完成后并行；P7 的接口设计可在 P4 开始时就并行冻结。
 
-### 8a. 已交付的单元内核补丁：P4.1 板膜 / P5.1 实体（2026-11-26）
+### 8a. 已交付的单元内核补丁：P4.1/P4.2 板膜 / P5.1/P5.2 实体（2026-11-26 ~ 27）
 
 > 上表的 P2 只列到"连续体单元线性静力 MVP"。此后为"上层建模平台可安全使用"
 > 补了两个**收敛范围**的内核交付；它们复用同一套 `Element` 接口与零刚度自动约束，
@@ -467,6 +467,7 @@ console.log(mo.modes);              // Float64Array (nDof × nModes, 列主序)
 | 交付 | 内容 | 能力边界 | 文档 |
 |---|---|---|---|
 | **P4.1** 纯板/纯膜 | `plate4` / `membrane4`（共享 shell4 积分、被抑制项精确 0）；零刚度自动约束；`autoConstrained` 输出 | 只支持轴对齐面的线性静力 + 模态；倾斜面/非线性/屈曲/时程 → 显式报错 | [docs/plate-membrane.md](./docs/plate-membrane.md) |
+| **P4.2** 板膜深化 | 倾斜面**自动结点局部基**（任意平面朝向，线性静力 + 模态）；`plate4_corotational` / `membrane4_corotational` 接入非线性静力/弧长（`addPlate4Corotational` / `addMembrane4Corotational`）；`autoLocalAxisNodes` / `autoLocalAxes`；温度边界（纯膜梯度 / 面内非均匀温度显式拒绝） | 三角板/膜、屈曲/P-Δ/时程/施工阶段、随动压力 → 显式拒绝；共旋版温度不支持；旧轴对齐模型逐位不变（1818 行 to_bits + 10 组 wasm 位模式哈希） | [docs/plate-membrane.md](./docs/plate-membrane.md) |
 | **P5.1** 实体单元 | `hex8` / `tet4` 的 `density`、6 自由度混合模型（实体-框架 = **铰接**）、应力恢复 `solidStresses`、分析路径门禁 | 只支持线性静力 + 模态；几何非线性用 `hex8_tl`（P5.2）、材料非线性用 `Hex8J2`（P5b） | [docs/solid-elements.md](./docs/solid-elements.md) |
 | **P5.2** 实体单元深化 | `hex8_tl` 接入非线性静力/弧长（`addHex8TL`）、实体面压力（6/4 面，外法向）、实体均匀温度、刚接 `addRigidLink`、六路径门禁；**修正 `Hex8TL` 的变分不一致**（补 `B_NL` + 正确几何刚度块） | 线性实体仍不进非线性；`hex8_tl` 不进模态/屈曲/P-Δ/时程/施工阶段；温度只均匀升温；`hex8_j2` 未接线 | [docs/solid-elements.md](./docs/solid-elements.md) |
 
