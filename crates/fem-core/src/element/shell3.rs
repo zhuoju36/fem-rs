@@ -12,6 +12,23 @@
 //! 自由度布局与 `Shell4` **逐位相同**（每节点 `u,v,w,θx,θy,θz`），因此三角单元
 //! 与四边形单元可以在同一模型里混用（过渡网格、洞边、DXF 三角面）。
 //!
+//! ## 行为开关（P4.2b 三角板 / 三角膜）
+//!
+//! [`Shell3Behavior::{Shell, Plate, Membrane}`] 控制**哪些项参与积分**（缺省
+//! `Shell` = 三项全做，与引入开关前逐位一致）：
+//!
+//! | 行为 | 膜（CST） | 弯曲（DKT） | 钻孔 | 使用方 |
+//! |---|---|---|---|---|
+//! | `Shell` | ✅ | ✅ | ✅ | `shell3` / `Shell3Corotational`（完整） |
+//! | `Plate` | ❌ 精确 0 | ✅ | ❌ 精确 0 | `Plate3` / `Plate3Corotational` |
+//! | `Membrane` | ✅ | ❌ 精确 0 | ❌ 精确 0 | `Membrane3` / `Membrane3Corotational` |
+//!
+//! 纯三角板/纯三角膜的被抑制局部自由度由装配层**零刚度自动约束**处理
+//! （倾斜面用 P4.2 的自动结点局部基）：纯板 `u,v,θz`（3/结点）、纯膜
+//! `w,θx,θy,θz`（4/结点）。面荷载/温度按行为显式拒绝非法分量
+//! （见 [`Shell3::check_load_support`] 等内部入口）；`Shell` 行为保持 P6.2 的
+//! 既有能力（无面荷载/温度入口），本次未改动。
+//!
 //! ## 局部系与符号
 //!
 //! * `e1 = normalize(p2 − p1)`；
@@ -60,8 +77,72 @@
 //! [`Shell3::bending_moment`] 供结果恢复/测试使用。`membrane_stress` 为常应变
 //! （1 个采样点），`bending_moment` 在 3 个积分点各取一个（弯矩沿单元线性）。
 
+use super::shell4::axis_aligned_normal;
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
+
+/// **刚度构成**（P4.2b 三角板/膜）：完整三角壳 / 纯三角板（只弯曲）/ 纯三角膜（只面内）。
+///
+/// 三者共用**同一套**局部系、CST 膜块与 DKT 弯曲块，被抑制的项**完全不参与
+/// 积分**（精确 0，不是乘小系数）：纯板的 CST 膜刚度精确为 0，纯膜的 DKT 弯曲
+/// 刚度精确为 0，纯板/纯膜不保留人工钻孔刚度。
+///
+/// 缺省 [`Shell3Behavior::Shell`] = 完整三角平壳，与引入本开关前**逐位一致**。
+/// 自由度布局不随行为变化（每节点 6 个 `(u,v,w,θx,θy,θz)`）；被抑制的局部
+/// 自由度由装配层的零刚度自动约束处理（倾斜面按 P4.2 自动结点局部基）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shell3Behavior {
+    /// 完整三角壳：CST 膜 + DKT 弯曲 + 人工钻孔。
+    Shell,
+    /// 纯三角板：只有 DKT 弯曲，**没有**膜刚度与钻孔刚度。
+    Plate,
+    /// 纯三角膜：只有 CST 面内刚度，**没有**弯曲与钻孔刚度。
+    Membrane,
+}
+
+impl Shell3Behavior {
+    /// 是否含膜刚度项（完整壳 / 纯膜）。
+    pub fn has_membrane(self) -> bool {
+        matches!(self, Shell3Behavior::Shell | Shell3Behavior::Membrane)
+    }
+
+    /// 是否含 DKT 弯曲项（完整壳 / 纯板）。
+    pub fn has_bending(self) -> bool {
+        matches!(self, Shell3Behavior::Shell | Shell3Behavior::Plate)
+    }
+
+    /// 是否含人工钻孔刚度。只有完整壳；纯板/纯膜的 θz 物理刚度为 0。
+    pub fn has_drilling(self) -> bool {
+        matches!(self, Shell3Behavior::Shell)
+    }
+
+    /// 是否为纯板/纯膜（非完整壳）。
+    pub fn is_pure(self) -> bool {
+        !matches!(self, Shell3Behavior::Shell)
+    }
+
+    /// 可读名字（错误消息 / 诊断）。
+    pub fn label(self) -> &'static str {
+        match self {
+            Shell3Behavior::Shell => "shell3",
+            Shell3Behavior::Plate => "plate3",
+            Shell3Behavior::Membrane => "membrane3",
+        }
+    }
+
+    /// 倾斜面上被抑制的**局部**自由度编号（`0..5`）。
+    ///
+    /// * 纯板：局部 `u, v, θz`（`0, 1, 5`）；
+    /// * 纯膜：局部 `w, θx, θy, θz`（`2, 3, 4, 5`）；
+    /// * 完整壳：无。
+    pub(crate) fn suppressed_local(self) -> &'static [usize] {
+        match self {
+            Shell3Behavior::Shell => &[],
+            Shell3Behavior::Plate => &[0, 1, 5],
+            Shell3Behavior::Membrane => &[2, 3, 4, 5],
+        }
+    }
+}
 
 /// 三角形 3 点积分（面积坐标）。权重和为 1，对二次多项式精确。
 const QP: [[f64; 3]; 3] = [
@@ -221,7 +302,11 @@ fn batoz_shapes(lxy: &[[f64; 2]; 3], l: [f64; 3]) -> BatozShapes {
     let two_a = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
     let inv = 1.0 / two_a;
 
-    let mut s = BatozShapes { hx, hy, ..Default::default() };
+    let mut s = BatozShapes {
+        hx,
+        hy,
+        ..Default::default()
+    };
     for i in 0..9 {
         // d/dx = (∂/∂ξ)·ξ,x + (∂/∂η)·η,x，ξ,x = y31/2A、η,x = y12/2A
         s.hx_x[i] = t0[i] * y31 * inv + t1[i] * y12 * inv;
@@ -245,6 +330,22 @@ pub struct Shell3 {
     pub density: f64,
     /// 钻孔自由度相对刚度（相对局部最大对角元）
     pub drilling_factor: f64,
+    /// **刚度构成**（P4.2b 三角板/膜；缺省 [`Shell3Behavior::Shell`]）。
+    ///
+    /// 纯板/纯膜是 `Plate3` / `Membrane3` 的内层实现；完整三角壳不受影响。
+    pub behavior: Shell3Behavior,
+    /// **法向均布压力** `q3`（力/面积，正沿局部 `e3`）。仅纯板/完整壳有意义；
+    /// 纯膜没有横向刚度，非零压力在装配前显式拒绝。
+    pub pressure: Option<f64>,
+    /// **局部面内均布牵引** `(q1, q2)`（力/面积，沿局部 `e1/e2`）。仅纯膜/完整壳
+    /// 有意义；纯板没有膜刚度，非零牵引在装配前显式拒绝。
+    pub membrane: Option<[f64; 2]>,
+    /// **线膨胀系数** `α`（1/K）；`0`（缺省）= 不参与温度荷载。
+    pub alpha: f64,
+    /// **均匀升温** `Δt`（沿板厚常数，K）；缺省 `0`。
+    pub dt_uniform: f64,
+    /// **温度梯度** `ΔT_g = T(+t/2) − T(−t/2)`（K）；缺省 `0`。
+    pub dt_gradient: f64,
 }
 
 impl Shell3 {
@@ -257,7 +358,62 @@ impl Shell3 {
             thickness,
             density: 0.0,
             drilling_factor: 1e-4,
+            behavior: Shell3Behavior::Shell,
+            pressure: None,
+            membrane: None,
+            alpha: 0.0,
+            dt_uniform: 0.0,
+            dt_gradient: 0.0,
         }
+    }
+
+    /// 设置**刚度构成**（完整三角壳 / 纯三角板 / 纯三角膜）。
+    ///
+    /// 缺省 [`Shell3Behavior::Shell`] 时 `local_stiffness` 的三项全部执行，与引入
+    /// 本开关前**逐位一致**；`Plate` / `Membrane` 只把对应项跳过（精确 0）。
+    pub fn with_behavior(mut self, behavior: Shell3Behavior) -> Self {
+        self.behavior = behavior;
+        self
+    }
+
+    /// 设置**法向均布压力** `q`（力/面积，正沿局部 `e3` = 节点 1→2→3 右手法向）。
+    pub fn with_pressure(mut self, q: f64) -> Self {
+        self.pressure = Some(q);
+        self
+    }
+
+    /// 设置**局部面内均布牵引** `(q1, q2)`（N/m²，沿局部 `e1/e2` 正向为正）。
+    pub fn with_membrane_load(mut self, q1: f64, q2: f64) -> Self {
+        self.membrane = Some([q1, q2]);
+        self
+    }
+
+    /// 设置/覆盖膜荷载（单元添加之后；wasm `setShellMembraneLoad`）。
+    pub fn set_membrane_load(&mut self, q1: f64, q2: f64) {
+        self.membrane = Some([q1, q2]);
+    }
+
+    /// 膜荷载是否生效（两个分量至少一个非零）。
+    pub fn membrane_active(&self) -> bool {
+        matches!(self.membrane, Some([q1, q2]) if q1 != 0.0 || q2 != 0.0)
+    }
+
+    /// 设置**线膨胀系数** `α`（1/K）。
+    pub fn with_thermal_expansion(mut self, alpha: f64) -> Self {
+        self.alpha = alpha;
+        self
+    }
+
+    /// 设置**温度荷载状态**：均匀升温 `dt_uniform` 与沿板厚梯度 `dt_gradient`。
+    pub fn with_temperature(mut self, dt_uniform: f64, dt_gradient: f64) -> Self {
+        self.dt_uniform = dt_uniform;
+        self.dt_gradient = dt_gradient;
+        self
+    }
+
+    /// 温度荷载是否**生效**（α 与温度都非零）；`false` 时热分支完全跳过。
+    pub fn thermal_active(&self) -> bool {
+        self.alpha != 0.0 && (self.dt_uniform != 0.0 || self.dt_gradient != 0.0)
     }
 
     pub fn with_density(mut self, density: f64) -> Self {
@@ -297,7 +453,8 @@ impl Shell3 {
         let scale2 = (l12 * l12).max(l13 * l13).max(1e-300);
         if l12 < 1e-300 || two_a <= 1e-14 * scale2 {
             return Err(FemError::DegenerateElement(format!(
-                "shell3 {} has zero area",
+                "{} {} has zero area",
+                self.behavior.label(),
                 self.id
             )));
         }
@@ -373,6 +530,381 @@ impl Shell3 {
         self.area(ctx) * self.thickness
     }
 
+    /// **P4.2 面局部基**（纯三角板/纯三角膜）：行 = 单元局部轴在全局中的方向。
+    ///
+    /// 装配层用它为倾斜纯板/纯膜的结点**自动生成局部基**（并检测同一结点上
+    /// 多个不同法向的面之间的冲突）。完整三角壳返回 `None`：壳有完整刚度，
+    /// 不需要方向约束。
+    ///
+    /// **三角形恒为平面**（三点确定一个平面），因此没有四边形"翘曲面拒绝"的
+    /// 对应情形；退化（三点共线）由 [`Self::local_frame`] 显式报
+    /// `DEGENERATE_ELEMENT`（消息用行为名 `shell3/plate3/membrane3`）。
+    pub fn face_frame(&self, ctx: &ElemCtx) -> Result<Option<[[f64; 3]; 3]>> {
+        if !self.behavior.is_pure() {
+            return Ok(None);
+        }
+        let (_, r) = self.local_frame(ctx)?;
+        Ok(Some(r))
+    }
+
+    /// 是否为纯三角板/纯三角膜（非完整三角壳）。
+    pub fn is_pure_behavior(&self) -> bool {
+        self.behavior.is_pure()
+    }
+
+    /// **被抑制的自由度分量**（长度 0 = 完整三角壳）。
+    ///
+    /// 返回的分量按**结点局部基**解释（与 `shell4` 完全同一套规则，P4.2）：
+    ///
+    /// * 轴对齐平面：结点没有自动局部基（局部基 = 全局轴），返回**全局**分量号
+    ///   —— 纯板取面内两个平动 `(0..3)\{axis}` + 绕法向转动 `3+axis`；纯膜取
+    ///   法向平动 `axis` + 三个转动 `3,4,5`；
+    /// * 倾斜平面：装配层为该结点自动生成局部基（法向 = 面法向），被抑制的是
+    ///   **局部**分量 —— 纯板 `u,v,θz`（`0,1,5`）、纯膜 `w,θx,θy,θz`
+    ///   （`2,3,4,5`）。面内 `e1/e2` 任意旋转不改变这两个集合。
+    ///
+    /// 供装配层的零刚度自动约束使用；完整三角壳返回空（不改变既有语义）。
+    pub fn suppressed_global_comps(&self, ctx: &ElemCtx, _ndf: usize) -> Result<Vec<usize>> {
+        if !self.behavior.is_pure() {
+            return Ok(Vec::new());
+        }
+        let Some(r) = self.face_frame(ctx)? else {
+            return Ok(Vec::new());
+        };
+        match axis_aligned_normal(r[2]) {
+            // 轴对齐面：结点无自动局部基，返回全局分量号。
+            Some(axis) => {
+                let mut out: Vec<usize> = match self.behavior {
+                    Shell3Behavior::Shell => unreachable!("is_pure 已排除完整壳"),
+                    Shell3Behavior::Plate => (0..3).filter(|&k| k != axis).collect(),
+                    Shell3Behavior::Membrane => vec![axis],
+                };
+                if self.behavior == Shell3Behavior::Plate {
+                    out.push(3 + axis);
+                } else {
+                    out.extend_from_slice(&[3, 4, 5]);
+                }
+                out.sort_unstable();
+                debug_assert_eq!(out.len(), self.behavior.suppressed_local().len());
+                Ok(out)
+            }
+            // 倾斜面：分量号在**结点自动局部基**下解释。
+            None => Ok(self.behavior.suppressed_local().to_vec()),
+        }
+    }
+
+    /// 检核当前行为的**荷载能力**（在装配/求解前显式拒绝非法分量）。
+    ///
+    /// * 纯板只接受法向压力 `pressure`（局部 `q3`）；面内牵引无膜刚度 →
+    ///   `INVALID_MODEL`；
+    /// * 纯膜只接受面内牵引 `q1/q2`；法向压力无横向刚度 → `INVALID_MODEL`；
+    /// * 完整三角壳**没有**面荷载入口（保持 P6.2 的既有能力）：非零压力或面内
+    ///   牵引 → `NOT_IMPLEMENTED`，不静默忽略；请用 `shell4`（完整壳四边形）
+    ///   或 `plate3`/`membrane3`。
+    fn check_load_support(&self) -> Result<()> {
+        match self.behavior {
+            Shell3Behavior::Shell => {
+                if matches!(self.pressure, Some(q) if q != 0.0) || self.membrane_active() {
+                    Err(FemError::NotImplementedOwned(format!(
+                        "shell3 {} 没有面荷载入口：完整三角壳本身不提供 pressure/面内牵引\
+                         （P6.2 既有能力，本次未改动）。法向压力请用 plate3 或 shell4；\
+                         面内牵引请用 membrane3 或 shell4",
+                        self.id
+                    )))
+                } else {
+                    Ok(())
+                }
+            }
+            Shell3Behavior::Plate => {
+                if self.membrane_active() {
+                    Err(FemError::Invalid(format!(
+                        "plate3 {} 不支持面内牵引 q1/q2：纯板没有膜刚度，面内牵引\
+                         没有传力路径。纯板只接受法向压力 q3（pressure）",
+                        self.id
+                    )))
+                } else {
+                    Ok(())
+                }
+            }
+            Shell3Behavior::Membrane => {
+                if matches!(self.pressure, Some(q) if q != 0.0) {
+                    Err(FemError::Invalid(format!(
+                        "membrane3 {} 不支持法向压力 q3：纯膜没有弯曲/横向刚度，\
+                         法向压力没有传力路径。纯膜只接受面内牵引 q1/q2",
+                        self.id
+                    )))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    /// 检核**温度分量**能力（与 P4.1/P4.2 裁决 5 同口径）：
+    ///
+    /// * 纯板只接受沿板厚的梯度 `ΔT_g`；非零均匀升温显式拒绝；
+    /// * 纯膜只接受均匀升温 `Δt`；非零梯度显式拒绝；
+    /// * 完整三角壳**没有**温度入口（保持既有能力）→ `NOT_IMPLEMENTED`。
+    ///
+    /// 按**分量是否非零**判断，与 `α` 是否为零无关。
+    fn check_temperature_components(&self, dt_uniform: f64, dt_gradient: f64) -> Result<()> {
+        match self.behavior {
+            Shell3Behavior::Shell => {
+                if dt_uniform != 0.0 || dt_gradient != 0.0 {
+                    Err(FemError::NotImplementedOwned(format!(
+                        "shell3 {} 没有温度入口：完整三角壳的温度荷载本次未实现\
+                         （P6.2 既有能力，未改动）。纯板温度梯度请用 plate3，\
+                         纯膜均匀升温请用 membrane3，完整壳温度请用 shell4",
+                        self.id
+                    )))
+                } else {
+                    Ok(())
+                }
+            }
+            Shell3Behavior::Plate => {
+                if dt_uniform != 0.0 {
+                    Err(FemError::Invalid(format!(
+                        "plate3 {} 只接受温度梯度 ΔT_g，不接受均匀升温 Δt = {dt_uniform:.6e} K：\
+                         纯板没有膜刚度，均匀升温不产生应力（接受但无效果会误导）。\
+                         纯板温度请只给 ΔT_g（沿板厚梯度）",
+                        self.id
+                    )))
+                } else {
+                    Ok(())
+                }
+            }
+            Shell3Behavior::Membrane => {
+                if dt_gradient != 0.0 {
+                    Err(FemError::Invalid(format!(
+                        "membrane3 {} 只接受均匀升温 Δt，不接受温度梯度 ΔT_g = {dt_gradient:.6e} K：\
+                         纯膜没有弯曲刚度，温度梯度不产生热弯矩。\
+                         纯膜温度请只给 Δt（沿板厚均匀）",
+                        self.id
+                    )))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    /// 校验膜荷载参数（有限值）。
+    fn check_membrane(&self) -> Result<()> {
+        if let Some([q1, q2]) = self.membrane {
+            if !q1.is_finite() || !q2.is_finite() {
+                return Err(FemError::Invalid(format!(
+                    "{} {} 的面内牵引必须是有限值（N/m²）：q1 = {}, q2 = {}",
+                    self.behavior.label(),
+                    self.id,
+                    q1,
+                    q2
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// 校验温度参数（有限值）。
+    fn check_thermal(&self) -> Result<()> {
+        if !self.alpha.is_finite() || !self.dt_uniform.is_finite() || !self.dt_gradient.is_finite()
+        {
+            return Err(FemError::Invalid(format!(
+                "{} {} 的温度参数必须是有限值：alpha = {}, dt_uniform = {}, dt_gradient = {}",
+                self.behavior.label(),
+                self.id,
+                self.alpha,
+                self.dt_uniform,
+                self.dt_gradient
+            )));
+        }
+        Ok(())
+    }
+
+    /// **法向均布压力的一致等效节点荷载**（全局分量，长度 18）。
+    ///
+    /// 平面三角形上法向压力 `q` 沿常法向 `e3`、面积 `A`：
+    ///
+    /// ```text
+    ///   f_i = ∫ N_i·q·e3 dA = (A/3)·q·e3        （Σ_i N_i = 1，∫N_i dA = A/3）
+    /// ```
+    ///
+    /// 只作用在局部横向平动 `w`（`6i+2`），转动分量为 0。`pressure == None`
+    /// 或 `0` 时**直接返回全零、不执行任何浮点运算**。
+    fn pressure_load_global(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        let mut f = vec![0.0f64; 18];
+        let q = match self.pressure {
+            Some(q) if q != 0.0 => q,
+            _ => return Ok(f),
+        };
+        let (_, r) = self.local_frame(ctx)?;
+        let area = self.area(ctx);
+        let fw = q * area / 3.0;
+        let mut fl = [0.0f64; 18];
+        for i in 0..3 {
+            fl[6 * i + 2] = fw;
+        }
+        for i in 0..3 {
+            for a in 0..3 {
+                let mut s = 0.0f64;
+                for b in 0..3 {
+                    s += r[b][a] * fl[6 * i + b];
+                }
+                f[6 * i + a] = s;
+            }
+        }
+        Ok(f)
+    }
+
+    /// **面内（膜）均布牵引的一致等效节点荷载**（全局分量，长度 18）。
+    ///
+    /// 平面三角形上新 `f_i = ∫ N_i·(q1 e1 + q2 e2) dA = (A/3)(q1 e1 + q2 e2)`；
+    /// 只作用在局部面内平动 `u,v`（`6i`、`6i+1`）。`membrane == None` 或
+    /// `(0,0)` 时**直接返回全零、不执行任何浮点运算**。
+    fn membrane_load_global(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        let mut f = vec![0.0f64; 18];
+        let (q1, q2) = match self.membrane {
+            Some([q1, q2]) if q1 != 0.0 || q2 != 0.0 => (q1, q2),
+            _ => return Ok(f),
+        };
+        self.check_membrane()?;
+        let (_, r) = self.local_frame(ctx)?;
+        let area = self.area(ctx);
+        let mut fl = [0.0f64; 18];
+        for i in 0..3 {
+            fl[6 * i] = q1 * area / 3.0;
+            fl[6 * i + 1] = q2 * area / 3.0;
+        }
+        for i in 0..3 {
+            for a in 0..3 {
+                let mut s = 0.0f64;
+                for b in 0..3 {
+                    s += r[b][a] * fl[6 * i + b];
+                }
+                f[6 * i + a] = s;
+            }
+        }
+        Ok(f)
+    }
+
+    /// **温度荷载的一致等效节点荷载**（全局分量，长度 18）。
+    ///
+    /// * 纯膜（均匀升温）：`f += t·A·Bmᵀ·σ0`，`σ0 = D_plane·(α·Δt·[1,1,0])`；
+    /// * 纯板（板厚梯度）：3 点积分的 DKT 弯曲块，`f += Σ_qp Bbᵀ·M0·(A/3)`，
+    ///   `M0 = Db·(α·ΔT_g/t·[1,1,0])`。
+    ///
+    /// 与 [`Self::local_stiffness`] 用同一套 `Bm/Bb` 定义。未生效时返回全零，
+    /// 且**不执行任何浮点运算**。
+    fn thermal_load_global(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        let mut f = vec![0.0f64; 18];
+        if !self.thermal_active() {
+            return Ok(f);
+        }
+        self.check_thermal()?;
+        let (lxy, r) = self.local_xy(ctx)?;
+        let t = self.thickness;
+        let dp = self.d_plane();
+        let db = self.d_bend();
+        let (x, y) = (
+            [lxy[0][0], lxy[1][0], lxy[2][0]],
+            [lxy[0][1], lxy[1][1], lxy[2][1]],
+        );
+        let area = 0.5 * ((x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]));
+        let e0 = self.alpha * self.dt_uniform;
+        let k0 = self.alpha * self.dt_gradient / t;
+        // σ0 = D_plane·[e0,e0,0]、M0 = Db·[k0,k0,0]
+        let mut sig0 = [0.0f64; 3];
+        let mut m0 = [0.0f64; 3];
+        for rr in 0..3 {
+            sig0[rr] = dp[rr * 3] * e0 + dp[rr * 3 + 1] * e0;
+            m0[rr] = db[rr * 3] * k0 + db[rr * 3 + 1] * k0;
+        }
+        let n = 18usize;
+        let mut fl = vec![0.0f64; n];
+        // 膜（纯膜均匀升温）：CST 常应变 B
+        if self.behavior.has_membrane() && e0 != 0.0 {
+            let b = [y[1] - y[2], y[2] - y[0], y[0] - y[1]];
+            let c = [-x[1] + x[2], -x[2] + x[0], -x[0] + x[1]];
+            let inv2a = 1.0 / (2.0 * area);
+            let mut bm = vec![0.0f64; 3 * n];
+            for i in 0..3 {
+                let dnx = b[i] * inv2a;
+                let dny = c[i] * inv2a;
+                bm[6 * i] = dnx;
+                bm[n + 6 * i + 1] = dny;
+                bm[2 * n + 6 * i] = dny;
+                bm[2 * n + 6 * i + 1] = dnx;
+            }
+            for a in 0..n {
+                let mut sm = 0.0f64;
+                for rr in 0..3 {
+                    sm += bm[rr * n + a] * sig0[rr];
+                }
+                fl[a] += t * sm * area;
+            }
+        }
+        // 弯曲（纯板温度梯度）：DKT 3 点积分
+        if self.behavior.has_bending() && k0 != 0.0 {
+            for (qp, wgt) in QP.iter().zip(QW.iter()) {
+                let sh = batoz_shapes(&lxy, [qp[0], qp[1], qp[2]]);
+                let w = wgt * area;
+                for i in 0..3 {
+                    let cc = 6 * i;
+                    for j in 0..3 {
+                        let dof = cc + 2 + j;
+                        let idx = 3 * i + j;
+                        let sb = sh.hx_x[idx] * m0[0]
+                            + sh.hy_y[idx] * m0[1]
+                            + (sh.hx_y[idx] + sh.hy_x[idx]) * m0[2];
+                        fl[dof] += sb * w;
+                    }
+                }
+            }
+        }
+        // 局部 → 全局：f_global = Tᵀ·f_local
+        for i in 0..3 {
+            for blk in 0..2 {
+                let off = 6 * i + 3 * blk;
+                for a in 0..3 {
+                    let mut s = 0.0f64;
+                    for b in 0..3 {
+                        s += r[b][a] * fl[off + b];
+                    }
+                    f[off + a] = s;
+                }
+            }
+        }
+        Ok(f)
+    }
+
+    /// **面荷载 + 膜荷载 + 温度**的总等效节点荷载（全局分量，长度 18）。
+    ///
+    /// 三项相互独立、线性相加；未生效的项**逐项跳过**（不执行额外浮点运算）。
+    fn equivalent_load_global(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        self.check_load_support()?;
+        self.check_temperature_components(self.dt_uniform, self.dt_gradient)?;
+        let mut f = self.pressure_load_global(ctx)?;
+        if self.membrane_active() {
+            let m = self.membrane_load_global(ctx)?;
+            for (a, b) in f.iter_mut().zip(m.iter()) {
+                *a += b;
+            }
+        }
+        if self.thermal_active() {
+            let th = self.thermal_load_global(ctx)?;
+            for (a, b) in f.iter_mut().zip(th.iter()) {
+                *a += b;
+            }
+        }
+        Ok(f)
+    }
+
+    /// 是否有任何面荷载/温度荷载**生效**（`false` 时 `tangent` 不做任何荷载扣减）。
+    fn loads_active(&self) -> bool {
+        matches!(self.pressure, Some(q) if q != 0.0)
+            || self.membrane_active()
+            || self.thermal_active()
+    }
+
     /// 局部弯曲刚度 `Db = D_plane·t³/12`（3×3，行主序）。
     fn d_bend(&self) -> [f64; 9] {
         let dp = self.d_plane();
@@ -403,79 +935,82 @@ impl Shell3 {
             [lxy[0][0], lxy[1][0], lxy[2][0]],
             [lxy[0][1], lxy[1][1], lxy[2][1]],
         );
-        let area = 0.5
-            * ((x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]));
+        let area = 0.5 * ((x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]));
 
         // ---- 膜：CST 常应变，1 点积分（K = t·A·BᵀDB）
-        let b = [
-            y[1] - y[2],
-            y[2] - y[0],
-            y[0] - y[1],
-        ];
-        let c = [
-            -x[1] + x[2],
-            -x[2] + x[0],
-            -x[0] + x[1],
-        ];
-        let inv2a = 1.0 / (2.0 * area);
-        let mut bm = vec![0.0f64; 3 * n];
-        for i in 0..3 {
-            let dnx = b[i] * inv2a;
-            let dny = c[i] * inv2a;
-            bm[0 * n + 6 * i] = dnx;
-            bm[1 * n + 6 * i + 1] = dny;
-            bm[2 * n + 6 * i] = dny;
-            bm[2 * n + 6 * i + 1] = dnx;
-        }
-        for a in 0..n {
-            for cc in 0..n {
-                let mut s = 0.0f64;
-                for rr in 0..3 {
-                    for ss in 0..3 {
-                        s += bm[rr * n + a] * dp[rr * 3 + ss] * bm[ss * n + cc];
-                    }
-                }
-                k[a * n + cc] += s * t * area;
-            }
-        }
-
-        // ---- 弯曲：DKT，3 点积分
-        for (qp, wgt) in QP.iter().zip(QW.iter()) {
-            let sh = batoz_shapes(&lxy, [qp[0], qp[1], qp[2]]);
-            // χx = Hx,x ；χy = Hy,y ；χxy = Hx,y + Hy,x
-            let mut bb = vec![0.0f64; 3 * n];
+        //
+        // P4.2b：被抑制项**不参与积分**（精确 0，不是乘小系数）。`Shell` 行为
+        // 三项都执行，顺序与引入行为开关前逐位一致。
+        if self.behavior.has_membrane() {
+            let b = [y[1] - y[2], y[2] - y[0], y[0] - y[1]];
+            let c = [-x[1] + x[2], -x[2] + x[0], -x[0] + x[1]];
+            let inv2a = 1.0 / (2.0 * area);
+            let mut bm = vec![0.0f64; 3 * n];
             for i in 0..3 {
-                let cc = 6 * i;
-                for j in 0..3 {
-                    let dof = cc + 2 + j; // 局部 w,θx,θy = 6i+2..6i+4
-                    let idx = 3 * i + j;
-                    bb[0 * n + dof] = sh.hx_x[idx];
-                    bb[1 * n + dof] = sh.hy_y[idx];
-                    bb[2 * n + dof] = sh.hx_y[idx] + sh.hy_x[idx];
-                }
+                let dnx = b[i] * inv2a;
+                let dny = c[i] * inv2a;
+                bm[0 * n + 6 * i] = dnx;
+                bm[1 * n + 6 * i + 1] = dny;
+                bm[2 * n + 6 * i] = dny;
+                bm[2 * n + 6 * i + 1] = dnx;
             }
-            let w = wgt * area;
             for a in 0..n {
                 for cc in 0..n {
                     let mut s = 0.0f64;
                     for rr in 0..3 {
                         for ss in 0..3 {
-                            s += bb[rr * n + a] * db[rr * 3 + ss] * bb[ss * n + cc];
+                            s += bm[rr * n + a] * dp[rr * 3 + ss] * bm[ss * n + cc];
                         }
                     }
-                    k[a * n + cc] += s * w;
+                    k[a * n + cc] += s * t * area;
+                }
+            }
+        }
+
+        // ---- 弯曲：DKT，3 点积分
+        if self.behavior.has_bending() {
+            for (qp, wgt) in QP.iter().zip(QW.iter()) {
+                let sh = batoz_shapes(&lxy, [qp[0], qp[1], qp[2]]);
+                // χx = Hx,x ；χy = Hy,y ；χxy = Hx,y + Hy,x
+                let mut bb = vec![0.0f64; 3 * n];
+                for i in 0..3 {
+                    let cc = 6 * i;
+                    for j in 0..3 {
+                        let dof = cc + 2 + j; // 局部 w,θx,θy = 6i+2..6i+4
+                        let idx = 3 * i + j;
+                        bb[0 * n + dof] = sh.hx_x[idx];
+                        bb[1 * n + dof] = sh.hy_y[idx];
+                        bb[2 * n + dof] = sh.hx_y[idx] + sh.hy_x[idx];
+                    }
+                }
+                let w = wgt * area;
+                for a in 0..n {
+                    for cc in 0..n {
+                        let mut s = 0.0f64;
+                        for rr in 0..3 {
+                            for ss in 0..3 {
+                                s += bb[rr * n + a] * db[rr * 3 + ss] * bb[ss * n + cc];
+                            }
+                        }
+                        k[a * n + cc] += s * w;
+                    }
                 }
             }
         }
 
         // ---- 钻孔刚度（θz 无物理刚度，人工小量避免奇异）
-        let mut scale = 0.0f64;
-        for i in 0..n {
-            scale = scale.max(k[i * n + i].abs());
-        }
-        let kd = scale * self.drilling_factor;
-        for i in 0..3 {
-            k[(6 * i + 5) * n + 6 * i + 5] += kd;
+        //
+        // 只对完整壳加：纯板/纯膜里 θz 的物理刚度**精确为 0**，由装配层的
+        // 零刚度自动约束处理；加人工小量会把零刚度自由度伪装成有刚度。
+        if self.behavior.has_drilling() {
+            let mut scale = 0.0f64;
+            for i in 0..n {
+                scale = scale.max(k[i * n + i].abs());
+            }
+            let kd = scale * self.drilling_factor;
+            for i in 0..3 {
+                k[(6 * i + 5) * n + 6 * i + 5] += kd;
+            }
         }
         // 对称化
         for a in 0..n {
@@ -499,8 +1034,7 @@ impl Shell3 {
             [lxy[0][0], lxy[1][0], lxy[2][0]],
             [lxy[0][1], lxy[1][1], lxy[2][1]],
         );
-        let area = 0.5
-            * ((x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]));
+        let area = 0.5 * ((x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]));
         let b = [y[1] - y[2], y[2] - y[0], y[0] - y[1]];
         let c = [-x[1] + x[2], -x[2] + x[0], -x[0] + x[1]];
         let inv2a = 1.0 / (2.0 * area);
@@ -513,9 +1047,21 @@ impl Shell3 {
             eps[2] += dny * u[6 * i] + dnx * u[6 * i + 1];
         }
         let mut sig = [0.0f64; 3];
+        // 纯膜均匀升温：机械应变 = 总应变 − 自由热应变 α·Δt（梯度不影响中面膜
+        // 应力）。`α == 0` 时完全走原路径（逐位不变）。
+        let e0 = if self.alpha != 0.0 {
+            self.alpha * self.dt_uniform
+        } else {
+            0.0
+        };
+        let em = if e0 != 0.0 {
+            [eps[0] - e0, eps[1] - e0, eps[2]]
+        } else {
+            eps
+        };
         for rr in 0..3 {
             for cc in 0..3 {
-                sig[rr] += dp[rr * 3 + cc] * eps[cc];
+                sig[rr] += dp[rr * 3 + cc] * em[cc];
             }
         }
         Ok(vec![sig])
@@ -542,17 +1088,28 @@ impl Shell3 {
                     kappa[2] += (sh.hx_y[idx] + sh.hy_x[idx]) * du;
                 }
             }
+            // 纯板温度梯度：机械曲率 = 总曲率 − 自由热曲率 κ0 = α·ΔT_g/t
+            // （`α == 0` 时完全走原路径，逐位不变）。
+            let k0 = if self.alpha != 0.0 {
+                self.alpha * self.dt_gradient / self.thickness
+            } else {
+                0.0
+            };
+            let km = if k0 != 0.0 {
+                [kappa[0] - k0, kappa[1] - k0, kappa[2]]
+            } else {
+                kappa
+            };
             let mut m = [0.0f64; 3];
             for rr in 0..3 {
                 for cc in 0..3 {
-                    m[rr] += db[rr * 3 + cc] * kappa[cc];
+                    m[rr] += db[rr * 3 + cc] * km[cc];
                 }
             }
             out.push(m);
         }
         Ok(out)
     }
-
 }
 
 impl Element for Shell3 {
@@ -566,6 +1123,54 @@ impl Element for Shell3 {
 
     fn comps(&self) -> &[usize] {
         &[0, 1, 2, 3, 4, 5]
+    }
+
+    /// 纯三角板/纯三角膜参与 P4.2 的自动结点局部基与零刚度自动约束；
+    /// 完整三角壳返回 `false`（既有行为逐位不变）。
+    fn is_plate_or_membrane(&self) -> bool {
+        self.behavior.is_pure()
+    }
+
+    fn face_frame(&self, ctx: &ElemCtx) -> Result<Option<[[f64; 3]; 3]>> {
+        self.face_frame(ctx)
+    }
+
+    fn suppressed_global_comps(&self, ctx: &ElemCtx, ndf: usize) -> Result<Vec<usize>> {
+        self.suppressed_global_comps(ctx, ndf)
+    }
+
+    /// 纯三角板/纯三角膜在**加入模型时**早失败：`ndf` 必须是 6。
+    ///
+    /// 三角形恒为平面，因此没有四边形"翘曲面拒绝"的对应检查；退化几何
+    /// （零面积）由 `local_frame` 显式拒绝。完整三角壳不做任何检查。
+    fn validate_model(&self, model: &crate::model::Model) -> Result<()> {
+        if !self.behavior.is_pure() {
+            return Ok(());
+        }
+        if model.ndf != 6 {
+            return Err(FemError::Invalid(format!(
+                "{} {} 需要 ndf = 6（每节点 u,v,w,θx,θy,θz），当前模型 ndf = {}",
+                self.behavior.label(),
+                self.id,
+                model.ndf
+            )));
+        }
+        let mut coords = Vec::with_capacity(3);
+        for id in &self.nodes {
+            let pos = model.node_pos(*id)?;
+            coords.push(model.node(pos).xyz);
+        }
+        let u = vec![0.0f64; 18];
+        let dofs: Vec<usize> = (0..18).collect();
+        let ctx = ElemCtx {
+            coords: &coords,
+            u: &u,
+            dof_index: &dofs,
+        };
+        self.face_frame(&ctx)?;
+        self.check_load_support()?;
+        self.check_temperature_components(self.dt_uniform, self.dt_gradient)?;
+        Ok(())
     }
 
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
@@ -604,15 +1209,90 @@ impl Element for Shell3 {
             }
         }
         let u = ctx.local_u();
+        // 面荷载/膜荷载/温度是**单元属性**（不是节点集中力）：装配时它们的等效
+        // 节点荷载进入 RHS，因此内力必须扣掉同一份 `f_equiv`（与 shell4 同口径）。
+        // 无荷载时保持原路径 `f = K·u`，与引入荷载前逐位一致。
+        let loads = if self.loads_active() {
+            Some(self.equivalent_load_global(ctx)?)
+        } else {
+            None
+        };
         let mut f = vec![0.0f64; n];
         for a in 0..n {
             let mut s = 0.0;
             for b in 0..n {
                 s += kg[a * n + b] * u[b];
             }
-            f[a] = s;
+            f[a] = match &loads {
+                Some(fe) => s - fe[a],
+                None => s,
+            };
         }
         Ok((kg, f))
+    }
+
+    fn equivalent_nodal_loads(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        self.equivalent_load_global(ctx)
+    }
+
+    fn set_membrane_load(&mut self, q1: f64, q2: f64) -> Result<()> {
+        if !q1.is_finite() || !q2.is_finite() {
+            return Err(FemError::Invalid(format!(
+                "{} {} 的面内牵引必须是有限值（N/m²）：q1 = {q1}, q2 = {q2}",
+                self.behavior.label(),
+                self.id
+            )));
+        }
+        // 按行为拒绝非法分量（完整三角壳无面荷载入口；纯板无膜刚度）。
+        match self.behavior {
+            Shell3Behavior::Membrane => {
+                self.membrane = Some([q1, q2]);
+                Ok(())
+            }
+            Shell3Behavior::Plate => Err(FemError::Invalid(format!(
+                "plate3 {} 不支持面内牵引 q1/q2：纯板没有膜刚度，面内牵引没有传力路径。\
+                 纯板只接受法向压力 q3（pressure）",
+                self.id
+            ))),
+            Shell3Behavior::Shell => Err(FemError::NotImplementedOwned(format!(
+                "shell3 {} 没有面内牵引入口（完整三角壳的既有能力，本次未改动）。\
+                 面内牵引请用 membrane3 或 shell4",
+                self.id
+            ))),
+        }
+    }
+
+    fn set_thermal_expansion(&mut self, alpha: f64) -> Result<()> {
+        if self.behavior == Shell3Behavior::Shell {
+            return Err(FemError::NotImplementedOwned(format!(
+                "shell3 {} 没有温度入口（完整三角壳的温度荷载本次未实现）：纯板温度\
+                 梯度请用 plate3，纯膜均匀升温请用 membrane3，完整壳温度请用 shell4",
+                self.id
+            )));
+        }
+        if !alpha.is_finite() {
+            return Err(FemError::Invalid(format!(
+                "{} {} 的线膨胀系数 α 必须是有限值：{alpha}",
+                self.behavior.label(),
+                self.id
+            )));
+        }
+        self.alpha = alpha;
+        Ok(())
+    }
+
+    fn set_temperature(&mut self, dt_uniform: f64, dt_gradient: f64) -> Result<()> {
+        if self.behavior == Shell3Behavior::Shell {
+            return Err(FemError::NotImplementedOwned(format!(
+                "shell3 {} 没有温度入口（完整三角壳的温度荷载本次未实现）：纯板温度\
+                 梯度请用 plate3，纯膜均匀升温请用 membrane3，完整壳温度请用 shell4",
+                self.id
+            )));
+        }
+        self.check_temperature_components(dt_uniform, dt_gradient)?;
+        self.dt_uniform = dt_uniform;
+        self.dt_gradient = dt_gradient;
+        Ok(())
     }
 
     fn self_weight(&self, ctx: &ElemCtx, g: f64) -> Result<Vec<f64>> {

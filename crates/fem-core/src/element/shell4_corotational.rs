@@ -187,12 +187,12 @@ const TANGENT_STEP_REL: f64 = 1e-7;
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+pub(crate) fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 #[inline]
-fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+pub(crate) fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [
         a[1] * b[2] - a[2] * b[1],
         a[2] * b[0] - a[0] * b[2],
@@ -201,33 +201,33 @@ fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 }
 
 #[inline]
-fn norm(a: [f64; 3]) -> f64 {
+pub(crate) fn norm(a: [f64; 3]) -> f64 {
     dot(a, a).sqrt()
 }
 
 #[inline]
-fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+pub(crate) fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
 #[inline]
-fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+pub(crate) fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
 
 #[inline]
-fn scale(a: [f64; 3], s: f64) -> [f64; 3] {
+pub(crate) fn scale(a: [f64; 3], s: f64) -> [f64; 3] {
     [a[0] * s, a[1] * s, a[2] * s]
 }
 
 /// 3×3 矩阵乘向量（行主序）。
 #[inline]
-fn mat_vec(m: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+pub(crate) fn mat_vec(m: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
     [dot(m[0], v), dot(m[1], v), dot(m[2], v)]
 }
 
 /// 3×3 矩阵乘 3×3 矩阵（行主序）。
-fn mat_mul(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
+pub(crate) fn mat_mul(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
     let mut out = [[0.0f64; 3]; 3];
     for i in 0..3 {
         for j in 0..3 {
@@ -238,7 +238,7 @@ fn mat_mul(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
 }
 
 #[inline]
-fn transpose(m: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
+pub(crate) fn transpose(m: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
     [
         [m[0][0], m[1][0], m[2][0]],
         [m[0][1], m[1][1], m[2][1]],
@@ -247,13 +247,13 @@ fn transpose(m: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
 }
 
 /// 旋转矩阵（行主序 9 元组）→ 3×3 数组。
-fn from_flat(r: &[f64; 9]) -> [[f64; 3]; 3] {
+pub(crate) fn from_flat(r: &[f64; 9]) -> [[f64; 3]; 3] {
     [[r[0], r[1], r[2]], [r[3], r[4], r[5]], [r[6], r[7], r[8]]]
 }
 
 /// 反对称矩阵的轴向量：`vee([b]×) = b`。
 #[inline]
-fn vee(m: &[[f64; 3]; 3]) -> [f64; 3] {
+pub(crate) fn vee(m: &[[f64; 3]; 3]) -> [f64; 3] {
     [
         0.5 * (m[2][1] - m[1][2]),
         0.5 * (m[0][2] - m[2][0]),
@@ -263,7 +263,7 @@ fn vee(m: &[[f64; 3]; 3]) -> [f64; 3] {
 
 /// `[b]×`（行主序）。
 #[inline]
-fn skew(b: [f64; 3]) -> [[f64; 3]; 3] {
+pub(crate) fn skew(b: [f64; 3]) -> [[f64; 3]; 3] {
     [[0.0, -b[2], b[1]], [b[2], 0.0, -b[0]], [-b[1], b[0], 0.0]]
 }
 
@@ -277,7 +277,7 @@ fn skew(b: [f64; 3]) -> [[f64; 3]; 3] {
 /// `θ → π` 时 `(1+cosθ)` 与 `sinθ` 同时趋于零，用极限值 `a = 1/π²` 避免 0/0；
 /// 共旋框架下局部相对转动本来就应该很小，π 附近属于网格极粗 + 大转动的
 /// 病态情形（模块文档"已知局限"）。
-fn jl_inv(theta: [f64; 3]) -> [[f64; 3]; 3] {
+pub(crate) fn jl_inv(theta: [f64; 3]) -> [[f64; 3]; 3] {
     let t2 = dot(theta, theta);
     let t = t2.sqrt();
     let k = skew(theta);
@@ -304,7 +304,7 @@ fn jl_inv(theta: [f64; 3]) -> [[f64; 3]; 3] {
 // ---------------------------------------------------------------------------
 
 /// 旋转矩阵 → 单位四元数 `[w,x,y,z]`（Shepperd 分支法）。
-fn quat_from_rot(m: &[[f64; 3]; 3]) -> [f64; 4] {
+pub(crate) fn quat_from_rot(m: &[[f64; 3]; 3]) -> [f64; 4] {
     let tr = m[0][0] + m[1][1] + m[2][2];
     let q = if tr > 0.0 {
         let s = (tr + 1.0).sqrt() * 2.0;
@@ -344,7 +344,7 @@ fn quat_from_rot(m: &[[f64; 3]; 3]) -> [f64; 4] {
 }
 
 /// 单位四元数 `[w,x,y,z]` → 旋转矩阵。
-fn rot_from_quat(q: [f64; 4]) -> [[f64; 3]; 3] {
+pub(crate) fn rot_from_quat(q: [f64; 4]) -> [[f64; 3]; 3] {
     let (w, x, y, z) = (q[0], q[1], q[2], q[3]);
     [
         [
@@ -373,7 +373,7 @@ fn rot_from_quat(q: [f64; 4]) -> [[f64; 3]; 3] {
 ///
 /// 若 4 个旋转相差接近 180°，`|Σq| → 0`，此时回退到节点 1 的旋转矩阵并继续
 /// 计算（这是模块文档"已知局限 3"的情形，调用方应细分网格）。
-fn average_rotation(rot: &[[[f64; 3]; 3]; 4]) -> [[f64; 3]; 3] {
+pub(crate) fn average_rotation(rot: &[[[f64; 3]; 3]]) -> [[f64; 3]; 3] {
     let q0 = quat_from_rot(&rot[0]);
     let mut s = [0.0f64; 4];
     for r in rot {
@@ -400,21 +400,21 @@ fn average_rotation(rot: &[[[f64; 3]; 3]; 4]) -> [[f64; 3]; 3] {
 
 /// 参考（未变形）构形的局部框架。
 #[derive(Clone, Copy, Debug)]
-struct Frame {
+pub(crate) struct Frame {
     /// 行 = 局部轴在全局中的方向；`v_local = R·v_global`。
-    r: [[f64; 3]; 3],
-    /// 4 角点形心。
-    c: [f64; 3],
+    pub(crate) r: [[f64; 3]; 3],
+    /// 角点形心。
+    pub(crate) c: [f64; 3],
 }
 
 impl Frame {
     #[inline]
-    fn to_local(&self, v: [f64; 3]) -> [f64; 3] {
+    pub(crate) fn to_local(&self, v: [f64; 3]) -> [f64; 3] {
         mat_vec(&self.r, v)
     }
 
     #[inline]
-    fn to_global(&self, v: [f64; 3]) -> [f64; 3] {
+    pub(crate) fn to_global(&self, v: [f64; 3]) -> [f64; 3] {
         [
             self.r[0][0] * v[0] + self.r[1][0] * v[1] + self.r[2][0] * v[2],
             self.r[0][1] * v[0] + self.r[1][1] * v[1] + self.r[2][1] * v[2],
@@ -423,23 +423,44 @@ impl Frame {
     }
 }
 
-/// 由 4 个**初始**角点构造参考右手正交框架。
+/// 由 4 个**初始**角点构造参考右手正交框架（四边形，对角线叉积定法向）。
 fn frame_from_points(p: &[[f64; 3]; 4], id: u32, what: &str) -> Result<Frame> {
+    frame_from_slice(p, id, what, "shell4_corotational")
+}
+
+/// 由 3 或 4 个**初始**角点构造参考右手正交框架（P4.2b 三角单元共用）。
+///
+/// * `p.len() == 4`：法向 = `(p3−p1) × (p4−p2)`（对角线叉积，对畸变四边形更稳），
+///   形心 = 4 点平均；
+/// * `p.len() == 3`：法向 = `(p2−p1) × (p3−p1)`（三角形恒平面），形心 = 3 点平均。
+///
+/// `label` 只用于错误消息（`shell4_corotational` / `shell3_corotational` /
+/// 行为名），取值必须与调用方的单元名一致。
+pub(crate) fn frame_from_slice(p: &[[f64; 3]], id: u32, what: &str, label: &str) -> Result<Frame> {
+    let ns = p.len();
+    if ns < 3 {
+        return Err(FemError::Dimension(format!(
+            "{label} {id}: 结点数 {ns} < 3，无法确定局部框架"
+        )));
+    }
     let s = sub(p[1], p[0]);
     let l1 = norm(s);
     if !(l1 > 1e-300) {
         return Err(FemError::DegenerateElement(format!(
-            "shell4_corotational {id}: {what}构形的 1-2 边长度为零，无法确定局部框架"
+            "{label} {id}: {what}构形的 1-2 边长度为零，无法确定局部框架"
         )));
     }
     let e1 = scale(s, 1.0 / l1);
-    let d1 = sub(p[2], p[0]);
-    let d2 = sub(p[3], p[1]);
+    let (d1, d2) = if ns == 4 {
+        (sub(p[2], p[0]), sub(p[3], p[1]))
+    } else {
+        (sub(p[1], p[0]), sub(p[2], p[0]))
+    };
     let n = cross(d1, d2);
     let ln = norm(n);
     if !(ln > 1e-14 * l1 * l1) {
         return Err(FemError::DegenerateElement(format!(
-            "shell4_corotational {id}: {what}构形退化（对角线叉积≈0，四点近似共线），\
+            "{label} {id}: {what}构形退化（法向叉积≈0，结点近似共线），\
              无法确定法向"
         )));
     }
@@ -448,12 +469,16 @@ fn frame_from_points(p: &[[f64; 3]; 4], id: u32, what: &str) -> Result<Frame> {
     let l2 = norm(e2v);
     if !(l2 > 1e-12) {
         return Err(FemError::DegenerateElement(format!(
-            "shell4_corotational {id}: {what}构形的局部 2 轴退化（法向与 1-2 边近似平行）"
+            "{label} {id}: {what}构形的局部 2 轴退化（法向与 1-2 边近似平行）"
         )));
     }
     let e2 = scale(e2v, 1.0 / l2);
     let e3 = cross(e1, e2);
-    let c = scale(add(add(p[0], p[1]), add(p[2], p[3])), 0.25);
+    let c = if ns == 4 {
+        scale(add(add(p[0], p[1]), add(p[2], p[3])), 0.25)
+    } else {
+        scale(add(add(p[0], p[1]), p[2]), 1.0 / 3.0)
+    };
     Ok(Frame { r: [e1, e2, e3], c })
 }
 

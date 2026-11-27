@@ -467,8 +467,8 @@ impl Model {
         Ok(())
     }
 
-    /// **P4.1/P4.2 入口门禁**：模型含纯板/纯膜（线性 `plate4`/`membrane4` 或
-    /// 共旋 `plate4_corotational`/`membrane4_corotational`）时，在**两条都不支持**
+    /// **P4.1/P4.2/P4.2b 入口门禁**：模型含纯板/纯膜（线性 `plate4`/`membrane4` /
+    /// `plate3`/`membrane3`，或共旋 `*_corotational`）时，在**两条都不支持**
     /// 的路径上显式拒绝，并点名单元与替代方案。
     ///
     /// 返回 `NOT_IMPLEMENTED`（不是静默降级成 `shell4`，也不是到求解器才崩）。
@@ -483,8 +483,9 @@ impl Model {
                      方向约束已支持任意平面朝向）"
                 };
                 return Err(crate::error::FemError::NotImplementedOwned(format!(
-                    "{analysis} 不支持 plate4/membrane4（单元 {}）：{what}。\
-                     请改用 shell4（完整壳），或把分析降为线性静力 / 模态",
+                    "{analysis} 不支持纯板/纯膜（单元 {}，plate4/membrane4 或 \
+                     plate3/membrane3）：{what}。请改用 shell4（完整壳四边形）或 \
+                     shell3（完整壳三角形），或把分析降为线性静力 / 模态",
                     el.id()
                 )));
             }
@@ -500,10 +501,11 @@ impl Model {
         for el in &self.elements {
             if el.is_plate_or_membrane() && !el.is_corotational_plate_or_membrane() {
                 return Err(crate::error::FemError::NotImplementedOwned(format!(
-                    "{analysis} 不支持 plate4/membrane4 的**线性**版本（单元 {}）：\
-                     线性纯板/纯膜只支持线性静力与模态。几何非线性请改用共旋版本\
-                     （plate4_corotational / membrane4_corotational，P4.2 已接入\
-                     非线性静力与弧长法），或改用 shell4 / shell4_corotational",
+                    "{analysis} 不支持 plate4/membrane4 或 plate3/membrane3 的**线性**\
+                     版本（单元 {}）：线性纯板/纯膜只支持线性静力与模态。几何非线性请\
+                     改用共旋版本（plate4_corotational / membrane4_corotational / \
+                     plate3_corotational / membrane3_corotational，已接入非线性静力与\
+                     弧长法），或改用 shell4 / shell4_corotational / shell3",
                     el.id()
                 )));
             }
@@ -520,10 +522,11 @@ impl Model {
         for el in &self.elements {
             if el.is_corotational_plate_or_membrane() {
                 return Err(crate::error::FemError::NotImplementedOwned(format!(
-                    "{analysis} 不支持**共旋**板/膜单元（单元 {}）：P4.2 的共旋板/膜只接入\
-                     非线性静力（solveNonlinear / solveNonlinearIncremental）与弧长法\
+                    "{analysis} 不支持**共旋**板/膜单元（单元 {}）：P4.2/P4.2b 的共旋板/膜\
+                     只接入非线性静力（solveNonlinear / solveNonlinearIncremental）与弧长法\
                      （solveArcLength）。小变形模态/屈曲/P-Δ/时程/施工阶段请改用线性 \
-                     plate4 / membrane4（模态）或 shell4 / shell4_corotational",
+                     plate4 / membrane4 / plate3 / membrane3（模态）或 shell4 / \
+                     shell4_corotational / shell3",
                     el.id()
                 )));
             }

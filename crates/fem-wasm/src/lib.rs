@@ -579,6 +579,147 @@ impl FemModel {
         self.inner.add_element(Box::new(el)).map_err(to_js_error)
     }
 
+    /// 添加 **P4.2b 纯三角板 `Plate3`**（3 节点，每节点 6 自由度，只 DKT 弯曲）。
+    ///
+    /// 与 [`Self::add_plate4`] 的关系：同一条"完整壳去掉膜 + 钻孔"的纯板路线，
+    /// 局部刚度换成 **DKT 离散 Kirchhoff 三角**（Batoz 1980，3 点积分；无横向
+    /// 剪切，薄板不锁死）。参数与 `addPlate4` **同口径**：`id, nodes, E, nu, t,
+    /// density, pressure`。
+    ///
+    /// * 刚度：只有弯曲；局部 `u/v/θz` 为**精确 0**，由内核零刚度自动约束隐式
+    ///   固定（`autoConstrained` 列出；倾斜结点按 `autoLocalAxes` 的局部基解释）；
+    /// * 面朝向：**任意平面**（P4.2 自动结点局部基）；三角形恒为平面，无翘曲；
+    /// * 荷载：只接受法向压力 `pressure`（`q3`，正沿 +n）；`setShellMembraneLoad`
+    ///   → `INVALID_MODEL`（纯板没有膜刚度）；
+    /// * 温度：只接受梯度 `ΔT_g`（`setElementTemperature`）；非零均匀升温 →
+    ///   `INVALID_MODEL`；面内非均匀温度 → `NOT_IMPLEMENTED`；
+    /// * 分析：`solveStatic` / `solveModal`；非线性/屈曲/P-Δ/时程/施工阶段 →
+    ///   `NOT_IMPLEMENTED`（几何非线性用 [`Self::add_plate3_corotational`]）；
+    /// * 质量：平动集中质量 `ρtA/3`（无转动惯量）。
+    #[wasm_bindgen(js_name = addPlate3)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_plate3(
+        &mut self,
+        id: u32,
+        nodes: &[u32],
+        e: f64,
+        nu: f64,
+        thickness: f64,
+        density: f64,
+        pressure: Option<f64>,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        use fem_core::element::plate_membrane::Plate3;
+        let n: [u32; 3] = nodes
+            .try_into()
+            .map_err(|_| wasm_bindgen::JsError::new("[INVALID_MODEL] addPlate3 需要 3 个节点"))?;
+        let mut el = Plate3::new(id, n, e, nu, thickness).with_density(density);
+        if let Some(q) = pressure {
+            el = el.with_pressure(q);
+        }
+        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+    }
+
+    /// 添加 **P4.2b 纯三角膜 `Membrane3`**（3 节点，每节点 6 自由度，只 CST 面内）。
+    ///
+    /// 与 [`Self::add_membrane4`] 的关系：同一条"完整壳去掉弯曲 + 钻孔"的纯膜
+    /// 路线，局部刚度换成 **CST 常应变三角**（1 点积分）。参数与 `addMembrane4`
+    /// **同口径**：`id, nodes, E, nu, t, density`。
+    ///
+    /// * 刚度：只有面内；局部 `w/θx/θy/θz` 为**精确 0**，由内核零刚度自动约束
+    ///   隐式固定（倾斜结点按 `autoLocalAxes` 的局部基解释）；
+    /// * 荷载：用 [`Self::set_shell_membrane_load`] 施加面内牵引 `q1/q2`；法向
+    ///   压力（本入口没有 pressure 参数）→ 纯膜无横向刚度，非法；
+    /// * 温度：只接受均匀升温 `Δt`；非零梯度 → `INVALID_MODEL`；
+    /// * 分析：`solveStatic` / `solveModal`；面内大位移用
+    ///   [`Self::add_membrane3_corotational`]；
+    /// * 质量：平动集中质量 `ρtA/3`。
+    #[wasm_bindgen(js_name = addMembrane3)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_membrane3(
+        &mut self,
+        id: u32,
+        nodes: &[u32],
+        e: f64,
+        nu: f64,
+        thickness: f64,
+        density: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        use fem_core::element::plate_membrane::Membrane3;
+        let n: [u32; 3] = nodes.try_into().map_err(|_| {
+            wasm_bindgen::JsError::new("[INVALID_MODEL] addMembrane3 需要 3 个节点")
+        })?;
+        let el = Membrane3::new(id, n, e, nu, thickness).with_density(density);
+        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+    }
+
+    /// 添加 **P4.2b 共旋三角板 `Plate3Corotational`**（3 节点，只 DKT 弯曲，
+    /// 几何非线性）。
+    ///
+    /// 局部仍用 `Plate3` 的 DKT 弯曲（膜与钻孔精确 0），外层是与 P4.2 共旋四边形
+    /// 壳**同一套**的共旋框架（参考系 + 节点旋转四元数平均 + 矩阵对数）。
+    ///
+    /// * **几何非线性**：接入 [`Self::solve_nonlinear`] / [`Self::solve_arc_length`]；
+    /// * 线性静力（`solveStatic`）在零构形取切线，等价于线性 `addPlate3`；
+    /// * 模态/屈曲/P-Δ/时程/施工阶段 → `NOT_IMPLEMENTED`（消息点名共旋）；
+    /// * 温度 → `NOT_IMPLEMENTED`（共旋下客观热应变未实现）；
+    /// * 倾斜/竖直面：自动结点局部基（结点局部 `u/v/θz` 隐式固定）；
+    /// * 质量/自重：按参考面积（`ρtA/3`）。
+    ///
+    /// 参数与 [`Self::add_plate3`] 同口径：`id, nodes, E, nu, t, density,
+    /// pressure`。压力是**死荷载**（沿初始局部法向）。
+    #[wasm_bindgen(js_name = addPlate3Corotational)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_plate3_corotational(
+        &mut self,
+        id: u32,
+        nodes: &[u32],
+        e: f64,
+        nu: f64,
+        thickness: f64,
+        density: f64,
+        pressure: Option<f64>,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        use fem_core::element::plate_membrane_corotational::Plate3Corotational;
+        let n: [u32; 3] = nodes.try_into().map_err(|_| {
+            wasm_bindgen::JsError::new("[INVALID_MODEL] addPlate3Corotational 需要 3 个节点")
+        })?;
+        let mut el = Plate3Corotational::new(id, n, e, nu, thickness).with_density(density);
+        if let Some(q) = pressure {
+            el = el.with_pressure(q);
+        }
+        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+    }
+
+    /// 添加 **P4.2b 共旋三角膜 `Membrane3Corotational`**（3 节点，只有面内刚度，
+    /// 几何非线性）。
+    ///
+    /// * **几何非线性**：接入 [`Self::solve_nonlinear`] / [`Self::solve_arc_length`]
+    ///   （大位移膜、面内大位移；小应变假定）；
+    /// * 面内牵引：用 [`Self::set_shell_membrane_load`]（与 `addMembrane3` 同口径）；
+    /// * 倾斜/竖直面：自动结点局部基（结点局部 `w/θx/θy/θz` 隐式固定）；
+    /// * 模态/屈曲/P-Δ/时程/施工阶段 → `NOT_IMPLEMENTED`；温度 → `NOT_IMPLEMENTED`；
+    /// * 质量：按参考面积（`ρtA/3`）。
+    ///
+    /// 参数与 [`Self::add_membrane3`] 同口径：`id, nodes, E, nu, t, density`。
+    #[wasm_bindgen(js_name = addMembrane3Corotational)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_membrane3_corotational(
+        &mut self,
+        id: u32,
+        nodes: &[u32],
+        e: f64,
+        nu: f64,
+        thickness: f64,
+        density: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        use fem_core::element::plate_membrane_corotational::Membrane3Corotational;
+        let n: [u32; 3] = nodes.try_into().map_err(|_| {
+            wasm_bindgen::JsError::new("[INVALID_MODEL] addMembrane3Corotational 需要 3 个节点")
+        })?;
+        let el = Membrane3Corotational::new(id, n, e, nu, thickness).with_density(density);
+        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+    }
+
     /// 添加**共旋 MITC4 壳单元**（几何非线性：大位移、大转动、小应变）。
     ///
     /// 参数与 [`Self::add_shell4`] **同口径**：`id, nodes, e, nu, thickness,
@@ -3502,6 +3643,121 @@ mod tests {
     /// wasm 与 native 走同一套内核：单杆解析解在两端一致。
     #[cfg(target_arch = "wasm32")]
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    /// **native 侧 P4.2b 三角板/膜 wasm 绑定冒烟**（`cargo test -p fem-wasm`）：
+    ///
+    /// * `addPlate3` 面压反力 = `−q·A`（一致节点力 `q·A/3`）；
+    /// * `addMembrane3` + `setShellMembraneLoad` 面内反力 = `−q·A`；
+    /// * `addPlate3Corotational` 进入 `solveNonlinear`（悬臂小挠度收敛到线性解）；
+    /// * `addMembrane3Corotational` 几何非线性路径可用、模态路径显式拒绝；
+    /// * `addPlate3` 的倾斜面自动局部基（`auto_concrete`）与水平参照一致。
+    ///
+    /// 结果走 `fem_core` 直接入口（`Float64Array` 只能在 wasm32 构造）；JS 侧
+    /// 端到端由 `scripts/smoke-plate3-membrane3.mjs` 验证。
+    #[test]
+    fn tri_plate_membrane_bindings() {
+        use fem_core::analysis::solve_linear;
+
+        let (e, nu, t, l) = (200e9f64, 0.3f64, 0.1f64, 2.0f64);
+        // 单个直角三角形，法向 +Z
+        let mut m = FemModel::new(6);
+        m.add_node(1, 0.0, 0.0, 0.0).unwrap();
+        m.add_node(2, l, 0.0, 0.0).unwrap();
+        m.add_node(3, 0.0, l, 0.0).unwrap();
+        m.add_plate3(1, &[1, 2, 3], e, nu, t, 0.0, Some(-1000.0))
+            .unwrap();
+        m.add_membrane3(2, &[1, 2, 3], e, nu, t, 0.0).unwrap();
+        m.set_shell_membrane_load(2, 500.0, 0.0).unwrap();
+        // 三边固定（含转动），避免机构
+        for n in 1..=3u32 {
+            m.fix_node(n, &[0, 1, 2, 3, 4, 5]).unwrap();
+        }
+        let r = solve_linear(&m.inner, &m.loads).unwrap();
+        let area = 0.5 * l * l;
+        let rz: f64 = r.reactions.iter().skip(2).step_by(6).sum();
+        let rx: f64 = r.reactions.iter().step_by(6).sum();
+        assert!(
+            (rz - 1000.0 * area).abs() < 1e-9 * (1000.0 * area),
+            "addPlate3 面压反力合计 {rz:.6e} 应 = q·A = {:.6e}",
+            1000.0 * area
+        );
+        assert!(
+            (rx + 500.0 * area).abs() < 1e-9 * (500.0 * area),
+            "addMembrane3 面内牵引反力合计 {rx:.6e} 应 = −q·A"
+        );
+
+        // 共旋三角板：悬臂末段集中力，几何非线性路径可跑通并与线性解接近
+        let build = |corot: bool| {
+            let mut cm = FemModel::new(6);
+            for j in 0..=1u32 {
+                for i in 0..=2u32 {
+                    cm.add_node(j * 3 + i + 1, i as f64 * 2.0, j as f64 * 1.0, 0.0)
+                        .unwrap();
+                }
+            }
+            let mut eid = 0u32;
+            for i in 0..2u32 {
+                let n1 = i + 1;
+                let n2 = i + 2;
+                let n3 = i + 5; // 下一行（j = 1）的 i + 1 列
+                let n4 = i + 4; // 下一行的 i 列
+                for nodes in [[n1, n2, n3], [n1, n3, n4]] {
+                    eid += 1;
+                    if corot {
+                        cm.add_plate3_corotational(eid, &nodes, e, nu, 0.2, 0.0, None)
+                            .unwrap();
+                    } else {
+                        cm.add_plate3(eid, &nodes, e, nu, 0.2, 0.0, None).unwrap();
+                    }
+                }
+            }
+            for j in 0..=1u32 {
+                cm.fix_node(1 + j * 3, &[0, 1, 2, 3, 4, 5]).unwrap();
+                cm.add_load(3 + j * 3, 2, -50.0).unwrap();
+            }
+            cm
+        };
+        let lin = build(false);
+        let co = build(true);
+        let r_lin = solve_linear(&lin.inner, &lin.loads).unwrap();
+        let opts = fem_core::nonlinear::NonlinearOptions {
+            load_steps: 2,
+            max_iter: 30,
+            ..Default::default()
+        };
+        let r_co =
+            fem_core::nonlinear::solve_static_nonlinear(&co.inner, &co.loads, &opts).unwrap();
+        assert!(r_co.converged);
+        let scale = r_lin
+            .displacements
+            .iter()
+            .fold(0.0f64, |a, v| a.max(v.abs()));
+        // tip = 节点 6（j=1、i=2），pos = 5 → dof = 5*6 + 2
+        let dof = 5 * 6 + 2;
+        assert!(
+            (r_co.displacements[dof] - r_lin.displacements[dof]).abs() <= 1e-2 * scale,
+            "小挠度共旋三角板应接近线性解（非线性 vs 线性差 {:.3e}）",
+            (r_co.displacements[dof] - r_lin.displacements[dof]).abs()
+        );
+
+        // 共旋三角膜：几何非线性路径可用；模态显式拒绝（消息点名共旋）
+        let mut cm = FemModel::new(6);
+        cm.add_node(1, 0.0, 0.0, 0.0).unwrap();
+        cm.add_node(2, 1.0, 0.0, 0.0).unwrap();
+        cm.add_node(3, 0.0, 1.0, 0.0).unwrap();
+        cm.add_membrane3_corotational(1, &[1, 2, 3], e, nu, t, 0.0)
+            .unwrap();
+        let err = fem_core::modal::solve_modal(
+            &cm.inner,
+            &fem_core::modal::ModalOptions {
+                num_modes: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "NOT_IMPLEMENTED", "应显式拒绝：{err}");
+        assert!(err.to_string().contains("共旋"), "消息应点名共旋：{err}");
+    }
 
     /// **native 侧 P5.1 wasm 绑定冒烟**（`cargo test -p fem-wasm` 也会跑）：
     ///

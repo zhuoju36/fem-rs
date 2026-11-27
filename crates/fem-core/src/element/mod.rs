@@ -17,6 +17,7 @@ pub mod link;
 pub mod plate_membrane;
 pub mod plate_membrane_corotational;
 pub mod shell3;
+pub mod shell3_corotational;
 pub mod shell4;
 pub mod shell4_corotational;
 pub mod truss;
