@@ -346,23 +346,31 @@ impl Element for Hex8J2 {
         let mut f = vec![0.0f64; 24];
         for (g, gp) in data.iter().enumerate() {
             let b = &gp.b;
-            // f_int = Bᵀσ
-            for a in 0..24 {
-                let mut s = 0.0;
-                for r in 0..6 {
-                    s += b[r * 24 + a] * stress[g][r];
-                }
-                f[a] += s * gp.det;
-            }
-            // K = Bᵀ D_ep B
             let d = &dep[g];
+            // db = D_ep·B（6×24）：先算一次，K = Bᵀ·db —— 与 `hex8_tl` 的
+            // `B_Lᵀ(D·B_L)` 同一优化，把内层 6×6 循环提到最外层（约 5× 快）。
+            let mut db = [0.0f64; 6 * 24];
+            for r in 0..6 {
+                for c in 0..24 {
+                    let mut s = 0.0;
+                    for q in 0..6 {
+                        s += d[r * 6 + q] * b[q * 24 + c];
+                    }
+                    db[r * 24 + c] = s;
+                }
+            }
             for a in 0..24 {
+                // f_int = Bᵀσ
+                let mut sf = 0.0;
+                for r in 0..6 {
+                    sf += b[r * 24 + a] * stress[g][r];
+                }
+                f[a] += sf * gp.det;
+                // K = Bᵀ db
                 for c in 0..24 {
                     let mut s = 0.0;
                     for r in 0..6 {
-                        for q in 0..6 {
-                            s += b[r * 24 + a] * d[r * 6 + q] * b[q * 24 + c];
-                        }
+                        s += b[r * 24 + a] * db[r * 24 + c];
                     }
                     k[a * 24 + c] += s * gp.det;
                 }

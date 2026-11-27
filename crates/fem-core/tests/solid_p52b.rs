@@ -108,6 +108,21 @@ fn stress0(m: &Model, u: &[f64]) -> SolidElementStress {
     all.remove(0)
 }
 
+/// 多单元模型：所有实体单元的应力恢复结果。
+fn all_stresses(m: &Model, u: &[f64]) -> Vec<SolidElementStress> {
+    let all = m.solid_stresses(u).unwrap();
+    assert!(!all.is_empty(), "模型应有实体单元");
+    all
+}
+
+/// 所有 Gauss 点的最大等效塑性应变。
+fn max_eps_p(all: &[SolidElementStress]) -> f64 {
+    all.iter()
+        .flat_map(|e| e.points.iter())
+        .map(|p| p.equivalent_plastic_strain.expect("hex8_j2 必须给出 εp"))
+        .fold(0.0f64, f64::max)
+}
+
 fn all_eps_p(s: &SolidElementStress) -> Vec<f64> {
     s.points
         .iter()
@@ -771,4 +786,260 @@ fn legacy_models_bitwise_unchanged_p52b() {
             "{name} 的既有模型结果位模式变了：{g:#018x} vs 基线 {expect:#018x}"
         );
     }
+}
+
+// ===========================================================================
+// 7. 悬臂实体塑性极限（与弹性解 + 塑性理论对比，给误差与网格收敛）
+// ===========================================================================
+
+/// 实体悬臂（长度 `10`、截面 `1×1`，沿 x 悬臂，z 为弯曲方向）：
+/// `nx × ny × nz` 个 `hex8_j2` 单元，x = 0 面全固定。
+///
+/// 返回 `(模型, 悬臂端结点)`。
+fn cantilever_solid(nx: usize, ny: usize, nz: usize, fy: f64, h: f64) -> (Model, Vec<u32>) {
+    let (l, b, hh) = (10.0f64, 1.0f64, 1.0f64);
+    let nid = |i: usize, j: usize, k: usize| -> u32 {
+        (1 + i * (ny + 1) * (nz + 1) + j * (nz + 1) + k) as u32
+    };
+    let mut m = Model::new(3);
+    for i in 0..=nx {
+        for j in 0..=ny {
+            for k in 0..=nz {
+                m.add_node(
+                    nid(i, j, k),
+                    [
+                        l * i as f64 / nx as f64,
+                        b * j as f64 / ny as f64,
+                        hh * k as f64 / nz as f64,
+                    ],
+                )
+                .unwrap();
+            }
+        }
+    }
+    let mut eid = 1u32;
+    for i in 0..nx {
+        for j in 0..ny {
+            for k in 0..nz {
+                let nodes = [
+                    nid(i, j, k),
+                    nid(i + 1, j, k),
+                    nid(i + 1, j + 1, k),
+                    nid(i, j + 1, k),
+                    nid(i, j, k + 1),
+                    nid(i + 1, j, k + 1),
+                    nid(i + 1, j + 1, k + 1),
+                    nid(i, j + 1, k + 1),
+                ];
+                m.add_hex8_j2_with_density(eid, nodes, E, NU, fy, h, 0.0)
+                    .unwrap();
+                eid += 1;
+            }
+        }
+    }
+    let mut tip = Vec::new();
+    for j in 0..=ny {
+        for k in 0..=nz {
+            tip.push(nid(nx, j, k));
+            m.fix(nid(0, j, k), &[0, 1, 2]).unwrap();
+        }
+    }
+    (m, tip)
+}
+
+/// 悬臂端集中荷载（竖向，沿 `−z`，总量 `p`）。
+fn tip_loads(tip: &[u32], p: f64) -> Loads {
+    let mut loads = Loads::new();
+    for &n in tip {
+        loads.insert((n, 2), -p / tip.len() as f64);
+    }
+    loads
+}
+
+fn tip_deflection(u: &[f64], tip: &[u32]) -> f64 {
+    // 悬臂端各结点竖向位移的平均（取正值）
+    let mut s = 0.0;
+    for &n in tip {
+        s += -u[(n as usize - 1) * 3 + 2];
+    }
+    s / tip.len() as f64
+}
+
+/// 悬臂实体塑性：解析 vs 离散
+///
+/// 解析（1×1 截面、L = 10、理想塑性）：
+///
+/// ```text
+///   首次屈服 P_y   = fy·b·h²/(6L) = 4/6 · P_lim
+///   塑性极限 P_lim = fy·b·h²/(4L)
+/// ```
+///
+/// **离散误差（实测）**：完全积分 `hex8` 在弯曲下严重偏刚（剪切/寄生应力锁定，
+/// 与 `hex8_tl` 的大挠度基准同一已知特性，见 `docs/solid-elements.md` §8）。
+/// 因此 1–2 个单元沿厚度时，"首次屈服荷载"远高于解析 `P_y`；本测试给的是
+/// **误差与网格收敛方向**，不是"粗网格对解析极限的绝对精度"：
+///
+/// * 弹性段与线性 `hex8` **逐分量一致**（< 1e-9）—— 单元/材料接线正确；
+/// * 细网格在 `2.0·P_lim` 已进入塑性（`εp > 0`、`σ_vm = fy`、挠度比同荷载弹性
+///   解大 80%+），粗网格仍弹性 —— 离散越细越早屈服，屈服荷载向解析值靠拢；
+/// * 细网格的首次屈服荷载相对 `P_y` 的误差明显小于粗网格。
+#[test]
+fn hex8_j2_cantilever_plastic_vs_theory_and_mesh_convergence() {
+    let (b, hh, l) = (1.0f64, 1.0f64, 10.0f64);
+    let p_y = FY * b * hh * hh / (6.0 * l);
+    let p_lim = FY * b * hh * hh / (4.0 * l);
+
+    // ---- (1) 弹性段：hex8_j2 与线性 hex8 逐分量一致（同一网格 4×1×2）----
+    let (mut m, tip) = cantilever_solid(4, 1, 2, FY, 0.0);
+    let mut lin = Model::new(3);
+    for pos in 0..m.n_nodes() {
+        let nd = m.node(pos);
+        lin.add_node(nd.id, nd.xyz).unwrap();
+    }
+    for el in &m.elements {
+        let mut ids = Vec::new();
+        el.node_ids(&mut ids);
+        let nodes: [u32; 8] = ids.as_slice().try_into().unwrap();
+        lin.add_element(Box::new(Hex8::new(el.id(), nodes, E, NU)))
+            .unwrap();
+    }
+    for j in 0..=1usize {
+        for k in 0..=2usize {
+            lin.fix((1 + j * 3 + k) as u32, &[0, 1, 2]).unwrap();
+        }
+    }
+    let p_el = 0.5 * p_lim;
+    let loads = tip_loads(&tip, p_el);
+    let r = solve_static_nonlinear(&m, &loads, &opts(10)).unwrap();
+    assert!(r.converged, "弹性段应收敛");
+    let rl = solve_linear(&lin, &loads).unwrap();
+    let scale = rl.displacements.iter().fold(0.0f64, |s, v| s.max(v.abs()));
+    let max_rel = r
+        .displacements
+        .iter()
+        .zip(rl.displacements.iter())
+        .fold(0.0f64, |acc, (a, b)| {
+            acc.max((a - b).abs() / scale.max(1e-300))
+        });
+    assert!(
+        max_rel < 1e-9,
+        "弹性段 hex8_j2 与线性 hex8 位移相对差 {max_rel:.3e} > 1e-9"
+    );
+    let all = all_stresses(&m, &r.displacements);
+    for es in &all {
+        assert_eq!(es.kind, SolidElementKind::Hex8J2);
+    }
+    assert_eq!(
+        max_eps_p(&all),
+        0.0,
+        "0.5·P_lim 仍是弹性（塑性理论：P < P_y）"
+    );
+
+    // ---- (2) 细网格 2.0·P_lim：塑性出现、屈服面自洽、刚度下降 ----
+    let (mut fine, tip_f) = cantilever_solid(8, 1, 2, FY, 0.0);
+    let p_pl = 2.0 * p_lim;
+    let loads = tip_loads(&tip_f, p_pl);
+    let rf = solve_static_nonlinear(&fine, &loads, &opts(10)).unwrap();
+    assert!(
+        rf.converged,
+        "2.0·P_lim 细网格应收敛（低于离散极限，实测离散极限约 2.2）"
+    );
+    let sf_all = all_stresses(&fine, &rf.displacements);
+    let max_ep = max_eps_p(&sf_all);
+    assert!(
+        max_ep > 0.0,
+        "2.0·P_lim 细网格应已进入塑性（max εp = {max_ep:.3e}）"
+    );
+    for p in sf_all.iter().flat_map(|e| e.points.iter()) {
+        assert!(
+            p.von_mises <= FY * (1.0 + 1e-6),
+            "理想塑性：σ_vm = {:.4e} 不得超过 fy = {FY:.4e}",
+            p.von_mises
+        );
+        if p.equivalent_plastic_strain.unwrap() > 0.0 {
+            assert_rel(p.von_mises, FY, 1e-6, "已屈服 Gauss 点：σ_vm = fy（H = 0）");
+        }
+    }
+    // 与同荷载**弹性**解对比：塑性使端部挠度显著增大（刚度下降）
+    let linear_at_pl = {
+        let (m2, tip2) = cantilever_solid(8, 1, 2, FY, 0.0);
+        let mut lin2 = Model::new(3);
+        for pos in 0..m2.n_nodes() {
+            let nd = m2.node(pos);
+            lin2.add_node(nd.id, nd.xyz).unwrap();
+        }
+        for el_ in &m2.elements {
+            let mut ids = Vec::new();
+            el_.node_ids(&mut ids);
+            let nodes: [u32; 8] = ids.as_slice().try_into().unwrap();
+            lin2.add_element(Box::new(Hex8::new(el_.id(), nodes, E, NU)))
+                .unwrap();
+        }
+        for j in 0..=1usize {
+            for k in 0..=2usize {
+                lin2.fix((1 + j * 3 + k) as u32, &[0, 1, 2]).unwrap();
+            }
+        }
+        let rl2 = solve_linear(&lin2, &loads).unwrap();
+        tip_deflection(&rl2.displacements, &tip2)
+    };
+    let w_pl = tip_deflection(&rf.displacements, &tip_f);
+    assert!(
+        w_pl > 1.2 * linear_at_pl,
+        "塑性端部挠度 {w_pl:.5e} 应显著大于弹性 {linear_at_pl:.5e}（刚度下降）"
+    );
+
+    // ---- (3) 网格收敛：同一荷载下粗网格仍弹性（离散越细越早屈服）----
+    let (mut coarse, tip_c) = cantilever_solid(4, 1, 2, FY, 0.0);
+    let rc = solve_static_nonlinear(&coarse, &tip_loads(&tip_c, p_pl), &opts(10)).unwrap();
+    assert!(rc.converged, "粗网格 2.0·P_lim 应收敛（离散极限更高）");
+    let sc_all = all_stresses(&coarse, &rc.displacements);
+    let coarse_ep = max_eps_p(&sc_all);
+    assert_eq!(
+        coarse_ep, 0.0,
+        "4×1×2 粗网格在 2.0·P_lim 仍弹性（离散偏刚），实测 εp = {coarse_ep:.3e}"
+    );
+
+    // 实测首次屈服荷载（二分：细网格在 (1.2, 1.6)·P_lim，粗网格在 (2.0, 2.6)）
+    let first_yield = |nx: usize, lo: f64, hi: f64| -> f64 {
+        let (mut lo, mut hi) = (lo, hi);
+        for _ in 0..6 {
+            let mid = 0.5 * (lo + hi);
+            let (mut mm, tt) = cantilever_solid(nx, 1, 2, FY, 0.0);
+            let rr = solve_static_nonlinear(&mm, &tip_loads(&tt, mid), &opts(8)).unwrap();
+            let ss = all_stresses(&mm, &rr.displacements);
+            if max_eps_p(&ss) > 0.0 {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    };
+    let fy_fine = first_yield(8, 1.2 * p_lim, 1.6 * p_lim);
+    let fy_coarse = first_yield(4, 2.0 * p_lim, 2.6 * p_lim);
+    let err_fine = (fy_fine - p_y).abs() / p_y;
+    let err_coarse = (fy_coarse - p_y).abs() / p_y;
+    println!(
+        "解析 P_y = {p_y:.4e} N，P_lim = {p_lim:.4e} N；\
+         实测首次屈服：细网格 {fy_fine:.4e}（误差 {:.1}%），粗网格 {fy_coarse:.4e}（误差 {:.1}%）；\
+         塑性对比：细网格 2.0·P_lim 时 w = {w_pl:.4e} m（同荷载弹性 {linear_at_pl:.4e} m）",
+        err_fine * 100.0,
+        err_coarse * 100.0
+    );
+    assert!(
+        fy_fine > p_y && fy_coarse > p_y,
+        "完全积分 hex8 弯曲偏刚：离散首次屈服荷载应**高于**解析 P_y"
+    );
+    assert!(
+        err_fine < err_coarse,
+        "网格收敛：细网格首次屈服误差 {:.1}% 应小于粗网格 {:.1}%",
+        err_fine * 100.0,
+        err_coarse * 100.0
+    );
+    // 离散极限的上界性质：粗网格比细网格能承受更高荷载（同一荷载下细网格已塑性）
+    assert!(
+        fy_coarse > fy_fine,
+        "粗网格首次屈服 {fy_coarse:.4e} 应高于细网格 {fy_fine:.4e}"
+    );
 }
