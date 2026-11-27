@@ -323,11 +323,14 @@ impl Shell3Corotational {
 
         // ---- 1) 平动自由度 ----
         for k in 0..3 {
-            for comp in 0..3 {
+            for (comp, &rcomp) in rc[0].iter().enumerate() {
                 let col = 6 * k + comp;
                 for j in 0..3 {
                     for a in 0..3 {
                         let f = if j == k { 1.0 } else { 0.0 };
+                        // `rc[a][comp]` 全在同一个向量内；用 `rc[a][comp]` 的等价
+                        // 分量（`a = 0` 行的枚举值只用于 comp 号）。
+                        let _ = rcomp;
                         b[(6 * j + a) * NF + col] = (f - 1.0 / 3.0) * rc[a][comp];
                     }
                 }
@@ -454,7 +457,7 @@ impl Shell3Corotational {
         let d2 = sub(p[2], p[0]);
         let c = cross(d1, d2);
         let a = 0.5 * norm(c);
-        if !(a > 0.0) {
+        if a.is_nan() || a <= 0.0 {
             return Err(FemError::DegenerateElement(format!(
                 "{} {} has zero area",
                 self.behavior.label(),

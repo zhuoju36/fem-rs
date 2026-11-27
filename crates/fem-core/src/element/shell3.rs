@@ -12,6 +12,23 @@
 //! 自由度布局与 `Shell4` **逐位相同**（每节点 `u,v,w,θx,θy,θz`），因此三角单元
 //! 与四边形单元可以在同一模型里混用（过渡网格、洞边、DXF 三角面）。
 //!
+//! ## 行为开关（P4.2b 三角板 / 三角膜）
+//!
+//! [`Shell3Behavior::{Shell, Plate, Membrane}`] 控制**哪些项参与积分**（缺省
+//! `Shell` = 三项全做，与引入开关前逐位一致）：
+//!
+//! | 行为 | 膜（CST） | 弯曲（DKT） | 钻孔 | 使用方 |
+//! |---|---|---|---|---|
+//! | `Shell` | ✅ | ✅ | ✅ | `shell3` / `Shell3Corotational`（完整） |
+//! | `Plate` | ❌ 精确 0 | ✅ | ❌ 精确 0 | `Plate3` / `Plate3Corotational` |
+//! | `Membrane` | ✅ | ❌ 精确 0 | ❌ 精确 0 | `Membrane3` / `Membrane3Corotational` |
+//!
+//! 纯三角板/纯三角膜的被抑制局部自由度由装配层**零刚度自动约束**处理
+//! （倾斜面用 P4.2 的自动结点局部基）：纯板 `u,v,θz`（3/结点）、纯膜
+//! `w,θx,θy,θz`（4/结点）。面荷载/温度按行为显式拒绝非法分量
+//! （见 [`Shell3::check_load_support`] 等内部入口）；`Shell` 行为保持 P6.2 的
+//! 既有能力（无面荷载/温度入口），本次未改动。
+//!
 //! ## 局部系与符号
 //!
 //! * `e1 = normalize(p2 − p1)`；
@@ -722,7 +739,7 @@ impl Shell3 {
         let (_, r) = self.local_frame(ctx)?;
         let area = self.area(ctx);
         let fw = q * area / 3.0;
-        let mut fl = vec![0.0f64; 18];
+        let mut fl = [0.0f64; 18];
         for i in 0..3 {
             fl[6 * i + 2] = fw;
         }
@@ -752,7 +769,7 @@ impl Shell3 {
         self.check_membrane()?;
         let (_, r) = self.local_frame(ctx)?;
         let area = self.area(ctx);
-        let mut fl = vec![0.0f64; 18];
+        let mut fl = [0.0f64; 18];
         for i in 0..3 {
             fl[6 * i] = q1 * area / 3.0;
             fl[6 * i + 1] = q2 * area / 3.0;
@@ -812,8 +829,8 @@ impl Shell3 {
             for i in 0..3 {
                 let dnx = b[i] * inv2a;
                 let dny = c[i] * inv2a;
-                bm[0 * n + 6 * i] = dnx;
-                bm[1 * n + 6 * i + 1] = dny;
+                bm[6 * i] = dnx;
+                bm[n + 6 * i + 1] = dny;
                 bm[2 * n + 6 * i] = dny;
                 bm[2 * n + 6 * i + 1] = dnx;
             }
