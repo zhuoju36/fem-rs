@@ -793,7 +793,7 @@ impl FemModel {
     /// | 应力恢复 | ✅ | `solidStresses(disp)`：2×2×2 Gauss + 单元重心 |
     /// | 面压力 / 温度 / 初始应变 | ❌ | 无对应入口（P5.2） |
     /// | 几何非线性 | ❌ | 本单元是**线性**单元；几何非线性用 `hex8_tl`（P5.2） |
-    /// | 材料非线性 | ❌ | 用 `Hex8J2`（P5b） |
+    /// | 材料非线性 | ❌ | 材料非线性用 `hex8_j2`（P5.2b，`addHex8J2`） |
     /// | 非线性静力 / 弧长 / 屈曲 / P-Δ / 时程 / 施工阶段 | ❌ | 入口显式 `NOT_IMPLEMENTED` |
     ///
     /// ## 实体-框架共结点 = **铰接**
@@ -842,7 +842,7 @@ impl FemModel {
     /// | 自重 | ✅ | 需要 `density > 0` |
     /// | 应力恢复 | ✅ | `solidStresses(disp)`：常应变 1 点（重心）+ 单元重心 |
     /// | 面压力 / 温度 / 初始应变 | ❌ | 无对应入口（P5.2） |
-    /// | 几何 / 材料非线性 | ❌ | 几何非线性归 P5.2；材料非线性用 `Hex8J2`（P5b） |
+    /// | 几何 / 材料非线性 | ❌ | 几何非线性用 `hex8_tl`（P5.2）；材料非线性用 `hex8_j2`（P5.2b） |
     /// | 非线性静力 / 弧长 / 屈曲 / P-Δ / 时程 / 施工阶段 | ❌ | 入口显式 `NOT_IMPLEMENTED` |
     ///
     /// ## 实体-框架共结点 = **铰接**（同 `addHex8`）
@@ -885,7 +885,7 @@ impl FemModel {
     /// | 线性静力 `solveStatic` | ✅ | 零构形切线 = 线性 `hex8`（小变形极限） |
     /// | 面压力 `setHex8FacePressure` | ✅ | 6 个面，按**初始构形**面积（死荷载） |
     /// | 自重 / 集中质量 | ✅ | 按初始体积 `ρV₀`（`density > 0`） |
-    /// | 温度 / 材料非线性 | ❌ | 温度用 `hex8`，材料非线性用 `Hex8J2`（P5b） |
+    /// | 温度 / 材料非线性 | ❌ | 温度用 `hex8`；材料非线性用 `hex8_j2`（P5.2b） |
     /// | 模态 / 屈曲 / P-Δ / 时程 / 施工阶段 | ❌ | 入口显式 `NOT_IMPLEMENTED` |
     ///
     /// ## 为什么必须用 `hex8_tl` 而不是线性 `hex8`
@@ -915,7 +915,67 @@ impl FemModel {
             .map_err(to_js_error)
     }
 
-    /// **恢复所有实体单元（hex8 / tet4）的应力**（P5.1）。
+    /// 添加**J2 弹塑性六面体 `hex8_j2`**（8 节点，2×2×2 Gauss，小应变材料非线性；
+    /// P5.2b）。
+    ///
+    /// ## 结点顺序（与 `hex8` / `hex8_tl` 完全一致）
+    ///
+    /// 同 [`Self::add_hex8`]：底面 `1-2-3-4` 自底面外法向看逆时针，顶面
+    /// `5-6-7-8` 与底面同名结点一一对应。
+    ///
+    /// ## 能力边界（P5.2b）
+    ///
+    /// | 能力 | hex8_j2 | 说明 |
+    /// |---|---|---|
+    /// | 非线性静力 `solveNonlinear` | ✅ | Newton + 载荷增量；每步 commit/rollback 塑性状态 |
+    /// | 增量非线性 `solveNonlinearIncremental` | ✅ | 循环加载必须用它（见 [`Self::solve_nonlinear_incremental`]） |
+    /// | 弧长法 `solveArcLength` | ✅ | 越过极限点跟踪完整路径 |
+    /// | 应力恢复 `solidStresses` | ✅ | 已提交塑性状态的 σ[6] + von Mises + `equivalentPlasticStrain` |
+    /// | 线性静力 / 模态 / 屈曲 / P-Δ / 时程 / 施工阶段 | ❌ | 入口显式 `NOT_IMPLEMENTED` 并点名 `hex8_j2` |
+    /// | 与 `hex8_tl` 混用 | ❌ | 几何+材料耦合未实现，显式拒绝 |
+    /// | 面压力 / 温度 | ❌ | 无对应入口（需要时用 `hex8` / `hex8_tl` 的线性/几何路径） |
+    /// | 自重 / 集中质量 | ✅ | `density > 0` 时按初始体积 `ρV/8`/结点 |
+    ///
+    /// ## 材料参数（单位）
+    ///
+    /// * `e` —— 弹性模量 `E`（Pa）；
+    /// * `nu` —— 泊松比 `ν`（−1 < ν < 0.5）；
+    /// * `fy` —— **初始屈服应力**（Pa，von Mises，> 0）；
+    /// * `h` —— **等向硬化模量** `H`（Pa，省略 = 0 = 理想塑性；硬化比 = `H/E`）；
+    /// * `density` —— 质量密度（kg/m³，省略 = 0 = 无质量）。
+    ///
+    /// 屈服函数：`q ≤ fy + H·εp`（`q` = von Mises 等效应力，`εp` = 等效塑性应变）。
+    /// 只支持**各向同性线性硬化**；随动硬化/混合硬化未实现（见
+    /// `docs/solid-elements.md` §9）。
+    ///
+    /// ## 用法
+    ///
+    /// ```js
+    /// m.addHex8J2(1, [1,2,3,4,5,6,7,8], 200e9, 0.3, 235e6, 2e9, 7850.0);
+    /// const r = m.solveNonlinear(10, 30, 1e-8);
+    /// const stresses = m.solidStresses(r.displacements);
+    /// // stresses[0].points[0].equivalentPlasticStrain >= 0
+    /// ```
+    #[wasm_bindgen(js_name = addHex8J2)]
+    pub fn add_hex8_j2(
+        &mut self,
+        id: u32,
+        nodes: &[u32],
+        e: f64,
+        nu: f64,
+        fy: f64,
+        h: Option<f64>,
+        density: Option<f64>,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        let n: [u32; 8] = nodes
+            .try_into()
+            .map_err(|_| wasm_bindgen::JsError::new("[INVALID_MODEL] addHex8J2 需要 8 个节点"))?;
+        self.inner
+            .add_hex8_j2_with_density(id, n, e, nu, fy, h.unwrap_or(0.0), density.unwrap_or(0.0))
+            .map_err(to_js_error)
+    }
+
+    /// **恢复所有实体单元（hex8 / tet4 / hex8_j2）的应力**（P5.1 / P5.2b）。
     ///
     /// `disp` 是 [`Self::solve_static`] / [`Self::solve_static_with_gravity`] 等
     /// 线性静力结果的 `displacements`（长度必须 = 模型总自由度数；否则
@@ -927,14 +987,16 @@ impl FemModel {
     /// const list = m.solidStresses(r.displacements);
     /// // list[i] = {
     /// //   element: 1,                 // 单元编号
-    /// //   kind: "hex8",               // "hex8" | "tet4"
+    /// //   kind: "hex8",               // "hex8" | "tet4" | "hex8_j2"
     /// //   points: [                   // 积分点
-    /// //     { xi, eta, zeta,          // 参数坐标（hex8 ∈ [-1,1]；
+    /// //     { xi, eta, zeta,          // 参数坐标（hex8 系 ∈ [-1,1]；
     /// //       sigma: [σxx,σyy,σzz,τxy,τyz,τzx], // Pa，拉为正
-    /// //       vonMises },             // Pa
+    /// //       vonMises,               // Pa
+    /// //       equivalentPlasticStrain, // εp（无量纲）；线弹性单元为 null
+    /// //       plastic },              // εp > 0；线弹性单元 false
     /// //     ...
     /// //   ],
-    /// //   centroid: { xi:0, eta:0, zeta:0, sigma, vonMises }, // 参数原点代表值
+    /// //   centroid: { xi:0, eta:0, zeta:0, sigma, vonMises, equivalentPlasticStrain, plastic },
     /// // };
     /// ```
     ///
@@ -943,7 +1005,12 @@ impl FemModel {
     /// * `hex8`：`points.length === 8`，`2×2×2` Gauss（**与刚度积分同一套点与
     ///   顺序**），非均匀应力下逐点不同；
     /// * `tet4`：`points.length === 1`，常应变，参数坐标取体积重心
-    ///   `(1/4, 1/4, 1/4)`。
+    ///   `(1/4, 1/4, 1/4)`；
+    /// * `hex8_j2`：`points.length === 8`（同一套 2×2×2 Gauss），但 σ 来自
+    ///   **已提交塑性状态**的返回映射（不是弹性预测 `D·ε`），并带
+    ///   `equivalentPlasticStrain` / `plastic`。`disp` 必须是
+    ///   `solveNonlinear` / `solveNonlinearIncremental` / `solveArcLength` 的
+    ///   **收敛位移**（塑性应力路径相关，传别的位移是从已提交状态出发的增量预测）。
     ///
     /// `centroid` 是**另在参数原点 `(0,0,0)` 计算**的代表应力点；tet4 因常应变
     /// 与积分点值相同。
@@ -3632,6 +3699,18 @@ fn solid_stress_point_to_js(
     }
     js_set(&obj, "sigma", sigma.as_ref())?;
     js_set(&obj, "vonMises", &JsValue::from_f64(p.von_mises))?;
+    // P5.2b：塑性内变量。线弹性单元（hex8/tet4）没有内变量 → null / false；
+    // hex8_j2 输出等效塑性应变，`plastic = εp > 0`（弹性点 vs 已屈服点）。
+    match p.equivalent_plastic_strain {
+        Some(ep) => {
+            js_set(&obj, "equivalentPlasticStrain", &JsValue::from_f64(ep))?;
+            js_set(&obj, "plastic", &JsValue::from_bool(ep > 0.0))?;
+        }
+        None => {
+            js_set(&obj, "equivalentPlasticStrain", &JsValue::NULL)?;
+            js_set(&obj, "plastic", &JsValue::from_bool(false))?;
+        }
+    }
     Ok(obj.into())
 }
 
@@ -4169,6 +4248,114 @@ mod tests {
             .as_f64()
             .unwrap();
         assert_eq!(cxi, 0.0);
+    }
+
+    /// **native 侧 P5.2b `addHex8J2` 绑定冒烟**（`cargo test -p fem-wasm`）：
+    ///
+    /// * `addHex8J2` 的材料参数（E/ν/fy/H/density）正确映射到内核单元；
+    /// * 进入 `solveNonlinear` 收敛，`solidStresses` 给出 `equivalentPlasticStrain`；
+    /// * 线性静力 / 模态路径显式 `NOT_IMPLEMENTED` 并点名 `hex8_j2`；
+    /// * 与 `hex8_tl` 混用显式拒绝。
+    ///
+    /// 结果走 `fem_core` 直接入口（JS 数组只能在 wasm32 构造）；JS 侧端到端由
+    /// `scripts/smoke-solid-p52b.mjs` 验证。
+    #[test]
+    fn solid_p52b_bindings() {
+        use fem_core::nonlinear::{solve_static_nonlinear, NonlinearOptions};
+
+        let (e, nu, fy, h) = (200e9f64, 0.3f64, 235e6f64, 2e9f64);
+        let mut m = FemModel::new(3);
+        for (i, p) in [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+        ]
+        .iter()
+        .enumerate()
+        {
+            m.add_node(i as u32 + 1, p[0], p[1], p[2]).unwrap();
+        }
+        // h 与 density 是 Option，本用例显式给出；再建一个省略中间参数的用例。
+        m.add_hex8_j2(
+            1,
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+            e,
+            nu,
+            fy,
+            Some(h),
+            Some(7850.0),
+        )
+        .unwrap();
+        // 参数校验（fy ≤ 0 / 非 8 结点 → INVALID_MODEL）由核心入口覆盖
+        // （`Model::add_hex8_j2` 的早校验 + tests/solid_p52b.rs）；wasm 的
+        // `to_js_error` 在 native 上不能构造 JsError，所以这里不重复调用失败路径。
+
+        // 单轴位移控制：底面 z 固定 + 消刚体转动，顶面指定位移
+        for n in 1..=4u32 {
+            m.fix_node(n, &[2]).unwrap();
+        }
+        m.fix_node(1, &[0, 1]).unwrap();
+        m.fix_node(2, &[1]).unwrap();
+        m.fix_node(5, &[0, 1]).unwrap();
+        for n in 5..=8u32 {
+            m.prescribe_node(n, 2, 5.0e-3).unwrap();
+        }
+        let r = solve_static_nonlinear(
+            &m.inner,
+            &m.loads,
+            &NonlinearOptions {
+                load_steps: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(r.converged);
+        let s = m.inner.solid_stresses(&r.displacements).unwrap();
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].kind.as_str(), "hex8_j2");
+        let ep = s[0].points[0]
+            .equivalent_plastic_strain
+            .expect("hex8_j2 必须给出 εp");
+        let sigma = e * (fy + h * 5.0e-3) / (e + h);
+        let ep_expect = (sigma - fy) / h;
+        assert!(
+            (ep - ep_expect).abs() / ep_expect < 1e-3,
+            "εp = {ep:.6e}，期望 {ep_expect:.6e}"
+        );
+        assert!(
+            (s[0].points[0].sigma[2] - sigma).abs() / sigma < 1e-4,
+            "σzz = {:.6e}，期望 {sigma:.6e}",
+            s[0].points[0].sigma[2]
+        );
+
+        // 线性静力 / 模态显式拒绝并点名 hex8_j2
+        // （wasm 的 solveStatic 结果含 Float64Array，原生测试只能走内核入口）
+        let err = fem_core::analysis::solve_linear(&m.inner, &m.loads).unwrap_err();
+        assert_eq!(err.code(), "NOT_IMPLEMENTED");
+        assert!(err.to_string().contains("hex8_j2"), "{err}");
+        let err = fem_core::modal::solve_modal(&m.inner, &fem_core::modal::ModalOptions::default())
+            .unwrap_err();
+        assert!(err.to_string().contains("hex8_j2"), "{err}");
+
+        // 与 hex8_tl 混用显式拒绝
+        m.add_hex8_tl(2, &[1, 2, 3, 4, 5, 6, 7, 8], e, nu, 0.0)
+            .unwrap();
+        let err = solve_static_nonlinear(
+            &m.inner,
+            &m.loads,
+            &NonlinearOptions {
+                load_steps: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "NOT_IMPLEMENTED");
+        assert!(err.to_string().contains("hex8_tl"), "{err}");
     }
 
     /// **native 侧 wasm 绑定冒烟**（`cargo test -p fem-wasm` 也会跑）：

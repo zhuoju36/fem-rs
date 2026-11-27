@@ -631,6 +631,10 @@ fn solve_static_nonlinear_impl(
     model.ensure_no_linear_plate_or_membrane("非线性静力")?;
     // P5.1：实体单元只交付线性静力 + 模态（几何非线性用 hex8_tl，P5.2）。
     model.ensure_no_solid("非线性静力")?;
+    // P5.2b：`hex8_tl`（几何非线性）与 `hex8_j2`（材料非线性）不能混用：
+    // 几何+材料耦合（有限变形弹塑性）未实现，两套运动学假设混在一个 Newton
+    // 里结果不可解释。
+    model.ensure_no_mixed_solid_nonlinearity("非线性静力")?;
 
     // 弹簧支座 + 位移约束的防御性断言（Model API 已双向拒绝，这里守住求解入口）
     check_spring_constraint_conflicts(model)?;

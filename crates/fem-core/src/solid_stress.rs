@@ -37,13 +37,24 @@
 //! * **von Mises**：
 //!   `σ_vm = √[½((σx−σy)²+(σy−σz)²+(σz−σx)²) + 3(τxy²+τyz²+τzx²)]`。
 //!
+//! ## 材料非线性实体（P5.2b）
+//!
+//! `hex8_j2`（J2 弹塑性，`Element::is_material_solid`）也走本入口，但它的应力
+//! **不是** `D·ε` 的弹性预测，而是用**已提交塑性状态**做的返回映射
+//! （见 [`crate::element::hex8_j2`] 模块文档"应力恢复"）：
+//!
+//! * 每个 [`SolidStressPoint`] 额外给出 `equivalent_plastic_strain`
+//!   （等效塑性应变 `εp`；弹性点为 `Some(0.0)`，线弹性单元为 `None`）；
+//! * 传入非线性求解的收敛位移时，应力与单元内力严格一致（逐位）；
+//! * 弹塑性应力**路径相关**：传入任意位移不构成"位移 ⇒ 应力"的单值映射。
+//!
 //! ## 错误（显式，不静默）
 //!
 //! * 位移向量长度 ≠ `Model::n_dofs()` → `DIMENSION_MISMATCH`；
 //! * 退化 Jacobian（零/负体积、结点顺序写反）→ `DEGENERATE_ELEMENT`，点名单元。
 //!
-//! 应力恢复**只**对 `Hex8` / `Tet4` 生效；模型里其它单元被忽略（不产生条目），
-//! 返回顺序 = `Model::elements` 顺序。
+//! 应力恢复**只**对 `Hex8` / `Tet4` / `Hex8J2` 生效；模型里其它单元被忽略
+//! （不产生条目），返回顺序 = `Model::elements` 顺序。
 
 use crate::element::continuum::{Hex8, Tet4, HEX_GAUSS8};
 use crate::element::ElemCtx;
@@ -58,6 +69,8 @@ pub enum SolidElementKind {
     Hex8,
     /// 4 节点常应变四面体（1 点）。
     Tet4,
+    /// 8 节点六面体 **J2 弹塑性**（2×2×2 Gauss；状态相关，P5.2b）。
+    Hex8J2,
 }
 
 impl SolidElementKind {
@@ -66,6 +79,7 @@ impl SolidElementKind {
         match self {
             SolidElementKind::Hex8 => "hex8",
             SolidElementKind::Tet4 => "tet4",
+            SolidElementKind::Hex8J2 => "hex8_j2",
         }
     }
 }
@@ -89,6 +103,12 @@ pub struct SolidStressPoint {
     pub sigma: [f64; 6],
     /// von Mises 等效应力（Pa）。
     pub von_mises: f64,
+    /// **等效塑性应变** `εp`（无量纲）。
+    ///
+    /// * `None` —— 该单元类型没有塑性内变量（线弹性 `hex8` / `tet4`）；
+    /// * `Some(0.0)` —— 弹塑性单元（`hex8_j2`）但该点仍处于弹性状态；
+    /// * `Some(εp > 0)` —— 该点已屈服（`σ_vm = fy + H·εp`，等向硬化）。
+    pub equivalent_plastic_strain: Option<f64>,
 }
 
 /// 一个实体单元的应力恢复结果。
@@ -153,6 +173,7 @@ pub(crate) fn hex8_stress(hex: &Hex8, ctx: &ElemCtx) -> Result<SolidElementStres
             zeta,
             sigma,
             von_mises: von_mises(&sigma),
+            equivalent_plastic_strain: None,
         });
     }
     let (b0, _det) = hex.b_matrix(ctx, 0.0, 0.0, 0.0)?;
@@ -163,6 +184,7 @@ pub(crate) fn hex8_stress(hex: &Hex8, ctx: &ElemCtx) -> Result<SolidElementStres
         zeta: 0.0,
         sigma: sigma0,
         von_mises: von_mises(&sigma0),
+        equivalent_plastic_strain: None,
     };
     Ok(SolidElementStress {
         element: hex.id,
@@ -197,6 +219,7 @@ pub(crate) fn tet4_stress(tet: &Tet4, ctx: &ElemCtx) -> Result<SolidElementStres
             zeta: 0.25,
             sigma,
             von_mises: vm,
+            equivalent_plastic_strain: None,
         }],
         centroid: SolidStressPoint {
             xi: 0.0,
@@ -204,12 +227,13 @@ pub(crate) fn tet4_stress(tet: &Tet4, ctx: &ElemCtx) -> Result<SolidElementStres
             zeta: 0.0,
             sigma,
             von_mises: vm,
+            equivalent_plastic_strain: None,
         },
     })
 }
 
 impl Model {
-    /// 由**全局位移**恢复所有实体单元（`Hex8` / `Tet4`）的应力。
+    /// 由**全局位移**恢复所有实体单元（`Hex8` / `Tet4` / `Hex8J2`）的应力。
     ///
     /// 返回顺序 = [`Model::elements`] 顺序，只包含实体单元（其它单元被跳过）。
     /// 位移长度必须等于 [`Model::n_dofs`]；长度不符 / 单元退化显式报错。
@@ -225,7 +249,8 @@ impl Model {
     /// }
     /// ```
     ///
-    /// 分量顺序与单位见模块文档；拉为正。
+    /// 分量顺序与单位见模块文档；拉为正。`Hex8J2` 用**已提交塑性状态**做返回
+    /// 映射（不是弹性预测），并带出 `equivalent_plastic_strain`。
     pub fn solid_stresses(&self, u: &[f64]) -> Result<Vec<SolidElementStress>> {
         let n = self.n_dofs();
         if u.len() != n {

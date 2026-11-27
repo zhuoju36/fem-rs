@@ -346,6 +346,9 @@ pub fn solve_influence_lines_with_stats(
     // 加载位置与响应自由度都按**全局**自由度定义，局部基会改变"在哪个自由度上加
     // 单位荷载"的可解释性 —— fail-closed，显式拒绝。
     crate::analysis::ensure_no_node_axes(model)?;
+    // P5.2b：材料非线性实体（hex8_j2）需要 Newton + 塑性状态机；影响线是**线性**
+    // 静力（叠加原理），屈服后叠加不再成立 —— 显式拒绝，不静默按线弹性算。
+    model.ensure_no_material_solid("影响线（线性静力）")?;
     validate_path(model, &request.path, request.comp)?;
     check_finite(request.sign, &[])?;
     let resolved = resolve_responses(model, &request.responses)?;
@@ -398,6 +401,8 @@ pub fn solve_moving_envelope_with_stats(
 ) -> Result<(MovingLoadEnvelope, SolveStats)> {
     // 结点局部坐标轴目前只支持线性静力：同影响线，显式拒绝（fail-closed）。
     crate::analysis::ensure_no_node_axes(model)?;
+    // P5.2b：同影响线 —— 材料非线性实体不在线性叠加路径上。
+    model.ensure_no_material_solid("移动荷载包络（线性静力）")?;
     validate_path(model, &request.path, request.comp)?;
     if request.convoy.is_empty() {
         return Err(FemError::Invalid(
