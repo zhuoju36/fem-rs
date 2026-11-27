@@ -165,6 +165,11 @@ pub struct ModalResult {
     /// 自由度在模态里不作为未知量，其上质量随自由度一起消去（零刚度 + 有质量
     /// 是无限频率方向，本就不参与有限模态）。
     pub auto_constrained: Vec<usize>,
+    /// **P4.2 自动生成的结点局部基**（倾斜纯板/纯膜；轴对齐/无板模型为空）。
+    ///
+    /// 与 [`ModalResult::auto_constrained`] 配套；`modes` 已**旋回全局**，
+    /// 这里只为解释约束分量的方向。
+    pub auto_local_axes: Vec<crate::analysis::AutoLocalAxis>,
 }
 
 /// 对称矩阵 Jacobi 特征分解（小规模 `p×p`，确定性）。
@@ -247,6 +252,10 @@ pub fn solve_modal(model: &Model, opts: &ModalOptions) -> Result<ModalResult> {
     // 没有 TL 一致质量/TL 刚度线性化的语义，预应力模态也未实现。线性
     // hex8/tet4 的模态（P5.1）不受影响。
     model.ensure_no_geometric_solid("模态分析")?;
+    // P4.2：**共旋**板/膜（plate4_corotational / membrane4_corotational）只接入
+    // 几何非线性（非线性静力 / 弧长），模态从未实现（没有预应力/切线刚度语义）。
+    // 线性 plate4/membrane4 的模态不受影响。
+    model.ensure_no_corotational_plate_or_membrane("模态分析")?;
     let asm = crate::analysis::assemble_for_modal(model)?;
     let nf = asm.n_free;
     if nf == 0 {
@@ -385,6 +394,14 @@ pub fn solve_modal(model: &Model, opts: &ModalOptions) -> Result<ModalResult> {
         }
         modes.push(full);
     }
+    // P4.2：倾斜纯板/纯膜方程组建在**自动结点局部基**上，振型是局部系的；
+    // 结果契约是全局分量 ⇒ 逐结点旋回全局（`u_global = Rᵀ·u_local`）。
+    // 无自动基（轴对齐/无板）时 `rot` 全 `None`，该分支不进入，振型逐位不变。
+    if asm.rot.iter().any(|r| r.is_some()) {
+        for mode in modes.iter_mut() {
+            *mode = crate::analysis::rotate_dof_to_global(&asm.rot, model.ndf, mode);
+        }
+    }
     let frequencies: Vec<f64> = lambda
         .iter()
         .map(|&l| l.max(0.0).sqrt() / (2.0 * std::f64::consts::PI))
@@ -406,13 +423,20 @@ pub fn solve_modal(model: &Model, opts: &ModalOptions) -> Result<ModalResult> {
         participation,
         total_ms: t0.elapsed().as_secs_f64() * 1e3,
         auto_constrained: asm.auto_constrained.clone(),
+        auto_local_axes: asm.auto_local_axes.clone(),
     })
 }
 
 /// 由质量归一化振型（自由自由度向量）计算参与系数与有效模态质量。
 ///
-/// `modes_free[k][i]` 是第 `k` 阶振型在自由自由度 `i` 上的分量；
-/// 方向 `d` 取全局自由度分量 `d`（见模块文档“方向与分量的对应”）。
+/// `modes_free[k][i]` 是第 `k` 阶振型在自由自由度 `i` 上的分量；方向 `d` 取
+/// 全局自由度分量 `d`（见模块文档“方向与分量的对应”）。
+///
+/// **P4.2 倾斜纯板/纯膜**：传给本函数的振型是**方程基**（自动结点局部基）下的
+/// 分量。方向影响向量 `r_d`（全局单位平动 `e_d`）在局部基下是
+/// `r_local = R·e_d`，所以方向分量取 `R[comp][d]`。这等价于"先把振型旋回
+/// 全局再与全局 `r_d` 做内积"，但避免额外的全局向量构造。轴对齐/无旋转时
+/// `R = I`：`R[comp][d]` 恰为 `1.0`/`0.0`，与旧公式**逐位相同**。
 fn compute_participation(
     ndf: usize,
     asm: &ModalAssembly,
@@ -421,12 +445,29 @@ fn compute_participation(
     let n = asm.n_free;
     let n_modes = modes_free.len();
 
+    // 自由度 i 的局部方向分量 `(R·e_d)[comp]`：无旋转时就是 1/0。
+    let dir_comp = |i: usize, d: usize| -> f64 {
+        let gi = asm.free_global[i];
+        let pos = gi / ndf;
+        let comp = gi % ndf;
+        match &asm.rot[pos] {
+            None => {
+                if comp == d {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            Some(m) => m[comp * ndf + d],
+        }
+    };
+
     // 各方向总质量：只统计自由自由度，且与参与系数用同一份质量
     let mut total_mass = vec![0.0f64; N_DIRECTIONS];
     for i in 0..n {
-        let comp = asm.free_global[i] % ndf;
-        if comp < N_DIRECTIONS {
-            total_mass[comp] += asm.mass[i];
+        for d in 0..N_DIRECTIONS {
+            let r = dir_comp(i, d);
+            total_mass[d] += asm.mass[i] * r * r;
         }
     }
 
@@ -439,11 +480,12 @@ fn compute_participation(
             m_j += asm.mass[i] * phi[i] * phi[i];
         }
         for d in 0..N_DIRECTIONS {
-            // Γ = φᵀ M r_d（r_d 在分量 d 上为 1）
+            // Γ = φᵀ M r_d（r_d = 全局单位平动，局部基下分量见 `dir_comp`）
             let mut g = 0.0;
             for i in 0..n {
-                if asm.free_global[i] % ndf == d {
-                    g += asm.mass[i] * phi[i];
+                let r = dir_comp(i, d);
+                if r != 0.0 {
+                    g += asm.mass[i] * phi[i] * r;
                 }
             }
             let factor = if m_j > 0.0 { g / m_j } else { 0.0 };
@@ -481,8 +523,16 @@ pub struct ModalAssembly {
     pub mass: Vec<f64>,
     /// 自由自由度 → 全局自由度
     pub free_global: Vec<usize>,
-    /// 被零刚度自动约束的全局自由度（P4.1 纯板/纯膜）
+    /// 被零刚度自动约束的全局自由度（P4.1/P4.2 纯板/纯膜）
     pub auto_constrained: Vec<usize>,
+    /// **P4.2 自动结点局部基**（倾斜纯板/纯膜；空 = 无旋转，路径与 P4.1 逐位一致）
+    pub auto_local_axes: Vec<crate::analysis::AutoLocalAxis>,
+    /// 逐结点旋转块（`ndf × ndf`，全局 → 局部）；全部 `None` 时不做任何旋转
+    pub rot: Vec<Option<Vec<f64>>>,
+    /// 全局自由度上的集中质量（旋转振型回全局后用同一份质量算参与系数）
+    pub mass_full: Vec<f64>,
+    /// 每结点自由度数
+    pub ndf: usize,
     /// 排序（`perm[new] = old`）
     pub perm: Vec<usize>,
 }

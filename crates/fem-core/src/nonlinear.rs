@@ -583,7 +583,7 @@ fn solve_static_nonlinear_impl(
     // 静力里实现 —— 显式拒绝（fail-closed），绝不静默按全局轴算错。
     crate::analysis::ensure_no_node_axes(model)?;
     // P4.1：纯板/纯膜只支持线性静力 + 模态（非线性需要共旋板/膜，P4.2）。
-    model.ensure_no_plate_or_membrane("非线性静力")?;
+    model.ensure_no_linear_plate_or_membrane("非线性静力")?;
     // P5.1：实体单元只交付线性静力 + 模态（几何非线性用 hex8_tl，P5.2）。
     model.ensure_no_solid("非线性静力")?;
 

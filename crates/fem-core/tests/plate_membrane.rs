@@ -14,7 +14,8 @@
 //! 11. 纯膜法向压力 / 纯板面内牵引 → INVALID_MODEL；
 //! 12. 温度分量规则 → INVALID_MODEL；
 //! 13. 自动约束：无荷载隐式固定、有荷载报错、混合节点不被过度约束；
-//! 14. 倾斜面拒绝（含法向 (1,1,1)/√3 反例）；
+//! 14. 倾斜面：P4.2 起**支持**（方向约束见 `plate_membrane_inclined.rs`），
+//!     翘曲面仍拒绝；
 //! 15. shell4 默认路径与显式 `Shell` 行为逐位一致（`to_bits`）。
 //!
 //! 所有模型都只依赖内核：纯板/纯膜**不再显式约束**被抑制的 u/v/θz 或
@@ -763,9 +764,14 @@ fn illegal_temperature_components_are_rejected() {
     Element::set_temperature(&mut m, 10.0, 0.0).unwrap();
 }
 
-/// **基准 14**：倾斜面显式拒绝（含法向 `(1,1,1)/√3` 反例）。
+/// **基准 14（P4.2 修订）**：倾斜平面**已支持**；翘曲面仍显式拒绝。
+///
+/// P4.1 曾拒绝倾斜面（零对角判据不成立）。P4.2 为倾斜纯板/纯膜的结点自动生成
+/// 局部基，把零刚度判定移到局部基下，于是法向 `(1,1,1)/√3` 的平面四边形可以
+/// 装配、求解。倾斜面的完整验收（挠度/频率/膜面内/冲突/拒绝）在
+/// `tests/plate_membrane_inclined.rs`。
 #[test]
-fn inclined_surface_is_rejected() {
+fn inclined_surface_is_supported_but_warped_is_rejected() {
     let s = 1.0 / 3.0f64.sqrt();
     let n = [s, s, s];
     let e1 = {
@@ -797,22 +803,32 @@ fn inclined_surface_is_rejected() {
         } else {
             Box::new(Plate4::new(1, [1, 2, 3, 4], 200e9, 0.3, 0.1))
         };
-        let err = model.add_element(el).unwrap_err();
-        assert_eq!(
-            err.code(),
-            "INCLINED_SURFACE_NOT_SUPPORTED",
-            "错误码：{err:?}"
-        );
-        assert!(
-            err.to_string().contains("法向不沿全局轴"),
-            "倾斜面错误消息：{err}"
-        );
+        model
+            .add_element(el)
+            .expect("P4.2：倾斜平面四边形应可装配");
         println!(
-            "benchmark 14: {} inclined rejected -> {}",
-            if membrane { "membrane4" } else { "plate4" },
-            err.code()
+            "benchmark 14: {} inclined plane accepted (P4.2)",
+            if membrane { "membrane4" } else { "plate4" }
         );
     }
+
+    // 翘曲面仍拒绝（纯板/纯膜的方向约束只对平面有定义）
+    let mut w = Model::new(6);
+    let warped = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.4],
+        [0.0, 1.0, 0.0],
+    ];
+    for (i, xyz) in warped.iter().enumerate() {
+        w.add_node(i as u32 + 1, *xyz).unwrap();
+    }
+    let err = w
+        .add_element(Box::new(Plate4::new(1, [1, 2, 3, 4], 200e9, 0.3, 0.1)))
+        .unwrap_err();
+    assert_eq!(err.code(), "INCLINED_SURFACE_NOT_SUPPORTED", "{err}");
+    assert!(err.to_string().contains("不是平面四边形"), "{err}");
+    println!("benchmark 14: warped plate rejected -> {}", err.code());
 }
 
 /// **基准 15**：`shell4` 默认路径与显式 `Shell` 行为逐位一致（`to_bits`）。

@@ -282,6 +282,24 @@ fn shape_q4(xi: f64, eta: f64) -> ([f64; 4], [f64; 4], [f64; 4]) {
     (n, dxi, deta)
 }
 
+/// 法向是否沿全局轴（纯板/纯膜的轴对齐判据）：返回轴号 `0/1/2`。
+///
+/// 判据：主分量 `|e_k| ≥ 1 − 1e-9` 且其余分量 `|e_j| ≤ 1e-9`。
+/// 轴对齐时零刚度自由度精确落在全局分量上（P4.1 路径）；否则需要
+/// 自动结点局部基（P4.2 路径）。两处必须用**同一判据**，否则"是否需要自动基"
+/// 与"抑制分量按哪套基解释"会不一致。
+pub fn axis_aligned_normal(e3: [f64; 3]) -> Option<usize> {
+    for (k, &ek) in e3.iter().enumerate() {
+        if ek.abs() < 1.0 - AXIS_ALIGN_TOL {
+            continue;
+        }
+        if (0..3).all(|j| j == k || e3[j].abs() <= AXIS_ALIGN_TOL) {
+            return Some(k);
+        }
+    }
+    None
+}
+
 /// 平壳单元。
 #[derive(Debug, Clone)]
 pub struct Shell4 {
@@ -721,97 +739,104 @@ impl Shell4 {
         [c, c * self.nu, 0.0, c * self.nu, c, 0.0, 0.0, 0.0, c * g]
     }
 
-    /// **P4.1 轴对齐平面校验**：返回法向对应的全局轴 `0/1/2`。
+    /// **P4.1/P4.2 纯板/纯膜的平面几何校验**：返回法向对应的**全局轴**。
     ///
-    /// * 完整壳（[`ShellBehavior::Shell`]）：返回 `None`，不做任何检查（既有行为
-    ///   逐位不变，倾斜壳继续支持）；
-    /// * 纯板/纯膜：法向 `e3` 必须沿 `±X/±Y/±Z`（非主分量 `≤ 1e-9`），且
-    ///   `|e1·e3| ≤ 1e-9`（平面四边形）。否则显式报
-    ///   [`FemError::InclinedSurface`]（`INCLINED_SURFACE_NOT_SUPPORTED`）。
+    /// 返回值语义：
     ///
-    /// 为什么纯板/纯膜必须轴对齐：被抑制的局部自由度只有精确落在确定的全局
-    /// 分量上，"对角为零"才是零刚度的充分判据；倾斜面的对角不为零但平移块
-    /// 秩亏（ADR-0029 §1.3），零对角自动约束抓不到零能方向。
-    fn p4_axis(&self, r: &[[f64; 3]; 3]) -> Result<Option<usize>> {
+    /// * 完整壳（[`ShellBehavior::Shell`]）：`None`，不做任何检查（既有行为
+    ///   逐位不变，倾斜/翘曲壳继续支持）；
+    /// * 纯板/纯膜 + **轴对齐平面**：`Some(axis)`（法向沿 `±X/±Y/±Z`，
+    ///   非主分量 `≤ 1e-9`）—— 零刚度子空间精确落在全局分量上，P4.1 的
+    ///   "零对角自动约束"直接生效；
+    /// * 纯板/纯膜 + **倾斜平面**（P4.2）：`None` —— 零刚度子空间是倾斜方向，
+    ///   由装配层为结点**自动生成局部基**后在局部基下判定（见
+    ///   [`crate::analysis`] 的自动结点局部基）。
+    ///
+    /// 两种行为都要求**平面四边形**（`|e1·e3| ≤ 1e-9`）；翘曲面显式报
+    /// [`FemError::InclinedSurface`]（`INCLINED_SURFACE_NOT_SUPPORTED`）——
+    /// 纯板/纯膜的方向约束只对平面有定义，翘曲面请用 `shell4` 或细分网格。
+    fn p4_geometry(&self, r: &[[f64; 3]; 3]) -> Result<Option<usize>> {
         if !self.behavior.is_pure() {
             return Ok(None);
         }
         let e3 = r[2];
-        let mut axis: Option<usize> = None;
-        for (k, &ek) in e3.iter().enumerate() {
-            let mut ok = ek.abs() >= 1.0 - AXIS_ALIGN_TOL;
-            for (j, &ej) in e3.iter().enumerate() {
-                if j != k && ej.abs() > AXIS_ALIGN_TOL {
-                    ok = false;
-                }
-            }
-            if ok {
-                axis = Some(k);
-                break;
-            }
-        }
-        let Some(axis) = axis else {
-            return Err(FemError::InclinedSurface(format!(
-                "{} {} 的法向不沿全局轴：e3 = ({:.6e}, {:.6e}, {:.6e})，\
-                 非主分量必须 ≤ {AXIS_ALIGN_TOL:.0e}。P4.1 的纯板/纯膜只支持\
-                 法向沿 ±X/±Y/±Z 的轴对齐面；倾斜面需要方向约束（结点局部轴/MPC），\
-                 归 P4.2。请改用 shell4（完整壳，支持倾斜面），或把面转成轴对齐",
-                self.behavior.label(),
-                self.id,
-                e3[0],
-                e3[1],
-                e3[2]
-            )));
-        };
-        // 平面性：纯板/纯膜按"零刚度子空间精确落在全局分量上"判定，翘曲面
-        // 的 e1 有法向分量，不满足。完整壳的翘曲理想化不在这里管。
+        // 平面性：纯板/纯膜的零刚度子空间必须是一个平面内的固定方向。
         let dot = e3[0] * r[0][0] + e3[1] * r[0][1] + e3[2] * r[0][2];
         if dot.abs() > AXIS_ALIGN_TOL {
             return Err(FemError::InclinedSurface(format!(
                 "{} {} 不是平面四边形（|e1·e3| = {:.6e} > {AXIS_ALIGN_TOL:.0e}）：\
-                 P4.1 的纯板/纯膜只支持轴对齐平面；翘曲面请用 shell4 或细分网格，\
-                 倾斜/曲面方向约束归 P4.2",
+                 纯板/纯膜只支持**平面**（P4.2 的方向约束按面法向生成结点局部基，\
+                 对翘曲面没有定义）。翘曲面请用 shell4（完整壳）或细分网格",
                 self.behavior.label(),
                 self.id,
                 dot.abs()
             )));
         }
-        Ok(Some(axis))
+        Ok(axis_aligned_normal(r[2]))
     }
 
-    /// **轴对齐时被抑制的全局自由度分量**（长度 0 = 完整壳）。
+    /// **P4.2 面局部基**（纯板/纯膜）：行 = 单元局部轴在全局中的方向。
     ///
-    /// 纯板：面内两个平动分量 + 绕法向的转动；纯膜：法向平动 + 三个转动。
-    /// 映射规则见 ADR-0029 §2.2；面内 `e1/e2` 任意时，被抑制的是**整个面内
-    /// 平动子空间**（纯板）或**整个转动子空间**（纯膜），所以按全局轴取分量。
+    /// 装配层用它为倾斜纯板/纯膜的结点**自动生成局部基**（并检测同一结点上
+    /// 多个不同法向的面之间的冲突）。完整壳返回 `None`：壳有完整刚度，
+    /// 不需要方向约束。
+    pub fn face_frame(&self, ctx: &ElemCtx) -> Result<Option<[[f64; 3]; 3]>> {
+        if !self.behavior.is_pure() {
+            return Ok(None);
+        }
+        let (_, r) = self.local_frame(ctx)?;
+        // 仍校验平面性：翘曲面没有方向约束的定义。
+        self.p4_geometry(&r)?;
+        Ok(Some(r))
+    }
+
+    /// **被抑制的自由度分量**（长度 0 = 完整壳）。
+    ///
+    /// 返回的分量按**结点局部基**解释：
+    ///
+    /// * 轴对齐面（P4.1）：结点没有自动局部基（局部基 = 全局轴），因此分量号
+    ///   就是全局分量号 —— 映射规则见 ADR-0029 §2.2：纯板取面内两个平动
+    ///   `(0..3)\{axis}` + 绕法向转动 `3+axis`；纯膜取法向平动 `axis` +
+    ///   三个转动 `3,4,5`；
+    /// * 倾斜面（P4.2）：装配层为该结点自动生成局部基（法向 = 面法向），
+    ///   被抑制的是**局部**分量 —— 纯板 `u,v,θz`（`0,1,5`）、纯膜
+    ///   `w,θx,θy,θz`（`2,3,4,5`）。面内 `e1/e2` 任意旋转不改变这两个集合
+    ///   （纯板是"整个面内平动子空间 + 绕法向转动"，纯膜是"法向平动 + 整个
+    ///   转动子空间"），所以同一法向的不同单元给出相同集合。
     ///
     /// 供装配层的零刚度自动约束使用；完整壳返回空（不改变既有语义）。
-    ///
-    /// `ndf` 是 [`Element::suppressed_global_comps`] 的模型级参数；纯板/纯膜
-    /// 只支持 `ndf == 6`，这里**忽略**它（返回值与 P4.1 逐位相同）。
     pub fn suppressed_global_comps(&self, ctx: &ElemCtx, _ndf: usize) -> Result<Vec<usize>> {
-        let (_, r) = self.local_frame(ctx)?;
-        let Some(axis) = self.p4_axis(&r)? else {
+        if !self.behavior.is_pure() {
             return Ok(Vec::new());
-        };
-        let mut out: Vec<usize> = match self.behavior {
-            ShellBehavior::Shell => unreachable!("p4_axis 对 Shell 返回 None"),
-            ShellBehavior::Plate => (0..3).filter(|&k| k != axis).collect(),
-            ShellBehavior::Membrane => vec![axis],
-        };
-        if self.behavior == ShellBehavior::Plate {
-            out.push(3 + axis);
-        } else {
-            out.extend_from_slice(&[3, 4, 5]);
         }
-        out.sort_unstable();
-        debug_assert_eq!(out.len(), self.behavior.suppressed_local().len());
-        Ok(out)
+        let (_, r) = self.local_frame(ctx)?;
+        match self.p4_geometry(&r)? {
+            // 轴对齐面（P4.1）：结点无自动局部基，返回全局分量号，P4.1 逐位不变。
+            Some(axis) => {
+                let mut out: Vec<usize> = match self.behavior {
+                    ShellBehavior::Shell => unreachable!("is_pure 已排除完整壳"),
+                    ShellBehavior::Plate => (0..3).filter(|&k| k != axis).collect(),
+                    ShellBehavior::Membrane => vec![axis],
+                };
+                if self.behavior == ShellBehavior::Plate {
+                    out.push(3 + axis);
+                } else {
+                    out.extend_from_slice(&[3, 4, 5]);
+                }
+                out.sort_unstable();
+                debug_assert_eq!(out.len(), self.behavior.suppressed_local().len());
+                Ok(out)
+            }
+            // 倾斜面（P4.2）：分量号在**结点自动局部基**下解释（局部 `u,v,θz` /
+            // `w,θx,θy,θz`）。面内 e1/e2 任意旋转不改变这两个集合。
+            None => Ok(self.behavior.suppressed_local().to_vec()),
+        }
     }
 
-    /// 是否属于 P4.1 的纯板/纯膜（非完整壳）。
+    /// 是否属于 P4.1/P4.2 的纯板/纯膜（非完整壳）。
     ///
-    /// 非线性/屈曲/时程等分析入口据此显式拒绝（P4.1 只交付线性静力 + 模态）。
+    /// 分析入口据此做能力门禁：线性纯板/纯膜只接入线性静力 + 模态；
+    /// 共旋版本（`is_corotational_plate_or_membrane`）另算。
     pub fn is_pure_behavior(&self) -> bool {
         self.behavior.is_pure()
     }
@@ -892,7 +917,8 @@ impl Shell4 {
     /// 局部 2D 坐标与面积。
     fn local_xy(&self, ctx: &ElemCtx) -> Result<([[f64; 2]; 4], [[f64; 3]; 3])> {
         let (_, r) = self.local_frame(ctx)?;
-        self.p4_axis(&r)?;
+        // 纯板/纯膜要求平面（倾斜平面由自动局部基处理）；完整壳不检查。
+        self.p4_geometry(&r)?;
         let mut lxy = [[0.0f64; 2]; 4];
         for i in 0..4 {
             let p = ctx.coords[i];
@@ -960,7 +986,7 @@ impl Shell4 {
             _ => return Ok(f),
         };
         let (_, r) = self.local_frame(ctx)?;
-        self.p4_axis(&r)?;
+        self.p4_geometry(&r)?;
         let e3 = r[2];
         for &gx in &[-GP, GP] {
             for &gy in &[-GP, GP] {
@@ -1198,7 +1224,12 @@ impl Element for Shell4 {
         self.is_pure_behavior()
     }
 
-    /// 纯板/纯膜在**加入模型时**早失败：`ndf` 必须是 6，且必须是轴对齐平面四边形。
+    fn face_frame(&self, ctx: &ElemCtx) -> Result<Option<[[f64; 3]; 3]>> {
+        self.face_frame(ctx)
+    }
+
+    /// 纯板/纯膜在**加入模型时**早失败：`ndf` 必须是 6，且必须是**平面**四边形
+    /// （倾斜平面可以，P4.2 由装配层自动生成结点局部基；翘曲面拒绝）。
     ///
     /// 完整壳不做任何检查（既有行为逐位不变）。
     fn validate_model(&self, model: &crate::model::Model) -> Result<()> {
@@ -1226,7 +1257,7 @@ impl Element for Shell4 {
             dof_index: &dofs,
         };
         let (_, r) = self.local_frame(&ctx)?;
-        self.p4_axis(&r)?;
+        self.p4_geometry(&r)?;
         self.check_load_support()?;
         self.check_temperature_components(self.dt_uniform, self.dt_gradient)?;
         Ok(())
@@ -1411,7 +1442,7 @@ impl Element for Shell4 {
             return Ok(f);
         }
         let (_, r) = self.local_frame(ctx)?;
-        self.p4_axis(&r)?;
+        self.p4_geometry(&r)?;
         // 面积（局部 2D 的 4 点 Gauss）
         let mut lxy = [[0.0f64; 2]; 4];
         for i in 0..4 {
@@ -1447,7 +1478,7 @@ impl Element for Shell4 {
             return Ok(m);
         }
         let (_, r) = self.local_frame(ctx)?;
-        self.p4_axis(&r)?;
+        self.p4_geometry(&r)?;
         let mut lxy = [[0.0f64; 2]; 4];
         for i in 0..4 {
             let p = ctx.coords[i];
