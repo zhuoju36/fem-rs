@@ -641,6 +641,24 @@ impl Model {
         el.set_temperature(dt_uniform, dt_gradient)
     }
 
+    /// 设置指定单元的**结点温度场**（面内非均匀温度，P4.2 能力边界入口）。
+    ///
+    /// 内核的温度荷载只有**单元级**两个标量（沿板厚均匀升温 `Δt` 与沿板厚梯度
+    /// `ΔT_g`，面内常数）。面内非均匀温度需要结点温度场/热单元/热-力耦合，
+    /// 当前未实现 —— 本方法**总是**返回 `NOT_IMPLEMENTED`（见
+    /// [`crate::element::Element::set_nodal_temperature`]），**不静默忽略**：
+    /// 建模层可据此把"面内非均匀温度"显式判为不支持，而不是悄悄退化成均匀升温。
+    ///
+    /// 错误：单元不存在 → `UNKNOWN_ELEMENT`；其余 → `NOT_IMPLEMENTED`。
+    pub fn set_element_nodal_temperature(&mut self, id: u32, temps: &[f64]) -> Result<()> {
+        let el = self
+            .elements
+            .iter_mut()
+            .find(|e| e.id() == id)
+            .ok_or(FemError::UnknownElement(id))?;
+        el.set_nodal_temperature(temps)
+    }
+
     /// 设置指定**实体单元**的面压力（`face` 从 1 开始，正沿该面外法向）。
     ///
     /// 语义见 [`Element::set_face_pressure`]；重复调用**覆盖**该面。
