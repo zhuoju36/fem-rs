@@ -803,9 +803,7 @@ fn inclined_surface_is_supported_but_warped_is_rejected() {
         } else {
             Box::new(Plate4::new(1, [1, 2, 3, 4], 200e9, 0.3, 0.1))
         };
-        model
-            .add_element(el)
-            .expect("P4.2：倾斜平面四边形应可装配");
+        model.add_element(el).expect("P4.2：倾斜平面四边形应可装配");
         println!(
             "benchmark 14: {} inclined plane accepted (P4.2)",
             if membrane { "membrane4" } else { "plate4" }

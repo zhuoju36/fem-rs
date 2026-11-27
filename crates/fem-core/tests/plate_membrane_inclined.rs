@@ -164,34 +164,12 @@ fn inclined_plate_deflection_matches_horizontal_reference() {
     let (n, l, t, e, nu, q) = (4usize, 10.0, 0.2, 200e9, 0.3, 1000.0);
     let rot = inclined_basis();
 
-    let h = square_model(
-        n,
-        l,
-        t,
-        e,
-        nu,
-        0.0,
-        Some(-q),
-        None,
-        false,
-        None,
-    );
+    let h = square_model(n, l, t, e, nu, 0.0, Some(-q), None, false, None);
     let mut hm = h.model;
     fix_normal_edges(&mut hm, n, h.id.as_ref());
     let rh = solve_linear(&hm, &Loads::new()).unwrap();
 
-    let inc = square_model(
-        n,
-        l,
-        t,
-        e,
-        nu,
-        0.0,
-        Some(-q),
-        None,
-        false,
-        Some(&rot),
-    );
+    let inc = square_model(n, l, t, e, nu, 0.0, Some(-q), None, false, Some(&rot));
     let mut im = inc.model;
     fix_normal_edges(&mut im, n, inc.id.as_ref());
     let ri = solve_linear(&im, &Loads::new()).unwrap();
@@ -203,7 +181,10 @@ fn inclined_plate_deflection_matches_horizontal_reference() {
         (n + 1) * (n + 1),
         "每个倾斜板结点的自动局部基都应登记"
     );
-    assert!(rh.auto_local_axes.is_empty(), "水平参照模型不应有自动局部基");
+    assert!(
+        rh.auto_local_axes.is_empty(),
+        "水平参照模型不应有自动局部基"
+    );
     // 自动局部基的法向 = 面法向
     let s = 1.0 / 3.0f64.sqrt();
     for a in &ri.auto_local_axes {
@@ -276,10 +257,7 @@ fn inclined_plate_modal_matches_horizontal_reference() {
             .max(mode0[node * 6].abs())
             .max(mode0[node * 6 + 1].abs());
     }
-    assert!(
-        global_xy > 0.0,
-        "倾斜板振型应旋回全局分量（非零 X/Y 分量）"
-    );
+    assert!(global_xy > 0.0, "倾斜板振型应旋回全局分量（非零 X/Y 分量）");
     println!(
         "inclined plate modal: f1 = {:.9} Hz (horizontal {:.9} Hz), 6 modes match",
         mi.frequencies[0], mh.frequencies[0]
@@ -304,18 +282,7 @@ fn inclined_membrane_in_plane_matches_horizontal_reference() {
     }
     let rh = solve_linear(&hm, &Loads::new()).unwrap();
 
-    let inc = square_model(
-        n,
-        l,
-        t,
-        e,
-        nu,
-        0.0,
-        None,
-        Some((q1, q2)),
-        true,
-        Some(&rot),
-    );
+    let inc = square_model(n, l, t, e, nu, 0.0, None, Some((q1, q2)), true, Some(&rot));
     let mut im = inc.model;
     for j in 0..=n {
         im.fix((inc.id)(0, j), &[0, 1]).unwrap();
@@ -388,12 +355,12 @@ fn conflicting_normals_at_shared_node_are_rejected() {
     // 1-2 是共享边；A 在 XY 平面（法向 +Z），B 是 A 绕 1-2 轴转 45° 的倾斜面
     // （法向 (0,-1,1)/√2）。两者都是平面四边形，但法向不同。
     let coords = [
-        [0.0, 0.0, 0.0],   // 1
-        [1.0, 0.0, 0.0],   // 2
-        [1.0, 1.0, 0.0],   // 3
-        [0.0, 1.0, 0.0],   // 4
-        [1.0, c45, c45],   // 5 = 3 绕 1-2 轴转 45°
-        [0.0, c45, c45],   // 6 = 4 绕 1-2 轴转 45°
+        [0.0, 0.0, 0.0], // 1
+        [1.0, 0.0, 0.0], // 2
+        [1.0, 1.0, 0.0], // 3
+        [0.0, 1.0, 0.0], // 4
+        [1.0, c45, c45], // 5 = 3 绕 1-2 轴转 45°
+        [0.0, c45, c45], // 6 = 4 绕 1-2 轴转 45°
     ];
     for (i, c) in coords.iter().enumerate() {
         model.add_node(i as u32 + 1, *c).unwrap();
@@ -472,10 +439,10 @@ fn axis_aligned_models_have_no_auto_basis() {
         }
     }
     let r = solve_linear(&model, &Loads::new()).unwrap();
-    assert!(
-        r.auto_local_axes.is_empty(),
-        "轴对齐模型不应生成自动局部基"
-    );
+    assert!(r.auto_local_axes.is_empty(), "轴对齐模型不应生成自动局部基");
     assert_eq!(r.auto_constrained.len(), 3 * 9);
-    println!("axis-aligned: auto_local_axes empty, auto = {}", r.auto_constrained.len());
+    println!(
+        "axis-aligned: auto_local_axes empty, auto = {}",
+        r.auto_constrained.len()
+    );
 }

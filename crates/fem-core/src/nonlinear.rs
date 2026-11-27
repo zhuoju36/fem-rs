@@ -82,9 +82,7 @@
 
 use web_time::Instant;
 
-use crate::analysis::{
-    add_spring_terms, check_spring_constraint_conflicts, spring_forces, ElementForces,
-};
+use crate::analysis::{add_spring_terms, check_spring_constraint_conflicts, ElementForces};
 use crate::assembly::CooAssembler;
 use crate::element::ElemCtx;
 use crate::error::{FemError, Result};
@@ -389,21 +387,56 @@ fn assemble_trial(
     u: &[f64],
     free: &[usize],
     free_of: &[usize],
+    rotation: &crate::analysis::NonlinearRotation,
 ) -> Result<TrialSystem> {
     let nf = free.len();
     let mut k = CooAssembler::new(nf);
     let mut fint = vec![0.0f64; nf];
     let mut noise_scale = 0.0f64;
+    // P4.2：`u` 是**方程基**（倾斜纯板/纯膜结点在自动局部基下）的位移；单元
+    // `tangent` 只认全局位移，所以先旋回全局。无自动基时直接借用 `u`。
+    let u_global_storage;
+    let u_global: &[f64] = if rotation.has_any {
+        u_global_storage = crate::analysis::rotate_dof_to_global(&rotation.rot, model.ndf, u);
+        &u_global_storage
+    } else {
+        u
+    };
     for el in &model.elements {
         let coords = model.element_coords(el.as_ref())?;
         let dof_index = model.element_dof_indices(el.as_ref())?;
         let ctx = ElemCtx {
             coords: &coords,
-            u,
+            u: u_global,
             dof_index: &dof_index,
         };
         el.set_trial(&ctx)?;
-        let (kl, fl) = el.tangent(&ctx)?;
+        let (kl_global, fl_global) = el.tangent(&ctx)?;
+        // 单元切线/内力旋到方程基（逐结点块对角变换；无自动基时为 `None`）。
+        let kl_rot = if rotation.has_any {
+            crate::analysis::rotate_element_stiffness(
+                model,
+                el.as_ref(),
+                &rotation.rot,
+                &kl_global,
+                dof_index.len(),
+            )?
+        } else {
+            None
+        };
+        let fl_rot = if rotation.has_any {
+            crate::analysis::rotate_element_vector(
+                model,
+                el.as_ref(),
+                &rotation.rot,
+                &fl_global,
+                dof_index.len(),
+            )?
+        } else {
+            None
+        };
+        let kl: &[f64] = kl_rot.as_deref().unwrap_or(&kl_global);
+        let fl: &[f64] = fl_rot.as_deref().unwrap_or(&fl_global);
         // ⚠️ 装配内力 = **K·u**：把单元 `tangent()` 扣掉的等效节点荷载加回来。
         //
         // trait 约定（`element/mod.rs`）：`tangent()` 返回 `f_int = K·u − f_equiv`，
@@ -416,7 +449,19 @@ fn assemble_trial(
         // **`f_equiv` 只允许出现在 RHS**：既不能在这里漏加，也不能从
         // [`external_load`] 里删掉（删掉会让分布荷载在第一个增量步就全额施加、
         // 破坏荷载路径）。详见 `docs/audit-nonlinear-load-double-counting.md`。
-        let f_equiv = el.nonlinear_equivalent_nodal_loads(&ctx)?;
+        let f_equiv_global = el.nonlinear_equivalent_nodal_loads(&ctx)?;
+        let f_equiv_rot = if rotation.has_any {
+            crate::analysis::rotate_element_vector(
+                model,
+                el.as_ref(),
+                &rotation.rot,
+                &f_equiv_global,
+                dof_index.len(),
+            )?
+        } else {
+            None
+        };
+        let f_equiv: &[f64] = f_equiv_rot.as_deref().unwrap_or(&f_equiv_global);
         let m = dof_index.len();
         // 单元自身尺度：几何尺寸 L_e 与位移幅值
         let mut l_e = 0.0f64;
@@ -433,7 +478,7 @@ fn assemble_trial(
         let mut u_e = 0.0f64;
         let mut k_e = 0.0f64;
         for a in 0..m {
-            u_e = u_e.max(u[dof_index[a]].abs());
+            u_e = u_e.max(u_global[dof_index[a]].abs());
             for b in 0..m {
                 k_e = k_e.max(kl[a * m + b].abs());
             }
@@ -590,6 +635,11 @@ fn solve_static_nonlinear_impl(
     // 弹簧支座 + 位移约束的防御性断言（Model API 已双向拒绝，这里守住求解入口）
     check_spring_constraint_conflicts(model)?;
 
+    // **P4.2 自动结点局部基**：倾斜纯板/纯膜（共旋版本）的零刚度方向不在全局轴上，
+    // Newton 方程组建在该基上（与线性静力同一套基）。无纯板/纯膜时 `has_any=false`，
+    // 整条旋转路径跳过、数值与旧实现**逐位相同**。
+    let rotation = crate::analysis::nonlinear_rotation(model)?;
+
     // ---------- 自由度分类 ----------
     // 混合释放（Conflict = 同一节点部分单元释放、部分未释放）是线性静力的
     // 合法铰接节点，但本路径的自由度分类只处理 Active/Released：显式拒绝，
@@ -597,12 +647,32 @@ fn solve_static_nonlinear_impl(
     model.reject_mixed_release("非线性静力")?;
     model.check_release_mechanisms()?;
     let states = model.dof_states()?;
+
+    // 外荷载（全局分量）先算：零刚度自动约束的"荷载无传力路径"检查要用它。
+    let ext = external_load(model, loads)?;
+    // `f_ext_all` = 残差 RHS 用的总外荷载 `f_applied + f_equiv`（按 λ 缩放）；
+    // `f_applied_all` = **真实外力**，只用于反力（`R = Σf_int − λ·f_applied`）。
+    let f_ext_all = ext.total();
+    let f_applied_all = &ext.applied;
+
+    // **P4.2 零刚度自动约束**（与线性路径同口径）：共旋纯板/纯膜在共旋层的
+    // 局部零刚度方向（倾斜面在自动局部基下）同样要隐式固定，否则切线奇异。
+    let auto_fixed_dofs =
+        crate::analysis::nonlinear_auto_constrained(model, &rotation, &f_ext_all)?;
+    let mut auto_fixed = vec![false; n];
+    for &d in &auto_fixed_dofs {
+        auto_fixed[d] = true;
+    }
+
     let mut free: Vec<usize> = Vec::new();
     let mut free_of = vec![usize::MAX; n];
     let mut prescribed: Vec<(usize, f64)> = Vec::new();
     for (pos, row) in states.iter().enumerate() {
         for (c, st) in row.iter().enumerate() {
             let d = model.dof_index(pos, c);
+            if auto_fixed[d] {
+                continue;
+            }
             match model.constraint_value(pos, c) {
                 Some(v) => {
                     if v != 0.0 {
@@ -621,11 +691,12 @@ fn solve_static_nonlinear_impl(
         }
     }
     let nf = free.len();
-    let ext = external_load(model, loads)?;
-    // `f_ext_all` = 残差 RHS 用的总外荷载 `f_applied + f_equiv`（按 λ 缩放）；
-    // `f_applied_all` = **真实外力**，只用于反力（`R = Σf_int − λ·f_applied`）。
-    let f_ext_all = ext.total();
-    let f_applied_all = &ext.applied;
+    // 残差右端项必须与方程基一致：倾斜结点的荷载旋到自动局部基。
+    let f_ext_all_sys = if rotation.has_any {
+        crate::analysis::rotate_dof_to_local(&rotation.rot, model.ndf, &f_ext_all)
+    } else {
+        f_ext_all.clone()
+    };
 
     // ---------- 无自由自由度：全约束/全指定构形，直接求该构形下的内力 ----------
     if nf == 0 {
@@ -636,27 +707,33 @@ fn solve_static_nonlinear_impl(
         for &(d, v) in &prescribed {
             u[d] = v;
         }
-        let _ = assemble_trial(model, &u, &free, &free_of)?;
+        let _ = assemble_trial(model, &u, &free, &free_of, &rotation)?;
         for el in &model.elements {
             el.commit();
         }
-        let (f_int_all, element_forces) = crate::analysis::recover_element_forces(model, &u)?;
-        let mut reactions = vec![0.0f64; n];
-        for pos in 0..model.n_nodes() {
-            for c in 0..model.ndf {
-                if model.constraint_value(pos, c).is_some() {
-                    let d = model.dof_index(pos, c);
-                    // 与线性路径 analysis.rs:183 同口径：反力只减**真实外力**
-                    // （λ = 1）；单元等效节点荷载不参与反力平衡。
-                    reactions[d] = f_int_all[d] - f_applied_all[d];
-                }
-            }
-        }
-        // 没有自由自由度 ⇒ 所有自由度都被约束，弹簧不可能存在（约束+弹簧冲突），
-        // 这里仍按统一口径给出（全零）向量。
-        let spring_forces_v = spring_forces(model, &u);
+        let u_global = if rotation.has_any {
+            crate::analysis::rotate_dof_to_global(&rotation.rot, model.ndf, &u)
+        } else {
+            u.clone()
+        };
+        let (f_int_all, element_forces) =
+            crate::analysis::recover_element_forces(model, &u_global)?;
+        let spring_forces_v =
+            crate::analysis::spring_forces_rotated(model, &rotation.rot, rotation.has_any, &u);
+        // 与线性路径 analysis.rs:183 同口径：反力只减**真实外力**（λ = 1）；
+        // 单元等效节点荷载不参与反力平衡。
+        let reactions = crate::analysis::nonlinear_reactions(
+            model,
+            &rotation.rot,
+            rotation.has_any,
+            &auto_fixed,
+            &f_int_all,
+            f_applied_all,
+            1.0,
+            &spring_forces_v,
+        );
         return Ok(NonlinearResult {
-            displacements: u.clone(),
+            displacements: u_global.clone(),
             reactions,
             spring_forces: spring_forces_v,
             element_forces,
@@ -667,7 +744,7 @@ fn solve_static_nonlinear_impl(
             residual_history: Vec::new(),
             step_history: vec![StepSnapshot {
                 load_factor: 1.0,
-                displacements: u,
+                displacements: u_global,
                 iterations: 0,
             }],
             // 没有自由自由度 ⇒ 没有可分解的切线系统；稳定性诊断为空。
@@ -680,18 +757,27 @@ fn solve_static_nonlinear_impl(
         });
     }
 
-    let f_ext: Vec<f64> = free.iter().map(|&g| f_ext_all[g]).collect();
+    let f_ext: Vec<f64> = free.iter().map(|&g| f_ext_all_sys[g]).collect();
     let f_ext_norm = f_ext.iter().map(|v| v * v).sum::<f64>().sqrt();
     let f_ref = f_ext.iter().fold(0.0f64, |a, v| a.max(v.abs())).max(1e-30);
 
     // 起点：旧入口从零位移开始；暖启动入口从上一收敛构形开始（见
     // `solve_static_nonlinear_from` 的文档）。`u_initial = None` 时与旧实现
-    // **逐位一致**。
-    let mut u = match u_initial {
-        Some(u0) => u0.to_vec(),
+    // **逐位一致**。暖启动的 `u_initial` 按**全局**分量给出（上一结果口径），
+    // 有自动局部基时先旋到方程基（与 `prescribed` 的局部分量一致）。
+    let u_initial_local = match u_initial {
+        Some(u0) => Some(if rotation.has_any {
+            crate::analysis::rotate_dof_to_local(&rotation.rot, model.ndf, u0)
+        } else {
+            u0.to_vec()
+        }),
+        None => None,
+    };
+    let mut u = match &u_initial_local {
+        Some(u0) => u0.clone(),
         None => vec![0.0f64; n],
     };
-    let u_start: Option<Vec<f64>> = u_initial.map(<[f64]>::to_vec);
+    let u_start: Option<Vec<f64>> = u_initial_local.clone();
     let mut applied = 0.0f64;
     let dlam0 = 1.0 / opts.load_steps.max(1) as f64;
     let mut dlam = dlam0;
@@ -706,7 +792,7 @@ fn solve_static_nonlinear_impl(
     // λ = 0 初始构型的负主元数作为"是否增加"的基线（正常结构为 0）。
     // 注意：这里只做一次额外的装配+分解，且随即 revert，不影响后续加载路径。
     let initial_negative_pivots = {
-        let sys = assemble_trial(model, &u, &free, &free_of)?;
+        let sys = assemble_trial(model, &u, &free, &free_of, &rotation)?;
         let c = tangent_negative_pivots(&sys.k, nf).unwrap_or(0);
         for el in &model.elements {
             el.revert();
@@ -741,7 +827,7 @@ fn solve_static_nonlinear_impl(
         let mut hist: Vec<f64> = Vec::new();
 
         for _iter in 0..opts.max_iter {
-            let sys = assemble_trial(model, &u, &free, &free_of)?;
+            let sys = assemble_trial(model, &u, &free, &free_of, &rotation)?;
             // 残差 R = λ·(f_applied + f_equiv) − f_int_assembled
             //
             // ⚠️ `sys.fint` 是**装配内力 K·u**（`assemble_trial` 已把单元
@@ -835,7 +921,7 @@ fn solve_static_nonlinear_impl(
                     .zip(prev_u_converged.iter())
                     .map(|(a, b)| 0.5 * (a + b))
                     .collect();
-                match assemble_trial(model, &u_mid, &free, &free_of) {
+                match assemble_trial(model, &u_mid, &free, &free_of, &rotation) {
                     Ok(sys_mid) => tangent_negative_pivots(&sys_mid.k, nf),
                     // 诊断探针失败不影响求解；收敛构型那一次仍会记录
                     Err(_) => None,
@@ -845,7 +931,7 @@ fn solve_static_nonlinear_impl(
             };
 
             // 探针 B：收敛构型。顺带重算试探状态，保证 commit 的内变量与最终 u 一致。
-            let sys = assemble_trial(model, &u, &free, &free_of)?;
+            let sys = assemble_trial(model, &u, &free, &free_of, &rotation)?;
             let conv_count = tangent_negative_pivots(&sys.k, nf);
             let converged_singular = conv_count.is_none();
             let count = match (conv_count, mid_count) {
@@ -880,9 +966,14 @@ fn solve_static_nonlinear_impl(
             steps += 1;
             step_iterations.push(step_iters);
             residual_history.push(hist);
+            let u_snapshot = if rotation.has_any {
+                crate::analysis::rotate_dof_to_global(&rotation.rot, model.ndf, &u)
+            } else {
+                u.clone()
+            };
             step_history.push(StepSnapshot {
                 load_factor: applied,
-                displacements: u.clone(),
+                displacements: u_snapshot,
                 iterations: step_iters,
             });
             cutbacks = 0;
@@ -959,25 +1050,31 @@ fn solve_static_nonlinear_impl(
     //
     // 弹簧自由度：同一公式由节点平衡化简为 `−k·u`（弹簧力 `k·u` 的相反数）；
     // 弹簧内力不进入 `element_forces`（弹簧不是单元）。
-    let (f_int_all, element_forces) = crate::analysis::recover_element_forces(model, &u)?;
-    let spring_forces_v = spring_forces(model, &u);
-    let mut reactions = vec![0.0f64; n];
-    for pos in 0..model.n_nodes() {
-        for c in 0..model.ndf {
-            let d = model.dof_index(pos, c);
-            if model.constraint_value(pos, c).is_some() {
-                // 最终 λ 已达到 1；`applied` 在此为 1.0（逐位乘以 1.0 不变）。
-                reactions[d] = f_int_all[d] - applied * f_applied_all[d];
-            } else if model.has_spring(pos, c) {
-                // 节点平衡给出 R = Σf_int − λF = −k·u；直接取 −k·u，
-                // 与线性路径口径一致，且不把收敛残差混进弹簧反力。
-                reactions[d] = -spring_forces_v[d];
-            }
-        }
-    }
+    // P4.2：方程基位移先旋回全局，再做结果恢复（单元端力/反力都是全局口径）。
+    let u_global = if rotation.has_any {
+        crate::analysis::rotate_dof_to_global(&rotation.rot, model.ndf, &u)
+    } else {
+        u.clone()
+    };
+    let (f_int_all, element_forces) = crate::analysis::recover_element_forces(model, &u_global)?;
+    let spring_forces_v =
+        crate::analysis::spring_forces_rotated(model, &rotation.rot, rotation.has_any, &u);
+    // 反力：最终 λ 已达到 1；`applied` 在此为 1.0（逐位乘以 1.0 不变）。
+    // 有自动局部基的结点按整结点**全局**平衡输出（与线性路径同口径）；
+    // 隐式固定的零刚度自由度与显式支座同口径参与反力。
+    let reactions = crate::analysis::nonlinear_reactions(
+        model,
+        &rotation.rot,
+        rotation.has_any,
+        &auto_fixed,
+        &f_int_all,
+        f_applied_all,
+        applied,
+        &spring_forces_v,
+    );
 
     Ok(NonlinearResult {
-        displacements: u,
+        displacements: u_global,
         reactions,
         spring_forces: spring_forces_v,
         element_forces,

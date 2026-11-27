@@ -516,10 +516,7 @@ impl Model {
     ///
     /// 共旋版本只接入非线性静力与弧长法；模态没有预应力/切线刚度语义（用线性
     /// `plate4`/`membrane4` 做小变形模态），屈曲/P-Δ/时程/施工阶段同理。
-    pub(crate) fn ensure_no_corotational_plate_or_membrane(
-        &self,
-        analysis: &str,
-    ) -> Result<()> {
+    pub(crate) fn ensure_no_corotational_plate_or_membrane(&self, analysis: &str) -> Result<()> {
         for el in &self.elements {
             if el.is_corotational_plate_or_membrane() {
                 return Err(crate::error::FemError::NotImplementedOwned(format!(

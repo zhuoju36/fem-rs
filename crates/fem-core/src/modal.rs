@@ -231,7 +231,11 @@ pub(crate) fn jacobi_eigen(a: &mut [f64], n: usize) -> (Vec<f64>, Vec<f64>) {
     }
     // 特征值排序（升序），同步重排特征向量列
     let mut idx: Vec<usize> = (0..n).collect();
-    idx.sort_by(|&i, &j| a[i * n + i].partial_cmp(&a[j * n + j]).unwrap_or(std::cmp::Ordering::Equal));
+    idx.sort_by(|&i, &j| {
+        a[i * n + i]
+            .partial_cmp(&a[j * n + j])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     let mut w = Vec::with_capacity(n);
     let mut vecs = vec![0.0f64; n * n];
     for (new_c, &old_c) in idx.iter().enumerate() {
@@ -464,10 +468,10 @@ fn compute_participation(
 
     // 各方向总质量：只统计自由自由度，且与参与系数用同一份质量
     let mut total_mass = vec![0.0f64; N_DIRECTIONS];
-    for i in 0..n {
-        for d in 0..N_DIRECTIONS {
+    for (i, &mi) in asm.mass.iter().enumerate() {
+        for (d, tm) in total_mass.iter_mut().enumerate() {
             let r = dir_comp(i, d);
-            total_mass[d] += asm.mass[i] * r * r;
+            *tm += mi * r * r;
         }
     }
 
@@ -476,8 +480,8 @@ fn compute_participation(
     for (k, phi) in modes_free.iter().enumerate() {
         // m_j = φᵀ M φ（质量归一化下 ≈ 1；显式计算以保持公式一般性）
         let mut m_j = 0.0;
-        for i in 0..n {
-            m_j += asm.mass[i] * phi[i] * phi[i];
+        for (mi, pi) in asm.mass.iter().zip(phi.iter()) {
+            m_j += mi * pi * pi;
         }
         for d in 0..N_DIRECTIONS {
             // Γ = φᵀ M r_d（r_d = 全局单位平动，局部基下分量见 `dir_comp`）

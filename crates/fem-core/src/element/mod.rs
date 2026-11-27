@@ -15,6 +15,7 @@ pub mod hex8_j2;
 pub mod hex8_tl;
 pub mod link;
 pub mod plate_membrane;
+pub mod plate_membrane_corotational;
 pub mod shell3;
 pub mod shell4;
 pub mod shell4_corotational;
