@@ -131,7 +131,8 @@ pub trait Element: std::fmt::Debug {
     ///
     /// 这类单元只支持**线性静力 + 模态**；非线性/弧长/屈曲/P-Δ/时程/施工阶段
     /// 入口据此显式报 `NOT_IMPLEMENTED`，消息点名单元与替代方案（几何非线性用
-    /// [`Element::is_geometric_solid`] 的 `Hex8TL`）。默认 `false`。
+    /// [`Element::is_geometric_solid`] 的 `Hex8TL`，材料非线性用
+    /// [`Element::is_material_solid`] 的 `Hex8J2`）。默认 `false`。
     ///
     /// `Hex8J2` / `Hex8TL` **不**算在这里（它们有各自的非线性入口）。
     fn is_solid(&self) -> bool {
@@ -150,6 +151,27 @@ pub trait Element: std::fmt::Debug {
     ///
     /// 入口据此显示拒绝并点名单元与可用路径。默认 `false`。
     fn is_geometric_solid(&self) -> bool {
+        false
+    }
+
+    /// 是否为 **P5.2b 的材料非线性实体单元**（`Hex8J2`，小应变 J2 弹塑性）。
+    ///
+    /// 与 [`Element::is_solid`]（线弹性）和 [`Element::is_geometric_solid`]
+    /// （`Hex8TL`，几何非线性）分开，是为了**分路径门禁**（P5.2b 判定表）：
+    ///
+    /// | 路径 | 线性 `hex8`/`tet4` | `hex8_tl`（几何） | `hex8_j2`（材料） |
+    /// |---|---|---|---|
+    /// | 线性静力 `solve_linear` | ✅ | ✅（零构形切线） | ❌ |
+    /// | 非线性静力 / 弧长 | ❌ | ✅ | ✅ |
+    /// | 模态 / 屈曲 / P-Δ / 时程 / 施工阶段 | 模态 ✅（其余 ❌） | ❌ | ❌ |
+    ///
+    /// `hex8_j2` **不**进线性静力：`solve_linear` 不调用 `set_trial`/`commit`，
+    /// 没有返回映射与每步 commit/rollback 的塑性状态机，把材料当线性弹性会给出
+    /// 静默错误的结果。它也不与 `hex8_tl` 在同一模型里混用（几何+材料耦合未实现，
+    /// 见 [`crate::model::Model::ensure_no_mixed_solid_nonlinearity`]）。
+    ///
+    /// 默认 `false`。
+    fn is_material_solid(&self) -> bool {
         false
     }
 

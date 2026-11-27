@@ -986,6 +986,8 @@ pub fn solve_arc_length(
     model.ensure_no_linear_plate_or_membrane("弧长法")?;
     // P5.1：实体单元只交付线性静力 + 模态（弧长法需要几何非线性实体，P5.2）。
     model.ensure_no_solid("弧长法")?;
+    // P5.2b：几何非线性（hex8_tl）与材料非线性（hex8_j2）不能混用。
+    model.ensure_no_mixed_solid_nonlinearity("弧长法")?;
 
     // 弹簧支座 + 位移约束的防御性断言（Model API 已双向拒绝）
     check_spring_constraint_conflicts(model)?;

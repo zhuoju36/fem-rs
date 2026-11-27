@@ -119,7 +119,6 @@ mod tests {
     }
 }
 
-
 // ===========================================================================
 // 一维材料（P5）：用于桁架/杆系单元
 // ===========================================================================
@@ -292,7 +291,6 @@ mod material_1d_tests {
     }
 }
 
-
 // ===========================================================================
 // 三维 J2（von Mises）塑性：径向返回映射 + 一致切线
 // ===========================================================================
@@ -300,13 +298,29 @@ mod material_1d_tests {
 /// 三维 J2 弹塑性材料（各向同性线性硬化）。
 ///
 /// 屈服函数 `f = q − (σ_y0 + H·ε_p)`，其中 `q = √(3/2 · s:s)`。
-/// 径向返回（radial return）：
+/// 增量径向返回（radial return，**带塑性应变张量记忆**）：
 ///
 /// ```text
-///   Δγ = (q_tr − σ_y(ε_p^n)) / (3G + H)
-///   σ  = σ_tr − 2G·Δγ·n ,   n = (3/2)·s_tr/q_tr  （n:n = 3/2）
-///   ε_p ← ε_p + Δγ
+///   σ_tr = D : (ε − ε_p^n)                     （弹性预测，扣掉已存储的塑性应变）
+///   q_tr = √(3/2 · s_tr:s_tr)
+///   Δγ   = (q_tr − (σ_y0 + H·ε_p^n)) / (3G + H)
+///   σ    = σ_tr − 2G·Δγ·n ,  n = (3/2)·s_tr/q_tr   （n:n = 3/2）
+///   ε_p  ← ε_p^n + Δγ·n      （张量，Voigt 工程剪应变分量 = 2·n_ij·Δγ）
+///   ε_p  ← ε_p^n + Δγ        （等效塑性应变，标量）
 /// ```
+///
+/// ## ⚠️ P5.2b 修复：从"总应变径向返回"改为**增量**返回
+///
+/// 旧实现只存标量 `εp`，弹性预测用 `σ_tr = D:ε`（**总**应变），等价于假设
+/// `εp_tensor ≡ 0`。这只对**从零开始的单调比例加载**成立：
+///
+/// * 卸载 / 反向加载时，σ 会跳回 `D:ε`，与上一已提交应力**不连续**；
+/// * 实测单轴拉伸到 `ε = 5e-3` 后卸载到 `ε = 3e-3`，旧实现给出的仍是
+///   `q = σy + H·εp` 的**同号**应力（完全不卸载）。
+///
+/// 现在 [`J2State`] 同时保存塑性应变张量，`σ_tr = D:(ε − εp)`，因此卸载是
+/// 真正的弹性回退（切线 = D）、反向加载从已存储的屈服面出发、反复施加同一
+/// 总应变是**幂等**的（应力恢复不再依赖"重放增量"）。
 ///
 /// 一致切线（对上述算法应力做精确求导）：
 ///
@@ -335,11 +349,32 @@ impl PlasticJ2 {
     }
 }
 
-/// J2 材料在某个积分点的状态。
+/// J2 材料在某个积分点的状态（内变量）。
+///
+/// * `eps_p` —— **等效**塑性应变（标量硬化变量，进入屈服面 `σy = fy + H·εp`）；
+/// * `eps_p_tensor` —— **塑性应变张量**（Voigt，工程剪应变分量：
+///   `[εp_xx, εp_yy, εp_zz, γp_xy, γp_yz, γp_zx]`）。弹性预测
+///   `σ_tr = D:(ε − εp_tensor)` 需要它，否则卸载/反向加载会不连续（见
+///   [`PlasticJ2`] 文档）。
+///
+/// `Default` 是**未受力**状态（两者全零）。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct J2State {
     /// 等效塑性应变
     pub eps_p: f64,
+    /// 塑性应变张量（`[εp_xx, εp_yy, εp_zz, γp_xy, γp_yz, γp_zx]`）
+    pub eps_p_tensor: [f64; 6],
+}
+
+impl J2State {
+    /// 只有等效塑性应变、塑性应变张量为零的状态（**迁移/诊断**用；不是一般
+    /// 的塑性状态，正常加载请用 [`PlasticJ2::return_map`] 返回值）。
+    pub fn from_eps_p(eps_p: f64) -> Self {
+        Self {
+            eps_p,
+            eps_p_tensor: [0.0; 6],
+        }
+    }
 }
 
 /// 应力向量（6 分量）。
@@ -347,20 +382,19 @@ pub type Stress6 = [f64; 6];
 
 /// 弹性 D（6×6），复用 `d_solid`。
 impl PlasticJ2 {
-    /// 返回 `(应力, 一致切线 D_ep, 新的等效塑性应变)`。
-    pub fn return_map(
-        &self,
-        strain: &[f64; 6],
-        state: &J2State,
-    ) -> (Stress6, [f64; 36], f64) {
+    /// 返回 `(应力, 一致切线 D_ep, 新的塑性状态)`。
+    ///
+    /// 弹性预测扣掉已存储的塑性应变张量：`σ_tr = D:(ε − εp_tensor)`，
+    /// 因此本函数对同一总应变**幂等**（再次调用返回同一应力与同一状态）。
+    pub fn return_map(&self, strain: &[f64; 6], state: &J2State) -> (Stress6, [f64; 36], J2State) {
         let d = d_solid(self.e, self.nu);
         let g = self.shear_modulus();
-        // 弹性预测
+        // 弹性预测：σ_tr = D:(ε − εp)
         let mut sigma = [0.0f64; 6];
         for i in 0..6 {
             let mut acc = 0.0;
             for j in 0..6 {
-                acc += d[i * 6 + j] * strain[j];
+                acc += d[i * 6 + j] * (strain[j] - state.eps_p_tensor[j]);
             }
             sigma[i] = acc;
         }
@@ -370,17 +404,19 @@ impl PlasticJ2 {
         s[0] -= p;
         s[1] -= p;
         s[2] -= p;
-        let s2 = s[0] * s[0] + s[1] * s[1] + s[2] * s[2]
+        let s2 = s[0] * s[0]
+            + s[1] * s[1]
+            + s[2] * s[2]
             + 2.0 * (s[3] * s[3] + s[4] * s[4] + s[5] * s[5]);
         let q_tr = (1.5 * s2).sqrt();
         let yield_stress = self.fy + self.h * state.eps_p;
         if q_tr <= yield_stress {
-            // 弹性
-            return (sigma, d, state.eps_p);
+            // 弹性（含卸载）：σ = D:(ε − εp)，塑性状态不变
+            return (sigma, d, *state);
         }
         // 径向返回
         let dgamma = (q_tr - yield_stress) / (3.0 * g + self.h);
-        // n = (3/2)·s/q_tr
+        // n = (3/2)·s/q_tr（张量方向，n:n = 3/2）
         let mut n = [0.0f64; 6];
         let f = 1.5 / q_tr;
         for i in 0..6 {
@@ -389,9 +425,17 @@ impl PlasticJ2 {
         for i in 0..6 {
             sigma[i] -= 2.0 * g * dgamma * n[i];
         }
-        let eps_p = state.eps_p + dgamma;
+        // 塑性应变张量增量：正应变 = Δγ·n_ij；工程剪应变 = 2·Δγ·n_ij
+        let mut next = *state;
+        next.eps_p += dgamma;
+        next.eps_p_tensor[0] += dgamma * n[0];
+        next.eps_p_tensor[1] += dgamma * n[1];
+        next.eps_p_tensor[2] += dgamma * n[2];
+        next.eps_p_tensor[3] += 2.0 * dgamma * n[3];
+        next.eps_p_tensor[4] += 2.0 * dgamma * n[4];
+        next.eps_p_tensor[5] += 2.0 * dgamma * n[5];
 
-        (sigma, d, eps_p)
+        (sigma, d, next)
     }
 
     /// **一致切线**（算法切线）：对返回映射做中心差分（构造上精确）。
@@ -452,7 +496,7 @@ mod j2_tests {
         for i in 0..6 {
             assert!((sigma[i] - expect[i]).abs() / (expect[0].abs().max(1.0)) < 1e-12);
         }
-        assert_eq!(ep, 0.0);
+        assert_eq!(ep.eps_p, 0.0);
         assert!((dep[0] - d[0]).abs() / d[0] < 1e-12);
     }
 
@@ -468,8 +512,12 @@ mod j2_tests {
         // q 应接近屈服面
         let p = (sigma[0] + sigma[1] + sigma[2]) / 3.0;
         let s = [sigma[0] - p, sigma[1] - p, sigma[2] - p];
-        let q = (1.5 * (s[0] * s[0] + s[1] * s[1] + s[2] * s[2] + 2.0 * sigma[3] * sigma[3])).sqrt();
-        assert!((q - 235e6).abs() / 235e6 < 0.02, "q = {q:.3e} 应在屈服面附近");
+        let q =
+            (1.5 * (s[0] * s[0] + s[1] * s[1] + s[2] * s[2] + 2.0 * sigma[3] * sigma[3])).sqrt();
+        assert!(
+            (q - 235e6).abs() / 235e6 < 0.02,
+            "q = {q:.3e} 应在屈服面附近"
+        );
 
         // 数值切线
         let hstep = 1e-9;
@@ -525,6 +573,10 @@ mod j2_tests {
             s[1],
             s[2]
         );
-        assert!((ep - eps_p).abs() / eps_p < 0.05, "εp = {ep:.4e}，期望 {eps_p:.4e}");
+        assert!(
+            (ep.eps_p - eps_p).abs() / eps_p < 0.05,
+            "εp = {:.4e}，期望 {eps_p:.4e}",
+            ep.eps_p
+        );
     }
 }

@@ -1337,7 +1337,11 @@ pub(crate) fn nonlinear_auto_constrained(
     let mut suppressed: Vec<Vec<u32>> = vec![Vec::new(); n];
     let mut any = false;
     for element in &model.elements {
-        if !(element.is_plate_or_membrane() || element.is_solid() || element.is_geometric_solid()) {
+        if !(element.is_plate_or_membrane()
+            || element.is_solid()
+            || element.is_geometric_solid()
+            || element.is_material_solid())
+        {
             continue;
         }
         let coords = model.element_coords(element.as_ref())?;
@@ -1559,6 +1563,11 @@ pub(crate) fn ensure_no_node_axes(model: &Model) -> Result<()> {
 /// 保证既有模型装配值**逐位不变**。恢复结果（反力/弹簧力/单元端力）一律按
 /// **全局**分量输出。
 fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
+    // P5.2b：材料非线性实体 `hex8_j2` 不进线性装配 —— 线性静力不调用
+    // `set_trial`/`commit`，没有返回映射与每步 commit/rollback 的塑性状态机，
+    // 屈服后按线弹性算会静默错误（fail-closed）。非线性静力 / 弧长法自建装配，
+    // 不经过本函数。
+    model.ensure_no_material_solid("线性静力")?;
     // 端部释放的**机构限制**：两端同名平动/扭转释放已在单元建模期拒绝；
     // 这里再查全局机构（某节点自由度被全部相邻单元释放且无支座/弹簧 ⇒ 该方向
     // 无任何刚度来源）。混合释放（Conflict）是正常铰接节点，**不**报错。
@@ -1603,11 +1612,9 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
     // 没有纯板/纯膜、也没有 P5.1 实体单元时 `suppressed == None`，该段完全跳过，
     // 既有模型（框架/壳/桁架…）的自由度映射与装配路径**逐位不变**。
     let mut suppressed: Option<Vec<Vec<u32>>> = None;
-    if model
-        .elements
-        .iter()
-        .any(|e| e.is_plate_or_membrane() || e.is_solid() || e.is_geometric_solid())
-    {
+    if model.elements.iter().any(|e| {
+        e.is_plate_or_membrane() || e.is_solid() || e.is_geometric_solid() || e.is_material_solid()
+    }) {
         let sup = suppressed.get_or_insert_with(|| vec![Vec::new(); n]);
         for element in &model.elements {
             let coords = model.element_coords(element.as_ref())?;
@@ -2018,10 +2025,10 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
                 // 实体单元与纯板/纯膜的错误消息分开：实体在 6 自由度模型里被
                 // 抑制的是**转动分量**（结点没有转角自由度），不是"无膜/弯曲刚度"。
                 let solid_owner = sup[d].iter().any(|id| {
-                    model
-                        .elements
-                        .iter()
-                        .any(|e| e.id() == *id && (e.is_solid() || e.is_geometric_solid()))
+                    model.elements.iter().any(|e| {
+                        e.id() == *id
+                            && (e.is_solid() || e.is_geometric_solid() || e.is_material_solid())
+                    })
                 });
                 let (owner_kind, why, hint) = if solid_owner {
                     (

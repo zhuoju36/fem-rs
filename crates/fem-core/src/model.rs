@@ -467,6 +467,64 @@ impl Model {
         Ok(())
     }
 
+    /// 添加 **J2 弹塑性六面体** `hex8_j2`（P5.2b，小应变材料非线性）。
+    ///
+    /// ## 材料参数（单位见 [`crate::element::hex8_j2`] 模块文档）
+    ///
+    /// * `e` / `nu` —— 弹性模量 `E`（Pa）与泊松比；
+    /// * `fy` —— **初始屈服应力**（Pa，von Mises，必须 > 0）；
+    /// * `h` —— **等向硬化模量** `H`（Pa，`0` = 理想塑性；硬化比 `H/E`）；
+    /// * 屈服面：`q ≤ fy + H·εp`（`q` = von Mises，`εp` = 等效塑性应变）。
+    ///
+    /// `density` 为 0（无质量）；需要自重/集中质量时用
+    /// [`Model::add_hex8_j2_with_density`]。
+    ///
+    /// ## 分析路径
+    ///
+    /// 只接入**非线性静力**（`solveNonlinear` / `solveNonlinearIncremental`）与
+    /// **弧长法**（`solveArcLength`）；线性静力 / 模态 / 屈曲 / P-Δ / 时程 /
+    /// 施工阶段显式 `NOT_IMPLEMENTED`（见 [`Model::ensure_no_material_solid`]），
+    /// 且**不能**与几何非线性实体 `hex8_tl` 混用（见
+    /// [`Model::ensure_no_mixed_solid_nonlinearity`]）。
+    ///
+    /// ## 错误
+    ///
+    /// 材料参数非法（非有限 / `E ≤ 0` / `ν ∉ (−1, 0.5)` / `fy ≤ 0` / `H < 0`）→
+    /// `INVALID_MODEL`；模型 `ndf` 不是 3 / 6 → `INVALID_MODEL`；结点不存在 →
+    /// `UNKNOWN_NODE`（与 [`Model::add_element`] 同一套早期校验）。
+    pub fn add_hex8_j2(
+        &mut self,
+        id: u32,
+        nodes: [u32; 8],
+        e: f64,
+        nu: f64,
+        fy: f64,
+        h: f64,
+    ) -> Result<()> {
+        self.add_hex8_j2_with_density(id, nodes, e, nu, fy, h, 0.0)
+    }
+
+    /// 同 [`Model::add_hex8_j2`]，另给**质量密度** `density`（kg/m³，`0` = 无质量）。
+    ///
+    /// 密度只影响自重与集中质量，不影响刚度；模态路径对 `hex8_j2` 被显式拒绝，
+    /// 因此当前它只服务于未来的动力扩展与结果口径的一致性。
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_hex8_j2_with_density(
+        &mut self,
+        id: u32,
+        nodes: [u32; 8],
+        e: f64,
+        nu: f64,
+        fy: f64,
+        h: f64,
+        density: f64,
+    ) -> Result<()> {
+        crate::element::hex8_j2::Hex8J2::validate_params(e, nu, fy, h, density)?;
+        self.add_element(Box::new(
+            crate::element::hex8_j2::Hex8J2::new(id, nodes, e, nu, fy, h).with_density(density),
+        ))
+    }
+
     /// **P4.1/P4.2/P4.2b 入口门禁**：模型含纯板/纯膜（线性 `plate4`/`membrane4` /
     /// `plate3`/`membrane3`，或共旋 `*_corotational`）时，在**两条都不支持**
     /// 的路径上显式拒绝，并点名单元与替代方案。
@@ -549,9 +607,10 @@ impl Model {
             if el.is_solid() {
                 return Err(crate::error::FemError::NotImplementedOwned(format!(
                     "{analysis} 不支持线性实体单元 hex8/tet4（单元 {}）：P5.1 的实体只\
-                     交付**线性静力与模态**，没有几何刚度 / 共旋 / 安装构形。几何非线性\
-                     请改用 hex8_tl（P5.2，走 solveNonlinear / solveArcLength），或把分析\
-                     降为线性静力 solveStatic / 模态 solveModal",
+                     交付**线性静力与模态**，没有几何刚度 / 共旋 / 安装构形，也没有塑性\
+                     状态机。几何非线性请改用 hex8_tl（P5.2，走 solveNonlinear / \
+                     solveArcLength），材料非线性请改用 hex8_j2（P5.2b，走 solveNonlinear / \
+                     solveArcLength），或把分析降为线性静力 solveStatic / 模态 solveModal",
                     el.id()
                 )));
             }
@@ -587,11 +646,67 @@ impl Model {
         Ok(())
     }
 
-    /// `ensure_no_solid` + [`Model::ensure_no_geometric_solid`] 的组合门禁
+    /// **P5.2b 入口门禁**：`hex8_j2`（J2 弹塑性实体，小应变材料非线性）在不支持
+    /// 它的路径上显式拒绝（不静默按线弹性算）。
+    ///
+    /// P5.2b 的 `hex8_j2` **只**接入：
+    ///
+    /// * 非线性静力（`solve_static_nonlinear` / `solve_static_nonlinear_from`）；
+    /// * 弧长法（`solve_arc_length`）。
+    ///
+    /// **线性静力也拒绝**：`solve_linear` 不调用 `set_trial` / `commit`，没有返回
+    /// 映射与每步 commit/rollback 的塑性状态机 —— 屈服后把材料当线弹性是静默错误。
+    /// 模态 / 屈曲 / P-Δ / 时程 / 施工阶段同理（没有塑性/预应力语义、没有实体
+    /// 安装构形）。响应谱：内核当前**没有**这条分析路径（无需门禁）。
+    pub(crate) fn ensure_no_material_solid(&self, analysis: &str) -> Result<()> {
+        for el in &self.elements {
+            if el.is_material_solid() {
+                return Err(crate::error::FemError::NotImplementedOwned(format!(
+                    "{analysis} 不支持材料非线性实体单元 hex8_j2（单元 {}）：P5.2b 的 \
+                     hex8_j2 只接入**非线性静力**（solveNonlinear / \
+                     solveNonlinearIncremental）与**弧长法**（solveArcLength）—— 它需要 \
+                     Newton 迭代与每步 commit / rollback 的塑性状态机，线性静力/模态/\
+                     屈曲/P-Δ/时程/施工阶段没有这条状态机（屈服后按线弹性算会静默错误）。\
+                     小变形线弹性请改用 hex8（P5.1），几何非线性请改用 hex8_tl（P5.2），\
+                     或把分析降为 solveNonlinear / solveArcLength",
+                    el.id()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// **P5.2b 混用门禁**：同一模型同时出现**几何**非线性实体 `hex8_tl` 与
+    /// **材料**非线性实体 `hex8_j2` 时显式拒绝。
+    ///
+    /// 本期只交付材料非线性（小应变 J2）；几何+材料耦合（有限变形弹塑性、
+    /// 客观应力率、`F` 的 push-forward）未实现，把两者放进同一个模型里会让
+    /// Newton 的切线/内力来自两套不同的运动学假设，结果不可解释。
+    pub(crate) fn ensure_no_mixed_solid_nonlinearity(&self, analysis: &str) -> Result<()> {
+        let geo = self.elements.iter().find(|e| e.is_geometric_solid());
+        let mat = self.elements.iter().find(|e| e.is_material_solid());
+        if let (Some(g), Some(m)) = (geo, mat) {
+            return Err(crate::error::FemError::NotImplementedOwned(format!(
+                "{analysis} 不支持同一模型同时使用**几何**非线性实体 hex8_tl（单元 {}）\
+                 与**材料**非线性实体 hex8_j2（单元 {}）：P5.2b 只交付小应变材料非线性，\
+                 几何+材料耦合（大变形弹塑性：Green 应变 + 客观应力率 + push-forward）\
+                 未实现，两套运动学假设混在一个 Newton 里结果不可解释。请拆成两个工况\
+                 （几何非线性用 hex8_tl，材料非线性用 hex8_j2），或等耦合单元（见 \
+                 docs/solid-elements.md §9）",
+                g.id(),
+                m.id()
+            )));
+        }
+        Ok(())
+    }
+
+    /// `ensure_no_solid` + [`Model::ensure_no_geometric_solid`] +
+    /// [`Model::ensure_no_material_solid`] 的组合门禁
     /// （屈曲 / P-Δ / 时程 / 施工阶段：任何实体都不支持）。
     pub(crate) fn ensure_no_any_solid(&self, analysis: &str) -> Result<()> {
         self.ensure_no_solid(analysis)?;
-        self.ensure_no_geometric_solid(analysis)
+        self.ensure_no_geometric_solid(analysis)?;
+        self.ensure_no_material_solid(analysis)
     }
 
     /// 设置指定单元的**局部线性分布荷载**（两端集度 `q1 → q2`）。
