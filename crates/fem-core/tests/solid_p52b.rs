@@ -1071,3 +1071,46 @@ fn hex8_j2_cantilever_plastic_vs_theory_and_mesh_convergence() {
         "粗网格首次屈服 {fy_coarse:.4e} 应高于细网格 {fy_fine:.4e}"
     );
 }
+
+// ===========================================================================
+// 8. ndf = 6 混合自由度模型（实体结点无转动自由度）
+// ===========================================================================
+
+/// `hex8_j2` 在 `ndf = 6` 的模型里与 `hex8` 同口径：实体结点**没有转动自由度**，
+/// 转动分量 `[3,4,5]` 由 `suppressed_global_comps` 声明为无刚度，非线性路径的
+/// 零刚度自动约束把它们隐式固定；求解只用到平动自由度，结果与 `ndf = 3` 一致。
+#[test]
+fn hex8_j2_ndf6_rotations_auto_constrained() {
+    let mut m = Model::new(6);
+    for (i, p) in CUBE.iter().enumerate() {
+        m.add_node(i as u32 + 1, *p).unwrap();
+    }
+    m.add_hex8_j2(1, [1, 2, 3, 4, 5, 6, 7, 8], E, NU, FY, H)
+        .unwrap();
+    for n in 1..=4u32 {
+        m.fix(n, &[2]).unwrap();
+    }
+    m.fix(1, &[0, 1]).unwrap();
+    m.fix(2, &[1]).unwrap();
+    m.fix(5, &[0, 1]).unwrap();
+    for n in 5..=8u32 {
+        m.prescribe(n, 2, 2.0e-2).unwrap();
+    }
+    let r = solve_static_nonlinear(&m, &Loads::new(), &opts(4)).unwrap();
+    assert!(r.converged, "ndf = 6 纯实体模型应收敛");
+    assert_eq!(r.displacements.len(), m.n_dofs());
+    // 转动分量全部为 0（被自动约束 / 无单元使用）
+    for pos in 0..m.n_nodes() {
+        for c in 3..6 {
+            let d = m.dof_index(pos, c);
+            assert_eq!(
+                r.displacements[d], 0.0,
+                "转动分量 (结点 {pos}, 分量 {c}) 必须为 0"
+            );
+        }
+    }
+    // 轴应力和 ndf = 3 模型一致
+    let sigma = E * (FY + H * 2.0e-2) / (E + H);
+    let s = stress0(&m, &r.displacements);
+    assert_rel(s.centroid.sigma[2], sigma, 1e-5, "ndf=6 轴向应力");
+}

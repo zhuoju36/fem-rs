@@ -33,7 +33,7 @@
 | 模型入口（P5.2b） | `Model::add_hex8_j2(id, nodes, E, ν, fy, H)` / `add_hex8_j2_with_density(..., ρ)`：材料参数早期校验（`INVALID_MODEL`）、ndf 校验 |
 | wasm（P5.2b） | `addHex8J2(id, nodes, e, nu, fy, h?, density?)`；`solidStresses` 每个应力点新增 `equivalentPlasticStrain` / `plastic`（线弹性单元为 `null` / `false`） |
 | 门禁（P5.2b） | 线性静力 / 模态 / 屈曲 / P-Δ / 时程 / 施工阶段 / 影响线 → 显式 `NOT_IMPLEMENTED` 点名 `hex8_j2`；线性 `hex8` 拒绝非线性时消息**同时**点名 `hex8_tl`（几何）与 `hex8_j2`（材料）；`hex8_tl + hex8_j2` 混用显式拒绝 |
-| 基准（P5.2b） | `crates/fem-core/tests/solid_p52b.rs`（9 条）+ wasm native `solid_p52b_bindings` + `scripts/smoke-solid-p52b.mjs`；旧模型位模式（内核 4 组 + wasm 4 组）对 `2bcfd0f` 逐位不变 |
+| 基准（P5.2b） | `crates/fem-core/tests/solid_p52b.rs`（10 条）+ wasm native `solid_p52b_bindings` + `scripts/smoke-solid-p52b.mjs`；旧模型位模式（内核 4 组 + wasm 4 组）对 `2bcfd0f` 逐位不变 |
 
 ## 2. 单元与结点顺序
 
@@ -516,8 +516,8 @@ node scripts/smoke-solid-p52b.mjs
 
 ## 12. 验证汇总
 
-- `cargo test --workspace`：**655 passed / 0 failed / 2 ignored**
-  （P5.2b 基线 `2bcfd0f`：645 / 2；新增 9 条 `tests/solid_p52b.rs` + 1 条
+- `cargo test --workspace`：**656 passed / 0 failed / 2 ignored**
+  （P5.2b 基线 `2bcfd0f`：645 / 2；新增 10 条 `tests/solid_p52b.rs` + 1 条
   wasm native 绑定冒烟 `solid_p52b_bindings`）；
 - `cargo clippy --workspace --no-deps --all-targets`：**22 error / 93 warning**；
   基线 `2bcfd0f` 为 **23 error**（本轮把 `hex8_j2` 的 `0 * 24 + c` 改成显式
