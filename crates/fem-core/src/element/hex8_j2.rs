@@ -250,15 +250,15 @@ impl Hex8J2 {
             let dny = inv[3] * dxi + inv[4] * deta + inv[5] * dzeta;
             let dnz = inv[6] * dxi + inv[7] * deta + inv[8] * dzeta;
             let c = 3 * i;
-            b[0 * 24 + c] = dnx;
-            b[1 * 24 + c + 1] = dny;
-            b[2 * 24 + c + 2] = dnz;
-            b[3 * 24 + c] = dny;
-            b[3 * 24 + c + 1] = dnx;
-            b[4 * 24 + c + 1] = dnz;
-            b[4 * 24 + c + 2] = dny;
-            b[5 * 24 + c] = dnz;
-            b[5 * 24 + c + 2] = dnx;
+            b[c] = dnx;
+            b[24 + c + 1] = dny;
+            b[48 + c + 2] = dnz;
+            b[72 + c] = dny;
+            b[72 + c + 1] = dnx;
+            b[96 + c + 1] = dnz;
+            b[96 + c + 2] = dny;
+            b[120 + c] = dnz;
+            b[120 + c + 2] = dnx;
         }
         Ok(GaussData {
             xi: gx,

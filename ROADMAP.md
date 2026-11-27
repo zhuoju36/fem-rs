@@ -449,7 +449,7 @@ console.log(mo.modes);              // Float64Array (nDof × nModes, 列主序)
 | **P2** ✅ | W5–W7 | 12/21–1/08 | **2D/3D 连续体** | `Quad4`、`Hex8`、`Tri3`、`Tet4`、平面应力/应变 `D` 矩阵、2×2 与 2×2×2 Gauss | **patch test 通过** ✅（畸变网格精确重现线性场，1e-10）；单轴拉伸精确 ✅；悬臂梁弯曲偏刚为已知特性（完全积分），已用**收敛性检验**守住 ✅ |
 | **P3** ✅ | W8–W9 | 1/11–1/15 | **模态分析** | **子空间迭代** + 无质量自由度**隐式静力凝聚** + Jacobi 小型特征解 | SDOF 精确 ✅ 1e-10；悬臂/简支/轴向杆 2–3% ✅；振型质量归一化 ✅ |
 | **P4** | W10–W12 | 1/18–2/12 | **非线性静力** | Newton 循环、载荷增量 + 自动细分、**共旋（杆/梁）**、总 Lagrangian（2D 连续体） | 残差二次收敛（log-log 斜率 ≈ 2）；刚体运动零应变能；与 OpenSees CorotTruss 对拍 < 1% |
-| **P5** | W13–W15 | 2/15–2/26 | **材料非线性** | `Plastic1D`、von Mises J2 隐式返回映射 + 一致切线 | 一致切线 vs 数值微分 < 1e-6；单调拉伸 σ–ε 解析对照 < 1e-6 |
+| **P5** | W13–W15 | 2/15–2/26 | **材料非线性** | `Plastic1D`、von Mises J2 隐式返回映射 + 一致切线 | 一致切线 vs 数值微分 < 1e-6；单调拉伸 σ–ε 解析对照 < 1e-6（**P5.2b** 已把 J2 接到实体单元/分析路径，并修正为增量状态） |
 | **P6** ✅ | W16–W17 | 3/01–3/12 | **瞬态动力** | Newmark-β 平均加速度 + Rayleigh 阻尼 + 时间序列荷载 | 能量守恒 < 1e-6 ✅；SDOF 阶跃响应 < 2% ✅；阻尼衰减对理论 ✅ |
 | **P7** | W18–W19 | 3/15–3/26 | **WASM 封装** | `fem-wasm` 绑定、批量数据接口、错误映射、npm 包、TS 类型 | `wasm-pack test --node` 通过；`wasm` 体积 < 1.5 MB；TS 示例可跑 |
 | **P8** | W20–W22 | 3/29–4/23 | **验证 / 性能 / 发布** | OpenSees 对拍报告、10 万 DOF 基准、规模上限文档、发布 v1.0、README + 示例集 | S1–S8 全部通过；npm 包可安装；文档完整 |
@@ -469,8 +469,9 @@ console.log(mo.modes);              // Float64Array (nDof × nModes, 列主序)
 | **P4.1** 纯板/纯膜 | `plate4` / `membrane4`（共享 shell4 积分、被抑制项精确 0）；零刚度自动约束；`autoConstrained` 输出 | 只支持轴对齐面的线性静力 + 模态；倾斜面/非线性/屈曲/时程 → 显式报错 | [docs/plate-membrane.md](./docs/plate-membrane.md) |
 | **P4.2** 板膜深化 | 倾斜面**自动结点局部基**（任意平面朝向，线性静力 + 模态）；`plate4_corotational` / `membrane4_corotational` 接入非线性静力/弧长（`addPlate4Corotational` / `addMembrane4Corotational`）；`autoLocalAxisNodes` / `autoLocalAxes`；温度边界（纯膜梯度 / 面内非均匀温度显式拒绝） | 三角板/膜、屈曲/P-Δ/时程/施工阶段、随动压力 → 显式拒绝；共旋版温度不支持；旧轴对齐模型逐位不变（1818 行 to_bits + 10 组 wasm 位模式哈希） | [docs/plate-membrane.md](./docs/plate-membrane.md) |
 | **P4.2b** 三角板/膜 | `Shell3Behavior::{Shell,Plate,Membrane}`（复用 CST/DKT 积木，被抑制项精确 0）；`plate3`/`membrane3`（面压/膜牵引一致节点力 `A/3`、温度梯度/均匀升温、自动局部基）；`plate3_corotational`/`membrane3_corotational` 接入非线性静力/弧长；wasm `addPlate3`/`addMembrane3`/`addPlate3Corotational`/`addMembrane3Corotational` | 三角屈曲/P-Δ/时程/阶段、随动压力、面内非均匀温度、结点实体化中间结点 → 显式拒绝/未做；共旋三角版温度不支持；旧模型 7 组内核 + 10 组 wasm 位模式哈希与 `3ef019d` 相同 | [docs/plate-membrane.md](./docs/plate-membrane.md) |
-| **P5.1** 实体单元 | `hex8` / `tet4` 的 `density`、6 自由度混合模型（实体-框架 = **铰接**）、应力恢复 `solidStresses`、分析路径门禁 | 只支持线性静力 + 模态；几何非线性用 `hex8_tl`（P5.2）、材料非线性用 `Hex8J2`（P5b） | [docs/solid-elements.md](./docs/solid-elements.md) |
-| **P5.2** 实体单元深化 | `hex8_tl` 接入非线性静力/弧长（`addHex8TL`）、实体面压力（6/4 面，外法向）、实体均匀温度、刚接 `addRigidLink`、六路径门禁；**修正 `Hex8TL` 的变分不一致**（补 `B_NL` + 正确几何刚度块） | 线性实体仍不进非线性；`hex8_tl` 不进模态/屈曲/P-Δ/时程/施工阶段；温度只均匀升温；`hex8_j2` 未接线 | [docs/solid-elements.md](./docs/solid-elements.md) |
+| **P5.1** 实体单元 | `hex8` / `tet4` 的 `density`、6 自由度混合模型（实体-框架 = **铰接**）、应力恢复 `solidStresses`、分析路径门禁 | 只支持线性静力 + 模态；几何非线性用 `hex8_tl`（P5.2）、材料非线性用 `hex8_j2`（P5.2b，已接线） | [docs/solid-elements.md](./docs/solid-elements.md) |
+| **P5.2** 实体单元深化 | `hex8_tl` 接入非线性静力/弧长（`addHex8TL`）、实体面压力（6/4 面，外法向）、实体均匀温度、刚接 `addRigidLink`、六路径门禁；**修正 `Hex8TL` 的变分不一致**（补 `B_NL` + 正确几何刚度块） | 线性实体仍不进非线性；`hex8_tl` 不进模态/屈曲/P-Δ/时程/施工阶段；温度只均匀升温 | [docs/solid-elements.md](./docs/solid-elements.md) |
+| **P5.2b** 实体材料非线性 | `hex8_j2`（2×2×2 Gauss J2 弹塑性）接入模型入口 `add_hex8_j2` / 分析路径（非线性静力 + 弧长）/ wasm `addHex8J2` / `solidStresses`（已提交塑性状态 + `equivalentPlasticStrain`）；**修正 J2 本构状态**（`J2State` 增塑性应变张量，卸载/反向/循环正确）；门禁：线性静力/模态/屈曲/P-Δ/时程/施工阶段/影响线点名 `hex8_j2`，`hex8_tl+hex8_j2` 混用拒绝；`tangent` 装配优化（debug 单次求解 16.5 s → 3.8 s） | **小应变**、仅等向线性硬化；`tet4` 材料非线性、几何+材料耦合、实体施工阶段/时程、损伤/混凝土、随动硬化 → 未做/显式拒绝；`hex8_j2` 无面压/温度；弯曲离散偏刚（悬臂首次屈服 +112%/+225%，误差随网格细化下降）；旧模型位模式对 `2bcfd0f` 逐位不变 | [docs/solid-elements.md](./docs/solid-elements.md) |
 
 **接口一致性**：两个交付共用 `Element::suppressed_global_comps(&ctx, ndf)`、
 `analysis::assemble` §3b 的"零对角 + 无荷载 → 隐式固定"规则、`autoConstrained`

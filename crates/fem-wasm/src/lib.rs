@@ -11,7 +11,6 @@ use fem_core::element::continuum::{Hex8, Quad4, Tet4, Tri3};
 use fem_core::element::frame2d::{Frame2D, Releases2D};
 use fem_core::element::frame3d::Frame3D;
 use fem_core::element::frame3d_plastic::Frame3DPlastic;
-use fem_core::element::hex8_j2::Hex8J2;
 use fem_core::element::hex8_tl::Hex8TL;
 use fem_core::element::link::Link;
 use fem_core::element::plate_membrane::{Membrane4, Plate4};

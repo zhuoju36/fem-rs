@@ -226,6 +226,34 @@ fn hex8_j2_elastic_matches_linear_hex8() {
         max_rel < 1e-12,
         "弹性段与线性 hex8 位移相对差 {max_rel:.3e} > 1e-12"
     );
+    // 反力与端力口径与既有 solid 一致（同一 `nonlinear_reactions` /
+    // `recover_element_forces` 出口）
+    let r_scale = rl.reactions.iter().fold(0.0f64, |s, v| s.max(v.abs()));
+    let max_rrel = r
+        .reactions
+        .iter()
+        .zip(rl.reactions.iter())
+        .fold(0.0f64, |acc, (a, b)| {
+            acc.max((a - b).abs() / r_scale.max(1e-300))
+        });
+    assert!(max_rrel < 1e-12, "弹性段反力相对差 {max_rrel:.3e} > 1e-12");
+    assert_eq!(
+        r.element_forces.len(),
+        rl.element_forces.len(),
+        "端力条目数一致"
+    );
+    for (a, b) in r.element_forces.iter().zip(rl.element_forces.iter()) {
+        assert_eq!(a.element_id, b.element_id);
+        assert_eq!(a.local.len(), b.local.len());
+        let f_scale = b.local.iter().fold(0.0f64, |s, v| s.max(v.abs()));
+        for (x, y) in a.local.iter().zip(b.local.iter()) {
+            assert!(
+                (x - y).abs() / f_scale.max(1e-300) < 1e-10,
+                "单元 {} 端力相对差超限：{x:.6e} vs {y:.6e}",
+                a.element_id
+            );
+        }
+    }
 
     // 应力恢复：弹性段 = σ、εp = 0
     let s = stress0(&m, &r.displacements);
