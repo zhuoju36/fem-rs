@@ -203,9 +203,7 @@
 
 use web_time::Instant;
 
-use crate::analysis::{
-    add_spring_terms, check_spring_constraint_conflicts, spring_forces, ElementForces, Loads,
-};
+use crate::analysis::{add_spring_terms, check_spring_constraint_conflicts, ElementForces, Loads};
 use crate::assembly::CooAssembler;
 use crate::element::ElemCtx;
 use crate::error::{FemError, Result};
@@ -380,6 +378,7 @@ fn assemble(
     free: &[usize],
     free_of: &[usize],
     want_forces: bool,
+    rotation: &crate::analysis::NonlinearRotation,
 ) -> Result<Assembled> {
     let nf = free.len();
     let mut k = CooAssembler::new(nf);
@@ -395,16 +394,48 @@ fn assemble(
         None
     };
     let mut noise_scale = 0.0f64;
+    // P4.2：`u` 是方程基（倾斜纯板/纯膜的自动局部基）位移；单元只认全局位移。
+    let u_global_storage;
+    let u_global: &[f64] = if rotation.has_any {
+        u_global_storage = crate::analysis::rotate_dof_to_global(&rotation.rot, model.ndf, u);
+        &u_global_storage
+    } else {
+        u
+    };
     for el in &model.elements {
         let coords = model.element_coords(el.as_ref())?;
         let dof_index = model.element_dof_indices(el.as_ref())?;
         let ctx = ElemCtx {
             coords: &coords,
-            u,
+            u: u_global,
             dof_index: &dof_index,
         };
         el.set_trial(&ctx)?;
-        let (kl, fl) = el.tangent(&ctx)?;
+        let (kl_global, fl_global) = el.tangent(&ctx)?;
+        let kl_rot = if rotation.has_any {
+            crate::analysis::rotate_element_stiffness(
+                model,
+                el.as_ref(),
+                &rotation.rot,
+                &kl_global,
+                dof_index.len(),
+            )?
+        } else {
+            None
+        };
+        let fl_rot = if rotation.has_any {
+            crate::analysis::rotate_element_vector(
+                model,
+                el.as_ref(),
+                &rotation.rot,
+                &fl_global,
+                dof_index.len(),
+            )?
+        } else {
+            None
+        };
+        let kl: &[f64] = kl_rot.as_deref().unwrap_or(&kl_global);
+        let fl: &[f64] = fl_rot.as_deref().unwrap_or(&fl_global);
         // ⚠️ 装配内力 = **K·u**：把单元 `tangent()` 扣掉的等效节点荷载加回来。
         //
         // `Element::tangent` 按 trait 约定返回 `f_int = K·u − f_equiv`（线性路径
@@ -417,7 +448,19 @@ fn assemble(
         //
         // ⚠️ 只补给**残差**：`fint_all` 与逐单元端力保持 `K·u − f_equiv`，
         // 反力/端力才与线性路径（analysis.rs）同口径。
-        let f_equiv = el.equivalent_nodal_loads(&ctx)?;
+        let f_equiv_global = el.equivalent_nodal_loads(&ctx)?;
+        let f_equiv_rot = if rotation.has_any {
+            crate::analysis::rotate_element_vector(
+                model,
+                el.as_ref(),
+                &rotation.rot,
+                &f_equiv_global,
+                dof_index.len(),
+            )?
+        } else {
+            None
+        };
+        let f_equiv: &[f64] = f_equiv_rot.as_deref().unwrap_or(&f_equiv_global);
         let m = dof_index.len();
         // 单元自身尺度：几何尺寸 L_e 与位移幅值（噪声地板，见 nonlinear.rs）
         let mut l_e = 0.0f64;
@@ -434,7 +477,7 @@ fn assemble(
         let mut u_e = 0.0f64;
         let mut k_e = 0.0f64;
         for a in 0..m {
-            u_e = u_e.max(u[dof_index[a]].abs());
+            u_e = u_e.max(u_global[dof_index[a]].abs());
             for b in 0..m {
                 k_e = k_e.max(kl[a * m + b].abs());
             }
@@ -464,7 +507,7 @@ fn assemble(
         if let Some(list) = forces.as_mut() {
             list.push(ElementForces {
                 element_id: el.id(),
-                local: el.local_end_forces(&ctx, &fl)?,
+                local: el.local_end_forces(&ctx, &fl_global)?,
             });
         }
     }
@@ -575,6 +618,10 @@ struct Ctx<'a> {
     model: &'a Model,
     free: &'a [usize],
     free_of: &'a [usize],
+    /// P4.2：自动结点局部基（倾斜纯板/纯膜）
+    rotation: &'a crate::analysis::NonlinearRotation,
+    /// P4.2：被零刚度自动约束的全局自由度（与显式支座同口径参与反力）
+    auto_fixed: &'a [bool],
     /// 自由自由度上的参考荷载 `F_ref = f_applied + f_equiv`
     f_ref: &'a [f64],
     /// 全自由度上的**真实外力** `f_applied`（反力用；不含等效节点荷载）
@@ -587,7 +634,14 @@ struct Ctx<'a> {
 
 impl<'a> Ctx<'a> {
     fn assemble(&self, u: &[f64], want_forces: bool) -> Result<Assembled> {
-        assemble(self.model, u, self.free, self.free_of, want_forces)
+        assemble(
+            self.model,
+            u,
+            self.free,
+            self.free_of,
+            want_forces,
+            self.rotation,
+        )
     }
 }
 
@@ -641,7 +695,6 @@ fn attempt_step(
     opts: &ArcLengthOptions,
 ) -> Result<std::result::Result<StepData, FailedStep>> {
     let nf = cx.nf;
-    let n = cx.model.n_dofs();
     let mut u = u_start.to_vec();
     let mut lam = lam_start;
 
@@ -839,22 +892,22 @@ fn attempt_step(
     let full = cx.assemble(&u, true)?;
     let np = tangent_negative_pivots(&full.k, nf);
     let fint_all = full.fint_all.expect("want_forces 应给出全量内力");
-    let spring_forces_v = spring_forces(cx.model, &u);
-    let mut reactions = vec![0.0f64; n];
-    for pos in 0..cx.model.n_nodes() {
-        for c in 0..cx.model.ndf {
-            let d = cx.model.dof_index(pos, c);
-            if cx.model.constraint_value(pos, c).is_some() {
-                // 与线性路径（analysis.rs:183）同口径：反力只减**真实外力**
-                // `λ·f_applied`；`fint_all` 为 `K·u − f_equiv`，等效节点荷载
-                // 不参与反力平衡。
-                reactions[d] = fint_all[d] - lam * cx.f_applied_all[d];
-            } else if cx.model.has_spring(pos, c) {
-                // R = −k·u（与线性路径同口径）
-                reactions[d] = -spring_forces_v[d];
-            }
-        }
-    }
+    // P4.2：弹簧力在结点局部系 → 全局（无自动基时原样返回）。
+    let spring_forces_v =
+        crate::analysis::spring_forces_rotated(cx.model, &cx.rotation.rot, cx.rotation.has_any, &u);
+    // 与线性路径（analysis.rs:183）同口径：反力只减**真实外力** `λ·f_applied`；
+    // `fint_all` 为 `K·u − f_equiv`，等效节点荷载不参与反力平衡。有自动局部基
+    // 的结点按整结点全局平衡输出。
+    let reactions = crate::analysis::nonlinear_reactions(
+        cx.model,
+        &cx.rotation.rot,
+        cx.rotation.has_any,
+        cx.auto_fixed,
+        &fint_all,
+        cx.f_applied_all,
+        lam,
+        &spring_forces_v,
+    );
     let du_final: Vec<f64> = cx.free.iter().map(|&g| u[g] - u_start[g]).collect();
     let dlam_final = lam - lam_start;
     let achieved_radius =
@@ -930,7 +983,7 @@ pub fn solve_arc_length(
     // 只在线性静力里实现 —— 显式拒绝（fail-closed）。
     crate::analysis::ensure_no_node_axes(model)?;
     // P4.1：纯板/纯膜只支持线性静力 + 模态（弧长法需要共旋板/膜，P4.2）。
-    model.ensure_no_plate_or_membrane("弧长法")?;
+    model.ensure_no_linear_plate_or_membrane("弧长法")?;
     // P5.1：实体单元只交付线性静力 + 模态（弧长法需要几何非线性实体，P5.2）。
     model.ensure_no_solid("弧长法")?;
 
@@ -957,12 +1010,27 @@ pub fn solve_arc_length(
     model.reject_mixed_release("弧长法")?;
     model.check_release_mechanisms()?;
     let states = model.dof_states()?;
+
+    // **P4.2 自动结点局部基**（倾斜共旋纯板/纯膜）：与非线性静力同一套基。
+    let rotation = crate::analysis::nonlinear_rotation(model)?;
+    let ext = external_load(model, loads)?;
+    // P4.2 零刚度自动约束：在方程基下判定，有荷载无传力路径 → INVALID_MODEL。
+    let auto_fixed_dofs =
+        crate::analysis::nonlinear_auto_constrained(model, &rotation, &ext.total())?;
+    let mut auto_fixed = vec![false; n];
+    for &d in &auto_fixed_dofs {
+        auto_fixed[d] = true;
+    }
+
     let mut free: Vec<usize> = Vec::new();
     let mut free_of = vec![usize::MAX; n];
     let mut prescribed: Vec<(usize, f64)> = Vec::new();
     for (pos, row) in states.iter().enumerate() {
         for (c, st) in row.iter().enumerate() {
             let d = model.dof_index(pos, c);
+            if auto_fixed[d] {
+                continue;
+            }
             match model.constraint_value(pos, c) {
                 Some(v) => {
                     if v != 0.0 {
@@ -1001,9 +1069,14 @@ pub fn solve_arc_length(
     //
     // `F_ref` 是残差 RHS 的**总外荷载** `f_applied + f_equiv`（按 λ 缩放）；
     // 反力只减真实外力 `f_applied`（`Ctx::f_applied_all`），与线性路径同口径。
-    let ext = external_load(model, loads)?;
+    // 有自动局部基时右端项/切向在方程基上，荷载先旋到局部基。
     let f_ext_all = ext.total();
-    let f_ref: Vec<f64> = free.iter().map(|&g| f_ext_all[g]).collect();
+    let f_ext_all_sys = if rotation.has_any {
+        crate::analysis::rotate_dof_to_local(&rotation.rot, model.ndf, &f_ext_all)
+    } else {
+        f_ext_all.clone()
+    };
+    let f_ref: Vec<f64> = free.iter().map(|&g| f_ext_all_sys[g]).collect();
     let f_ref_norm = norm(&f_ref);
     if !(f_ref_norm.is_finite() && f_ref_norm > 0.0) {
         return Err(FemError::Invalid(
@@ -1012,7 +1085,7 @@ pub fn solve_arc_length(
     }
     let u0 = vec![0.0f64; n];
     let psi = {
-        let sys0 = assemble(model, &u0, &free, &free_of, false)?;
+        let sys0 = assemble(model, &u0, &free, &free_of, false, &rotation)?;
         let (cp, ri, vals) = sys0.k.to_csc();
         let factors =
             fem_linalg::ldlt::Ldlt::factorize(nf, &cp, &ri, &vals, None).map_err(|e| {
@@ -1042,6 +1115,8 @@ pub fn solve_arc_length(
         model,
         free: &free,
         free_of: &free_of,
+        rotation: &rotation,
+        auto_fixed: &auto_fixed,
         f_ref: &f_ref,
         f_applied_all: &ext.applied,
         f_ref_norm,
@@ -1053,21 +1128,24 @@ pub fn solve_arc_length(
     let initial_np = {
         let sys = cx.assemble(&u0, true)?;
         let np = tangent_negative_pivots(&sys.k, nf).unwrap_or(0);
-        let mut reactions = vec![0.0f64; n];
         let fint_all = sys.fint_all.expect("want_forces");
-        for pos in 0..model.n_nodes() {
-            for c in 0..model.ndf {
-                if model.constraint_value(pos, c).is_some() {
-                    let d = model.dof_index(pos, c);
-                    reactions[d] = fint_all[d];
-                }
-            }
-        }
+        let spring_forces_v =
+            crate::analysis::spring_forces_rotated(model, &rotation.rot, rotation.has_any, &u0);
+        let reactions = crate::analysis::nonlinear_reactions(
+            model,
+            &rotation.rot,
+            rotation.has_any,
+            &auto_fixed,
+            &fint_all,
+            &ext.applied,
+            0.0,
+            &spring_forces_v,
+        );
         let point = ArcLengthPoint {
             load_factor: 0.0,
             displacements: u0.clone(),
             reactions,
-            spring_forces: spring_forces(model, &u0),
+            spring_forces: spring_forces_v,
             element_forces: sys.forces.expect("want_forces"),
             iterations: 0,
             negative_pivots: np,
@@ -1131,7 +1209,15 @@ pub fn solve_arc_length(
                     }
                     path.push(ArcLengthPoint {
                         load_factor: data.lam,
-                        displacements: data.u.clone(),
+                        displacements: if cx.rotation.has_any {
+                            crate::analysis::rotate_dof_to_global(
+                                &cx.rotation.rot,
+                                cx.model.ndf,
+                                &data.u,
+                            )
+                        } else {
+                            data.u.clone()
+                        },
                         reactions: data.reactions,
                         spring_forces: data.spring_forces,
                         element_forces: data.element_forces,

@@ -170,7 +170,7 @@
 //! * 壳的转动用**矩阵对数**度量；梁用"初始三角架 + 最短旋转"。
 
 use super::frame3d_corotational::{log_rot, rot_matrix};
-use super::shell4::Shell4;
+use super::shell4::{axis_aligned_normal, Shell4, ShellBehavior};
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
 
@@ -482,6 +482,10 @@ pub struct Shell4Corotational {
     pub membrane: Option<[f64; 2]>,
     /// 钻孔自由度的相对人工刚度（同 `Shell4::drilling_factor`）。
     pub drilling_factor: f64,
+    /// **刚度构成**（P4.2）：缺省 `Shell` = 完整共旋壳（既有行为逐位不变）；
+    /// `Plate` / `Membrane` 是 P4.2 的共旋纯板/纯膜，见
+    /// [`crate::element::plate_membrane_corotational`]。
+    pub behavior: ShellBehavior,
 }
 
 impl Shell4Corotational {
@@ -497,6 +501,137 @@ impl Shell4Corotational {
             pressure: None,
             membrane: None,
             drilling_factor: 1e-4,
+            behavior: ShellBehavior::Shell,
+        }
+    }
+
+    /// 设置**刚度构成**（完整共旋壳 / 共旋纯板 / 共旋纯膜）。
+    ///
+    /// 缺省 [`ShellBehavior::Shell`] 时行为与引入本开关前**逐位一致**：
+    /// 局部仍装配完整 MITC4 壳刚度。`Plate` / `Membrane` 把对应项在**局部**
+    /// 精确设为 0（与线性 `Shell4` 同一套行为语义），被抑制的局部方向由
+    /// 非线性路径的"零刚度自动约束"（P4.2 自动局部基）处理。
+    pub fn with_behavior(mut self, behavior: ShellBehavior) -> Self {
+        self.behavior = behavior;
+        self
+    }
+
+    /// 是否属于纯板/纯膜行为（`Plate` / `Membrane`）。
+    pub fn is_pure_behavior(&self) -> bool {
+        self.behavior.is_pure()
+    }
+
+    /// **P4.2 面局部基**（纯板/纯膜）：行 = 单元局部轴在全局中的方向。
+    pub fn face_frame(&self, ctx: &ElemCtx) -> Result<Option<[[f64; 3]; 3]>> {
+        if !self.behavior.is_pure() {
+            return Ok(None);
+        }
+        let p: [[f64; 3]; 4] = [ctx.coords[0], ctx.coords[1], ctx.coords[2], ctx.coords[3]];
+        let f0 = frame_from_points(&p, self.id, "初始")?;
+        // 纯板/纯膜只支持平面（倾斜平面可以）；翘曲面没有方向约束的定义。
+        let e1 = {
+            let s = sub(p[1], p[0]);
+            let l = norm(s);
+            scale(s, 1.0 / l)
+        };
+        let d1 = sub(p[2], p[0]);
+        let d2 = sub(p[3], p[1]);
+        let raw = cross(d1, d2);
+        let raw_l = norm(raw);
+        if raw_l <= 1e-14 * norm(d1) * norm(d2) {
+            return Err(FemError::DegenerateElement(format!(
+                "shell4_corotational {}（{}）：四点近似共线，无法确定法向",
+                self.id,
+                self.behavior.label()
+            )));
+        }
+        let n_raw = scale(raw, 1.0 / raw_l);
+        let dot = e1[0] * n_raw[0] + e1[1] * n_raw[1] + e1[2] * n_raw[2];
+        if dot.abs() > 1e-9 {
+            return Err(FemError::InclinedSurface(format!(
+                "{} {} 不是平面四边形（|e1·n| = {:.6e} > 1e-9）：共旋纯板/纯膜只支持                 **平面**（P4.2 的方向约束按面法向生成结点局部基）。翘曲面请改用                 shell4_corotational（完整共旋壳）或细分网格",
+                self.behavior.label(),
+                self.id,
+                dot.abs()
+            )));
+        }
+        Ok(Some(f0.r))
+    }
+
+    /// **纯板/纯膜在加入模型时的早失败**（P4.2）：`ndf = 6` 且平面四边形。
+    ///
+    /// 完整共旋壳不做任何检查（既有行为逐位不变）。
+    pub fn check_pure_model(&self, model: &crate::model::Model) -> Result<()> {
+        if !self.behavior.is_pure() {
+            return Ok(());
+        }
+        if model.ndf != 6 {
+            return Err(FemError::Invalid(format!(
+                "{} {} 需要 ndf = 6（每节点 u,v,w,θx,θy,θz），当前模型 ndf = {}",
+                self.behavior.label(),
+                self.id,
+                model.ndf
+            )));
+        }
+        let mut coords = Vec::with_capacity(4);
+        for id in &self.nodes {
+            let pos = model.node_pos(*id)?;
+            coords.push(model.node(pos).xyz);
+        }
+        let u = vec![0.0f64; 24];
+        let dofs: Vec<usize> = (0..24).collect();
+        let ctx = ElemCtx {
+            coords: &coords,
+            u: &u,
+            dof_index: &dofs,
+        };
+        // 平面性（翘曲曲面拒绝）。
+        self.face_frame(&ctx)?;
+        // 纯膜没有弯曲/横向刚度：法向压力无传力路径（API 不提供入口，防御性检查）。
+        if self.behavior == ShellBehavior::Membrane {
+            if let Some(q) = self.pressure {
+                if q != 0.0 {
+                    return Err(FemError::Invalid(format!(
+                        "membrane4_corotational {} 不支持法向压力 q3：纯膜没有弯曲/横向                         刚度，法向压力没有传力路径。纯膜只接受面内牵引 q1/q2",
+                        self.id
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// **被抑制的自由度分量**（纯板/纯膜；完整共旋壳返回空）。
+    ///
+    /// 分量按**结点局部基**解释（与线性 `Shell4` 完全同一套规则，P4.2）：
+    /// 轴对齐面返回全局分量号，倾斜面返回局部 `u,v,θz` / `w,θx,θy,θz`。
+    pub fn suppressed_global_comps(&self, ctx: &ElemCtx, _ndf: usize) -> Result<Vec<usize>> {
+        if !self.behavior.is_pure() {
+            return Ok(Vec::new());
+        }
+        let Some(r) = self.face_frame(ctx)? else {
+            return Ok(Vec::new());
+        };
+        match axis_aligned_normal(r[2]) {
+            Some(axis) => {
+                let mut out: Vec<usize> = match self.behavior {
+                    ShellBehavior::Shell => unreachable!(),
+                    ShellBehavior::Plate => (0..3).filter(|&k| k != axis).collect(),
+                    ShellBehavior::Membrane => vec![axis],
+                };
+                if self.behavior == ShellBehavior::Plate {
+                    out.push(3 + axis);
+                } else {
+                    out.extend_from_slice(&[3, 4, 5]);
+                }
+                out.sort_unstable();
+                Ok(out)
+            }
+            None => Ok(match self.behavior {
+                ShellBehavior::Shell => Vec::new(),
+                ShellBehavior::Plate => vec![0, 1, 5],
+                ShellBehavior::Membrane => vec![2, 3, 4, 5],
+            }),
         }
     }
 
@@ -546,7 +681,8 @@ impl Shell4Corotational {
         cl[1][1] = 0.0;
 
         let mut sh = Shell4::new(self.id, [1, 2, 3, 4], self.e, self.nu, self.thickness)
-            .with_drilling_factor(self.drilling_factor);
+            .with_drilling_factor(self.drilling_factor)
+            .with_behavior(self.behavior);
         if let Some(q) = self.pressure {
             sh = sh.with_pressure(q);
         }
@@ -805,6 +941,22 @@ impl Element for Shell4Corotational {
         &[0, 1, 2, 3, 4, 5]
     }
 
+    fn is_plate_or_membrane(&self) -> bool {
+        self.behavior.is_pure()
+    }
+
+    fn is_corotational_plate_or_membrane(&self) -> bool {
+        self.behavior.is_pure()
+    }
+
+    fn face_frame(&self, ctx: &ElemCtx) -> Result<Option<[[f64; 3]; 3]>> {
+        self.face_frame(ctx)
+    }
+
+    fn suppressed_global_comps(&self, ctx: &ElemCtx, ndf: usize) -> Result<Vec<usize>> {
+        self.suppressed_global_comps(ctx, ndf)
+    }
+
     fn equivalent_nodal_loads(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
         Ok(self.reference(ctx)?.feq)
     }
@@ -927,6 +1079,14 @@ impl Element for Shell4Corotational {
         if !q1.is_finite() || !q2.is_finite() {
             return Err(FemError::Invalid(format!(
                 "shell4_corotational {} 的面内牵引必须是有限值（N/m²）：q1 = {q1}, q2 = {q2}",
+                self.id
+            )));
+        }
+        // P4.2：共旋纯板没有膜刚度 → 面内牵引无传力路径（与线性 plate4 同口径）。
+        if self.behavior == ShellBehavior::Plate {
+            return Err(FemError::Invalid(format!(
+                "{} {} 不支持面内牵引 q1/q2（与线性 plate4 同口径）：纯板没有膜刚度，                 面内牵引没有传力路径；纯板只接受法向压力 q3",
+                self.behavior.label(),
                 self.id
             )));
         }

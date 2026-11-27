@@ -430,19 +430,27 @@ impl FemModel {
     /// 轴对齐面上 `diag(K) == 0`、无弹簧/MPC、且无外荷载/等效荷载时隐式固定；
     /// 有荷载则报 `INVALID_MODEL`（点名节点/分量/单元）。
     ///
-    /// ## 能力边界（ADR-0029 / P4.1）
+    /// ## 能力边界（ADR-0029 / P4.1 + P4.2 倾斜面）
     ///
-    /// * 面朝向：**仅轴对齐平面**（法向沿 ±X/±Y/±Z）；倾斜/翘曲面在
-    ///   `addPlate4` 就抛 `INCLINED_SURFACE_NOT_SUPPORTED`（P4.2）；
+    /// * 面朝向：**任意平面**（P4.2）。倾斜/竖直面的结点由内核按面法向自动生成
+    ///   局部基，零刚度方向在**局部基**下判定；同一结点两个不同法向的纯板/纯膜
+    ///   → `INVALID_MODEL`（点名节点与单元）。**翘曲**（非平面）四边形仍拒绝
+    ///   （`INCLINED_SURFACE_NOT_SUPPORTED`）。倾斜面的自动基不要求用户输入，
+    ///   也**不接受**用户 `setNodeAxes` 同时存在（显式拒绝，不静默覆盖）；
+    /// * `fixNode` / `setConstraint` 的分量在**倾斜结点**按内核自动局部基解释
+    ///   （局部 `0/1/2` = 面内 `e1/e2`/法向），轴对齐结点仍是全局分量；
+    ///   零约束（全固定边）在基变换下不变，可照旧使用；
     /// * 荷载：只接受法向压力 `pressure`（`q3`，正沿 +n）；`setShellMembraneLoad`
     ///   （面内牵引 q1/q2）→ `INVALID_MODEL`；
     /// * 温度：只接受梯度 `ΔT_g`；`setElementTemperature` 给非零均匀升温 →
-    ///   `INVALID_MODEL`；
-    /// * 分析：`solveStatic` / `solveModal`；非线性/屈曲/P-Δ/时程 →
-    ///   `NOT_IMPLEMENTED`；
+    ///   `INVALID_MODEL`；面内非均匀温度（结点温度场）→ `NOT_IMPLEMENTED`；
+    /// * 分析：`solveStatic` / `solveModal`（倾斜面两者都支持）；非线性/屈曲/
+    ///   P-Δ/时程 → `NOT_IMPLEMENTED`（几何非线性用 `addPlate4Corotational`）；
     /// * 质量：同 `addShell4`（平动集中质量 `ρtA/4`，无转动惯量）；
     /// * 结果：`solveStatic().autoConstrained` / `solveModal().autoConstrained`
-    ///   列出被内核隐式固定的全局自由度。
+    ///   列出被内核隐式固定的全局自由度；倾斜结点用
+    ///   `autoLocalAxisNodes` / `autoLocalAxes` 给出对应的自动局部基
+    ///   （每结点 9 个数，行主序 `e1/e2/e3`）。轴对齐模型这两个数组为空。
     ///
     /// 参数与 [`Self::add_shell4`] 同口径：`id, nodes, e, nu, thickness,
     /// density, pressure`。
@@ -473,13 +481,17 @@ impl FemModel {
     /// 纯膜**只有面内（膜）刚度**：局部 `w/θx/θy/θz` 刚度为**精确 0**。被抑制的
     /// 全局分量由内核零刚度自动约束处理（规则同 `addPlate4`）。
     ///
-    /// * 面朝向：**仅轴对齐平面**；倾斜/翘曲面 → `INCLINED_SURFACE_NOT_SUPPORTED`；
+    /// * 面朝向：**任意平面**（P4.2 自动结点局部基，规则同 `addPlate4`）；
+    ///   翘曲面 → `INCLINED_SURFACE_NOT_SUPPORTED`；
     /// * 荷载：用 [`Self::set_shell_membrane_load`] 施加面内牵引 `q1/q2`；
     ///   法向压力（`addMembrane4` 没有 pressure 参数）→ 纯膜无横向刚度，非法；
-    /// * 温度：只接受均匀升温 `Δt`；非零梯度 → `INVALID_MODEL`；
-    /// * 分析：`solveStatic` / `solveModal`；其它路径 → `NOT_IMPLEMENTED`；
+    /// * 温度：只接受均匀升温 `Δt`；非零梯度 → `INVALID_MODEL`（无弯曲自由度）；
+    ///   面内非均匀温度（结点温度场）→ `NOT_IMPLEMENTED`；
+    /// * 分析：`solveStatic` / `solveModal`（倾斜面两者都支持）；其它路径 →
+    ///   `NOT_IMPLEMENTED`（面内大位移用 `addMembrane4Corotational`）；
     /// * 质量：同 `addShell4`；
-    /// * 结果：`autoConstrained` 列出隐式固定的全局自由度。
+    /// * 结果：`autoConstrained` 列出隐式固定的全局自由度（倾斜结点按
+    ///   `autoLocalAxes` 的局部基解释）。
     #[wasm_bindgen(js_name = addMembrane4)]
     #[allow(clippy::too_many_arguments)]
     pub fn add_membrane4(
@@ -495,6 +507,75 @@ impl FemModel {
             wasm_bindgen::JsError::new("[INVALID_MODEL] addMembrane4 需要 4 个节点")
         })?;
         let el = Membrane4::new(id, n, e, nu, thickness).with_density(density);
+        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+    }
+
+    /// 添加 **P4.2 共旋纯板 `Plate4Corotational`**（4 节点，只弯曲 + 横向剪切，
+    /// 几何非线性）。
+    ///
+    /// 局部仍用 `Shell4` 的 MITC4 弯曲/剪切（膜与钻孔精确 0），外层是
+    /// `Shell4Corotational` 的共旋框架。与线性 [`Self::add_plate4`] 的区别：
+    ///
+    /// * **几何非线性**：接入 [`Self::solve_nonlinear`] / [`Self::solve_arc_length`]；
+    /// * 线性静力（`solveStatic`）在零构形取切线，等价于线性 `addPlate4`；
+    /// * 模态/屈曲/P-Δ/时程/施工阶段 → `NOT_IMPLEMENTED`（消息点名共旋）；
+    /// * 温度 → `NOT_IMPLEMENTED`（共旋下客观热应变未实现）；
+    /// * 倾斜/竖直面：由内核自动结点局部基处理（与线性 `addPlate4` 同一套），
+    ///   结点局部 `u/v/θz` 零刚度分量隐式固定；
+    /// * 质量/自重：同 `addShell4`（按参考投影面积）。
+    ///
+    /// 参数与 [`Self::add_plate4`] 同口径：`id, nodes, e, nu, thickness,
+    /// density, pressure`。压力是**死荷载**（沿初始局部法向）。
+    #[wasm_bindgen(js_name = addPlate4Corotational)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_plate4_corotational(
+        &mut self,
+        id: u32,
+        nodes: &[u32],
+        e: f64,
+        nu: f64,
+        thickness: f64,
+        density: f64,
+        pressure: Option<f64>,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        use fem_core::element::plate_membrane_corotational::Plate4Corotational;
+        let n: [u32; 4] = nodes.try_into().map_err(|_| {
+            wasm_bindgen::JsError::new("[INVALID_MODEL] addPlate4Corotational 需要 4 个节点")
+        })?;
+        let mut el = Plate4Corotational::new(id, n, e, nu, thickness).with_density(density);
+        if let Some(q) = pressure {
+            el = el.with_pressure(q);
+        }
+        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+    }
+
+    /// 添加 **P4.2 共旋纯膜 `Membrane4Corotational`**（4 节点，只有面内刚度，
+    /// 几何非线性）。
+    ///
+    /// * **几何非线性**：接入 [`Self::solve_nonlinear`] / [`Self::solve_arc_length`]
+    ///   （大位移膜、面内大位移；小应变假定）；
+    /// * 面内牵引：用 [`Self::set_shell_membrane_load`]（与 `addMembrane4` 同口径）；
+    /// * 倾斜/竖直面：自动结点局部基（结点局部 `w/θx/θy/θz` 隐式固定）；
+    /// * 模态/屈曲/P-Δ/时程/施工阶段 → `NOT_IMPLEMENTED`；温度 → `NOT_IMPLEMENTED`；
+    /// * 质量：同 `addShell4`。
+    ///
+    /// 参数与 [`Self::add_membrane4`] 同口径：`id, nodes, e, nu, thickness, density`。
+    #[wasm_bindgen(js_name = addMembrane4Corotational)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_membrane4_corotational(
+        &mut self,
+        id: u32,
+        nodes: &[u32],
+        e: f64,
+        nu: f64,
+        thickness: f64,
+        density: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        use fem_core::element::plate_membrane_corotational::Membrane4Corotational;
+        let n: [u32; 4] = nodes.try_into().map_err(|_| {
+            wasm_bindgen::JsError::new("[INVALID_MODEL] addMembrane4Corotational 需要 4 个节点")
+        })?;
+        let el = Membrane4Corotational::new(id, n, e, nu, thickness).with_density(density);
         self.inner.add_element(Box::new(el)).map_err(to_js_error)
     }
 
@@ -2340,6 +2421,13 @@ impl FemModel {
                     .map(|&d| d as u32)
                     .collect::<Vec<u32>>()[..],
             ),
+            auto_local_axis_nodes: Uint32Array::from(
+                &r.auto_local_axes
+                    .iter()
+                    .map(|a| a.node)
+                    .collect::<Vec<u32>>()[..],
+            ),
+            auto_local_axes: Float64Array::from(&auto_axes_flat(&r.auto_local_axes)[..]),
         })
     }
 
@@ -2405,6 +2493,13 @@ impl FemModel {
                     .map(|&d| d as u32)
                     .collect::<Vec<u32>>()[..],
             ),
+            auto_local_axis_nodes: Uint32Array::from(
+                &r.auto_local_axes
+                    .iter()
+                    .map(|a| a.node)
+                    .collect::<Vec<u32>>()[..],
+            ),
+            auto_local_axes: Float64Array::from(&auto_axes_flat(&r.auto_local_axes)[..]),
             n_dofs: r.n_dofs as u32,
             n_system_dofs: r.n_system_dofs as u32,
         })
@@ -3122,8 +3217,12 @@ pub struct StaticResult {
     element_end_displacement_offsets: Uint32Array,
     element_ids: Uint32Array,
     mass: Float64Array,
-    /// 被零刚度自动约束的全局自由度（P4.1 纯板/纯膜）
+    /// 被零刚度自动约束的全局自由度（P4.1/P4.2 纯板/纯膜）
     auto_constrained: Uint32Array,
+    /// P4.2 自动生成的结点局部基对应的结点号（`Uint32Array`；轴对齐/无板时为空）
+    auto_local_axis_nodes: Uint32Array,
+    /// P4.2 自动结点局部基（`Float64Array`，每个结点 9 个：行主序 e1/e2/e3）
+    auto_local_axes: Float64Array,
     n_dofs: u32,
     n_system_dofs: u32,
 }
@@ -3222,6 +3321,22 @@ impl StaticResult {
         self.auto_constrained.clone()
     }
 
+    /// **P4.2 自动结点局部基的结点号**（`Uint32Array`；轴对齐/无板模型为空）。
+    #[wasm_bindgen(getter, js_name = autoLocalAxisNodes)]
+    pub fn auto_local_axis_nodes(&self) -> Uint32Array {
+        self.auto_local_axis_nodes.clone()
+    }
+
+    /// **P4.2 自动结点局部基**（`Float64Array`，每个结点 9 个：行主序 e1/e2/e3）。
+    ///
+    /// 只有**倾斜**纯板/纯膜的结点会生成（轴对齐面局部基 = 全局轴，不登记）。
+    /// 与 [`Self::auto_constrained`] 配套：倾斜结点的约束分量号 `d % ndf`
+    /// 按这里的局部基解释（局部 `0/1/2` = 面内 `e1/e2`/法向）。
+    #[wasm_bindgen(getter, js_name = autoLocalAxes)]
+    pub fn auto_local_axes(&self) -> Float64Array {
+        self.auto_local_axes.clone()
+    }
+
     /// 总自由度数（模型级）
     #[wasm_bindgen(getter, js_name = nDofs)]
     pub fn n_dofs(&self) -> u32 {
@@ -3288,6 +3403,17 @@ fn closed_form_series(
 
 fn to_js_error(e: fem_core::FemError) -> wasm_bindgen::JsError {
     wasm_bindgen::JsError::new(&format!("[{}] {e}", e.code()))
+}
+
+/// P4.2 自动结点局部基的扁平化：每个结点 9 个（行主序 `e1/e2/e3`）。
+fn auto_axes_flat(axes: &[fem_core::analysis::AutoLocalAxis]) -> Vec<f64> {
+    let mut out = Vec::with_capacity(axes.len() * 9);
+    for a in axes {
+        for row in &a.axes {
+            out.extend_from_slice(row);
+        }
+    }
+    out
 }
 
 /// 校验集中荷载的作用点：节点必须存在、分量必须 `< ndf`。
@@ -4748,8 +4874,12 @@ pub struct ModalResultJs {
     participation_total_mass: Float64Array,
     participation_num_modes: u32,
     participation_num_dirs: u32,
-    /// 被零刚度自动约束的全局自由度（P4.1 纯板/纯膜）
+    /// 被零刚度自动约束的全局自由度（P4.1/P4.2 纯板/纯膜）
     auto_constrained: Uint32Array,
+    /// P4.2 自动结点局部基的结点号
+    auto_local_axis_nodes: Uint32Array,
+    /// P4.2 自动结点局部基（每个结点 9 个，行主序）
+    auto_local_axes: Float64Array,
 }
 
 #[wasm_bindgen]
@@ -4791,6 +4921,18 @@ impl ModalResultJs {
     #[wasm_bindgen(getter, js_name = autoConstrained)]
     pub fn auto_constrained(&self) -> Uint32Array {
         self.auto_constrained.clone()
+    }
+
+    /// **P4.2 自动结点局部基的结点号**（空 = 轴对齐/无板）。
+    #[wasm_bindgen(getter, js_name = autoLocalAxisNodes)]
+    pub fn auto_local_axis_nodes(&self) -> Uint32Array {
+        self.auto_local_axis_nodes.clone()
+    }
+
+    /// **P4.2 自动结点局部基**（每个结点 9 个，行主序 e1/e2/e3）。
+    #[wasm_bindgen(getter, js_name = autoLocalAxes)]
+    pub fn auto_local_axes(&self) -> Float64Array {
+        self.auto_local_axes.clone()
     }
 
     /// 参与系数 / 有效模态质量（见 [`ModalParticipationJs`]）。

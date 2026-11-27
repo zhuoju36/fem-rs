@@ -15,6 +15,7 @@ pub mod hex8_j2;
 pub mod hex8_tl;
 pub mod link;
 pub mod plate_membrane;
+pub mod plate_membrane_corotational;
 pub mod shell3;
 pub mod shell4;
 pub mod shell4_corotational;
@@ -95,6 +96,34 @@ pub trait Element: std::fmt::Debug {
     /// 据此显式报 `NOT_IMPLEMENTED`（不静默降级为 shell4）。默认 `false`。
     fn is_plate_or_membrane(&self) -> bool {
         false
+    }
+
+    /// 是否为 **P4.2 的共旋板/膜**（`plate4_corotational` / `membrane4_corotational`）。
+    ///
+    /// 与线性纯板/纯膜的区别在**允许的分析路径**：
+    ///
+    /// | 路径 | 线性 `plate4`/`membrane4` | 共旋版本 |
+    /// |---|---|---|
+    /// | 线性静力 | ✅ | ✅（在零构形取切线） |
+    /// | 非线性静力 / 弧长 | ❌ | ✅ |
+    /// | 模态 / 屈曲 / P-Δ / 时程 / 施工阶段 | 模态 ✅，其余 ❌ | ❌ |
+    ///
+    /// 默认 `false`。共旋版本仍算 "纯板/纯膜"（`is_plate_or_membrane()` 为
+    /// `true`，零刚度自动约束与倾斜面方向约束直接复用），门禁用本方法区分。
+    fn is_corotational_plate_or_membrane(&self) -> bool {
+        false
+    }
+
+    /// **P4.2 面局部基**（纯板/纯膜）：行 = 单元局部轴在全局中的方向。
+    ///
+    /// 装配层用它为**倾斜**纯板/纯膜的结点自动生成局部基，并在同一结点上
+    /// 出现不同法向的面时显式报 `INVALID_MODEL`（局部基冲突）。轴对齐面也会
+    /// 返回 `Some(frame)`（只用于冲突检测；零刚度分量本来就在全局轴上，不需要
+    /// 自动基）。完整壳/其它单元返回 `None`（不参与）。
+    ///
+    /// 默认 `None`，既有单元行为不变。
+    fn face_frame(&self, _ctx: &ElemCtx) -> Result<Option<[[f64; 3]; 3]>> {
+        Ok(None)
     }
 
     /// 是否为 **P5.1 的三维线性实体单元**（`Hex8` / `Tet4`，线弹性）。
@@ -253,6 +282,28 @@ pub trait Element: std::fmt::Debug {
     /// 之后设置；默认实现显式返回 `NOT_IMPLEMENTED`。
     fn set_temperature(&mut self, _dt_uniform: f64, _dt_gradient: f64) -> Result<()> {
         Err(FemError::NotImplemented("该单元不支持温度荷载"))
+    }
+
+    /// 设置单元的**结点温度场**（面内非均匀温度，P4.2 能力边界）。
+    ///
+    /// ## 为什么内核没有这个能力
+    ///
+    /// 本内核的温度荷载是**单元级**的两个标量：
+    ///
+    /// * `dt_uniform`：沿板厚均匀的升温 `Δt`（自由膜应变 `α·Δt`）；
+    /// * `dt_gradient`：沿板厚的梯度 `ΔT_g`（自由曲率 `α·ΔT_g/t`）。
+    ///
+    /// 二者在**面内都是常数**。面内非均匀温度（例如日照温差、局部热源）需要
+    /// 结点温度场 / 热单元 / 热-力耦合，当前未实现。默认实现显式返回
+    /// `NOT_IMPLEMENTED`（**不静默忽略**）：把逐单元不同的 `Δt` 当作面内梯度
+    /// 会丢掉面内热弯矩、且纯膜连弯曲自由度都没有，温度梯度对纯膜本来就没有
+    /// 传力路径（`INVALID_MODEL`，见 [`crate::element::plate_membrane`]）。
+    ///
+    /// 该入口只用于**显式拒绝**：没有任何单元覆盖它。
+    fn set_nodal_temperature(&mut self, _temps: &[f64]) -> Result<()> {
+        Err(FemError::NotImplemented(
+            "内核不支持结点温度场（面内非均匀温度）：温度荷载是**单元级**的两个标量             —— 沿板厚均匀升温 Δt 与沿板厚梯度 ΔT_g（面内均为常数）。面内非均匀             温度需要结点温度场/热单元/热-力耦合，当前未实现，内核不会静默把它当作             均匀升温。纯膜没有弯曲自由度，沿板厚的温度梯度对它本来就没有传力路径；             纯板同理不接受均匀升温。请只给单元级 Δt/ΔT_g，或等待温度场阶段",
+        ))
     }
 
     /// 设置单元的**实体面压力**（P5.2）：`face` 从 **1** 开始，`q` 沿该面

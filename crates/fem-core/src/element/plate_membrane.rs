@@ -104,6 +104,9 @@ impl Element for Plate4 {
     fn is_plate_or_membrane(&self) -> bool {
         true
     }
+    fn face_frame(&self, ctx: &ElemCtx) -> Result<Option<[[f64; 3]; 3]>> {
+        self.inner.face_frame(ctx)
+    }
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
         self.inner.tangent(ctx)
     }
@@ -210,6 +213,9 @@ impl Element for Membrane4 {
     }
     fn is_plate_or_membrane(&self) -> bool {
         true
+    }
+    fn face_frame(&self, ctx: &ElemCtx) -> Result<Option<[[f64; 3]; 3]>> {
+        self.inner.face_frame(ctx)
     }
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
         self.inner.tangent(ctx)

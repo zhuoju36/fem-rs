@@ -522,6 +522,12 @@ pub struct LinearResult {
     /// 荷载**的全局分量。内核按隐式固定为 0 处理，反力口径与显式支座相同。
     /// 用户可据此区分"我加的约束"与"内核补的约束"。
     pub auto_constrained: Vec<usize>,
+    /// **P4.2 自动生成的结点局部基**（倾斜纯板/纯膜的结点；轴对齐/无板模型为空）。
+    ///
+    /// 与 [`LinearResult::auto_constrained`] 配套：`auto_constrained` 里的
+    /// 分量号对**倾斜结点**是在这里的局部基下解释的（`d % ndf` 为局部分量，
+    /// 局部 `0/1/2` = 面内 `e1/e2`/法向）。轴对齐结点不在列表里（局部基 = 全局轴）。
+    pub auto_local_axes: Vec<AutoLocalAxis>,
     /// **弹簧力** `k·u`（长度 = 总自由度数；仅弹簧支座自由度非零）。
     ///
     /// 符号：**与位移同号**，即**结构作用在弹簧/地面上**的力
@@ -716,6 +722,12 @@ struct Assembly {
     rot: Vec<Option<Vec<f64>>>,
     /// 是否存在**非恒等**结点局部轴（= `rot` 中有 `Some`）。
     has_axes: bool,
+    /// **P4.2 自动生成的结点局部基**（只有倾斜纯板/纯膜的结点；轴对齐/无板模型为空）。
+    ///
+    /// 与 [`Assembly::auto_constrained`] 配套：倾斜结点的自动约束分量号按这里的
+    /// 局部基解释（`auto_constrained` 仍是 `pos*ndf+comp`；局部 `0/1/2` = 面内
+    /// `e1/e2`/法向）。轴对齐模型恒为空 ⇒ 结果与 P4.1 逐位一致。
+    auto_local_axes: Vec<AutoLocalAxis>,
     /// **局部系**下的真实外荷载（`f_applied` 的逐结点旋转版）。
     ///
     /// 全局版仍在 `f_applied`（反力口径要全局分量）；本向量只用于**局部系方程组**
@@ -918,8 +930,172 @@ fn node_rot_blocks(model: &Model) -> Result<Vec<Option<Vec<f64>>>> {
     Ok(out)
 }
 
+// ===========================================================================
+// P4.2：倾斜纯板/纯膜的**自动结点局部基**
+// ===========================================================================
+
+/// **倾斜纯板/纯膜的零刚度判据容差**（自动局部基下的旋转舍入容限）。
+///
+/// 轴对齐结点仍用 `diag == 0.0` 精确判据（P4.1 逐位不变）；倾斜结点在局部
+/// 基下装配，`K' = R(K_global)Rᵀ` 的浮点乘法让局部零行留下 `~ε·‖K‖` 的残量，
+/// 因此以"该结点最大对角元的 1e-12"为零判据。真实刚度（壳/框架/弹簧）的贡献
+/// 是 `O(‖K‖)`，远大于容差；不存在"小刚度被误钉"的合理场景。
+const AUTO_BASIS_ZERO_TOL: f64 = 1e-12;
+
+/// **P4.2 自动生成的结点局部基**（倾斜纯板/纯膜）。
+///
+/// 行 = 局部轴在全局中的方向，`v_local = R·v_global`；`e3` 是面法向。
+/// 只对**倾斜**面生成（轴对齐面的局部基就是全局轴，`rot = None`，P4.1 逐位不变）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AutoLocalAxis {
+    /// 模型结点号（`Model` 内部编号，不是 `pos`）
+    pub node: u32,
+    /// 局部轴（行 = `e1/e2/e3` 在全局中的方向）
+    pub axes: [[f64; 3]; 3],
+}
+
+/// 逐结点自动基的中间结果。
+struct AutoBases {
+    /// 逐结点：自动基（`None` = 全局轴 / 不需要）
+    axes: Vec<Option<[[f64; 3]; 3]>>,
+    /// 是否有任一结点需要自动基（`false` 时装配路径与 P4.1 **逐位相同**）
+    has_any: bool,
+}
+
+impl AutoBases {
+    /// 转成结果出口用的结点列表（只含真正生成的结点，按 `pos` 升序）。
+    fn as_axes_list(&self, model: &Model) -> Vec<AutoLocalAxis> {
+        if !self.has_any {
+            return Vec::new();
+        }
+        self.axes
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, a)| {
+                a.map(|axes| AutoLocalAxis {
+                    node: model.node(pos).id,
+                    axes,
+                })
+            })
+            .collect()
+    }
+}
+
+/// 计算**自动结点局部基**（P4.2）。
+///
+/// 规则：
+///
+/// 1. 逐个纯板/纯膜单元取面局部基（[`Element::face_frame`]）；
+/// 2. 同一结点上收集所有纯板/纯膜单元的面法向：
+///    * 若**全部**轴对齐（`axis_aligned_normal` 有值）→ 该结点**不生成**自动基：
+///      零刚度分量本来就在全局轴上，沿用 P4.1 的"全局分量并集"语义（折板节点
+///      可能出现两个不同轴向的面，P4.1 已定义其行为，不能改变）；
+///    * 若有**任一**倾斜面 → 该结点必须使用自动基：要求该结点上所有纯板/纯膜
+///      面的法向**同向或反向**（`|n_a·n_b| ≥ 1−1e-9`），否则显式报
+///      `INVALID_MODEL`（局部基冲突）—— 绝不能挑一个法向覆盖另一个。
+/// 3. 自动基取**第一个**登记该结点的倾斜单元的面局部基（`e1` 沿其 1-2 边，
+///    `e3` = 面法向）。纯板/纯膜被抑制的局部分量在面内 `e1/e2` 旋转下不变
+///    （整个面内平动子空间 / 整个转动子空间），所以"取谁的 `e1`"不影响约束。
+fn auto_node_bases(model: &Model, u_zero: &[f64]) -> Result<AutoBases> {
+    let n = model.n_nodes();
+    let mut axes: Vec<Option<[[f64; 3]; 3]>> = vec![None; n];
+    let mut normals: Vec<Option<([f64; 3], u32)>> = vec![None; n];
+    let mut inclined = vec![false; n];
+
+    // 收集所有纯板/纯膜面：(单元号, 面基, 该单元的结点 pos)
+    let mut faces: Vec<(u32, [[f64; 3]; 3], Vec<usize>)> = Vec::new();
+    for element in &model.elements {
+        if !element.is_plate_or_membrane() {
+            continue;
+        }
+        let coords = model.element_coords(element.as_ref())?;
+        let dof_index = model.element_dof_indices(element.as_ref())?;
+        let ctx = ElemCtx {
+            coords: &coords,
+            u: u_zero,
+            dof_index: &dof_index,
+        };
+        // 单元级几何校验（非平面 → INCLINED_SURFACE_NOT_SUPPORTED）。
+        let Some(frame) = element.face_frame(&ctx)? else {
+            continue;
+        };
+        let mut ids = Vec::new();
+        element.node_ids(&mut ids);
+        let mut pos = Vec::with_capacity(ids.len());
+        for id in ids {
+            pos.push(model.node_pos(id)?);
+        }
+        faces.push((element.id(), frame, pos));
+    }
+    if faces.is_empty() {
+        return Ok(AutoBases {
+            axes,
+            has_any: false,
+        });
+    }
+
+    // 逐结点：法向一致性检查 + 是否需要自动基
+    for (eid, frame, pos_list) in &faces {
+        let normal = frame[2];
+        let aligned = crate::element::shell4::axis_aligned_normal(normal).is_some();
+        for &p in pos_list {
+            match normals[p] {
+                None => normals[p] = Some((normal, *eid)),
+                Some((n0, e0)) => {
+                    let dot = n0[0] * normal[0] + n0[1] * normal[1] + n0[2] * normal[2];
+                    // 两个面**都轴对齐**时保留 P4.1 语义：零刚度分量仍在全局轴上
+                    // （折板节点的两个轴向面各自声明并集），不因法向不同而拒绝。
+                    let both_aligned =
+                        aligned && crate::element::shell4::axis_aligned_normal(n0).is_some();
+                    if !both_aligned && dot.abs() < 1.0 - 1e-9 {
+                        return Err(FemError::Invalid(format!(
+                            "节点 {} 被多个法向不同的纯板/纯膜共用：单元 {e0} 的法向 \
+                             ({:.6e}, {:.6e}, {:.6e}) 与单元 {eid} 的法向 \
+                             ({:.6e}, {:.6e}, {:.6e}) 不共线。P4.2 只为**同一平面**的\
+                             板/膜生成统一的结点局部基；不同法向同结点会让方向约束\
+                             互相冲突（一个结点的零刚度子空间不是两者并集）。请把不同\
+                             法向的面拆到不同结点（加连接单元/壳），或改用 shell4",
+                            model.node(p).id,
+                            n0[0],
+                            n0[1],
+                            n0[2],
+                            normal[0],
+                            normal[1],
+                            normal[2]
+                        )));
+                    }
+                }
+            }
+            if !aligned {
+                inclined[p] = true;
+                if axes[p].is_none() {
+                    axes[p] = Some(*frame);
+                }
+            }
+        }
+    }
+
+    // 只有"至少一个倾斜面"的结点才需要自动基；混有轴对齐面（法向必然不同）
+    // 会在上面的冲突检查里被拒绝，所以这里不会留下"倾斜 + 轴对齐"的结点。
+    let mut has_any = false;
+    for p in 0..n {
+        if inclined[p] {
+            has_any = true;
+        } else {
+            axes[p] = None;
+        }
+    }
+    Ok(AutoBases { axes, has_any })
+}
+
 /// 全局自由度向量 → 局部自由度向量（`v_local = R·v_global`，逐结点）。
-fn rotate_dof_to_local(rot: &[Option<Vec<f64>>], ndf: usize, v_global: &[f64]) -> Vec<f64> {
+///
+/// 非线性静力 / 弧长法（P4.2 自动局部基）共用。
+pub(crate) fn rotate_dof_to_local(
+    rot: &[Option<Vec<f64>>],
+    ndf: usize,
+    v_global: &[f64],
+) -> Vec<f64> {
     let mut out = v_global.to_vec();
     for (pos, blk) in rot.iter().enumerate() {
         let Some(m) = blk else { continue };
@@ -936,7 +1112,14 @@ fn rotate_dof_to_local(rot: &[Option<Vec<f64>>], ndf: usize, v_global: &[f64]) -
 }
 
 /// 局部自由度向量 → 全局自由度向量（`v_global = Rᵀ·v_local`，逐结点）。
-fn rotate_dof_to_global(rot: &[Option<Vec<f64>>], ndf: usize, v_local: &[f64]) -> Vec<f64> {
+///
+/// 模态振型（P4.2 倾斜纯板/纯膜）也用它把局部系振型旋回全局，见
+/// [`crate::modal::solve_modal`]。
+pub(crate) fn rotate_dof_to_global(
+    rot: &[Option<Vec<f64>>],
+    ndf: usize,
+    v_local: &[f64],
+) -> Vec<f64> {
     let mut out = v_local.to_vec();
     for (pos, blk) in rot.iter().enumerate() {
         let Some(m) = blk else { continue };
@@ -960,7 +1143,7 @@ fn rotate_dof_to_global(rot: &[Option<Vec<f64>>], ndf: usize, v_local: &[f64]) -
 /// 单元的自由度分量集合必须在该结点旋转下**封闭**（旋转不会把单元使用的分量与
 /// 未参与该单元的全局分量耦合）；否则只转这个子块是不自洽的，显式报
 /// `NOT_IMPLEMENTED`（fail-closed）。
-fn rotate_element_stiffness(
+pub(crate) fn rotate_element_stiffness(
     model: &Model,
     element: &dyn crate::element::Element,
     rot: &[Option<Vec<f64>>],
@@ -1056,6 +1239,290 @@ fn rotate_element_stiffness(
     Ok(Some(out))
 }
 
+/// 单元向量（内力 / 等效节点荷载，全局分量）→ **方程基**（结点局部基）。
+///
+/// `v_local[i] = T_a·v_global[i]`（逐结点块对角旋转，无结点间耦合）。
+/// 无任何旋转时返回 `None`（调用方继续用原向量，数值逐位不变）。
+pub(crate) fn rotate_element_vector(
+    model: &Model,
+    element: &dyn crate::element::Element,
+    rot: &[Option<Vec<f64>>],
+    v_global: &[f64],
+    nl: usize,
+) -> Result<Option<Vec<f64>>> {
+    let mut ids = Vec::new();
+    element.node_ids(&mut ids);
+    let comps = element.comps();
+    let nc = comps.len();
+    if nc == 0 || nl != ids.len() * nc || v_global.len() != nl {
+        return Err(FemError::Dimension(format!(
+            "element {} 的自由度布局异常：nl = {nl}，comps = {nc}，节点数 = {}",
+            element.id(),
+            ids.len()
+        )));
+    }
+    let ndf = model.ndf;
+    let mut out = v_global.to_vec();
+    let mut any = false;
+    for (k, &id) in ids.iter().enumerate() {
+        let pos = model.node_pos(id)?;
+        let Some(m) = &rot[pos] else {
+            continue;
+        };
+        any = true;
+        for (i, &ci) in comps.iter().enumerate() {
+            let mut s = 0.0f64;
+            for (j, &cj) in comps.iter().enumerate() {
+                s += m[ci * ndf + cj] * v_global[k * nc + j];
+            }
+            out[k * nc + i] = s;
+        }
+    }
+    Ok(any.then_some(out))
+}
+
+/// **P4.2 非线性路径的自动结点局部基**（只含内核自动基；用户局部轴已被
+/// [`ensure_no_node_axes`] 拒绝）。
+pub(crate) struct NonlinearRotation {
+    /// 逐结点旋转块（`ndf × ndf`，全局 → 局部）；全 `None` = 无需旋转
+    pub rot: Vec<Option<Vec<f64>>>,
+    /// 是否存在自动基（`false` 时非线性路径与 P4.1 **逐位相同**）
+    pub has_any: bool,
+}
+
+/// 计算非线性静力 / 弧长法的自动局部基（与线性装配同一套 [`auto_node_bases`]）。
+pub(crate) fn nonlinear_rotation(model: &Model) -> Result<NonlinearRotation> {
+    let ndf = model.ndf;
+    let u_zero = vec![0.0f64; model.n_dofs()];
+    let auto = auto_node_bases(model, &u_zero)?;
+    let mut rot = vec![None; model.n_nodes()];
+    if auto.has_any {
+        for pos in 0..model.n_nodes() {
+            let Some(axes) = auto.axes[pos] else {
+                continue;
+            };
+            let block = rot_block(&axes, ndf, model.dim()).ok_or_else(|| {
+                FemError::Invalid(format!(
+                    "节点 {} 的自动局部基无法装配：模型 ndf = {ndf} 没有可定义的旋转语义",
+                    model.node(pos).id
+                ))
+            })?;
+            rot[pos] = Some(block);
+        }
+    }
+    Ok(NonlinearRotation {
+        rot,
+        has_any: auto.has_any,
+    })
+}
+
+/// **P4.2 非线性/弧长路径的零刚度自动约束**：与线性路径同口径，但按当前
+/// **方程基**（自动局部基）装配对角线后判定。
+///
+/// `loads_total` 是 λ=1 的总外荷载 `f_applied + f_equiv`（全局分量）。返回被
+/// 隐式固定的全局自由度（升序）；被抑制方向上有非零荷载时显式 `INVALID_MODEL`
+/// （与线性路径同一套错误文案）。
+///
+/// 该入口只对"含纯板/纯膜或实体单元"的模型调用一次；无声明时返回空。
+pub(crate) fn nonlinear_auto_constrained(
+    model: &Model,
+    rotation: &NonlinearRotation,
+    loads_total: &[f64],
+) -> Result<Vec<usize>> {
+    let n = model.n_dofs();
+    let ndf = model.ndf;
+    let u_zero = vec![0.0f64; n];
+
+    // ---- 1) 收集声明（与线性装配同口径）
+    let mut suppressed: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut any = false;
+    for element in &model.elements {
+        if !(element.is_plate_or_membrane() || element.is_solid() || element.is_geometric_solid()) {
+            continue;
+        }
+        let coords = model.element_coords(element.as_ref())?;
+        let dof_index = model.element_dof_indices(element.as_ref())?;
+        let ctx = ElemCtx {
+            coords: &coords,
+            u: &u_zero,
+            dof_index: &dof_index,
+        };
+        let comps = element.suppressed_global_comps(&ctx, ndf)?;
+        if comps.is_empty() {
+            continue;
+        }
+        any = true;
+        let mut ids = Vec::new();
+        element.node_ids(&mut ids);
+        for node_id in ids {
+            let pos = model.node_pos(node_id)?;
+            for &c in &comps {
+                suppressed[model.dof_index(pos, c)].push(element.id());
+            }
+        }
+    }
+    if !any {
+        return Ok(Vec::new());
+    }
+
+    // ---- 2) 方程基下的对角线（u = 0 的切线；含弹簧）
+    let mut diag = vec![0.0f64; n];
+    for element in &model.elements {
+        let coords = model.element_coords(element.as_ref())?;
+        let dof_index = model.element_dof_indices(element.as_ref())?;
+        let ctx = ElemCtx {
+            coords: &coords,
+            u: &u_zero,
+            dof_index: &dof_index,
+        };
+        let (k_global, _) = element.tangent(&ctx)?;
+        let nl = dof_index.len();
+        let rotated = if rotation.has_any {
+            rotate_element_stiffness(model, element.as_ref(), &rotation.rot, &k_global, nl)?
+        } else {
+            None
+        };
+        let k = rotated.as_deref().unwrap_or(&k_global);
+        for (a, &d) in dof_index.iter().enumerate() {
+            diag[d] += k[a * nl + a];
+        }
+    }
+    for pos in 0..model.n_nodes() {
+        for c in 0..ndf {
+            let d = model.dof_index(pos, c);
+            diag[d] += model.spring_stiffness(pos, c);
+        }
+    }
+
+    // ---- 3) 荷载转到方程基（倾斜结点）；判零用相对容差
+    let loads_local = if rotation.has_any {
+        rotate_dof_to_local(&rotation.rot, ndf, loads_total)
+    } else {
+        loads_total.to_vec()
+    };
+    // 逐结点最大 |diag| 与最大荷载（判零的相对基准）。
+    //
+    // ⚠️ 非线性路径**一律**用相对容差（不只是倾斜结点）：共旋纯板/纯膜的
+    // 一致切线在 u = 0 处由 `BᵀKB` 与转动列的数值差分组成，被抑制方向（板
+    // `u,v,θz`；膜 `w,θx,θy,θz`）的局部零行会留下 `~ε·‖K‖` 的残量
+    // （实测膜转动对角 4.6e-7 vs 平动 9.9e9）。轴对齐线性 plate4 不走本函数
+    // （非线性路径已显式拒绝线性纯板/纯膜），所以这里不影响 P4.1 的精确 0 语义。
+    let n_nodes = model.n_nodes();
+    let mut node_scale = vec![0.0f64; n_nodes];
+    let mut node_load_scale = vec![0.0f64; n_nodes];
+    for d in 0..n {
+        let pos = d / ndf;
+        node_scale[pos] = node_scale[pos].max(diag[d].abs());
+        node_load_scale[pos] = node_load_scale[pos].max(loads_local[d].abs());
+    }
+
+    let mut out = Vec::new();
+    for d in 0..n {
+        if suppressed[d].is_empty() {
+            continue;
+        }
+        let pos = d / ndf;
+        let comp = d % ndf;
+        if model.has_spring(pos, comp) {
+            continue;
+        }
+        if diag[d].abs() > AUTO_BASIS_ZERO_TOL * node_scale[pos] {
+            continue;
+        }
+        let load = loads_local[d];
+        if load.abs() > AUTO_BASIS_ZERO_TOL * node_load_scale[pos] {
+            let owners = suppressed[d]
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(FemError::Invalid(format!(
+                "节点 {} 的 {}（分量 {comp}）被纯板/纯膜/实体单元 [{owners}] 声明为无刚度，                 但该自由度上有荷载 {load}：非线性分析的荷载没有传力路径。                 请移走该荷载、改用能传递该分量的单元（如 shell4 / shell4_corotational），                 或显式约束该自由度 —— 内核不会为它补伪刚度",
+                model.node(pos).id,
+                model.dof_name(comp)
+            )));
+        }
+        out.push(d);
+    }
+    Ok(out)
+}
+
+/// **P4.2 非线性/弧长路径的反力**（含自动局部基的整结点口径）。
+///
+/// * 有自动局部基的结点：只要该结点有任何支座（显式约束 = `constraint_value`
+///   非 `None`，或弹簧），**全局** `R = Σf_int − λ·F_applied`（与线性路径的
+///   结点局部轴口径一致）；
+/// * 其余结点沿用旧逐分量口径（`fixed → f_int − λF`，弹簧 → `−k·u`）；
+/// * `spring_global` 是**全局**弹簧力向量（见 [`spring_forces_rotated`]）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn nonlinear_reactions(
+    model: &Model,
+    rot: &[Option<Vec<f64>>],
+    has_any: bool,
+    auto_fixed: &[bool],
+    f_int_global: &[f64],
+    f_applied_global: &[f64],
+    lam: f64,
+    spring_global: &[f64],
+) -> Vec<f64> {
+    let n = model.n_dofs();
+    let ndf = model.ndf;
+    let mut reactions = vec![0.0f64; n];
+    if !has_any {
+        for pos in 0..model.n_nodes() {
+            for c in 0..ndf {
+                let d = model.dof_index(pos, c);
+                if model.constraint_value(pos, c).is_some() || auto_fixed[d] {
+                    reactions[d] = f_int_global[d] - lam * f_applied_global[d];
+                } else if model.has_spring(pos, c) {
+                    reactions[d] = -spring_global[d];
+                }
+            }
+        }
+        return reactions;
+    }
+    let mut node_supported = vec![false; model.n_nodes()];
+    for (pos, supported) in node_supported.iter_mut().enumerate() {
+        for c in 0..ndf {
+            let d = model.dof_index(pos, c);
+            if model.constraint_value(pos, c).is_some() || model.has_spring(pos, c) || auto_fixed[d]
+            {
+                *supported = true;
+            }
+        }
+    }
+    for pos in 0..model.n_nodes() {
+        for c in 0..ndf {
+            let d = model.dof_index(pos, c);
+            if rot[pos].is_some() {
+                if node_supported[pos] {
+                    reactions[d] = f_int_global[d] - lam * f_applied_global[d];
+                }
+            } else if model.constraint_value(pos, c).is_some() || auto_fixed[d] {
+                reactions[d] = f_int_global[d] - lam * f_applied_global[d];
+            } else if model.has_spring(pos, c) {
+                reactions[d] = -spring_global[d];
+            }
+        }
+    }
+    reactions
+}
+
+/// 弹簧力 `k·u` 的**全局**版本（P4.2 自动局部基）：局部对角弹簧力旋回全局。
+pub(crate) fn spring_forces_rotated(
+    model: &Model,
+    rot: &[Option<Vec<f64>>],
+    has_any: bool,
+    u: &[f64],
+) -> Vec<f64> {
+    let local = spring_forces(model, u);
+    if has_any {
+        rotate_dof_to_global(rot, model.ndf, &local)
+    } else {
+        local
+    }
+}
+
 /// **能力边界**：结点局部坐标轴目前只在**线性静力**里实现（fail-closed）。
 ///
 /// 模态 / 屈曲 / 瞬态 / 非线性静力 / 弧长法 / 施工阶段 / P-Δ 入口都调用本函数。
@@ -1122,24 +1589,9 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
     // 它的刚度完全由从自由度凝聚而来）；从自由度即使 Unused，也可能带荷载
     // （要经 Tᵀ 凝聚到主自由度上），或需要有"实际位移"来算弹簧力。
     // 没有 MPC 时这个条件恒假，装配路径与旧版**逐位相同**。
-    // 逐结点有效旋转块（`None` = 全局；恒等轴也归一为 `None`，跳过旋转）。
-    // 没有任何非恒等局部轴时 `has_axes = false`，下面所有旋转分支都不进入，
-    // 与改造前**逐位相同**。
     let ndf = model.ndf;
-    let rot = node_rot_blocks(model)?;
-    let has_axes = rot.iter().any(|r| r.is_some());
+    let u_zero = vec![0.0f64; n];
 
-    let mpc = crate::mpc::build_reduction(model)?;
-    // 局部轴与 MPC 互斥（fail-closed）：MPC 方程写在**全局**自由度上，与按局部系
-    // 装配的方程组不是同一个自由度基；半支持会给出静默错误的结果。
-    if has_axes && mpc.is_some() {
-        return Err(FemError::NotImplemented(
-            "结点局部坐标轴目前只支持线性静力，且暂不支持与 MPC（多点约束）同时使用：\
-             MPC 方程写在全局自由度上，与按局部系装配的自由度基不一致。\
-             请把斜向约束改为等价建模（分解到全局分量），或把 MPC 与局部轴拆到两次\
-             分析里分别施加",
-        ));
-    }
     // ---- 0a. P4.1/P5.1：先收集"被单元声明为无刚度"的全局分量
     //
     // 为什么必须在**自由度分类之前**做：实体单元 `Hex8`/`Tet4` 的 `comps` 只有
@@ -1150,7 +1602,6 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
     //
     // 没有纯板/纯膜、也没有 P5.1 实体单元时 `suppressed == None`，该段完全跳过，
     // 既有模型（框架/壳/桁架…）的自由度映射与装配路径**逐位不变**。
-    let u_zero = vec![0.0f64; n];
     let mut suppressed: Option<Vec<Vec<u32>>> = None;
     if model
         .elements
@@ -1170,6 +1621,8 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
             if comps.is_empty() {
                 continue;
             }
+            // 倾斜纯板/纯膜返回的是**结点自动局部基**下的分量（P4.2）：
+            // 结点局部基由 `auto_node_bases` 保证与该单元的面局部基同向。
             let mut ids = Vec::new();
             element.node_ids(&mut ids);
             for node_id in ids {
@@ -1188,6 +1641,62 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
         {
             suppressed = None;
         }
+    }
+
+    // ---- 0b. 用户显式结点局部轴（`Model::set_node_axes`）
+    let user_rot = node_rot_blocks(model)?;
+    let has_user_axes = user_rot.iter().any(|r| r.is_some());
+    // P4.1 的 fail-closed 语义保留：纯板/纯膜的零刚度自动约束在**结点局部基**
+    // 下判定（轴对齐 = 全局轴；倾斜 = 内核自动基）。用户再显式设局部轴时，
+    // 两套基的方向约定可能互相覆盖（P4.2 明确要求"不静默覆盖"）⇒ 显式拒绝。
+    if has_user_axes && suppressed.is_some() {
+        return Err(FemError::NotImplementedOwned(
+            concat!(
+                "纯板/纯膜（plate4 / membrane4）不支持与用户显式结点局部坐标轴同时使用：",
+                "零刚度自动约束在**结点局部基**下判定（轴对齐面用全局轴，倾斜面由内核",
+                "按面法向自动生成局部基，P4.2）。用户 setNodeAxes 会与自动基冲突，",
+                "内核不静默覆盖。请去掉结点的显式局部轴 —— 倾斜面已不需要它；",
+                "或改用 shell4（完整壳）并自行设置局部轴"
+            )
+            .into(),
+        ));
+    }
+
+    // ---- 0c. P4.2 自动结点局部基（倾斜纯板/纯膜）
+    //
+    // 轴对齐面（局部基 = 全局轴）**不生成**任何旋转：`rot` 保持 `None`，
+    // 装配路径与 P4.1 **逐位相同**。只有倾斜面才把该结点的平移/转动自由度
+    // 旋到"法向 + 两个面内方向"上，零刚度自动约束随后在局部基下判定。
+    let auto_bases = auto_node_bases(model, &u_zero)?;
+    let mut rot = user_rot;
+    if auto_bases.has_any {
+        for (pos, slot) in rot.iter_mut().enumerate() {
+            let Some(axes) = auto_bases.axes[pos] else {
+                continue;
+            };
+            let block = rot_block(&axes, ndf, model.dim()).ok_or_else(|| {
+                FemError::Invalid(format!(
+                    "节点 {} 的自动局部基无法装配：模型 ndf = {ndf} 没有可定义的旋转语义",
+                    model.node(pos).id
+                ))
+            })?;
+            debug_assert!(!is_identity_block(&block, ndf));
+            *slot = Some(block);
+        }
+    }
+    let auto_local_axes = auto_bases.as_axes_list(model);
+    let has_axes = rot.iter().any(|r| r.is_some());
+
+    let mpc = crate::mpc::build_reduction(model)?;
+    // 局部轴与 MPC 互斥（fail-closed）：MPC 方程写在**全局**自由度上，与按局部系
+    // 装配的方程组不是同一个自由度基；半支持会给出静默错误的结果。
+    if has_axes && mpc.is_some() {
+        return Err(FemError::NotImplemented(concat!(
+            "结点局部坐标轴（含 P4.2 为倾斜纯板/纯膜自动生成的局部基）暂不支持与 ",
+            "MPC（多点约束）同时使用：MPC 方程写在全局自由度上，与按局部系装配的",
+            "自由度基不一致。请把斜向约束改为等价建模（分解到全局分量），或把 MPC ",
+            "与局部轴拆到两次分析里分别施加"
+        )));
     }
 
     let mut sys_of_dof = vec![usize::MAX; n];
@@ -1411,39 +1920,46 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
             }
         }
     }
-    // ---- 3b. P4.1/P5.1 零刚度自动约束（由 plate4/membrane4 或 Hex8/Tet4 声明触发）
+    // ---- 3b. P4.1/P4.2/P5.1 零刚度自动约束
     //
-    // 规则（ADR-0029 §2.3）：
-    //   若 diag(K)[d] == 0
-    //   且至少一个相邻纯板/纯膜（P4.1）或实体单元（P5.1）声明该全局分量无刚度
+    // 触发来源：纯板/纯膜（P4.1 轴对齐 / P4.2 倾斜面自动局部基）或实体单元
+    // （P5.1 转动分量）。规则（ADR-0029 §2.3 + ADR-0029 修订 P4.2）：
+    //
+    //   若 diag(K)[d] 在该自由度的**方程基**下为零
+    //   且至少一个相邻纯板/纯膜或实体单元声明该分量无刚度
     //   且该自由度没有弹簧 / 不参与 MPC
     //   则：有外荷载或等效荷载 → INVALID_MODEL（荷载无传力路径）
     //       否则               → 隐式固定（与显式支座同口径，结果里标注）
     //
-    // 对实体单元，声明的是 6 自由度模型里的转动分量 `[3,4,5]`：实体没有转动
-    // 自由度，所以这些分量在实体结点上是"零刚度"的。与框架/壳共结点时后者
-    // 提供转动刚度 ⇒ diag != 0 ⇒ 不约束 ⇒ 铰接（刚接归 P5.2 的 MPC/刚性连接）。
+    // **轴对齐面**（P4.1）：结点没有局部基，`d` 就是全局分量，判据是
+    // `diag[d] == 0.0`（精确 0）—— 与 P4.1 逐位相同。
     //
-    // 只对**轴对齐面**成立：纯板/纯膜的单元级校验已拒绝倾斜/翘曲面；
-    // 结点局部坐标轴会改变全局自由度基，P4.1 显式拒绝（P4.2 方向约束）。
+    // **倾斜面**（P4.2）：结点有内核自动生成的局部基 `R`，方程组建在该基上
+    // （`K' = R K Rᵀ`）。被抑制的是**局部分量**，判据同上；唯一差别是 `K'`
+    // 由 `R(K_l)Rᵀ` 的浮点乘法得到，局部零行会留下 `~ε·‖K‖` 的舍入残量，
+    // 因此这里用"相对该结点最大对角元的 `1e-12`"作为零判据。这不会掩盖真实
+    // 刚度：同一结点上若有壳/框架提供刚度，其贡献是 `O(‖K‖)`（≫ 容差）；
+    // 弹簧单独排除。轴对齐结点仍走精确 0，不受该容差影响。
+    //
     // 没有纯板/纯膜、也没有实体单元时 `suppressed == None`，整段跳过，既有模型逐位不变。
     let mut auto_constrained = vec![false; n];
     if let Some(sup) = suppressed.as_ref() {
-        if has_axes {
-            return Err(FemError::NotImplementedOwned(
-                concat!(
-                    "P4.1 的纯板/纯膜（以及 P5.1 实体单元的转动分量）不支持结点局部坐标轴：",
-                    "\"零刚度自动约束\"按全局分量判定，局部轴会改变自由度基（倾斜面的方向约束归 P4.2）。",
-                    "请去掉结点局部轴、改用 shell4，或等待 P4.2"
-                )
-                .into(),
-            ));
-        }
         // 装配后的对角线（已含弹簧；下三角装配的对角项完好）
         let mut diag = vec![0.0f64; n];
         for &(i, j, v) in asm.entries.iter() {
             if i == j {
                 diag[sys_to_dof[i]] = v;
+            }
+        }
+        // 逐结点最大 |diag| 与最大局部荷载（只在有自动局部基的结点上有意义）
+        let mut node_scale = vec![0.0f64; model.n_nodes()];
+        let mut node_load_scale = vec![0.0f64; model.n_nodes()];
+        if auto_bases.has_any {
+            for d in 0..n {
+                let pos = d / model.ndf;
+                node_scale[pos] = node_scale[pos].max(diag[d].abs());
+                node_load_scale[pos] =
+                    node_load_scale[pos].max((f_applied_local[d] + f_equiv_local[d]).abs());
             }
         }
         for d in 0..n {
@@ -1456,14 +1972,37 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
             if mpc.as_ref().map(|m| m.is_mpc_dof(d)).unwrap_or(false) {
                 continue;
             }
-            // 严格要求精确 0：若因其他单元/数值有微小非零对角，不能自动固定
-            // （宁可让求解器报奇异，也不静默钉住一个有刚度的自由度）。
-            if diag[d] != 0.0 {
+            let pos = d / model.ndf;
+            let auto_local = rot[pos].is_some();
+            if auto_local {
+                // 倾斜结点：方程基是自动局部基，零判据带旋转舍入容差。
+                if diag[d].abs() > AUTO_BASIS_ZERO_TOL * node_scale[pos] {
+                    continue;
+                }
+            } else if diag[d] != 0.0 {
+                // 轴对齐/实体结点：严格要求精确 0（与 P4.1 逐位相同）。
                 continue;
             }
-            let load = f_applied[d] + f_equiv[d];
-            if load != 0.0 {
-                let pos = d / model.ndf;
+            // 荷载必须在**方程基**下判非零：倾斜结点的荷载已旋到局部基
+            // （`f_*_local` 对无轴结点与全局向量逐位相同，见 2c）。
+            // 倾斜结点的等效荷载由"全局力旋到局部基"得到，被抑制方向会留下
+            // `~ε·‖F‖` 的舍入残量（面荷载/自重），因此与零刚度判据同口径用
+            // 相对该结点最大局部荷载的 `1e-12` 容差；轴对齐结点仍精确 `!= 0`。
+            let (load, fa, fe) = if has_axes {
+                (
+                    f_applied_local[d] + f_equiv_local[d],
+                    f_applied_local[d],
+                    f_equiv_local[d],
+                )
+            } else {
+                (f_applied[d] + f_equiv[d], f_applied[d], f_equiv[d])
+            };
+            let load_is_zero = if auto_local {
+                load.abs() <= AUTO_BASIS_ZERO_TOL * node_load_scale[pos]
+            } else {
+                load == 0.0
+            };
+            if !load_is_zero {
                 let comp = d % model.ndf;
                 let node = model.node(pos).id;
                 let owners = sup[d]
@@ -1471,7 +2010,7 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
                     .map(|id| id.to_string())
                     .collect::<Vec<_>>()
                     .join(", ");
-                let kind = match (f_applied[d] != 0.0, f_equiv[d] != 0.0) {
+                let kind = match (fa != 0.0, fe != 0.0) {
                     (true, true) => "外荷载 + 等效节点荷载",
                     (true, false) => "外荷载（集中荷载/自重）",
                     _ => "等效节点荷载（面荷载/温度）",
@@ -1497,8 +2036,13 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
                         "请移走该荷载、改用能传递该分量的单元（如 shell4），或显式约束该自由度",
                     )
                 };
+                let basis_note = if auto_local {
+                    "（分量为该结点**自动局部基**下的方向；局部 0/1/2 = 面内 e1/e2/法向）"
+                } else {
+                    ""
+                };
                 return Err(FemError::Invalid(format!(
-                    "节点 {node} 的 {}（全局分量 {comp}）被{owner_kind} [{owners}] 声明为\
+                    "节点 {node} 的 {}（分量 {comp}{basis_note}）被{owner_kind} [{owners}] 声明为\
                      无刚度（{why}），但该自由度上有{kind} \
                      {load}：荷载没有传力路径。{hint} —— 内核不会为它补伪刚度",
                     model.dof_name(comp)
@@ -1690,6 +2234,7 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
         ndf,
         rot,
         has_axes,
+        auto_local_axes,
         f_applied_local,
         f_equiv_local,
     })
@@ -2089,6 +2634,7 @@ fn solve_with_ldlt(model: &Model, assembly: &Assembly) -> Result<LinearResult> {
         element_end_displacements,
         mass: mass.clone(),
         auto_constrained: auto_constrained_dofs(&assembly.auto_constrained),
+        auto_local_axes: assembly.auto_local_axes.clone(),
         n_dofs: n,
         n_system_dofs: ns,
         timing: Timing {
@@ -2271,6 +2817,7 @@ impl FactoredSystem {
             element_end_displacements,
             mass: self.assembly.mass.clone(),
             auto_constrained: auto_constrained_dofs(&self.assembly.auto_constrained),
+            auto_local_axes: self.assembly.auto_local_axes.clone(),
             n_dofs: n,
             n_system_dofs: self.ns,
             timing: Timing {
@@ -2467,6 +3014,7 @@ fn solve_with_block_amg(
         element_end_displacements,
         mass: mass.clone(),
         auto_constrained: auto_constrained_dofs(&assembly.auto_constrained),
+        auto_local_axes: assembly.auto_local_axes.clone(),
         n_dofs: n,
         n_system_dofs: ns,
         timing: Timing {
@@ -2491,9 +3039,15 @@ fn solve_with_block_amg(
 /// 使 `M'` 不再对角），当前 `ModalAssembly` / Newmark 的存储形态接不住；
 /// 消元后的 `K'` 还改变了自由度个数，模态振型回代也需要额外展开。
 /// 因此模型含 MPC 时显式报 `NOT_IMPLEMENTED`，而不是静默忽略约束。
+///
+/// **P4.2 倾斜纯板/纯膜**：`assemble` 会为倾斜结点生成自动局部基（`rot`），
+/// 方程组建在该基上；本函数把 `rot` 一并交给 `ModalAssembly`，模态求解后
+/// 由 [`crate::modal::solve_modal`] 把振型旋回全局。集中质量必须是**各向同性**
+/// 的（每个 3 分量块内相等）才能与旋转块交换，否则显式拒绝。
 pub fn assemble_for_modal(model: &Model) -> Result<crate::modal::ModalAssembly> {
     // 结点局部坐标轴：模态 / 屈曲 / 瞬态 / P-Δ 的 K、M 都按**全局**振型建立，
     // 局部轴会改变特征向量方向与几何刚度的一致性 —— fail-closed，显式拒绝。
+    // （P4.2 自动生成的局部基不算"用户局部轴"，不受此限，见下方处理。）
     ensure_no_node_axes(model)?;
     crate::mpc::ensure_no_mpc(model)?;
     let asm = assemble(model, &Loads::new(), 0.0)?;
@@ -2503,9 +3057,41 @@ pub fn assemble_for_modal(model: &Model) -> Result<crate::modal::ModalAssembly> 
         fixed,
         mass,
         ns,
+        rot,
+        has_axes,
+        auto_local_axes,
         ..
     } = &asm;
     let (coo, sys_to_dof, fixed, mass, ns) = (coo, sys_to_dof, fixed, mass, *ns);
+    // 集中质量各向同性校验（自动局部基下 M' = R M Rᵀ 才能保持对角存储）。
+    // 板/膜的单位面积质量只加到 3 个平动分量（等值），转动分量为 0 ⇒ 通过；
+    // 用户按分量给了**不等**的节点集中质量 ⇒ 无法在旋转基下保持对角，显式拒绝。
+    if *has_axes {
+        let ndf = model.ndf;
+        for (pos, rblk) in rot.iter().enumerate() {
+            if rblk.is_none() {
+                continue;
+            }
+            let b = pos * ndf;
+            let trans = mass[b] == mass[b + 1] && mass[b + 1] == mass[b + 2];
+            let rotm = mass[b + 3] == mass[b + 4] && mass[b + 4] == mass[b + 5];
+            if !trans || !rotm {
+                return Err(FemError::NotImplementedOwned(format!(
+                    "节点 {} 有 P4.2 自动局部基（倾斜纯板/纯膜），但按分量给出的节点集中\
+                     质量不是各向同性的（平动 {:.6e}/{:.6e}/{:.6e}，转动 {:.6e}/{:.6e}/{:.6e}）：\
+                     旋转基下的质量矩阵不再是集中对角阵，模态求解器接不住。请对各分量\
+                     给相同的质量（或只用单元质量），或把模型改成 shell4",
+                    model.node(pos).id,
+                    mass[b],
+                    mass[b + 1],
+                    mass[b + 2],
+                    mass[b + 3],
+                    mass[b + 4],
+                    mass[b + 5],
+                )));
+            }
+        }
+    }
 
     // 自由自由度映射
     let mut free_global: Vec<usize> = Vec::new();
@@ -2556,6 +3142,10 @@ pub fn assemble_for_modal(model: &Model) -> Result<crate::modal::ModalAssembly> 
         free_global,
         perm,
         auto_constrained: auto_constrained_dofs(&asm.auto_constrained),
+        auto_local_axes: auto_local_axes.clone(),
+        rot: rot.clone(),
+        mass_full: mass.clone(),
+        ndf,
     })
 }
 
@@ -2765,6 +3355,7 @@ fn solve_with_assembly(
         element_end_displacements,
         mass: mass.clone(),
         auto_constrained: auto_constrained_dofs(&assembly.auto_constrained),
+        auto_local_axes: assembly.auto_local_axes.clone(),
         n_dofs: n,
         n_system_dofs: ns,
         timing: Timing {
