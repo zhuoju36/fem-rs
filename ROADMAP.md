@@ -468,6 +468,7 @@ console.log(mo.modes);              // Float64Array (nDof × nModes, 列主序)
 |---|---|---|---|
 | **P4.1** 纯板/纯膜 | `plate4` / `membrane4`（共享 shell4 积分、被抑制项精确 0）；零刚度自动约束；`autoConstrained` 输出 | 只支持轴对齐面的线性静力 + 模态；倾斜面/非线性/屈曲/时程 → 显式报错 | [docs/plate-membrane.md](./docs/plate-membrane.md) |
 | **P5.1** 实体单元 | `hex8` / `tet4` 的 `density`、6 自由度混合模型（实体-框架 = **铰接**）、应力恢复 `solidStresses`、分析路径门禁 | 只支持线性静力 + 模态；几何非线性用 `hex8_tl`（P5.2）、材料非线性用 `Hex8J2`（P5b） | [docs/solid-elements.md](./docs/solid-elements.md) |
+| **P5.2** 实体单元深化 | `hex8_tl` 接入非线性静力/弧长（`addHex8TL`）、实体面压力（6/4 面，外法向）、实体均匀温度、刚接 `addRigidLink`、六路径门禁；**修正 `Hex8TL` 的变分不一致**（补 `B_NL` + 正确几何刚度块） | 线性实体仍不进非线性；`hex8_tl` 不进模态/屈曲/P-Δ/时程/施工阶段；温度只均匀升温；`hex8_j2` 未接线 | [docs/solid-elements.md](./docs/solid-elements.md) |
 
 **接口一致性**：两个交付共用 `Element::suppressed_global_comps(&ctx, ndf)`、
 `analysis::assemble` §3b 的"零对角 + 无荷载 → 隐式固定"规则、`autoConstrained`
