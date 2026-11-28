@@ -11,3 +11,6 @@ examples/ts-app/dist
 .DS_Store
 .idea/
 .vscode/
+
+# 覆盖率产物
+coverage/

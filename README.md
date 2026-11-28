@@ -1,5 +1,9 @@
 # femrs
 
+[![license](https://img.shields.io/badge/license-MIT-blue)]()
+[![tests](https://img.shields.io/badge/tests-656%20passing-brightgreen)]()
+[![coverage](https://img.shields.io/badge/coverage-89.4%25-yellowgreen)](docs/coverage.md)
+
 **Rust 结构有限元内核 → WASM → TypeScript**
 
 已支持：**桁架 / 2D 框架 / 3D 空间刚架 / 平面单元(Quad4,Tri3) / 实体单元(Hex8,Tet4)**，
