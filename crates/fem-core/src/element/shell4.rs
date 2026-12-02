@@ -1320,6 +1320,12 @@ impl Element for Shell4 {
         self.equivalent_load_global(ctx)
     }
 
+    /// 线性 `Shell4`（完整壳行为）支持施工阶段：按出生构形 `u_act` 扣除安装位移，
+    /// 出生瞬间精确零内力；纯板/纯膜仍由阶段入口显式拦截。
+    fn staged_supported(&self) -> bool {
+        self.behavior == ShellBehavior::Shell
+    }
+
     fn geometric_stiffness(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
         // P4.1：纯板没有膜内力、纯膜没有横向位移，`K_g` 物理上为 0；返回零矩阵
         // 会让屈曲/P-Δ 得到一个"零特征值/不放大"的假结果，因此显式拒绝。

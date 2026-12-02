@@ -2,7 +2,7 @@
 
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![coverage](https://img.shields.io/badge/coverage-pending-lightgrey)](docs/coverage.md)
-[![tests](https://img.shields.io/badge/tests-656%20passing-brightgreen)](#测试算例与基准验证结果)
+[![tests](https://img.shields.io/badge/tests-661%20passing-brightgreen)](#测试算例与基准验证结果)
 
 **Rust 结构有限元内核 → WASM → TypeScript**
 
