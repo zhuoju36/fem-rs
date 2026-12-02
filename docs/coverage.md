@@ -6,11 +6,19 @@
 
 | 指标 | 数值 |
 |---|---|
-| 行覆盖 | 待本机 Rust 环境运行 `cargo tarpaulin --workspace` 实测后填入 |
+| 行覆盖 | 由 GitHub Actions `coverage` job（`cargo-llvm-cov --workspace`）每次推送 / PR 自动生成并汇总到 Job Summary，同时打包产物 `femrs-coverage`（`lcov.info`、`coverage.json`、`html/`、`summary.txt`）；实测后也可填入 `README.md` 顶部徽章 |
 | 单元测试 | `cargo test --workspace` **656 passed / 2 ignored**（基线 `9947214`） |
 | WASM 冒烟 | `scripts/smoke-*.mjs`（30 个 Node.js WASM 端到端冒烟脚本） |
 
-## 重新生成
+## CI 自动覆盖率（推荐）
+
+[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 中的 `coverage` job 会在每次推送到 `main`、PR 或手动 `workflow_dispatch` 时运行：
+
+1. 安装 `llvm-tools-preview` 与 `cargo-llvm-cov`；
+2. 执行 `cargo llvm-cov --workspace` 生成 `lcov.info`、`coverage.json`、`html/` 与 `summary.txt`；
+3. 将汇总表写入 GitHub Actions Job Summary，并上传 `femrs-coverage` 工件（保留 14 天）。
+
+## 本地生成（可选）
 
 ```bash
 # 首次安装（不需要 pkg-config / OpenSSL）
