@@ -345,6 +345,15 @@ pub struct Shell4 {
     ///
     /// 符号与几何细节见模块文档"面内荷载（膜荷载）"。
     pub membrane: Option<[f64; 2]>,
+    /// **面内（膜）初始应变** `[εx0, εy0, γxy0]`（单元局部坐标，无量纲；
+    /// `γxy0` 为工程剪应变）。
+    ///
+    /// `None`（缺省）或全零 —— 无初始应变，与引入本状态前**逐位一致**；
+    /// `Some(ε0)` —— 等效节点荷载 `∫ Bmᵀ·Dm·ε0 dA`（与温度荷载同一套积分/
+    /// 局部→全局变换），膜应力恢复扣掉 `ε0`。与温度**独立累加**。
+    ///
+    /// 纯板（[`ShellBehavior::Plate`]）没有膜自由度，不允许设置（显式 `Err`）。
+    pub initial_strain: Option<[f64; 3]>,
     /// 钻孔自由度的相对刚度（相对于膜刚度尺度）
     pub drilling_factor: f64,
     /// **线膨胀系数** `α`（1/K）；`0`（缺省）= 不参与温度荷载。
@@ -372,6 +381,7 @@ impl Shell4 {
             behavior: ShellBehavior::Shell,
             pressure: None,
             membrane: None,
+            initial_strain: None,
             drilling_factor: 1e-4,
             alpha: 0.0,
             dt_uniform: 0.0,
@@ -435,6 +445,33 @@ impl Shell4 {
                 return Err(FemError::Invalid(format!(
                     "shell4 {} 的面内牵引必须是有限值（N/m²）：q1 = {}, q2 = {}",
                     self.id, q1, q2
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// 设置**面内（膜）初始应变** `(εx0, εy0, γxy0)`（单元局部坐标，无量纲）。
+    ///
+    /// 构造期写法；与 [`Element::set_initial_strain_2d`] 语义相同。非有限值在
+    /// 装配/求解时显式报 `INVALID_MODEL`；纯板行为没有膜自由度，不允许设置。
+    pub fn with_initial_strain_2d(mut self, ex: f64, ey: f64, gxy: f64) -> Self {
+        self.initial_strain = Some([ex, ey, gxy]);
+        self
+    }
+
+    /// 面内初始应变是否**生效**（三分量至少一个非零）；`false` 时初应变分支被跳过。
+    pub fn initial_strain_active(&self) -> bool {
+        matches!(self.initial_strain, Some([ex, ey, gxy]) if ex != 0.0 || ey != 0.0 || gxy != 0.0)
+    }
+
+    /// 校验面内初始应变参数（有限值）。
+    fn check_initial_strain(&self) -> Result<()> {
+        if let Some([ex, ey, gxy]) = self.initial_strain {
+            if !ex.is_finite() || !ey.is_finite() || !gxy.is_finite() {
+                return Err(FemError::Invalid(format!(
+                    "shell4 {} 的面内初始应变必须是有限值（无量纲）：ex = {ex}, ey = {ey}, gxy = {gxy}",
+                    self.id
                 )));
             }
         }
@@ -574,6 +611,71 @@ impl Shell4 {
         Ok(f)
     }
 
+    /// **面内（膜）初始应变的一致等效节点荷载**（全局分量，长度 24）。
+    ///
+    /// `f += t·Bmᵀ·σ0·|J|`，`σ0 = D_plane·ε0`，2×2 Gauss 积分，与
+    /// [`Self::local_stiffness`] / [`Self::thermal_load_global`] 用同一套
+    /// `Bm / J` 定义与局部→全局变换。未生效（或无膜刚度）时返回全零且
+    /// **不执行任何浮点运算**（逐位兼容）。
+    fn initial_strain_load_global(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        let mut f = vec![0.0f64; 24];
+        let eps0 = match self.initial_strain {
+            Some(e)
+                if self.behavior.has_membrane() && (e[0] != 0.0 || e[1] != 0.0 || e[2] != 0.0) =>
+            {
+                e
+            }
+            _ => return Ok(f),
+        };
+        self.check_initial_strain()?;
+        let (lxy, r) = self.local_xy(ctx)?;
+        let t = self.thickness;
+        let dp = self.d_plane();
+        // σ0 = D_plane·ε0
+        let mut sig0 = [0.0f64; 3];
+        for rr in 0..3 {
+            sig0[rr] = dp[rr * 3] * eps0[0] + dp[rr * 3 + 1] * eps0[1] + dp[rr * 3 + 2] * eps0[2];
+        }
+        let n = 24usize;
+        let mut fl = vec![0.0f64; n];
+        for &gx in &[-GP, GP] {
+            for &gy in &[-GP, GP] {
+                let (dnx, dny, det) = Self::jac_at(&lxy, gx, gy)?;
+                let wgt = det.abs();
+                // 膜 B（3×24），与 local_stiffness / thermal_load_global 完全一致
+                let mut bm = vec![0.0f64; 3 * n];
+                for i in 0..4 {
+                    let c = 6 * i;
+                    bm[c] = dnx[i];
+                    bm[n + c + 1] = dny[i];
+                    bm[2 * n + c] = dny[i];
+                    bm[2 * n + c + 1] = dnx[i];
+                }
+                for a in 0..n {
+                    let mut sm = 0.0f64;
+                    for rr in 0..3 {
+                        sm += bm[rr * n + a] * sig0[rr];
+                    }
+                    fl[a] += t * sm * wgt;
+                }
+            }
+        }
+        // 局部 → 全局：f_global = Tᵀ·f_local（与温度荷载同一套变换）
+        for i in 0..4 {
+            for blk in 0..2 {
+                let off = 6 * i + 3 * blk;
+                for a in 0..3 {
+                    let mut s = 0.0f64;
+                    for b in 0..3 {
+                        s += r[b][a] * fl[off + b];
+                    }
+                    f[off + a] = s;
+                }
+            }
+        }
+        Ok(f)
+    }
+
     /// **面内（膜）均布牵引的一致等效节点荷载**（全局分量，长度 24）。
     ///
     /// 4 节点双线性形函数下的闭式：
@@ -626,18 +728,43 @@ impl Shell4 {
         Ok(f)
     }
 
-    /// **面荷载 + 膜荷载 + 温度**的总等效节点荷载（全局分量，长度 24）。
+    /// 检核**面内初始应变**能力：纯板没有膜自由度，显式拒绝（不静默忽略）。
     ///
-    /// 三项相互独立、线性相加；`membrane` / 温度未生效时**逐项跳过**
-    /// （不执行额外浮点运算 ⇒ 与旧实现的 `to_bits` 逐位一致）。
+    /// 正常路径下 [`Element::set_initial_strain_2d`] 已在入口拒绝纯板；这里是
+    /// 防御性检查，覆盖"用 builder 直接构造出非法组合"的路径。
+    fn check_initial_strain_support(&self) -> Result<()> {
+        if self.initial_strain_active() && !self.behavior.has_membrane() {
+            return Err(FemError::Invalid(format!(
+                "{} {} 不支持面内初始应变 ε0：纯板没有膜自由度（u/v 刚度精确为 0），\
+                 面内初应变没有传力路径。面内初应变请用 shell4 / membrane4 / \
+                 shell3 / membrane3；纯板只接受温度梯度 ΔT_g",
+                self.behavior.label(),
+                self.id
+            )));
+        }
+        Ok(())
+    }
+
+    /// **面荷载 + 膜荷载 + 温度 + 面内初始应变**的总等效节点荷载（全局分量，长度 24）。
+    ///
+    /// 四项相互独立、线性相加；未生效的项**逐项跳过**（不执行额外浮点运算
+    /// ⇒ 与旧实现的 `to_bits` 逐位一致）。温度与初始应变**独立累加**，不互相
+    /// 覆盖（`ε0` 不经材料线膨胀系数）。
     fn equivalent_load_global(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
-        // P4.1：荷载/温度分量按行为**在装配前**显式拒绝，绝不静默忽略。
+        // P4.1：荷载/温度/初应变分量按行为**在装配前**显式拒绝，绝不静默忽略。
         self.check_load_support()?;
         self.check_temperature_components(self.dt_uniform, self.dt_gradient)?;
+        self.check_initial_strain_support()?;
         let mut f = self.pressure_load_global(ctx)?;
         if self.membrane_active() {
             let m = self.membrane_load_global(ctx)?;
             for (a, b) in f.iter_mut().zip(m.iter()) {
+                *a += b;
+            }
+        }
+        if self.initial_strain_active() && self.behavior.has_membrane() {
+            let s = self.initial_strain_load_global(ctx)?;
+            for (a, b) in f.iter_mut().zip(s.iter()) {
                 *a += b;
             }
         }
@@ -677,8 +804,22 @@ impl Shell4 {
                     eps[1] += dny[i] * u[c + 1];
                     eps[2] += dny[i] * u[c] + dnx[i] * u[c + 1];
                 }
-                // 机械应变 = 总应变 − 自由热应变
-                let em = [eps[0] - e0, eps[1] - e0, eps[2]];
+                // 机械应变 = 总应变 − 自由热应变 − 面内初始应变
+                let eps0 = match self.initial_strain {
+                    Some(e) if self.behavior.has_membrane() => e,
+                    _ => [0.0f64; 3],
+                };
+                let em = if eps0[0] != 0.0 || eps0[1] != 0.0 || eps0[2] != 0.0 {
+                    [
+                        eps[0] - e0 - eps0[0],
+                        eps[1] - e0 - eps0[1],
+                        eps[2] - eps0[2],
+                    ]
+                } else if e0 != 0.0 {
+                    [eps[0] - e0, eps[1] - e0, eps[2]]
+                } else {
+                    eps
+                };
                 let mut sig = [0.0f64; 3];
                 for rr in 0..3 {
                     for cc in 0..3 {
@@ -1260,6 +1401,7 @@ impl Element for Shell4 {
         self.p4_geometry(&r)?;
         self.check_load_support()?;
         self.check_temperature_components(self.dt_uniform, self.dt_gradient)?;
+        self.check_initial_strain_support()?;
         Ok(())
     }
 
@@ -1552,6 +1694,29 @@ impl Element for Shell4 {
             )));
         }
         self.membrane = Some([q1, q2]);
+        Ok(())
+    }
+
+    /// 设置**面内（膜）初始应变** `(εx0, εy0, γxy0)`（局部坐标，无量纲）。
+    ///
+    /// 非有限值 → `INVALID_MODEL`；纯板行为（`Plate`）没有膜自由度 → 显式
+    /// `INVALID_MODEL`（消息点名 plate4）。完整壳 / 纯膜接受；重复调用**覆盖**。
+    fn set_initial_strain_2d(&mut self, ex: f64, ey: f64, gxy: f64) -> Result<()> {
+        if !ex.is_finite() || !ey.is_finite() || !gxy.is_finite() {
+            return Err(FemError::Invalid(format!(
+                "shell4 {} 的面内初始应变必须是有限值（无量纲）：ex = {ex}, ey = {ey}, gxy = {gxy}",
+                self.id
+            )));
+        }
+        if self.behavior == ShellBehavior::Plate {
+            return Err(FemError::Invalid(format!(
+                "plate4 {} 不支持面内初始应变 ε0：纯板没有膜自由度（u/v 刚度精确为 0），\
+                 面内初应变没有传力路径。面内初应变请用 shell4 / membrane4 / \
+                 shell3 / membrane3；纯板只接受温度梯度 ΔT_g",
+                self.id
+            )));
+        }
+        self.initial_strain = Some([ex, ey, gxy]);
         Ok(())
     }
 }

@@ -2223,6 +2223,11 @@ impl FemModel {
     /// 内核按单元类型分派（Frame2D / Frame3D / Truss / Cable 支持；其它单元
     /// 显式报 `NOT_IMPLEMENTED`，不静默忽略）。重复调用**覆盖**。
     ///
+    /// **膜/壳的面内初应变不要用本方法**：它需要三个分量 `(εx0, εy0, γxy0)`，
+    /// 请用 [`Self::set_element_initial_strain_2d`]（JS
+    /// `setElementInitialStrain2D`）。对膜/壳调用本方法会返回
+    /// `NOT_IMPLEMENTED`，错误消息点名 `setElementInitialStrain2D`。
+    ///
     /// 错误：单元不存在 → `UNKNOWN_ELEMENT`；参数非有限 → `INVALID_MODEL`；
     /// 单元类型不支持 → `NOT_IMPLEMENTED`。
     #[wasm_bindgen(js_name = setElementInitialStrain)]
@@ -2247,6 +2252,48 @@ impl FemModel {
                 ))
             })?;
         el.set_initial_strain(eps0).map_err(to_js_error)
+    }
+
+    /// 设置膜/壳单元的**面内（膜）初始（无应力）应变** `(εx0, εy0, γxy0)`，
+    /// 即"面应变荷载"/面内预应力。
+    ///
+    /// 三个分量都是**单元局部坐标**下的量（`e1`/`e2` 约定见 `addShell4` /
+    /// `addMembrane4` 的局部系说明），无量纲；`γxy0` 是**工程剪应变**。`ε0`
+    /// 是无应力应变：机械应变 = 总应变 − 温度自由应变 − `ε0`，等效节点荷载
+    /// 按 `∫ Bmᵀ·Dm·ε0 dA` 组装（与温度荷载同一套积分/局部→全局变换）。
+    /// 因此**自由**膜/壳只产生 `u = ε0·x` 型一致应变、应力为零；**受约束**
+    /// 时才有内力。与温度荷载**独立累加**（`α` 可保持 0，预应力工况可与温度
+    /// 工况区分）。
+    ///
+    /// 支持：`addShell4` / `addShell3`（完整壳）与 `addMembrane4` /
+    /// `addMembrane3`（纯膜）。`addPlate4` / `addPlate3`（纯弯，没有膜自由度）
+    /// 显式报 `INVALID_MODEL` 并说明原因。重复调用**覆盖**此前的 `ε0`。
+    ///
+    /// 错误：参数非有限 → `INVALID_MODEL`；单元不存在 → `UNKNOWN_ELEMENT`；
+    /// 单元类型不支持（纯板 / 框架 / 实体等）→ `INVALID_MODEL` 或
+    /// `NOT_IMPLEMENTED`（消息说明原因）。
+    #[wasm_bindgen(js_name = setElementInitialStrain2D)]
+    pub fn set_element_initial_strain_2d(
+        &mut self,
+        id: u32,
+        ex: f64,
+        ey: f64,
+        gxy: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        if !ex.is_finite() || !ey.is_finite() || !gxy.is_finite() {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[INVALID_MODEL] setElementInitialStrain2D: 面内初始应变必须是有限值\
+                 （无量纲），实际 ex = {ex}, ey = {ey}, gxy = {gxy}"
+            )));
+        }
+        if !self.inner.elements.iter().any(|e| e.id() == id) {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[UNKNOWN_ELEMENT] setElementInitialStrain2D: 未知单元 {id}"
+            )));
+        }
+        self.inner
+            .set_element_initial_strain_2d(id, ex, ey, gxy)
+            .map_err(to_js_error)
     }
 
     /// [`Self::set_element_initial_strain`] 的**桁架/索专用别名**（语义完全相同）。
@@ -6998,5 +7045,44 @@ impl StagedNonlinearResultJs {
             return Float64Array::new_with_length(0);
         }
         self.reactions.subarray(len as u32 - n as u32, len as u32)
+    }
+}
+
+/// `setElementInitialStrain2D` 的 **native 侧**绑定冒烟（wasm32 端到端由
+/// `scripts/smoke-shell-initial-strain.mjs` 覆盖）。
+#[cfg(test)]
+mod shell_initial_strain_tests {
+    use super::*;
+
+    /// 绑定把三分量传进内核：自由纯膜的位移应为 `u = ε0·x`（一致应变模式）。
+    #[test]
+    fn set_element_initial_strain_2d_binding_drives_solver() {
+        use fem_core::analysis::solve_linear;
+
+        let mut m = FemModel::new(6);
+        m.add_node(1, 0.0, 0.0, 0.0).unwrap();
+        m.add_node(2, 1.0, 0.0, 0.0).unwrap();
+        m.add_node(3, 1.0, 1.0, 0.0).unwrap();
+        m.add_node(4, 0.0, 1.0, 0.0).unwrap();
+        m.add_membrane4(1, &[1, 2, 3, 4], 200e9, 0.3, 0.1, 0.0)
+            .unwrap();
+        m.set_element_initial_strain_2d(1, 1e-3, -2e-4, 0.0)
+            .unwrap();
+        // 3 个面内刚体模态
+        m.fix_node(1, &[0, 1]).unwrap();
+        m.fix_node(2, &[1]).unwrap();
+
+        let r = solve_linear(&m.inner, &m.loads).unwrap();
+        // 节点 3 = (1,1)：u = 1e-3，v = -2e-4
+        assert!(
+            (r.displacements[12] - 1e-3).abs() < 1e-15,
+            "节点3 ux = {:.6e}，期望 1e-3",
+            r.displacements[12]
+        );
+        assert!(
+            (r.displacements[13] + 2e-4).abs() < 1e-15,
+            "节点3 uy = {:.6e}，期望 -2e-4",
+            r.displacements[13]
+        );
     }
 }

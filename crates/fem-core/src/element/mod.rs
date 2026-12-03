@@ -360,11 +360,38 @@ pub trait Element: std::fmt::Debug {
     /// 沿截面的梯度不是初始应变而是曲率，不提供）。默认实现显式返回
     /// `NOT_IMPLEMENTED`（不静默忽略）。
     ///
+    /// **杆系专用**：膜/壳的面内初应变是**张量分量** `(εx0, εy0, γxy0)`，
+    /// 不是单个标量；请用 [`Element::set_initial_strain_2d`]（wasm
+    /// `setElementInitialStrain2D`）。本方法的默认错误消息会点名这一点。
+    ///
     /// 建模层入口：wasm `setElementInitialStrain(id, eps0)`（按单元类型分派）。
     fn set_initial_strain(&mut self, _eps0: f64) -> Result<()> {
         Err(FemError::NotImplemented(
-            "该单元不支持初始应变（预应力）：只有 Frame2D / Frame3D / Truss / Cable \
-             支持均匀初始应变",
+            "该单元不支持标量初始应变（均匀预应力）：标量 ε0 只用于 Frame2D / Frame3D / \
+             Truss / Cable（沿杆长常数）。膜/壳的面内初应变（面应变荷载）请用 \
+             setElementInitialStrain2D（内核 Element::set_initial_strain_2d）",
+        ))
+    }
+
+    /// 设置单元的**面内（膜）初始（无应力）应变** `(εx0, εy0, γxy0)`。
+    ///
+    /// 三个分量都是**单元局部坐标**下的量（`e1`/`e2` 见各壳单元模块文档），
+    /// 无量纲；`γxy0` 是**工程剪应变**（与 `Shell4::membrane_stress` 返回的
+    /// `[σxx, σyy, σxy]` 及 `D_plane` 的剪切分量同一约定）。`ε0` 是**无应力
+    /// 应变**：机械应变 = 总应变 − 温度自由应变 − ε0，因此等效节点荷载为
+    /// `∫ Bmᵀ·Dm·ε0 dA`（与温度荷载同一套积分与局部→全局变换路径），初应变
+    /// 与温度**独立累加**、互不覆盖。
+    ///
+    /// 支持：`Shell4` / `Shell3`（完整壳，含膜自由度）与 `Membrane4` /
+    /// `Membrane3`（纯膜）。`Plate4` / `Plate3`（纯弯，没有膜自由度）显式返回
+    /// 带原因的 `Err`。默认实现显式返回 `NOT_IMPLEMENTED`（不静默忽略）。
+    ///
+    /// 建模层入口：wasm `setElementInitialStrain2D(id, ex, ey, gxy)`。
+    fn set_initial_strain_2d(&mut self, _ex: f64, _ey: f64, _gxy: f64) -> Result<()> {
+        Err(FemError::NotImplemented(
+            "该单元不支持面内（膜）初始应变：只有 Shell4 / Shell3 / Membrane4 / \
+             Membrane3 有膜自由度；纯弯 Plate4 / Plate3 没有膜自由度。杆系的标量初应变请用 \
+             set_initial_strain（wasm setElementInitialStrain）",
         ))
     }
 
