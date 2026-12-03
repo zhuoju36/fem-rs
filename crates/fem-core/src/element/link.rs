@@ -158,6 +158,11 @@ impl Element for Link {
         Ok(f_global.to_vec())
     }
 
+    /// Link 是 2 结点线性连接单元，内力线性依赖相对位移 `u - u_act`，支持施工阶段出生无应力。
+    fn staged_supported(&self) -> bool {
+        true
+    }
+
     /// 零长度 Link 只传递弹簧力、不承受轴力，**没有几何刚度**：
     /// 返回零矩阵，使屈曲分析可以容纳 Link 而不是报"未实现"。
     fn geometric_stiffness(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {

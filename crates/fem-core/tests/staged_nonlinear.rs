@@ -776,8 +776,8 @@ fn unsupported_objects_are_explicit_errors() {
     let loads = Loads::new();
     let o = opts(10, 1e-8, 1);
 
-    // 壳：显式 NOT_IMPLEMENTED
-    let mut shell = Model::new(6);
+    // 纯板（plate4）：显式 NOT_IMPLEMENTED
+    let mut plate = Model::new(6);
     for (i, xyz) in [
         [0.0, 0.0, 0.0],
         [1.0, 0.0, 0.0],
@@ -787,21 +787,18 @@ fn unsupported_objects_are_explicit_errors() {
     .iter()
     .enumerate()
     {
-        shell.add_node(i as u32 + 1, *xyz).unwrap();
+        plate.add_node(i as u32 + 1, *xyz).unwrap();
     }
-    shell.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
-    shell
-        .add_element(Box::new(fem_core::element::shell4::Shell4::new(
-            1,
-            [1, 2, 3, 4],
-            30e9,
-            0.2,
-            0.2,
-        )))
+    plate.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+    plate
+        .add_element(Box::new(
+            fem_core::element::shell4::Shell4::new(1, [1, 2, 3, 4], 30e9, 0.2, 0.2)
+                .with_behavior(fem_core::element::shell4::ShellBehavior::Plate),
+        ))
         .unwrap();
     let e = solve_staged_nonlinear(
         &[StagedNonlinearStage {
-            model: &shell,
+            model: &plate,
             loads: &loads,
             gravity: 0.0,
         }],
@@ -810,12 +807,35 @@ fn unsupported_objects_are_explicit_errors() {
     .unwrap_err();
     assert_eq!(e.code(), "NOT_IMPLEMENTED", "{e}");
 
-    // 节点弹簧
-    let mut spring = one_truss_model();
-    spring.add_spring(2, 0, 1e6).unwrap();
+    // 实体（Hex8）：显式 NOT_IMPLEMENTED
+    let mut solid = Model::new(3);
+    for (i, xyz) in [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 1.0],
+        [1.0, 1.0, 1.0],
+        [0.0, 1.0, 1.0],
+    ]
+    .iter()
+    .enumerate()
+    {
+        solid.add_node(i as u32 + 1, *xyz).unwrap();
+    }
+    solid.fix(1, &[0, 1, 2]).unwrap();
+    solid
+        .add_element(Box::new(fem_core::element::continuum::Hex8::new(
+            1,
+            [1, 2, 3, 4, 5, 6, 7, 8],
+            30e9,
+            0.2,
+        )))
+        .unwrap();
     let e = solve_staged_nonlinear(
         &[StagedNonlinearStage {
-            model: &spring,
+            model: &solid,
             loads: &loads,
             gravity: 0.0,
         }],
@@ -1004,4 +1024,355 @@ fn _stage_result_shape(r: &StagedNonlinearStageResult) -> (usize, usize, usize, 
         r.converged,
         r.activated.len(),
     )
+}
+
+// ======================================================================
+// 施工阶段扩展验证：节点弹簧、Link、线性 Shell4、MPC / 刚性楼板
+// ======================================================================
+
+#[test]
+fn staged_spring_matches_analytic_and_equilibrium() {
+    let ea_l = 200e9 * 0.01 / 3.0;
+    let k_spring = 5e8;
+    let build = || {
+        let mut m = one_truss_model();
+        m.add_spring(2, 0, k_spring).unwrap();
+        m
+    };
+    let m1 = build();
+    let m2 = build();
+    let mut l1 = Loads::new();
+    l1.insert((2, 0), 100e3);
+    let mut l2 = Loads::new();
+    l2.insert((2, 0), 50e3);
+
+    let res = solve_staged_nonlinear(
+        &[
+            StagedNonlinearStage {
+                model: &m1,
+                loads: &l1,
+                gravity: 0.0,
+            },
+            StagedNonlinearStage {
+                model: &m2,
+                loads: &l2,
+                gravity: 0.0,
+            },
+        ],
+        &opts(20, 1e-10, 2),
+    )
+    .unwrap();
+
+    let u1_expected = 100e3 / (ea_l + k_spring);
+    let u2_expected = 150e3 / (ea_l + k_spring);
+    assert_close(res.stages[0].displacements[dof(&m1, 2, 0)], u1_expected, 1e-12, "stage1 u");
+    assert_close(res.stages[1].displacements[dof(&m2, 2, 0)], u2_expected, 1e-12, "stage2 u");
+
+    // 整体平衡：固定支座反力 + 弹簧反力 = -(P1 + P2)
+    let r_sum: f64 = res.stages[1].reactions.iter().sum();
+    assert_close(r_sum, -150e3, 1e-10, "spring equilibrium");
+    assert_close(
+        res.stages[1].reactions[dof(&m2, 2, 0)],
+        -k_spring * u2_expected,
+        1e-10,
+        "spring reaction",
+    );
+}
+
+#[test]
+fn staged_link_born_stress_free_in_stage2() {
+    use fem_core::element::link::Link;
+
+    let ea_l = 200e9 * 0.01 / 2.0; // 1e9 N/m
+    let k_link = 1e9;
+    let base = || {
+        let mut m = Model::new(6);
+        m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+        m.add_node(2, [2.0, 0.0, 0.0]).unwrap();
+        m.add_node(3, [2.0, 0.0, 0.0]).unwrap();
+        m.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+        m.fix(2, &[1, 2, 3, 4, 5]).unwrap();
+        m.fix(3, &[0, 1, 2, 3, 4, 5]).unwrap();
+        m.add_element(Box::new(Truss::new(1, [1, 2], 200e9, 0.01, 3)))
+            .unwrap();
+        m
+    };
+
+    let m1 = base();
+    let mut m2 = base();
+    m2.add_element(Box::new(Link::new(2, 2, 3, [k_link, 0.0, 0.0, 0.0, 0.0, 0.0])))
+        .unwrap();
+    let mut m3 = base();
+    m3.add_element(Box::new(Link::new(2, 2, 3, [k_link, 0.0, 0.0, 0.0, 0.0, 0.0])))
+        .unwrap();
+
+    let mut l1 = Loads::new();
+    l1.insert((2, 0), 100e3);
+    let l2 = Loads::new();
+    let mut l3 = Loads::new();
+    l3.insert((2, 0), 200e3);
+
+    let res = solve_staged_nonlinear(
+        &[
+            StagedNonlinearStage { model: &m1, loads: &l1, gravity: 0.0 },
+            StagedNonlinearStage { model: &m2, loads: &l2, gravity: 0.0 },
+            StagedNonlinearStage { model: &m3, loads: &l3, gravity: 0.0 },
+        ],
+        &opts(20, 1e-10, 1),
+    )
+    .unwrap();
+
+    // 阶段 2 激活 Link 且不加荷载：位移不变，Link 端力精确为 0
+    let u1 = 100e3 / ea_l;
+    assert_close(res.stages[1].displacements[dof(&m2, 2, 0)], u1, 1e-12, "stage2 u unchanged");
+    let link_f2 = &res.stages[1].element_forces[1].local;
+    assert!(
+        link_f2.iter().all(|v| v.abs() < 1e-11),
+        "Link 出生瞬间必须无应力：{link_f2:?}"
+    );
+
+    // 阶段 3 施加 200 kN：增量位移由桁架与 Link 并联承担，Δu = 200e3 / (ea_l + k_link)
+    let du = 200e3 / (ea_l + k_link);
+    assert_close(res.stages[2].displacements[dof(&m3, 2, 0)], u1 + du, 1e-12, "stage3 u");
+    let link_fx = res.stages[2].element_forces[1].local[0];
+    assert_close(link_fx, k_link * du, 1e-10, "stage3 link force");
+}
+
+#[test]
+fn staged_shell4_slab_born_stress_free_on_deformed_columns() {
+    use fem_core::element::frame3d::Frame3D;
+    use fem_core::element::shell4::Shell4;
+
+    let build = |with_slab: bool| {
+        let mut m = Model::new(6);
+        let pts = [
+            (1, [0.0, 0.0, 0.0]),
+            (2, [4.0, 0.0, 0.0]),
+            (3, [4.0, 4.0, 0.0]),
+            (4, [0.0, 4.0, 0.0]),
+            (5, [0.0, 0.0, 3.0]),
+            (6, [4.0, 0.0, 3.0]),
+            (7, [4.0, 4.0, 3.0]),
+            (8, [0.0, 4.0, 3.0]),
+        ];
+        for (id, xyz) in pts {
+            m.add_node(id, xyz).unwrap();
+        }
+        for id in 1..=4 {
+            m.fix(id, &[0, 1, 2, 3, 4, 5]).unwrap();
+        }
+        for i in 0..4u32 {
+            m.add_element(Box::new(Frame3D::new(
+                i + 1,
+                [i + 1, i + 5],
+                30e9,
+                0.2,
+                0.25,
+                5.2e-3,
+                5.2e-3,
+                8.8e-3,
+            )))
+            .unwrap();
+        }
+        if with_slab {
+            m.add_element(Box::new(Shell4::new(5, [5, 6, 7, 8], 30e9, 0.2, 0.15)))
+                .unwrap();
+        }
+        m
+    };
+
+    let m1 = build(false);
+    let m2 = build(true);
+    let m3 = build(true);
+
+    let mut l1 = Loads::new();
+    l1.insert((5, 2), -100e3);
+    l1.insert((6, 2), -200e3);
+    l1.insert((7, 2), -150e3);
+    l1.insert((8, 2), -100e3);
+    let l2 = Loads::new();
+    let mut l3 = Loads::new();
+    l3.insert((5, 0), 80e3);
+    l3.insert((6, 2), -100e3);
+
+    let res = solve_staged_nonlinear(
+        &[
+            StagedNonlinearStage { model: &m1, loads: &l1, gravity: 0.0 },
+            StagedNonlinearStage { model: &m2, loads: &l2, gravity: 0.0 },
+            StagedNonlinearStage { model: &m3, loads: &l3, gravity: 0.0 },
+        ],
+        &opts(20, 1e-9, 1),
+    )
+    .unwrap();
+
+    // 阶段 2 激活 Shell4 楼板（无新荷载）：出生无应力，壳单元全部 24 个端力为 0
+    let slab_f2 = &res.stages[1].element_forces[4].local;
+    let max_f2 = slab_f2.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+    assert!(max_f2 < 1e-8, "Shell4 出生瞬间应无应力，max|f| = {max_f2}");
+
+    // 阶段 3 施加水平与竖向增量荷载：整体平衡精确成立
+    let rx_sum: f64 = (1..=4).map(|id| res.stages[2].reactions[dof(&m3, id, 0)]).sum();
+    let rz_sum: f64 = (1..=4).map(|id| res.stages[2].reactions[dof(&m3, id, 2)]).sum();
+    assert_close(rx_sum, -80e3, 1e-8, "stage3 sum Rx");
+    assert_close(rz_sum, 650e3, 1e-8, "stage3 sum Rz");
+}
+
+#[test]
+fn staged_mpc_rigid_diaphragm_two_story_frame() {
+    use fem_core::analysis::solve_linear;
+    use fem_core::element::frame3d::Frame3D;
+    use fem_core::model::DofRef;
+
+    let build = |two_story: bool| {
+        let mut m = Model::new(6);
+        let coords = [
+            (1, [0.0, 0.0, 0.0]),
+            (2, [4.0, 0.0, 0.0]),
+            (3, [4.0, 4.0, 0.0]),
+            (4, [0.0, 4.0, 0.0]),
+            (5, [0.0, 0.0, 3.0]),
+            (6, [4.0, 0.0, 3.0]),
+            (7, [4.0, 4.0, 3.0]),
+            (8, [0.0, 4.0, 3.0]),
+            (9, [0.0, 0.0, 6.0]),
+            (10, [4.0, 0.0, 6.0]),
+            (11, [4.0, 4.0, 6.0]),
+            (12, [0.0, 4.0, 6.0]),
+        ];
+        for (id, xyz) in coords {
+            m.add_node(id, xyz).unwrap();
+        }
+        m.add_node(101, [2.0, 2.0, 3.0]).unwrap();
+        m.add_node(102, [2.0, 2.0, 6.0]).unwrap();
+        for id in 1..=4 {
+            m.fix(id, &[0, 1, 2, 3, 4, 5]).unwrap();
+        }
+        for i in 0..4u32 {
+            m.add_element(Box::new(Frame3D::new(
+                i + 1,
+                [i + 1, i + 5],
+                30e9,
+                0.2,
+                0.25,
+                5.2e-3,
+                5.2e-3,
+                8.8e-3,
+            )))
+            .unwrap();
+        }
+        for id in 5..=8u32 {
+            let p = m.node(m.node_pos(id).unwrap()).xyz;
+            let dx = p[0] - 2.0;
+            let dy = p[1] - 2.0;
+            m.add_mpc(
+                DofRef::new(id, 0),
+                &[(DofRef::new(101, 0), 1.0), (DofRef::new(101, 5), -dy)],
+                0.0,
+            )
+            .unwrap();
+            m.add_mpc(
+                DofRef::new(id, 1),
+                &[(DofRef::new(101, 1), 1.0), (DofRef::new(101, 5), dx)],
+                0.0,
+            )
+            .unwrap();
+            m.add_mpc(DofRef::new(id, 5), &[(DofRef::new(101, 5), 1.0)], 0.0)
+                .unwrap();
+        }
+        if two_story {
+            for i in 0..4u32 {
+                m.add_element(Box::new(Frame3D::new(
+                    i + 5,
+                    [i + 5, i + 9],
+                    30e9,
+                    0.2,
+                    0.25,
+                    5.2e-3,
+                    5.2e-3,
+                    8.8e-3,
+                )))
+                .unwrap();
+            }
+            for id in 9..=12u32 {
+                let p = m.node(m.node_pos(id).unwrap()).xyz;
+                let dx = p[0] - 2.0;
+                let dy = p[1] - 2.0;
+                m.add_mpc(
+                    DofRef::new(id, 0),
+                    &[(DofRef::new(102, 0), 1.0), (DofRef::new(102, 5), -dy)],
+                    0.0,
+                )
+                .unwrap();
+                m.add_mpc(
+                    DofRef::new(id, 1),
+                    &[(DofRef::new(102, 1), 1.0), (DofRef::new(102, 5), dx)],
+                    0.0,
+                )
+                .unwrap();
+                m.add_mpc(DofRef::new(id, 5), &[(DofRef::new(102, 5), 1.0)], 0.0)
+                    .unwrap();
+            }
+        }
+        m
+    };
+
+    let m1 = build(false);
+    let m2 = build(true);
+    let mut l1 = Loads::new();
+    l1.insert((5, 0), 100e3);
+    let mut l2 = Loads::new();
+    l2.insert((9, 0), 60e3);
+
+    let lin1 = solve_linear(&m1, &l1).unwrap();
+    let res = solve_staged_nonlinear(
+        &[
+            StagedNonlinearStage { model: &m1, loads: &l1, gravity: 0.0 },
+            StagedNonlinearStage { model: &m2, loads: &l2, gravity: 0.0 },
+        ],
+        &opts(20, 1e-10, 1),
+    )
+    .unwrap();
+
+    for id in 5..=8u32 {
+        for c in [0usize, 1, 5] {
+            assert_close(
+                res.stages[0].displacements[dof(&m1, id, c)],
+                lin1.displacements[dof(&m1, id, c)],
+                1e-10,
+                &format!("stage1 diaphragm node {id} comp {c}"),
+            );
+        }
+    }
+
+    let rx_sum: f64 = (1..=4).map(|id| res.stages[1].reactions[dof(&m2, id, 0)]).sum();
+    assert_close(rx_sum, -160e3, 1e-8, "two-story diaphragm sum Rx");
+}
+
+#[test]
+fn staged_mpc_reaction_transmits_to_fixed_master() {
+    use fem_core::model::DofRef;
+    let mut m = Model::new(1);
+    m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    m.add_node(2, [2.0, 0.0, 0.0]).unwrap();
+    m.add_node(3, [2.0, 0.0, 0.0]).unwrap();
+    m.fix(1, &[0]).unwrap();
+    m.add_element(Box::new(Truss::new(1, [1, 2], 200e9, 0.01, 1)))
+        .unwrap();
+    m.add_mpc(DofRef::new(3, 0), &[(DofRef::new(1, 0), 1.0)], 0.0)
+        .unwrap();
+
+    let mut loads = Loads::new();
+    loads.insert((3, 0), 50e3);
+
+    let res = solve_staged_nonlinear(
+        &[StagedNonlinearStage {
+            model: &m,
+            loads: &loads,
+            gravity: 0.0,
+        }],
+        &opts(10, 1e-10, 1),
+    )
+    .unwrap();
+
+    assert_close(res.stages[0].reactions[dof(&m, 1, 0)], -50e3, 1e-10, "MPC transmitted reaction");
 }

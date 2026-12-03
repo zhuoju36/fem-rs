@@ -1,5 +1,6 @@
 /target
 **/target
+/coverage
 Cargo.lock.bak
 
 # wasm-pack 产物

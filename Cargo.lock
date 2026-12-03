@@ -49,14 +49,16 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "fem-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fem-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
 name = "fem-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fem-linalg",
  "num-traits",
@@ -65,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "fem-linalg"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "algebra_linear",
  "num-traits",
@@ -73,7 +75,7 @@ dependencies = [
 
 [[package]]
 name = "fem-wasm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fem-core",
  "js-sys",

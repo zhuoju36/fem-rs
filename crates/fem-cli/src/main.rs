@@ -5,12 +5,27 @@
 //! 2. 性能基准的驱动端；
 //! 3. 后续生成与 OpenSees 对拍所需的模型/结果文件。
 
+mod sidecar;
+
 use fem_core::analysis::{solve_linear, Loads};
 use fem_core::element::truss::Truss;
 use fem_core::model::Model;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 2 && (args[1] == "--sidecar" || args[1] == "sidecar") {
+        let stdin = std::io::stdin();
+        let stdout = std::io::stdout();
+        if let Err(err) = sidecar::serve_ndjson(stdin.lock(), stdout.lock()) {
+            eprintln!("femrs sidecar I/O error: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.len() >= 2 && (args[1] == "--version" || args[1] == "-V") {
+        println!("femrs {}", fem_core::KERNEL_VERSION);
+        return;
+    }
     if args.len() >= 2 && args[1] == "bench" {
         bench_main(&args[2..]);
         return;

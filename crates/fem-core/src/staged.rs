@@ -132,10 +132,9 @@
 //!
 //! | 项 | 处理 |
 //! |---|---|
-//! | 壳（`Shell4` / `Shell4Corotational`）、实体、`Link` | `NOT_IMPLEMENTED`（壳的 `u_act` 涉及翘曲法向，需单独设计） |
-//! | MPC（刚性楼板 / 主从约束） | `NOT_IMPLEMENTED` |
-//! | 节点弹簧支座 | `NOT_IMPLEMENTED`（请显式建 `Link` / 杆单元） |
-//! | 拆除 / 钝化（活动集收缩） | `INVALID_MODEL`（v1 只允许新增单元） |
+//! | 线性壳（`Shell4`）、`Link`、节点弹簧支座、线性 MPC / 刚性楼板 | ✅ **已支持**（`Shell4` / `Link` 按 `u_act` 出生无应力；MPC 做 `TᵀKT` 凝聚与支座反力传递；`k > 0` 阶段暂不支持 `rhs ≠ 0`） |
+//! | 共旋壳（`Shell4Corotational`）、纯板/纯膜、实体（`Hex8` / `Tet4`） | `NOT_IMPLEMENTED` |
+//! | 拆除 / 钝化（活动集收缩） | `INVALID_MODEL`（只允许新增单元） |
 //! | 支座移动 / 体系转换（非零指定位移） | `NOT_IMPLEMENTED` |
 //! | 阶段间改变截面/材料（同 id 单元） | 求解器只校验结点一致，参数由调用方保证一致（v1 只允许"新增单元"） |
 //! | 龄期 / 徐变 / 收缩 | 不做（没有时间积分） |
@@ -173,11 +172,12 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::analysis::{ElementForces, Loads};
+use crate::analysis::{add_spring_terms, ElementForces, Loads};
 use crate::assembly::CooAssembler;
 use crate::element::{ElemCtx, Element};
 use crate::error::{FemError, Result};
 use crate::model::{DofState, Model};
+use crate::mpc::{build_reduction, MpcReduction};
 
 /// 能量收敛判据的相对容差（与
 /// [`crate::nonlinear::NonlinearOptions::default`] 的 `energy_tol` 相同）。
@@ -320,6 +320,27 @@ pub fn solve_staged_nonlinear(
         // 分类只处理 Active/Released，显式拒绝而不是漏掉刚度（fail-closed）。
         model.reject_mixed_release(&format!("施工阶段 {}", k + 1))?;
         model.check_release_mechanisms()?;
+        check_staged_spring_conflicts(model)?;
+        let mpc = build_reduction(model)?;
+        if let Some(ref red) = mpc {
+            for row in &red.slaves {
+                if k > 0 && row.rhs != 0.0 {
+                    return Err(FemError::NotImplemented(
+                        "施工阶段在后续阶段（k > 0）暂不支持带非零常数项 rhs 的 MPC；\
+                         刚性楼板与主从刚接（rhs = 0）已完整支持",
+                    ));
+                }
+                let sp = row.slave / model.ndf;
+                let sc = row.slave % model.ndf;
+                if model.constraint_value(sp, sc).is_some() {
+                    return Err(FemError::Invalid(format!(
+                        "施工阶段 {}: MPC 从自由度（节点 {} 分量 {sc}）同时被强约束",
+                        k + 1,
+                        model.node(sp).id
+                    )));
+                }
+            }
+        }
         let states = model.dof_states()?;
 
         // ---- 1. 本阶段活动集与新增单元 ----
@@ -375,8 +396,10 @@ pub fn solve_staged_nonlinear(
                 )));
             }
             let d = model.dof_index(pos, comp);
-            if model.constraint_value(pos, comp).is_none() && states[pos][comp] != DofState::Active
-            {
+            let dof_usable = states[pos][comp] == DofState::Active
+                || model.has_spring(pos, comp)
+                || mpc.as_ref().is_some_and(|red| red.is_mpc_dof(d));
+            if model.constraint_value(pos, comp).is_none() && !dof_usable {
                 return Err(FemError::Invalid(format!(
                     "阶段 {}: 荷载施加在无效自由度上（节点 {node} 分量 {comp}）：该自由度在本阶段\
                      活动集里没有被任何单元使用（或被端部释放）。请把该荷载放到它真正被激活的阶段",
@@ -444,6 +467,7 @@ pub fn solve_staged_nonlinear(
             &f_ext_cum,
             k == 0,
             &states,
+            mpc.as_ref(),
             &act,
             options,
         )?;
@@ -463,14 +487,37 @@ pub fn solve_staged_nonlinear(
             f_applied_cum[d] += df_applied[d];
         }
 
-        // ---- 9. 反力 + 逐单元端力（口径与 solve_static_nonlinear 一致）----
+        // ---- 9. 反力 + 逐单元端力（口径与 solve_static_nonlinear / mpc 一致）----
         let (f_int_all, element_forces) = recover_staged(model, &u_prev, &act, &birth_gravity)?;
         let mut reactions = vec![0.0f64; n];
         for pos in 0..model.n_nodes() {
             for c in 0..model.ndf {
+                let d = model.dof_index(pos, c);
                 if model.constraint_value(pos, c).is_some() {
-                    let d = model.dof_index(pos, c);
                     reactions[d] = f_int_all[d] - f_applied_cum[d];
+                } else {
+                    let ks = model.spring_stiffness(pos, c);
+                    if ks != 0.0 {
+                        // 地面经弹簧作用在结构上的反力（与 LinearResult / NonlinearResult 同口径）
+                        reactions[d] = -ks * u_prev[d];
+                    }
+                }
+            }
+        }
+        // MPC 约束力向支座主自由度传递（与 mpc.rs §3.2 同口径，保证整体外力平衡 ΣR = -ΣF）。
+        if let Some(ref red) = mpc {
+            for row in &red.slaves {
+                let s = row.slave;
+                let sp = s / model.ndf;
+                let sc = s % model.ndf;
+                let ks = model.spring_stiffness(sp, sc);
+                let q_s = f_int_all[s] + ks * u_prev[s] - f_applied_cum[s];
+                for &(m_dof, coef) in &row.masters {
+                    let mp = m_dof / model.ndf;
+                    let mc = m_dof % model.ndf;
+                    if model.constraint_value(mp, mc).is_some() {
+                        reactions[m_dof] += coef * q_s;
+                    }
                 }
             }
         }
@@ -565,39 +612,34 @@ fn validate(stages: &[StagedNonlinearStage<'_>], options: &StagedNonlinearOption
     Ok(())
 }
 
-/// 阶段化能力校验：MPC / 弹簧 / 壳 / 实体 / Link / 非零指定位移一律显式拒绝。
-fn check_stage_capabilities(m: &Model, k: usize) -> Result<()> {
-    if !m.mpcs.is_empty() {
-        return Err(FemError::NotImplemented(
-            "施工阶段 v1 不支持 MPC（刚性楼板 / 主从约束）：请改用无 MPC 的模型，\
-             或对每个阶段单独求解；刚性连接可显式建模为刚性 Link/杆单元",
-        ));
-    }
-    for pos in 0..m.n_nodes() {
-        for c in 0..m.ndf {
-            if m.has_spring(pos, c) {
-                return Err(FemError::NotImplemented(
-                    "施工阶段 v1 不支持节点弹簧支座：请把弹簧显式建模为 Link/杆单元，\
-                     或改用无弹簧的模型",
-                ));
+/// 校验同一自由度不同时带弹簧与强位移约束（与 `check_spring_constraint_conflicts` 同口径，
+/// 但不拦 MPC——施工阶段已独立支持 MPC 凝聚）。
+fn check_staged_spring_conflicts(model: &Model) -> Result<()> {
+    for pos in 0..model.n_nodes() {
+        for c in 0..model.ndf {
+            if model.has_spring(pos, c) && model.is_fixed(pos, c) {
+                return Err(FemError::Invalid(format!(
+                    "节点 {} 的自由度 {c} 同时有弹簧支座（k = {:.6e}）与位移约束（{:.6e}）：\
+                     约束自由度上加弹簧在物理上矛盾，请二选一",
+                    model.node(pos).id,
+                    model.spring_stiffness(pos, c),
+                    model.constraint_value(pos, c).unwrap_or(0.0),
+                )));
             }
         }
     }
+    Ok(())
+}
+
+/// 阶段化能力校验：支持 2 结点杆系 / Link / 线性 Shell4 / 节点弹簧 / MPC（刚性楼板）；
+/// 仍对未支持单元（实体 / 共旋壳 / 纯板膜等）与非零指定位移显式拒绝。
+fn check_stage_capabilities(m: &Model, k: usize) -> Result<()> {
     for el in &m.elements {
         if !el.staged_supported() {
             return Err(FemError::NotImplemented(
-                "施工阶段 v1 只支持 2 结点杆系单元（Frame3D / Frame3DCorotational / \
-                 Frame3DPlastic / Truss / TrussCorotational / Cable）：壳（Shell4 / \
-                 Shell4Corotational）、实体（Hex8 / 连续体）、Link 等不支持阶段化。\
-                 壳的安装构形 u_act 涉及翘曲法向，需要单独设计",
-            ));
-        }
-        let mut ids = Vec::new();
-        el.node_ids(&mut ids);
-        if ids.len() != 2 {
-            return Err(FemError::NotImplemented(
-                "施工阶段 v1 只支持 2 结点单元（安装构形由两端定位）；\
-                 多结点单元（壳/实体）的阶段化需要单独设计其安装构形",
+                "施工阶段当前支持杆系（Frame3D / Frame3DCorotational / Frame3DPlastic / \
+                 Truss / TrussCorotational / Cable）、Link 与线性壳（Shell4）；\
+                 共旋壳、实体（Hex8 / Tet4）、纯板/纯膜等暂不支持阶段化",
             ));
         }
     }
@@ -606,7 +648,7 @@ fn check_stage_capabilities(m: &Model, k: usize) -> Result<()> {
             if let Some(v) = m.constraint_value(pos, c) {
                 if v != 0.0 {
                     return Err(FemError::NotImplemented(
-                        "施工阶段 v1 不支持支座移动 / 体系转换（非零指定位移）：\
+                        "施工阶段暂不支持支座移动 / 体系转换（非零指定位移）：\
                          请把阶段化分析用零位移约束表达，或对每个阶段单独调用 \
                          solve_static_nonlinear_from",
                     ));
@@ -891,7 +933,7 @@ struct StageOutcome {
 
 /// 阶段内 Newton–Raphson：`R = F_prev + λ·ΔF − Σ f_e(u)`，λ: 0 → 1。
 ///
-/// `first_stage` 时 `F_prev` 精确为零向量，走与
+/// `first_stage` 且无 MPC/弹簧时，`F_prev` 精确为零向量，走与
 /// [`crate::nonlinear::solve_static_nonlinear`] **逐位相同**的运算顺序
 /// （见模块文档 §7）。
 #[allow(clippy::too_many_arguments)]
@@ -902,6 +944,7 @@ fn solve_stage(
     f_prev_all: &[f64],
     first_stage: bool,
     states: &[Vec<DofState>],
+    mpc: Option<&MpcReduction>,
     act: &HashMap<u32, Vec<f64>>,
     opts: &StagedNonlinearOptions,
 ) -> Result<StageOutcome> {
@@ -914,7 +957,13 @@ fn solve_stage(
             if model.constraint_value(pos, c).is_some() {
                 continue;
             }
-            if *st == DofState::Active {
+            if mpc.is_some_and(|red| red.is_slave(d)) {
+                continue;
+            }
+            let active = *st == DofState::Active
+                || model.has_spring(pos, c)
+                || mpc.is_some_and(|red| red.is_master[d]);
+            if active {
                 free_of[d] = free.len();
                 free.push(d);
             }
@@ -922,6 +971,14 @@ fn solve_stage(
     }
     let nf = free.len();
     let mut u = u_start;
+    // 阶段 0 若有带非零 rhs 的 MPC，先按 rhs 展开初始从自由度。
+    if first_stage {
+        if let Some(red) = mpc {
+            if red.slaves.iter().any(|row| row.rhs != 0.0) {
+                red.expand(&mut u);
+            }
+        }
+    }
     if nf == 0 {
         if df_all.iter().any(|v| *v != 0.0) {
             return Err(FemError::Invalid(
@@ -937,17 +994,20 @@ fn solve_stage(
         });
     }
 
-    let f_ext_norm = free
+    // 外荷载投影到自由/凝聚空间：无 MPC 时直接采样 `df_all[free[i]]`（零额外加法，逐位不变）。
+    let df_red: Vec<f64> = match mpc {
+        None => free.iter().map(|&g| df_all[g]).collect(),
+        Some(red) => reduce_load_vec(df_all, red, &free_of, nf),
+    };
+    let f_prev_red: Vec<f64> = match mpc {
+        None => free.iter().map(|&g| f_prev_all[g]).collect(),
+        Some(red) => reduce_load_vec(f_prev_all, red, &free_of, nf),
+    };
+
+    let f_ext_norm = df_red.iter().map(|&v| v * v).sum::<f64>().sqrt();
+    let f_ref = df_red
         .iter()
-        .map(|&g| {
-            let v = df_all[g];
-            v * v
-        })
-        .sum::<f64>()
-        .sqrt();
-    let f_ref = free
-        .iter()
-        .fold(0.0f64, |a, &g| a.max(df_all[g].abs()))
+        .fold(0.0f64, |a, &v| a.max(v.abs()))
         .max(1e-30);
 
     let mut applied = 0.0f64;
@@ -963,16 +1023,15 @@ fn solve_stage(
         let mut step_iters = 0usize;
 
         for _iter in 0..opts.max_iter {
-            let sys = assemble_staged(model, &u, act, &free_of, nf)?;
+            let sys = assemble_staged(model, &u, act, mpc, &free_of, nf)?;
             let mut r = vec![0.0f64; nf];
             for i in 0..nf {
-                let g = free[i];
                 // 第一阶段：`F_prev` 精确为零，跳过加法以与
                 // `solve_static_nonlinear` 逐位一致。
                 let load = if first_stage {
-                    target * df_all[g]
+                    target * df_red[i]
                 } else {
-                    f_prev_all[g] + target * df_all[g]
+                    f_prev_red[i] + target * df_red[i]
                 };
                 r[i] = load - sys.fint[i];
             }
@@ -997,13 +1056,26 @@ fn solve_stage(
             for i in 0..nf {
                 u[free[i]] += du[i];
             }
+            // 有 MPC 时按增量同步从自由度：Δu_slave = Σ coef_m · Δu_master。
+            if let Some(red) = mpc {
+                for row in &red.slaves {
+                    let mut ds = 0.0;
+                    for &(m_dof, coef) in &row.masters {
+                        let fm = free_of[m_dof];
+                        if fm != usize::MAX {
+                            ds += coef * du[fm];
+                        }
+                    }
+                    u[row.slave] += ds;
+                }
+            }
             step_iters += 1;
             // 能量判据（Δu 已施加）：|ΔuᵀR| ≤ tol_e·|Δuᵀ(λΔF)|
             let mut du_r = 0.0;
             let mut du_f = 0.0;
             for i in 0..nf {
                 du_r += du[i] * r[i];
-                du_f += du[i] * (target * df_all[free[i]]);
+                du_f += du[i] * (target * df_red[i]);
             }
             let work_scale = du_f.abs();
             if work_scale > ENERGY_TOL * fscale && du_r.abs() <= ENERGY_TOL * work_scale {
@@ -1016,7 +1088,7 @@ fn solve_stage(
         if converged {
             // 重算试探状态，保证 commit 的内变量与最终 u 一致
             // （能量判据在施加 Δu 之后触发，最后一次装配需要跟上 u）。
-            let _ = assemble_staged(model, &u, act, &free_of, nf)?;
+            let _ = assemble_staged(model, &u, act, mpc, &free_of, nf)?;
             for el in &model.elements {
                 el.commit();
             }
@@ -1056,6 +1128,30 @@ fn solve_stage(
     })
 }
 
+/// 将全自由度荷载向量按 `Tᵀ` 凝聚到自由保留自由度空间：`f_red = T_freeᵀ · f_full`。
+fn reduce_load_vec(f_full: &[f64], mpc: &MpcReduction, free_of: &[usize], nf: usize) -> Vec<f64> {
+    let mut out = vec![0.0f64; nf];
+    for (d, &val) in f_full.iter().enumerate() {
+        if val == 0.0 {
+            continue;
+        }
+        if let Some(row) = mpc.row(d) {
+            for &(m_dof, coef) in &row.masters {
+                let fm = free_of[m_dof];
+                if fm != usize::MAX {
+                    out[fm] += coef * val;
+                }
+            }
+        } else {
+            let fd = free_of[d];
+            if fd != usize::MAX {
+                out[fd] += val;
+            }
+        }
+    }
+    out
+}
+
 struct StagedTrial {
     k: CooAssembler,
     fint: Vec<f64>,
@@ -1065,12 +1161,13 @@ struct StagedTrial {
 
 /// 一次试探装配：`u_act` 平移后的位移交给单元，返回（自由自由度上的 K_t、K·(u−u_act)）。
 ///
-/// 运算顺序与 [`crate::nonlinear::assemble_trial`] 逐步对应；`act` 为空时
-/// （阶段 0）与它逐位一致。
+/// 运算顺序与 [`crate::nonlinear::assemble_trial`] 逐步对应；`act` 为空且无 MPC 时
+/// （阶段 0）与它逐位一致。有 MPC 时直接执行 `K_red = Tᵀ K T` 与 `fint_red = Tᵀ f_int`。
 fn assemble_staged(
     model: &Model,
     u: &[f64],
     act: &HashMap<u32, Vec<f64>>,
+    mpc: Option<&MpcReduction>,
     free_of: &[usize],
     nf: usize,
 ) -> Result<StagedTrial> {
@@ -1167,24 +1264,114 @@ fn assemble_staged(
             }
         }
         noise_scale = noise_scale.max(k_e * (l_e + u_e));
-        for a in 0..m {
-            let fa = free_of[dof_index[a]];
-            if fa != usize::MAX {
-                // 无等效荷载时跳过加法，保证 `f_equiv = 0` 的模型与旧实现逐位一致。
-                if f_equiv[a] != 0.0 {
-                    fint[fa] += fl[a] + f_equiv[a];
+
+        if let Some(red) = mpc {
+            // 有 MPC：预计算该单元每个局部自由度到凝聚自由自由度的映射表，执行 Tᵀ K T 与 Tᵀ f。
+            let mut maps: Vec<Vec<(usize, f64)>> = Vec::with_capacity(m);
+            for &d in &dof_index {
+                if let Some(row) = red.row(d) {
+                    let mut list = Vec::with_capacity(row.masters.len());
+                    for &(m_dof, coef) in &row.masters {
+                        let fm = free_of[m_dof];
+                        if fm != usize::MAX && coef != 0.0 {
+                            list.push((fm, coef));
+                        }
+                    }
+                    maps.push(list);
                 } else {
-                    fint[fa] += fl[a];
+                    let fd = free_of[d];
+                    if fd != usize::MAX {
+                        maps.push(vec![(fd, 1.0)]);
+                    } else {
+                        maps.push(Vec::new());
+                    }
                 }
             }
-            for b in 0..m {
-                let fb = free_of[dof_index[b]];
-                if fa != usize::MAX && fb != usize::MAX {
-                    k.add(fa, fb, kl[a * m + b]);
+            for a in 0..m {
+                let fa_val = if f_equiv[a] != 0.0 {
+                    fl[a] + f_equiv[a]
+                } else {
+                    fl[a]
+                };
+                for &(ia, ca) in &maps[a] {
+                    fint[ia] += ca * fa_val;
+                }
+                if maps[a].is_empty() {
+                    continue;
+                }
+                for b in 0..m {
+                    if maps[b].is_empty() {
+                        continue;
+                    }
+                    let kab = kl[a * m + b];
+                    if kab == 0.0 {
+                        continue;
+                    }
+                    for &(ia, ca) in &maps[a] {
+                        for &(ib, cb) in &maps[b] {
+                            k.add(ia, ib, ca * kab * cb);
+                        }
+                    }
+                }
+            }
+        } else {
+            for a in 0..m {
+                let fa = free_of[dof_index[a]];
+                if fa != usize::MAX {
+                    // 无等效荷载时跳过加法，保证 `f_equiv = 0` 的模型与旧实现逐位一致。
+                    if f_equiv[a] != 0.0 {
+                        fint[fa] += fl[a] + f_equiv[a];
+                    } else {
+                        fint[fa] += fl[a];
+                    }
+                }
+                for b in 0..m {
+                    let fb = free_of[dof_index[b]];
+                    if fa != usize::MAX && fb != usize::MAX {
+                        k.add(fa, fb, kl[a * m + b]);
+                    }
                 }
             }
         }
     }
+
+    // 节点弹簧支座贡献（无弹簧时零开销；有 MPC 时从自由度上的弹簧同样按 Tᵀ K T 凝聚）。
+    if let Some(red) = mpc {
+        for pos in 0..model.n_nodes() {
+            for c in 0..model.ndf {
+                let ks = model.spring_stiffness(pos, c);
+                if ks == 0.0 {
+                    continue;
+                }
+                let d = model.dof_index(pos, c);
+                let fs = ks * u[d];
+                if let Some(row) = red.row(d) {
+                    let mut list = Vec::with_capacity(row.masters.len());
+                    for &(m_dof, coef) in &row.masters {
+                        let fm = free_of[m_dof];
+                        if fm != usize::MAX && coef != 0.0 {
+                            list.push((fm, coef));
+                        }
+                    }
+                    for &(ia, ca) in &list {
+                        fint[ia] += ca * fs;
+                        for &(ib, cb) in &list {
+                            k.add(ia, ib, ca * ks * cb);
+                        }
+                    }
+                } else {
+                    let fd = free_of[d];
+                    if fd != usize::MAX {
+                        fint[fd] += fs;
+                        k.add(fd, fd, ks);
+                    }
+                }
+            }
+        }
+    } else {
+        add_spring_terms(model, u, free_of, &mut fint, &mut k);
+    }
+
     Ok(StagedTrial {
         k,
         fint,
