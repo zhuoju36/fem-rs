@@ -146,6 +146,17 @@ impl Element for Plate4 {
             self.inner.id()
         )))
     }
+
+    /// 纯板**没有膜自由度**（局部 `u/v` 刚度精确为 0），面内初应变没有传力
+    /// 路径 —— 显式返回带原因的 `Err`，不静默接受。
+    fn set_initial_strain_2d(&mut self, _ex: f64, _ey: f64, _gxy: f64) -> Result<()> {
+        Err(FemError::Invalid(format!(
+            "plate4 {} 不支持面内初始应变 ε0：纯板没有膜自由度（u/v 刚度精确为 0），\
+             面内初应变没有传力路径。面内初应变请用 membrane4 / shell4 \
+             （三角网格用 membrane3 / shell3）；纯板只接受温度梯度 ΔT_g",
+            self.inner.id()
+        )))
+    }
 }
 
 /// **纯膜单元（P4.1）**：4 节点，每节点 6 自由度；只有面内（膜）刚度。
@@ -187,6 +198,14 @@ impl Membrane4 {
     /// 显式报 `INVALID_MODEL`（裁决 5）。
     pub fn with_temperature(mut self, dt_uniform: f64, dt_gradient: f64) -> Self {
         self.inner = self.inner.with_temperature(dt_uniform, dt_gradient);
+        self
+    }
+
+    /// 设置**面内（膜）初始应变** `(εx0, εy0, γxy0)`（单元局部坐标，无量纲）。
+    ///
+    /// 非有限值在装配/求解时显式报 `INVALID_MODEL`；与温度**独立累加**。
+    pub fn with_initial_strain_2d(mut self, ex: f64, ey: f64, gxy: f64) -> Self {
+        self.inner = self.inner.with_initial_strain_2d(ex, ey, gxy);
         self
     }
 
@@ -248,6 +267,9 @@ impl Element for Membrane4 {
     }
     fn set_membrane_load(&mut self, q1: f64, q2: f64) -> Result<()> {
         Element::set_membrane_load(&mut self.inner, q1, q2)
+    }
+    fn set_initial_strain_2d(&mut self, ex: f64, ey: f64, gxy: f64) -> Result<()> {
+        Element::set_initial_strain_2d(&mut self.inner, ex, ey, gxy)
     }
 }
 
@@ -375,6 +397,17 @@ impl Element for Plate3 {
             self.inner.id()
         )))
     }
+
+    /// 纯板**没有膜自由度**（局部 `u/v` 刚度精确为 0），面内初应变没有传力
+    /// 路径 —— 显式返回带原因的 `Err`，不静默接受。
+    fn set_initial_strain_2d(&mut self, _ex: f64, _ey: f64, _gxy: f64) -> Result<()> {
+        Err(FemError::Invalid(format!(
+            "plate3 {} 不支持面内初始应变 ε0：纯板没有膜自由度（u/v 刚度精确为 0），\
+             面内初应变没有传力路径。面内初应变请用 membrane3 / shell3 \
+             （四边形网格用 membrane4 / shell4）；纯板只接受温度梯度 ΔT_g",
+            self.inner.id()
+        )))
+    }
 }
 
 /// **纯三角膜单元（P4.2b）**：3 节点，每节点 6 自由度；只有 **CST 面内刚度**。
@@ -426,6 +459,14 @@ impl Membrane3 {
     /// 温度状态：纯膜**只接受**均匀升温 `dt_uniform`；非零梯度显式 `INVALID_MODEL`。
     pub fn with_temperature(mut self, dt_uniform: f64, dt_gradient: f64) -> Self {
         self.inner = self.inner.with_temperature(dt_uniform, dt_gradient);
+        self
+    }
+
+    /// 设置**面内（膜）初始应变** `(εx0, εy0, γxy0)`（单元局部坐标，无量纲）。
+    ///
+    /// 非有限值在装配/求解时显式报 `INVALID_MODEL`；与温度**独立累加**。
+    pub fn with_initial_strain_2d(mut self, ex: f64, ey: f64, gxy: f64) -> Self {
+        self.inner = self.inner.with_initial_strain_2d(ex, ey, gxy);
         self
     }
 
@@ -491,5 +532,8 @@ impl Element for Membrane3 {
     }
     fn set_membrane_load(&mut self, q1: f64, q2: f64) -> Result<()> {
         Element::set_membrane_load(&mut self.inner, q1, q2)
+    }
+    fn set_initial_strain_2d(&mut self, ex: f64, ey: f64, gxy: f64) -> Result<()> {
+        Element::set_initial_strain_2d(&mut self.inner, ex, ey, gxy)
     }
 }

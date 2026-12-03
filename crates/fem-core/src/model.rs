@@ -759,6 +759,32 @@ impl Model {
         el.set_temperature(dt_uniform, dt_gradient)
     }
 
+    /// 设置指定单元的**面内（膜）初始应变** `(εx0, εy0, γxy0)`（单元局部坐标，
+    /// 无量纲；`γxy0` 为工程剪应变）。
+    ///
+    /// 语义见 [`Element::set_initial_strain_2d`]：`ε0` 是无应力应变，等效节点
+    /// 荷载为 `∫ Bmᵀ·Dm·ε0 dA`，与温度荷载同一套积分/局部→全局变换，两者
+    /// **独立累加**；框架/桁架的标量初应变仍用对应 builder / wasm
+    /// `setElementInitialStrain`。
+    ///
+    /// 支持 `Shell4` / `Shell3` / `Membrane4` / `Membrane3`；纯弯 `Plate4` /
+    /// `Plate3` 没有膜自由度 → 带原因的 `INVALID_MODEL`；其它单元 →
+    /// `NOT_IMPLEMENTED`。错误：单元不存在 → `UNKNOWN_ELEMENT`。
+    pub fn set_element_initial_strain_2d(
+        &mut self,
+        id: u32,
+        ex: f64,
+        ey: f64,
+        gxy: f64,
+    ) -> Result<()> {
+        let el = self
+            .elements
+            .iter_mut()
+            .find(|e| e.id() == id)
+            .ok_or(FemError::UnknownElement(id))?;
+        el.set_initial_strain_2d(ex, ey, gxy)
+    }
+
     /// 设置指定单元的**结点温度场**（面内非均匀温度，P4.2 能力边界入口）。
     ///
     /// 内核的温度荷载只有**单元级**两个标量（沿板厚均匀升温 `Δt` 与沿板厚梯度
