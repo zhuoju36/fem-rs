@@ -592,6 +592,33 @@ impl Model {
         Ok(())
     }
 
+    /// **P4-B 入口门禁**：张拉膜（`tension_membrane4`）只接入**非线性静力**。
+    ///
+    /// 只拉判据 / 预张力释放都是**状态相关**的：线性静力把它按 `u = 0` 线性化、
+    /// 模态 / 屈曲 / P-Δ / 时程 / 施工阶段没有"张紧 ⇄ 松弛"状态量、弧长法本适配
+    /// 层尚未接通张拉膜建模入口。任何一条路径静默按线弹性 / 固定松弛状态算，
+    /// 都会得到"看起来完整、实际不追踪松弛"的结果，所以逐条显式拒绝。
+    ///
+    /// 张拉膜**不**算纯板/纯膜（`is_plate_or_membrane() == false`），因此本门禁
+    /// 必须由各分析入口**显式调用**（见 `analysis::assemble`、`modal`、`buckling`、
+    /// `pdelta`、`transient`、`staged`、`arclength`）。
+    pub(crate) fn ensure_no_tension_membrane(&self, analysis: &str) -> Result<()> {
+        for el in &self.elements {
+            if el.is_tension_membrane() {
+                return Err(crate::error::FemError::NotImplementedOwned(format!(
+                    "{analysis} 不支持张拉膜单元 tension_membrane4（单元 {}）：张拉膜的\
+                     \"张紧 ⇄ 松弛\"切换与预张力释放只在**几何非线性静力**（\
+                     solveNonlinear / solveNonlinearIncremental）的 Newton 路径上追踪；\
+                     线性 / 模态 / 屈曲 / P-Δ / 时程 / 施工阶段 / 弧长法要么把它当不追踪\
+                     松弛的线弹膜，要么根本没有只拉状态量。请把分析改成 nonlinear-static；\
+                     需要线性小变形膜请改用 membrane4 / membrane4_corotational",
+                    el.id()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// **P5.1/P5.2 入口门禁**：模型含**线性**实体单元（`Hex8` / `Tet4`）时拒绝
     /// 非线性路径，并点名单元与替代方案。
     ///

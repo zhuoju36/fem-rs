@@ -309,6 +309,7 @@ pub fn solve_transient(
     }
     // P4.1：纯板/纯膜只交付线性静力 + 模态；时程未做动力基准，显式拒绝。
     model.ensure_no_plate_or_membrane("时程分析")?;
+    model.ensure_no_tension_membrane("时程分析")?;
     // P5.1：实体单元只交付线性静力 + 模态（时程未做实体动力基准）。
     model.ensure_no_any_solid("时程分析")?;
     let t0 = Instant::now();

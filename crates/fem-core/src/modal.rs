@@ -256,6 +256,7 @@ pub fn solve_modal(model: &Model, opts: &ModalOptions) -> Result<ModalResult> {
     // 没有 TL 一致质量/TL 刚度线性化的语义，预应力模态也未实现。线性
     // hex8/tet4 的模态（P5.1）不受影响。
     model.ensure_no_geometric_solid("模态分析")?;
+    model.ensure_no_tension_membrane("模态分析")?;
     // P5.2b：材料非线性实体（hex8_j2）不接入模态 —— 它需要 Newton 迭代与
     // 每步 commit/rollback 的塑性状态机，模态没有"当前切线/塑性状态"语义。
     model.ensure_no_material_solid("模态分析")?;

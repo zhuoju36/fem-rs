@@ -1338,6 +1338,7 @@ pub(crate) fn nonlinear_auto_constrained(
     let mut any = false;
     for element in &model.elements {
         if !(element.is_plate_or_membrane()
+            || element.is_tension_membrane()
             || element.is_solid()
             || element.is_geometric_solid()
             || element.is_material_solid())
@@ -1568,6 +1569,8 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
     // 屈服后按线弹性算会静默错误（fail-closed）。非线性静力 / 弧长法自建装配，
     // 不经过本函数。
     model.ensure_no_material_solid("线性静力")?;
+    // P4-B：张拉膜只接入非线性静力（只拉状态与预张力释放没有线性语义）。
+    model.ensure_no_tension_membrane("线性静力")?;
     // 端部释放的**机构限制**：两端同名平动/扭转释放已在单元建模期拒绝；
     // 这里再查全局机构（某节点自由度被全部相邻单元释放且无支座/弹簧 ⇒ 该方向
     // 无任何刚度来源）。混合释放（Conflict）是正常铰接节点，**不**报错。
@@ -1613,7 +1616,11 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
     // 既有模型（框架/壳/桁架…）的自由度映射与装配路径**逐位不变**。
     let mut suppressed: Option<Vec<Vec<u32>>> = None;
     if model.elements.iter().any(|e| {
-        e.is_plate_or_membrane() || e.is_solid() || e.is_geometric_solid() || e.is_material_solid()
+        e.is_plate_or_membrane()
+            || e.is_tension_membrane()
+            || e.is_solid()
+            || e.is_geometric_solid()
+            || e.is_material_solid()
     }) {
         let sup = suppressed.get_or_insert_with(|| vec![Vec::new(); n]);
         for element in &model.elements {

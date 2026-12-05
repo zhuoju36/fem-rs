@@ -20,6 +20,7 @@ pub mod shell3;
 pub mod shell3_corotational;
 pub mod shell4;
 pub mod shell4_corotational;
+pub mod tension_membrane;
 pub mod truss;
 pub mod truss_corotational;
 pub mod truss_plastic;
@@ -97,6 +98,34 @@ pub trait Element: std::fmt::Debug {
     /// 据此显式报 `NOT_IMPLEMENTED`（不静默降级为 shell4）。默认 `false`。
     fn is_plate_or_membrane(&self) -> bool {
         false
+    }
+
+    /// 是否为 **P4-B 的张拉膜**（`tension_membrane4`：只拉 + 预张力 + 几何非线性）。
+    ///
+    /// 与纯板/纯膜（[`Element::is_plate_or_membrane`]）分开，因为语义与允许的
+    /// 分析路径都不一样：
+    ///
+    /// | | 纯板/纯膜 | 张拉膜 |
+    /// |---|---|---|
+    /// | 自由度 | 6 / 结点（含转动） | **3 平动 / 结点**（无转动） |
+    /// | 横向刚度 | 纯膜**精确为零**（零刚度自动约束） | 由**预张力几何刚度**提供 |
+    /// | 只允许的分析 | 线性/模态 或 非线性/弧长 | **只有非线性静力** |
+    ///
+    /// 默认 `false`。装配层的零刚度自动约束、各分析入口门禁都按本方法识别
+    /// 张拉膜（见 `Model::ensure_no_tension_membrane`）。
+    fn is_tension_membrane(&self) -> bool {
+        false
+    }
+
+    /// **张拉膜结果恢复**（默认 `None` = 该单元不是张拉膜）。
+    ///
+    /// 由 [`crate::Model::tension_membrane_results`] 逐单元调用；只有
+    /// [`crate::element::tension_membrane::TensionMembrane4`] 返回 `Some`。
+    fn tension_membrane_result(
+        &self,
+        _ctx: &ElemCtx,
+    ) -> Result<Option<crate::element::tension_membrane::TensionMembraneResult>> {
+        Ok(None)
     }
 
     /// 是否为 **P4.2 的共旋板/膜**（`plate4_corotational` / `membrane4_corotational`）。

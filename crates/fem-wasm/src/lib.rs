@@ -720,6 +720,126 @@ impl FemModel {
         self.inner.add_element(Box::new(el)).map_err(to_js_error)
     }
 
+    /// 添加 **P4-B 张拉膜 `tension_membrane4`**（只拉 + 预张力 + 几何非线性）。
+    ///
+    /// 4 结点平面膜，每结点 **3 个平动自由度**（`comps = [0,1,2]`）；TL 格式
+    /// （Green–Lagrange 应变 + 第二 Piola 应力），显式装**几何刚度**。几何刚度
+    /// 正是预张力给横向位移提供刚度的来源：没有它，平的膜在风压下是机构。
+    ///
+    /// ## 与 `addMembrane4Corotational` 的区别
+    ///
+    /// | | `membrane4_corotational` | `tension_membrane4` |
+    /// |---|---|---|
+    /// | 自由度 | 6 / 结点（含转动，转动被隐式固定） | **3 平动 / 结点** |
+    /// | 横向荷载 | ❌ 无传力路径（`pressure` 直接拒绝） | ✅ 靠预张力几何刚度 |
+    /// | 只拉 | ✅ 有（整块膜只对**面内**方向只拉；无横向承载路径） | ✅ 有（元素级 active set） |
+    /// | 分析路径 | 非线性静力 / 弧长 | **只有非线性静力** |
+    ///
+    /// ## 参数
+    ///
+    /// * `id` / `nodes` —— 单元编号与 4 个结点（沿周边顺序）；
+    /// * `e` / `nu` / `thickness` —— 材料与厚度（`thickness > 0`）；
+    /// * `density` —— 材料密度（kg/m³，自重/质量；`0` = 不计）；
+    /// * `pressure` —— 法向均布压力 `q3`（N/m²，**正沿初始局部 `+n`**，死荷载）；
+    /// * `prestrain_x` / `prestrain_y` / `prestrain_xy` —— 面内**初始（无应力）**
+    ///   应变（无量纲）。**负值 = 预张**（与 `addCable` 的 `eps0` 同号），
+    ///   `prestrain_xy` 是**工程剪应变**。省略 = 0。
+    ///   等双轴预张 `εx₀ = εy₀ = −ε` 时单位宽度预张力 `N₀ = E·t·ε/(1−ν)`。
+    ///
+    /// ## 只拉语义（元素级）
+    ///
+    /// 每个 2×2 Gauss 点算 `S = D(E − E₀)` 与主应力；**所有**积分点的最大主应力
+    /// 都 ≤ 0 时整块膜判松弛：`f_int = 0`（不产生压力、预张力消失），切线退化到
+    /// `ratio·K_mat + 小对角正则`（避免奇异）。只要还有一个积分点在拉，就按张紧
+    /// 处理。**这是元素级松弛，不是褶皱（wrinkle）模型**：双向拉压混合时受压
+    /// 方向不会被单独卸掉。
+    ///
+    /// ## 分析路径
+    ///
+    /// 只接入 [`Self::solve_nonlinear`]（及增量入口）。线性静力 / 模态 / 屈曲 /
+    /// P-Δ / 时程 / 施工阶段 / 弧长法显式 `NOT_IMPLEMENTED`
+    /// （`Model::ensure_no_tension_membrane`）。
+    ///
+    /// ## 结果
+    ///
+    /// [`Self::tension_membrane_results`] 输出每个单元的元素级代表值
+    /// `Nx / Ny / Nxy`（N/m，第二 Piola 应力合力 = `S·t`）+ `slack` 标记。
+    ///
+    /// 参数：`id, nodes[4], e, nu, thickness, density, pressure?, prestrainX?,
+    /// prestrainY?, prestrainXY?`。
+    #[wasm_bindgen(js_name = addTensionMembrane4)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_tension_membrane4(
+        &mut self,
+        id: u32,
+        nodes: &[u32],
+        e: f64,
+        nu: f64,
+        thickness: f64,
+        density: f64,
+        pressure: Option<f64>,
+        prestrain_x: Option<f64>,
+        prestrain_y: Option<f64>,
+        prestrain_xy: Option<f64>,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        use fem_core::element::tension_membrane::TensionMembrane4;
+        let n: [u32; 4] = nodes.try_into().map_err(|_| {
+            wasm_bindgen::JsError::new("[INVALID_MODEL] addTensionMembrane4 需要 4 个节点")
+        })?;
+        let mut el = TensionMembrane4::new(id, n, e, nu, thickness)
+            .with_density(density)
+            .with_prestrain(
+                prestrain_x.unwrap_or(0.0),
+                prestrain_y.unwrap_or(0.0),
+                prestrain_xy.unwrap_or(0.0),
+            );
+        if let Some(q) = pressure {
+            el = el.with_pressure(q);
+        }
+        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+    }
+
+    /// 恢复所有**张拉膜**单元（`addTensionMembrane4`）的结果。
+    ///
+    /// 入参 `disp` 是 [`Self::solve_nonlinear`] 等返回的**全局位移向量**
+    /// （长度 = `nDofs()`）。返回一个 JS 数组，每个元素对应一个张拉膜单元
+    /// （其余单元跳过；顺序 = 单元添加顺序）：
+    ///
+    /// ```text
+    ///   { element, nx, ny, nxy,            // N/m，第二 Piola 应力合力（拉为正）
+    ///     sigmaX, sigmaY, tauXY,           // Pa，元素级面积加权平均
+    ///     principalMax, principalMin,      // Pa
+    ///     slack,                           // true = 只拉判据判为松弛，N = 0
+    ///     area }                           // 参考面积 m²
+    /// ```
+    ///
+    /// 元素级代表值：2×2 Gauss 点按 `detJ` 面积加权平均。松弛单元所有应力分量
+    /// 与膜力恒为 0（不产生压力，也不保留预张力）。
+    #[wasm_bindgen(js_name = tensionMembraneResults)]
+    pub fn tension_membrane_results(
+        &self,
+        disp: &[f64],
+    ) -> Result<js_sys::Array, wasm_bindgen::JsError> {
+        let results = self.inner.tension_membrane_results(disp).map_err(to_js_error)?;
+        let out = js_sys::Array::new();
+        for r in &results {
+            let obj = js_sys::Object::new();
+            js_set(&obj, "element", &JsValue::from_f64(r.element as f64))?;
+            js_set(&obj, "nx", &JsValue::from_f64(r.nx))?;
+            js_set(&obj, "ny", &JsValue::from_f64(r.ny))?;
+            js_set(&obj, "nxy", &JsValue::from_f64(r.nxy))?;
+            js_set(&obj, "sigmaX", &JsValue::from_f64(r.sigma_x))?;
+            js_set(&obj, "sigmaY", &JsValue::from_f64(r.sigma_y))?;
+            js_set(&obj, "tauXY", &JsValue::from_f64(r.tau_xy))?;
+            js_set(&obj, "principalMax", &JsValue::from_f64(r.principal[0]))?;
+            js_set(&obj, "principalMin", &JsValue::from_f64(r.principal[1]))?;
+            js_set(&obj, "slack", &JsValue::from_bool(r.slack))?;
+            js_set(&obj, "area", &JsValue::from_f64(r.area))?;
+            out.push(&obj);
+        }
+        Ok(out)
+    }
+
     /// 添加**共旋 MITC4 壳单元**（几何非线性：大位移、大转动、小应变）。
     ///
     /// 参数与 [`Self::add_shell4`] **同口径**：`id, nodes, e, nu, thickness,
