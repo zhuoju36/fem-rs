@@ -7,7 +7,7 @@
 //! 3. **悬臂梁**：与 Euler 梁理论对拍（细长梁，剪切变形可忽略）。
 
 use fem_core::analysis::{solve_linear, Loads};
-use fem_core::element::continuum::{Hex8, Quad4, Tet4, Tri3};
+use fem_core::element::continuum::{Hex8, Quad4};
 use fem_core::material::PlaneKind;
 use fem_core::model::Model;
 

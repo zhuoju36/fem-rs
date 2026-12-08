@@ -14,47 +14,23 @@
 //! 5. **路径连续性**：相邻点距离、弧长达成率、相邻距离比（不会静默跳支）；
 //! 6. **错误/边界**：无自由自由度、零参考荷载、非零指定位移、非法 psi 显式报错。
 
+mod common;
+
+use common::{
+    arc_opts, arch_critical, arch_p, assert_rel, build_arch, build_lee_2d, build_toggle_2d,
+    build_toggle_3d, nl_opts, rel_err, Toggle, LEE_L, LEE_P_REF, LEE_REF_LIMIT_DISP,
+    LEE_REF_LIMIT_LOAD,
+};
 use fem_core::analysis::{solve_linear, Loads};
 use fem_core::arclength::{solve_arc_length, ArcLengthOptions, ArcLengthResult};
-use fem_core::element::frame2d_corotational::Frame2DCorotational;
 use fem_core::element::frame3d_corotational::Frame3DCorotational;
-use fem_core::element::truss::Truss;
 use fem_core::element::truss_corotational::TrussCorotational;
 use fem_core::model::Model;
-use fem_core::nonlinear::{solve_static_nonlinear, NonlinearOptions};
+use fem_core::nonlinear::solve_static_nonlinear;
 
 // ---------------------------------------------------------------------------
 // 通用工具
 // ---------------------------------------------------------------------------
-
-fn rel_err(a: f64, b: f64) -> f64 {
-    (a - b).abs() / b.abs().max(1e-300)
-}
-
-fn assert_rel(actual: f64, expected: f64, tol: f64, what: &str) {
-    let e = rel_err(actual, expected);
-    assert!(
-        e <= tol,
-        "{what}: 实际 {actual:.10e}，期望 {expected:.10e}，相对误差 {e:.3e} > {tol:.1e}"
-    );
-}
-
-fn arc_opts(max_steps: usize, max_iter: usize, psi: f64) -> ArcLengthOptions {
-    ArcLengthOptions {
-        max_steps,
-        max_iter,
-        psi,
-        ..Default::default()
-    }
-}
-
-fn nl_opts(load_steps: usize, max_iter: usize) -> NonlinearOptions {
-    NonlinearOptions {
-        load_steps,
-        max_iter,
-        ..Default::default()
-    }
-}
 
 /// 由弧长法路径拼出的 `(λ, 加载方向位移)` 点。
 #[derive(Debug, Clone, Copy)]
@@ -168,94 +144,8 @@ fn first_max_load(path: &[(f64, f64)]) -> (f64, f64) {
 // ---------------------------------------------------------------------------
 // 1. Williams 翻转架（与 nonlinear_benchmarks.rs 同几何）
 // ---------------------------------------------------------------------------
-
-const WIL_HALF_SPAN: f64 = 1.5;
-const WIL_RISE: f64 = 0.15;
-const WIL_E: f64 = 200e9;
-const WIL_B: f64 = 0.08;
-const WIL_D: f64 = 0.03;
-const WIL_AREA: f64 = WIL_B * WIL_D;
-const WIL_I: f64 = WIL_B * WIL_D * WIL_D * WIL_D / 12.0;
-
-struct Toggle {
-    model: Model,
-    apex: u32,
-    apex_dof: usize,
-}
-
-fn toggle_nodes(m: &mut Model, n: usize) -> (Vec<u32>, u32, u32) {
-    let mut nodes = Vec::new();
-    let mut id = 1u32;
-    for k in 0..=n {
-        let f = k as f64 / n as f64;
-        m.add_node(id, [-WIL_HALF_SPAN * (1.0 - f), WIL_RISE * f, 0.0])
-            .unwrap();
-        nodes.push(id);
-        id += 1;
-    }
-    let apex = *nodes.last().unwrap();
-    for k in 1..=n {
-        let f = k as f64 / n as f64;
-        m.add_node(id, [WIL_HALF_SPAN * f, WIL_RISE * (1.0 - f), 0.0])
-            .unwrap();
-        nodes.push(id);
-        id += 1;
-    }
-    let right = *nodes.last().unwrap();
-    (nodes, apex, right)
-}
-
-fn build_toggle_2d(n: usize) -> Toggle {
-    let mut m = Model::new(3);
-    let (nodes, apex, right) = toggle_nodes(&mut m, n);
-    let mut eid = 1u32;
-    for w in nodes.windows(2) {
-        m.add_element(Box::new(Frame2DCorotational::new(
-            eid, [w[0], w[1]], WIL_E, WIL_AREA, WIL_I,
-        )))
-        .unwrap();
-        eid += 1;
-    }
-    m.fix(1, &[0, 1, 2]).unwrap();
-    m.fix(right, &[0, 1, 2]).unwrap();
-    m.fix(apex, &[0]).unwrap(); // 对称
-    let pos = m.node_pos(apex).unwrap();
-    let apex_dof = m.dof_index(pos, 1);
-    Toggle {
-        model: m,
-        apex,
-        apex_dof,
-    }
-}
-
-fn build_toggle_3d(n: usize) -> Toggle {
-    let mut m = Model::new(6);
-    let (nodes, apex, right) = toggle_nodes(&mut m, n);
-    let mut eid = 1u32;
-    for w in nodes.windows(2) {
-        m.add_element(Box::new(Frame3DCorotational::new(
-            eid, [w[0], w[1]], WIL_E, 0.0, WIL_AREA, WIL_I, WIL_I, WIL_I,
-        )))
-        .unwrap();
-        eid += 1;
-    }
-    m.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
-    m.fix(right, &[0, 1, 2, 3, 4, 5]).unwrap();
-    m.fix(apex, &[0, 2, 3, 4]).unwrap();
-    for id in 2..=right - 1 {
-        if id == apex {
-            continue;
-        }
-        m.fix(id, &[2, 3, 4]).unwrap();
-    }
-    let pos = m.node_pos(apex).unwrap();
-    let apex_dof = m.dof_index(pos, 1);
-    Toggle {
-        model: m,
-        apex,
-        apex_dof,
-    }
-}
+// 1. Williams 翻转架（结构定义已移至 common）
+// ---------------------------------------------------------------------------
 
 /// 打印路径（压缩：首、尾与等间隔采样）。
 fn print_path(tag: &str, r: &ArcLengthResult, model: &Model, node: u32, comp: usize, sign: f64, every: usize) {
@@ -483,64 +373,9 @@ fn williams_toggle_arc_length_matches_displacement_control_3d() {
 // 2. 两杆浅拱（闭合解）
 // ===========================================================================
 
-const ARCH_A: f64 = 10.0;
-const ARCH_H: f64 = 1.0;
-const ARCH_E: f64 = 200e9;
-const ARCH_AREA: f64 = 0.01;
-
-fn arch_l0() -> f64 {
-    (ARCH_A * ARCH_A + ARCH_H * ARCH_H).sqrt()
-}
-
-/// 浅拱闭合解荷载（向下为正）。
-fn arch_p(w: f64) -> f64 {
-    let l0 = arch_l0();
-    let l = (ARCH_A * ARCH_A + (ARCH_H - w) * (ARCH_H - w)).sqrt();
-    -2.0 * ARCH_E * ARCH_AREA * (l - l0) * (ARCH_H - w) / (l0 * l)
-}
-
-struct Arch {
-    model: Model,
-    apex: u32,
-    apex_dof: usize,
-}
-
-fn build_arch(linear: bool) -> Arch {
-    let mut m = Model::new(3);
-    m.add_node(1, [-ARCH_A, 0.0, 0.0]).unwrap();
-    m.add_node(2, [ARCH_A, 0.0, 0.0]).unwrap();
-    m.add_node(3, [0.0, ARCH_H, 0.0]).unwrap();
-    for (id, nodes) in [(1u32, [1u32, 3u32]), (2, [2, 3])] {
-        if linear {
-            m.add_element(Box::new(Truss::new(id, nodes, ARCH_E, ARCH_AREA, 3)))
-                .unwrap();
-        } else {
-            m.add_element(Box::new(TrussCorotational::new(
-                id, nodes, ARCH_E, ARCH_AREA, 3,
-            )))
-            .unwrap();
-        }
-    }
-    m.fix(1, &[0, 1, 2]).unwrap();
-    m.fix(2, &[0, 1, 2]).unwrap();
-    m.fix(3, &[0, 2]).unwrap();
-    let pos = m.node_pos(3).unwrap();
-    let apex_dof = m.dof_index(pos, 1);
-    Arch {
-        model: m,
-        apex: 3,
-        apex_dof,
-    }
-}
-
-/// 闭合解临界点 `(P_cr, w_cr)`（与基准测试同一公式）。
-fn arch_critical() -> (f64, f64) {
-    let l0 = arch_l0();
-    let l_cr = (l0 * ARCH_A * ARCH_A).cbrt();
-    let x_cr = (l_cr * l_cr - ARCH_A * ARCH_A).sqrt();
-    let p_cr = 2.0 * ARCH_E * ARCH_AREA / l0 * x_cr * (l0 / l_cr - 1.0);
-    (p_cr, ARCH_H - x_cr)
-}
+// ===========================================================================
+// 2. 两杆浅拱（闭合解、结构定义已移至 common）
+// ===========================================================================
 
 #[test]
 fn arch_arc_length_traces_closed_form() {
@@ -613,120 +448,7 @@ fn arch_arc_length_traces_closed_form() {
 // 3. Lee 框架（NAFEMS NL7）
 // ===========================================================================
 
-const LEE_L: f64 = 1.2;
-const LEE_E: f64 = 71.74e9;
-const LEE_AREA: f64 = 6.0e-4;
-const LEE_I: f64 = 2.0e-8;
-const LEE_P_REF: f64 = LEE_E * LEE_I / (LEE_L * LEE_L);
-const LEE_REF_LIMIT_LOAD: f64 = 18.552;
-const LEE_REF_LIMIT_DISP: f64 = 0.407;
-
-struct LeeFrame {
-    model: Model,
-    load_node: u32,
-    load_dof: usize,
-}
-
-fn build_lee(n: usize) -> LeeFrame {
-    assert!(n % 5 == 0, "n 需为 5 的倍数");
-    let mut m = Model::new(6);
-    for k in 0..=n {
-        let id = k as u32 + 1;
-        m.add_node(id, [0.0, LEE_L * k as f64 / n as f64, 0.0])
-            .unwrap();
-    }
-    let corner = n as u32 + 1;
-    for k in 1..=n {
-        let id = n as u32 + 1 + k as u32;
-        m.add_node(id, [LEE_L * k as f64 / n as f64, LEE_L, 0.0])
-            .unwrap();
-    }
-    let right = 2 * n as u32 + 1;
-    let load_node = n as u32 + 1 + (n / 5) as u32;
-    let mut eid = 1u32;
-    for k in 0..n as u32 {
-        m.add_element(Box::new(Frame3DCorotational::new(
-            eid, [k + 1, k + 2], LEE_E, 0.0, LEE_AREA, LEE_I, LEE_I, LEE_I,
-        )))
-        .unwrap();
-        eid += 1;
-    }
-    for k in 0..n as u32 {
-        m.add_element(Box::new(Frame3DCorotational::new(
-            eid, [corner + k, corner + k + 1], LEE_E, 0.0, LEE_AREA, LEE_I, LEE_I, LEE_I,
-        )))
-        .unwrap();
-        eid += 1;
-    }
-    m.fix(1, &[0, 1, 2, 3, 4]).unwrap();
-    m.fix(right, &[0, 1, 2, 3, 4]).unwrap();
-    for id in 2..=right - 1 {
-        m.fix(id, &[2, 3, 4]).unwrap();
-    }
-    let pos = m.node_pos(load_node).unwrap();
-    let load_dof = m.dof_index(pos, 1);
-    LeeFrame {
-        model: m,
-        load_node,
-        load_dof,
-    }
-}
-
-/// 2D 共旋 Lee 框架（与 `nonlinear_benchmarks.rs::build_lee_2d` 同几何）。
-///
-/// 3D 共旋单元在 debug 构建下每次装配约 0.2 s（能量法数值切线），200 步要
-/// 100 s+；2D 共旋单元是解析内力 + 数值切线，快两个量级。2D/3D 单元的一致性
-/// 由 `nonlinear_benchmarks.rs::lee_frame_mesh_convergence` 的交叉验证覆盖，
-/// 因此弧长法验收用 2D n=20（极限荷载 18.581，与 NAFEMS 差 0.16%）。
-fn build_lee_2d(n: usize) -> LeeFrame {
-    assert!(n % 5 == 0);
-    let mut m = Model::new(3);
-    for k in 0..=n {
-        let id = k as u32 + 1;
-        m.add_node(id, [0.0, LEE_L * k as f64 / n as f64, 0.0])
-            .unwrap();
-    }
-    let corner = n as u32 + 1;
-    for k in 1..=n {
-        let id = n as u32 + 1 + k as u32;
-        m.add_node(id, [LEE_L * k as f64 / n as f64, LEE_L, 0.0])
-            .unwrap();
-    }
-    let right = 2 * n as u32 + 1;
-    let load_node = n as u32 + 1 + (n / 5) as u32;
-    let mut eid = 1u32;
-    for k in 0..n as u32 {
-        m.add_element(Box::new(Frame2DCorotational::new(
-            eid,
-            [k + 1, k + 2],
-            LEE_E,
-            LEE_AREA,
-            LEE_I,
-        )))
-        .unwrap();
-        eid += 1;
-    }
-    for k in 0..n as u32 {
-        m.add_element(Box::new(Frame2DCorotational::new(
-            eid,
-            [corner + k, corner + k + 1],
-            LEE_E,
-            LEE_AREA,
-            LEE_I,
-        )))
-        .unwrap();
-        eid += 1;
-    }
-    m.fix(1, &[0, 1]).unwrap();
-    m.fix(right, &[0, 1]).unwrap();
-    let pos = m.node_pos(load_node).unwrap();
-    let load_dof = m.dof_index(pos, 1);
-    LeeFrame {
-        model: m,
-        load_node,
-        load_dof,
-    }
-}
+// 3. Lee 框架（结构定义已移至 common）
 
 #[test]
 fn lee_frame_arc_length_full_path() {
@@ -1101,10 +823,11 @@ fn errors_are_actionable() {
         .unwrap();
     let mut loads = Loads::new();
     loads.insert((2, 1), -1.0);
-    match solve_arc_length(&m, &loads, &arc_opts(10, 20, 0.1)) {
-        Err(e) => println!("初始切线奇异：{e}"),
-        Ok(r) => println!("初始切线奇异但返回 Ok：steps={} failure={:?}", r.steps, r.failure),
-    }
+    let e = solve_arc_length(&m, &loads, &arc_opts(10, 20, 0.1)).unwrap_err();
+    println!("初始切线奇异：{e}");
+    assert!(matches!(e, fem_core::FemError::Invalid(_)), "{e}");
+    let msg = format!("{e}");
+    assert!(msg.contains("奇异"), "{msg}");
 }
 
 #[test]

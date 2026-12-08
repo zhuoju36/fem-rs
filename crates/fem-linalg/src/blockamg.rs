@@ -926,9 +926,20 @@ mod tests {
         let levels = amg.levels();
         assert!(levels.len() >= 2, "应至少两层");
         for w in levels.windows(2) {
-            assert!(w[1].dofs <= w[0].dofs, "粗层规模应不大于细层");
+            assert!(
+                w[1].dofs < w[0].dofs,
+                "粗层规模应严格小于细层: {} -> {}",
+                w[0].dofs,
+                w[1].dofs
+            );
         }
-        assert_eq!(levels.last().unwrap().dofs, levels.last().unwrap().dofs);
+        assert!(
+            levels.last().unwrap().dofs < levels[0].dofs,
+            "最粗层应小于最细层: {} vs {}",
+            levels.last().unwrap().dofs,
+            levels[0].dofs
+        );
+        assert!(levels.last().unwrap().dofs <= BlockAmgParams::default().coarse_enough);
     }
 
     /// PCG 必须收敛到与直接解一致（1D Laplacian 的解析解：x = 1 对应 b = [1,0,...,0,1]）
@@ -957,5 +968,98 @@ mod tests {
         for i in 0..n {
             assert!((ax[i] - b[i]).abs() < 1e-8, "第 {i} 行残差 {}", ax[i] - b[i]);
         }
+    }
+
+    #[test]
+    fn rejects_dimension_mismatches_and_handles_edge_cases() {
+        let a = block_laplacian(4, 2); // n = 8
+
+        // n = 0, ndf = 0, n % ndf != 0
+        assert!(matches!(
+            NodalBlockAmg::build(0, &[0], &[], &[], 2, BlockAmgParams::default()),
+            Err(LinError::Dimension(_))
+        ));
+        assert!(matches!(
+            NodalBlockAmg::build(a.n, &a.col_ptr, &a.row_idx, &a.values, 0, BlockAmgParams::default()),
+            Err(LinError::Dimension(_))
+        ));
+        assert!(matches!(
+            NodalBlockAmg::build(a.n, &a.col_ptr, &a.row_idx, &a.values, 3, BlockAmgParams::default()),
+            Err(LinError::Dimension(_))
+        ));
+
+        let amg = NodalBlockAmg::build(
+            a.n,
+            &a.col_ptr,
+            &a.row_idx,
+            &a.values,
+            2,
+            BlockAmgParams::default(),
+        )
+        .unwrap();
+        assert_eq!(amg.n(), 8);
+        assert_eq!(amg.ndf(), 2);
+
+        // apply / solve_pcg vector length mismatches
+        let mut x_bad = vec![0.0; 7];
+        assert!(matches!(
+            amg.apply(&vec![1.0; 8], &mut x_bad),
+            Err(LinError::Dimension(_))
+        ));
+        let mut x_ok = vec![0.0; 8];
+        assert!(matches!(
+            amg.apply(&vec![1.0; 7], &mut x_ok),
+            Err(LinError::Dimension(_))
+        ));
+        assert!(matches!(
+            amg.solve_pcg(&vec![1.0; 7], &mut x_ok, 1e-8, 10),
+            Err(LinError::Dimension(_))
+        ));
+        assert!(matches!(
+            amg.solve_pcg(&vec![1.0; 8], &mut x_bad, 1e-8, 10),
+            Err(LinError::Dimension(_))
+        ));
+
+        // Zero RHS returns (0, 0.0) and zero solution
+        let mut x_zero = vec![123.0; 8];
+        let (iters_zero, resid_zero) = amg
+            .solve_pcg(&vec![0.0; 8], &mut x_zero, 1e-10, 50)
+            .unwrap();
+        assert_eq!(iters_zero, 0);
+        assert_eq!(resid_zero, 0.0);
+        assert!(x_zero.iter().all(|&v| v == 0.0));
+
+        // Singular coarsest matrix rejected
+        assert!(matches!(
+            NodalBlockAmg::build(
+                2,
+                &[0, 2, 4],
+                &[0, 1, 0, 1],
+                &[1.0, 1.0, 1.0, 1.0],
+                1,
+                BlockAmgParams::default()
+            ),
+            Err(LinError::Dense(_))
+        ));
+    }
+
+    #[test]
+    fn non_convergence_returns_iters_and_residual() {
+        let n = 128;
+        let a = laplacian(n);
+        let amg = NodalBlockAmg::build(
+            n,
+            &a.col_ptr,
+            &a.row_idx,
+            &a.values,
+            1,
+            BlockAmgParams::default(),
+        )
+        .unwrap();
+        let b: Vec<f64> = (0..n).map(|i| if i % 2 == 0 { 1.0 } else { -0.5 }).collect();
+        let mut x = vec![0.0; n];
+        let (iters, rel_resid) = amg.solve_pcg(&b, &mut x, 1e-15, 1).unwrap();
+        assert_eq!(iters, 1);
+        assert!(rel_resid >= 1e-15 && rel_resid.is_finite());
     }
 }

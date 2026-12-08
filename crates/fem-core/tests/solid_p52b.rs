@@ -27,7 +27,6 @@ use fem_core::arclength::{solve_arc_length, ArcLengthOptions};
 use fem_core::buckling::{solve_buckling, BucklingOptions};
 use fem_core::element::continuum::Hex8;
 use fem_core::element::hex8_tl::Hex8TL;
-use fem_core::element::{ElemCtx, Element};
 use fem_core::modal::{solve_modal, ModalOptions};
 use fem_core::model::Model;
 use fem_core::nonlinear::{solve_static_nonlinear, solve_static_nonlinear_from, NonlinearOptions};
@@ -198,7 +197,7 @@ fn hex8_j2_model_entry_and_param_validation() {
 #[test]
 fn hex8_j2_elastic_matches_linear_hex8() {
     let sigma = 1.0e6; // << fy，纯弹性
-    let mut m = uniaxial_block(FY, H);
+    let m = uniaxial_block(FY, H);
     let mut loads = Loads::new();
     for n in 5..=8u32 {
         loads.insert((n, 2), sigma / 4.0);
@@ -511,7 +510,7 @@ fn check_not_impl(err: fem_core::FemError, what: &str) {
 
 #[test]
 fn solid_analysis_gates_p52b() {
-    let mut m = gate_model();
+    let m = gate_model();
     let mut loads = Loads::new();
     for n in 5..=8u32 {
         loads.insert((n, 2), 2.5e5);
@@ -918,7 +917,7 @@ fn hex8_j2_cantilever_plastic_vs_theory_and_mesh_convergence() {
     let p_lim = FY * b * hh * hh / (4.0 * l);
 
     // ---- (1) 弹性段：hex8_j2 与线性 hex8 逐分量一致（同一网格 4×1×2）----
-    let (mut m, tip) = cantilever_solid(4, 1, 2, FY, 0.0);
+    let (m, tip) = cantilever_solid(4, 1, 2, FY, 0.0);
     let mut lin = Model::new(3);
     for pos in 0..m.n_nodes() {
         let nd = m.node(pos);
@@ -964,7 +963,7 @@ fn hex8_j2_cantilever_plastic_vs_theory_and_mesh_convergence() {
     );
 
     // ---- (2) 细网格 2.0·P_lim：塑性出现、屈服面自洽、刚度下降 ----
-    let (mut fine, tip_f) = cantilever_solid(8, 1, 2, FY, 0.0);
+    let (fine, tip_f) = cantilever_solid(8, 1, 2, FY, 0.0);
     let p_pl = 2.0 * p_lim;
     let loads = tip_loads(&tip_f, p_pl);
     let rf = solve_static_nonlinear(&fine, &loads, &opts(10)).unwrap();
@@ -1018,7 +1017,7 @@ fn hex8_j2_cantilever_plastic_vs_theory_and_mesh_convergence() {
     );
 
     // ---- (3) 网格收敛：同一荷载下粗网格仍弹性（离散越细越早屈服）----
-    let (mut coarse, tip_c) = cantilever_solid(4, 1, 2, FY, 0.0);
+    let (coarse, tip_c) = cantilever_solid(4, 1, 2, FY, 0.0);
     let rc = solve_static_nonlinear(&coarse, &tip_loads(&tip_c, p_pl), &opts(10)).unwrap();
     assert!(rc.converged, "粗网格 2.0·P_lim 应收敛（离散极限更高）");
     let sc_all = all_stresses(&coarse, &rc.displacements);
@@ -1033,7 +1032,7 @@ fn hex8_j2_cantilever_plastic_vs_theory_and_mesh_convergence() {
         let (mut lo, mut hi) = (lo, hi);
         for _ in 0..6 {
             let mid = 0.5 * (lo + hi);
-            let (mut mm, tt) = cantilever_solid(nx, 1, 2, FY, 0.0);
+            let (mm, tt) = cantilever_solid(nx, 1, 2, FY, 0.0);
             let rr = solve_static_nonlinear(&mm, &tip_loads(&tt, mid), &opts(8)).unwrap();
             let ss = all_stresses(&mm, &rr.displacements);
             if max_eps_p(&ss) > 0.0 {

@@ -24,83 +24,23 @@
 //! `(λ, u, 迭代数)`，因此一次求解即可恢复完整载荷-位移路径；这是纯诊断输出，
 //! 不改变求解算法。
 
+mod common;
+
+use common::{
+    arch_critical, arch_l0, arch_p, assert_rel, build_arch, build_lee_2d, build_toggle_2d,
+    build_toggle_2d_linear, build_toggle_3d, displacement_path, first_limit_point,
+    nl_opts as opts, rel_err, required_load, LeeFrame, PathPoint, Toggle, ARCH_A, ARCH_AREA,
+    ARCH_E, ARCH_H, LEE_E, LEE_I, LEE_L, LEE_P_REF, LEE_REF_LIMIT_DISP, LEE_REF_LIMIT_LOAD,
+};
 use fem_core::analysis::{recover_element_forces, solve_linear, Loads};
-use fem_core::element::frame2d::Frame2D;
-use fem_core::element::frame2d_corotational::Frame2DCorotational;
 use fem_core::element::frame3d::Frame3D;
 use fem_core::element::frame3d_corotational::Frame3DCorotational;
-use fem_core::element::truss::Truss;
-use fem_core::element::truss_corotational::TrussCorotational;
 use fem_core::model::Model;
-use fem_core::nonlinear::{
-    solve_static_nonlinear, NonlinearOptions, NonlinearResult, StepSnapshot,
-};
+use fem_core::nonlinear::{solve_static_nonlinear, NonlinearOptions, NonlinearResult};
 
 // ---------------------------------------------------------------------------
-// 通用工具
+// 通用工具（共享辅助已移至 common）
 // ---------------------------------------------------------------------------
-
-fn rel_err(a: f64, b: f64) -> f64 {
-    (a - b).abs() / b.abs().max(1e-300)
-}
-
-fn assert_rel(actual: f64, expected: f64, tol: f64, what: &str) {
-    let e = rel_err(actual, expected);
-    assert!(
-        e < tol,
-        "{what}: 实际 {actual:.10e}，期望 {expected:.10e}，相对误差 {e:.3e} > {tol:.1e}"
-    );
-}
-
-fn opts(load_steps: usize, max_iter: usize) -> NonlinearOptions {
-    NonlinearOptions {
-        load_steps,
-        max_iter,
-        ..Default::default()
-    }
-}
-
-/// 无外荷载、纯指定位移时，指定自由度上的**所需外荷载**。
-///
-/// 求解器内部残差 `R = λF − f_int`，平衡时 `λF = f_int`；用外荷载替掉指定位移
-/// 约束时，施加的荷载就是 `f_int`。`sign = +1` 表示"全局正方向为正"，
-/// `sign = −1` 表示"全局负方向（向下）为正"。
-fn required_load(model: &Model, u: &[f64], node: u32, comp: usize, sign: f64) -> f64 {
-    let (f_int, _) = recover_element_forces(model, u).expect("recover element forces");
-    let pos = model.node_pos(node).expect("node");
-    sign * f_int[model.dof_index(pos, comp)]
-}
-
-/// 由 `step_history` 拼出的载荷-位移路径点。
-#[derive(Debug, Clone, Copy)]
-struct PathPoint {
-    lambda: f64,
-    /// 加载方向上的位移（向下为正）
-    disp: f64,
-    /// 加载方向上的外荷载（向下为正）
-    load: f64,
-    iters: usize,
-}
-
-fn displacement_path(
-    model: &Model,
-    r: &NonlinearResult,
-    node: u32,
-    comp: usize,
-    sign: f64,
-) -> Vec<PathPoint> {
-    let pos = model.node_pos(node).unwrap();
-    let dof = model.dof_index(pos, comp);
-    r.step_history
-        .iter()
-        .map(|s: &StepSnapshot| PathPoint {
-            lambda: s.load_factor,
-            disp: sign * s.displacements[dof],
-            load: required_load(model, &s.displacements, node, comp, sign),
-            iters: s.iterations,
-        })
-        .collect()
-}
 
 /// 路径上的最大荷载（载荷极限点）及其位移。
 fn limit_point(path: &[PathPoint]) -> (f64, f64) {
@@ -114,20 +54,7 @@ fn limit_point(path: &[PathPoint]) -> (f64, f64) {
 }
 
 /// 路径上的**第一个**局部极大（snap-through 的极限点；跳跃后曲线还会再升）。
-fn first_limit_point(path: &[PathPoint]) -> (f64, f64) {
-    let mut best = path[0];
-    for w in path.windows(2) {
-        if w[0].load > best.load {
-            best = w[0];
-        }
-        if w[1].load < w[0].load {
-            // 第一次下降：峰值取此前最大
-            return (w[0].load.max(best.load), if w[0].load >= best.load { w[0].disp } else { best.disp });
-        }
-        best = w[0];
-    }
-    (best.load, best.disp)
-}
+/// （已移至 `common::first_limit_point`）
 
 /// 路径上最陡的 `dP/du < 0` 段：返回 `(u, P, dP/du)`。
 fn negative_slope(path: &[PathPoint]) -> Option<(f64, f64, f64)> {
@@ -216,19 +143,7 @@ fn potential_energy_check(r: &NonlinearResult, f_dof: usize, f_val: f64) -> (f64
 //   载荷极限点 P·L²/(EI) = 18.552，u_y/L = 0.407；
 //   路径另一点 P·L²/(EI) = 31.887，u_y/L = 0.784（跳跃后上升段）。
 
-const LEE_L: f64 = 1.2;
-const LEE_E: f64 = 71.74e9;
 const LEE_AREA: f64 = 6.0e-4;
-const LEE_I: f64 = 2.0e-8;
-const LEE_P_REF: f64 = LEE_E * LEE_I / (LEE_L * LEE_L); // EI/L² = 996.389 N
-const LEE_REF_LIMIT_LOAD: f64 = 18.552;
-const LEE_REF_LIMIT_DISP: f64 = 0.407;
-
-struct LeeFrame {
-    model: Model,
-    load_node: u32,
-    load_dof: usize,
-}
 
 /// 构建 Lee 框架。`n` = 每条腿的单元数（须为 5 的倍数，使 x=0.24 落在节点上）。
 /// `linear = true` 时用线性 `Frame3D`（Euler–Bernoulli）替换共旋单元。
@@ -290,57 +205,6 @@ fn build_lee(n: usize, linear: bool) -> LeeFrame {
         m.fix(id, &[2, 3, 4]).unwrap();
     }
 
-    let pos = m.node_pos(load_node).unwrap();
-    let load_dof = m.dof_index(pos, 1);
-    LeeFrame {
-        model: m,
-        load_node,
-        load_dof,
-    }
-}
-
-/// 2D 共旋对照：同一 EB 共旋公式、解析内力 + 6×6 数值切线，用于快速网格加密。
-fn build_lee_2d(n: usize) -> LeeFrame {
-    assert!(n % 5 == 0);
-    let mut m = Model::new(3);
-    for k in 0..=n {
-        let id = k as u32 + 1;
-        m.add_node(id, [0.0, LEE_L * k as f64 / n as f64, 0.0])
-            .unwrap();
-    }
-    let corner = n as u32 + 1;
-    for k in 1..=n {
-        let id = n as u32 + 1 + k as u32;
-        m.add_node(id, [LEE_L * k as f64 / n as f64, LEE_L, 0.0])
-            .unwrap();
-    }
-    let right = 2 * n as u32 + 1;
-    let load_node = n as u32 + 1 + (n / 5) as u32;
-    let mut eid = 1u32;
-    for k in 0..n as u32 {
-        m.add_element(Box::new(Frame2DCorotational::new(
-            eid,
-            [k + 1, k + 2],
-            LEE_E,
-            LEE_AREA,
-            LEE_I,
-        )))
-        .unwrap();
-        eid += 1;
-    }
-    for k in 0..n as u32 {
-        m.add_element(Box::new(Frame2DCorotational::new(
-            eid,
-            [corner + k, corner + k + 1],
-            LEE_E,
-            LEE_AREA,
-            LEE_I,
-        )))
-        .unwrap();
-        eid += 1;
-    }
-    m.fix(1, &[0, 1]).unwrap();
-    m.fix(right, &[0, 1]).unwrap();
     let pos = m.node_pos(load_node).unwrap();
     let load_dof = m.dof_index(pos, 1);
     LeeFrame {
@@ -596,121 +460,6 @@ fn lee_frame_load_control_above_limit_fails_loudly() {
 // 参考几何来自 Williams 型浅框架（文献常用矩形截面；这里取一个可清晰
 // snap-through 的浅矢高与细长比，未声称复现某条文献数值曲线）。
 
-const WIL_HALF_SPAN: f64 = 1.5;
-const WIL_RISE: f64 = 0.15;
-const WIL_E: f64 = 200e9;
-const WIL_B: f64 = 0.08;
-const WIL_D: f64 = 0.03;
-const WIL_AREA: f64 = WIL_B * WIL_D;
-const WIL_I: f64 = WIL_B * WIL_D * WIL_D * WIL_D / 12.0;
-
-struct Toggle {
-    model: Model,
-    apex: u32,
-    apex_dof: usize,
-}
-
-/// 生成翻转架节点：0..=n 左支座→顶点，n+1..=2n 顶点→右支座。
-fn toggle_nodes(m: &mut Model, n: usize) -> (Vec<u32>, u32, u32) {
-    let mut nodes = Vec::new();
-    let mut id = 1u32;
-    for k in 0..=n {
-        let f = k as f64 / n as f64;
-        m.add_node(id, [-WIL_HALF_SPAN * (1.0 - f), WIL_RISE * f, 0.0])
-            .unwrap();
-        nodes.push(id);
-        id += 1;
-    }
-    let apex = *nodes.last().unwrap();
-    for k in 1..=n {
-        let f = k as f64 / n as f64;
-        m.add_node(id, [WIL_HALF_SPAN * f, WIL_RISE * (1.0 - f), 0.0])
-            .unwrap();
-        nodes.push(id);
-        id += 1;
-    }
-    let right = *nodes.last().unwrap();
-    (nodes, apex, right)
-}
-
-/// 2D 共旋翻转架：两端固支、顶点对称（ux=0）、顶点竖向可加载。
-fn build_toggle_2d(n: usize) -> Toggle {
-    let mut m = Model::new(3);
-    let (nodes, apex, right) = toggle_nodes(&mut m, n);
-    let mut eid = 1u32;
-    for w in nodes.windows(2) {
-        m.add_element(Box::new(Frame2DCorotational::new(
-            eid, [w[0], w[1]], WIL_E, WIL_AREA, WIL_I,
-        )))
-        .unwrap();
-        eid += 1;
-    }
-    m.fix(1, &[0, 1, 2]).unwrap();
-    m.fix(right, &[0, 1, 2]).unwrap();
-    m.fix(apex, &[0]).unwrap(); // 对称
-    let pos = m.node_pos(apex).unwrap();
-    let apex_dof = m.dof_index(pos, 1);
-    Toggle {
-        model: m,
-        apex,
-        apex_dof,
-    }
-}
-
-/// 2D **线性** EB 对照（同一几何/约束/截面）。
-fn build_toggle_2d_linear(n: usize) -> Toggle {
-    let mut m = Model::new(3);
-    let (nodes, apex, right) = toggle_nodes(&mut m, n);
-    let mut eid = 1u32;
-    for w in nodes.windows(2) {
-        m.add_element(Box::new(Frame2D::new(
-            eid, [w[0], w[1]], WIL_E, WIL_AREA, WIL_I,
-        )))
-        .unwrap();
-        eid += 1;
-    }
-    m.fix(1, &[0, 1, 2]).unwrap();
-    m.fix(right, &[0, 1, 2]).unwrap();
-    m.fix(apex, &[0]).unwrap();
-    let pos = m.node_pos(apex).unwrap();
-    let apex_dof = m.dof_index(pos, 1);
-    Toggle {
-        model: m,
-        apex,
-        apex_dof,
-    }
-}
-
-/// 3D 共旋翻转架（平面外全约束，与 2D 模型应一致）。
-fn build_toggle_3d(n: usize) -> Toggle {
-    let mut m = Model::new(6);
-    let (nodes, apex, right) = toggle_nodes(&mut m, n);
-    let mut eid = 1u32;
-    for w in nodes.windows(2) {
-        m.add_element(Box::new(Frame3DCorotational::new(
-            eid, [w[0], w[1]], WIL_E, 0.0, WIL_AREA, WIL_I, WIL_I, WIL_I,
-        )))
-        .unwrap();
-        eid += 1;
-    }
-    m.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
-    m.fix(right, &[0, 1, 2, 3, 4, 5]).unwrap();
-    m.fix(apex, &[0, 2, 3, 4]).unwrap(); // 对称 + 平面外
-    for id in 2..=right - 1 {
-        if id == apex {
-            continue;
-        }
-        m.fix(id, &[2, 3, 4]).unwrap();
-    }
-    let pos = m.node_pos(apex).unwrap();
-    let apex_dof = m.dof_index(pos, 1);
-    Toggle {
-        model: m,
-        apex,
-        apex_dof,
-    }
-}
-
 /// 指定位移控制扫出翻转架 `P(u)`（消耗 `t`）。
 fn toggle_path(mut t: Toggle, target: f64, steps: usize) -> (NonlinearResult, Vec<PathPoint>) {
     t.model.prescribe(t.apex, 1, -target).unwrap();
@@ -905,70 +654,11 @@ fn williams_toggle_mesh_steps_energy_small() {
 // 网格收敛：直杆桁架单元对轴向变形**精确**（无离散误差），
 // 因此用"逐点闭合解对拍"替代"单元数翻倍"（见测试中的 1e-8 级断言）。
 
-const ARCH_A: f64 = 10.0;
-const ARCH_H: f64 = 1.0;
-const ARCH_E: f64 = 200e9;
-const ARCH_AREA: f64 = 0.01;
-
-fn arch_l0() -> f64 {
-    (ARCH_A * ARCH_A + ARCH_H * ARCH_H).sqrt()
-}
-
-/// 浅拱闭合解荷载（向下为正）。
-fn arch_p(w: f64) -> f64 {
-    let l0 = arch_l0();
-    let l = (ARCH_A * ARCH_A + (ARCH_H - w) * (ARCH_H - w)).sqrt();
-    -2.0 * ARCH_E * ARCH_AREA * (l - l0) * (ARCH_H - w) / (l0 * l)
-}
-
 /// 浅拱应变能（两杆）。
 fn arch_energy(w: f64) -> f64 {
     let l0 = arch_l0();
     let l = (ARCH_A * ARCH_A + (ARCH_H - w) * (ARCH_H - w)).sqrt();
     ARCH_E * ARCH_AREA / l0 * (l - l0) * (l - l0)
-}
-
-/// 闭合解临界点 `(P_cr, w_cr)`。
-fn arch_critical() -> (f64, f64) {
-    let l0 = arch_l0();
-    let l_cr = (l0 * ARCH_A * ARCH_A).cbrt();
-    let x_cr = (l_cr * l_cr - ARCH_A * ARCH_A).sqrt();
-    let p_cr = 2.0 * ARCH_E * ARCH_AREA / l0 * x_cr * (l0 / l_cr - 1.0);
-    (p_cr, ARCH_H - x_cr)
-}
-
-struct Arch {
-    model: Model,
-    apex: u32,
-    apex_dof: usize,
-}
-
-fn build_arch(linear: bool) -> Arch {
-    let mut m = Model::new(3);
-    m.add_node(1, [-ARCH_A, 0.0, 0.0]).unwrap();
-    m.add_node(2, [ARCH_A, 0.0, 0.0]).unwrap();
-    m.add_node(3, [0.0, ARCH_H, 0.0]).unwrap();
-    for (id, nodes) in [(1u32, [1u32, 3u32]), (2, [2, 3])] {
-        if linear {
-            m.add_element(Box::new(Truss::new(id, nodes, ARCH_E, ARCH_AREA, 3)))
-                .unwrap();
-        } else {
-            m.add_element(Box::new(TrussCorotational::new(
-                id, nodes, ARCH_E, ARCH_AREA, 3,
-            )))
-            .unwrap();
-        }
-    }
-    m.fix(1, &[0, 1, 2]).unwrap();
-    m.fix(2, &[0, 1, 2]).unwrap();
-    m.fix(3, &[0, 2]).unwrap(); // 顶点只留竖向（对称）
-    let pos = m.node_pos(3).unwrap();
-    let apex_dof = m.dof_index(pos, 1);
-    Arch {
-        model: m,
-        apex: 3,
-        apex_dof,
-    }
 }
 
 /// **浅拱极限点与闭合解对拍**（含逐点平衡、负刚度段、对称性）。

@@ -62,11 +62,21 @@ pub enum Coarsening {
 ///
 /// 典型用法 —— **符号分解只做一次，数值分解可重复**：
 ///
-/// ```ignore
-/// let mut solver = SparseSolver::analyze(n, &col_ptr, &row_idx)?;
-/// loop {
-///     solver.factorize(&col_ptr, &row_idx, &values)?; // 每个 Newton 迭代 / 载荷步
-///     solver.solve(&mut rhs)?;                        // 原地求解
+/// ```
+/// use fem_linalg::SparseSolver;
+///
+/// // 2×2 对称系统 [2 1; 1 3] x = [3; 5] => x = [0.8; 1.4]（完整 CSC）
+/// let col_ptr = [0usize, 2, 4];
+/// let row_idx = [0usize, 1, 0, 1];
+/// let values = [2.0, 1.0, 1.0, 3.0];
+/// let mut solver = SparseSolver::analyze(2, &col_ptr, &row_idx).unwrap();
+/// for scale in [1.0, 2.0] {
+///     let scaled: Vec<f64> = values.iter().map(|v| v * scale).collect();
+///     solver.factorize(&col_ptr, &row_idx, &scaled).unwrap(); // 每个 Newton 迭代 / 载荷步
+///     let mut rhs = [3.0 * scale, 5.0 * scale];
+///     solver.solve(&mut rhs).unwrap();                        // 原地求解
+///     assert!((rhs[0] - 0.8).abs() < 1e-12);
+///     assert!((rhs[1] - 1.4).abs() < 1e-12);
 /// }
 /// ```
 ///
@@ -142,9 +152,30 @@ impl SparseSolver {
 /// 代价是收敛速度依赖模型的条件数。
 ///
 /// 典型用法：
-/// ```ignore
-/// let mut solver = AmgSolver::setup(n, &row_ptr, &col_idx, &values, 1)?;
-/// let (iters, residual) = solver.solve(KrylovMethod::Cg, &rhs, &mut x, 1e-8, 500)?;
+/// ```
+/// use fem_linalg::{AmgSolver, Coarsening, KrylovMethod};
+///
+/// // 4×4 1D 拉普拉斯（CSR 格式，对称正定），x = [1.0; 4]
+/// let n = 4;
+/// let row_ptr = [0usize, 2, 5, 8, 10];
+/// let col_idx = [0usize, 1, 0, 1, 2, 1, 2, 3, 2, 3];
+/// let values = [2.0, -1.0, -1.0, 2.0, -1.0, -1.0, 2.0, -1.0, -1.0, 2.0];
+/// let rhs = [1.0, 0.0, 0.0, 1.0];
+/// let mut x = vec![0.0; n];
+///
+/// let mut solver = AmgSolver::setup(
+///     n,
+///     &row_ptr,
+///     &col_idx,
+///     &values,
+///     1,
+///     Coarsening::RugeStuben,
+/// ).unwrap();
+/// let (iters, residual) = solver.solve(KrylovMethod::Cg, &rhs, &mut x, 1e-8, 500).unwrap();
+/// assert!(residual < 1e-8 && iters > 0);
+/// for xi in x {
+///     assert!((xi - 1.0).abs() < 1e-6);
+/// }
 /// ```
 pub struct AmgSolver {
     amg: Amg,
@@ -270,5 +301,244 @@ mod tests {
             assert!((rhs[0] - 0.8).abs() < 1e-10, "x0 = {}", rhs[0]);
             assert!((rhs[1] - 1.4).abs() < 1e-10, "x1 = {}", rhs[1]);
         }
+    }
+
+    #[test]
+    fn sparse_solver_rejects_dimension_mismatches() {
+        // analyze: col_ptr.len() != n + 1
+        assert!(matches!(
+            SparseSolver::analyze(2, &[0, 2], &[0, 1]),
+            Err(LinError::Dimension(_))
+        ));
+
+        let col_ptr = [0usize, 2, 4];
+        let row_idx = [0usize, 1, 0, 1];
+        let mut solver = SparseSolver::analyze(2, &col_ptr, &row_idx).unwrap();
+        assert!(solver.stats().is_none());
+        assert!(solver.fill_ratio().is_none());
+
+        // factorize: values.len() != row_idx.len()
+        assert!(matches!(
+            solver.factorize(&col_ptr, &row_idx, &[2.0, 1.0, 1.0]),
+            Err(LinError::Dimension(_))
+        ));
+
+        solver.factorize(&col_ptr, &row_idx, &[2.0, 1.0, 1.0, 3.0]).unwrap();
+        assert!(solver.stats().is_some());
+        assert!(solver.fill_ratio().is_some());
+
+        // solve: b.len() != n
+        assert!(matches!(
+            solver.solve(&mut [1.0]),
+            Err(LinError::Dimension(_))
+        ));
+        assert!(matches!(
+            solver.solve(&mut [1.0, 2.0, 3.0]),
+            Err(LinError::Dimension(_))
+        ));
+    }
+
+    #[test]
+    fn sparse_solver_handles_n1_and_rejects_singular() {
+        // n = 1
+        let mut s1 = SparseSolver::analyze(1, &[0, 1], &[0]).unwrap();
+        s1.factorize(&[0, 1], &[0], &[4.0]).unwrap();
+        let mut rhs1 = [10.0];
+        s1.solve(&mut rhs1).unwrap();
+        assert!((rhs1[0] - 2.5).abs() < 1e-12);
+
+        // Zero pivot matrix [[0, 0], [0, 1]]
+        let mut s_zero = SparseSolver::analyze(2, &[0, 1, 2], &[0, 1]).unwrap();
+        assert!(matches!(
+            s_zero.factorize(&[0, 1, 2], &[0, 1], &[0.0, 1.0]),
+            Err(LinError::Sparse(_))
+        ));
+
+        // Rank-deficient singular matrix [[1, 1], [1, 1]]
+        let mut s_sing = SparseSolver::analyze(2, &[0, 2, 4], &[0, 1, 0, 1]).unwrap();
+        assert!(matches!(
+            s_sing.factorize(&[0, 2, 4], &[0, 1, 0, 1], &[1.0, 1.0, 1.0, 1.0]),
+            Err(LinError::Sparse(_))
+        ));
+    }
+
+    fn laplacian_csr(n: usize) -> (Vec<usize>, Vec<usize>, Vec<f64>) {
+        let mut row_ptr = vec![0usize; n + 1];
+        let mut col_idx = Vec::new();
+        let mut values = Vec::new();
+        for i in 0..n {
+            if i > 0 {
+                col_idx.push(i - 1);
+                values.push(-1.0);
+            }
+            col_idx.push(i);
+            values.push(2.0);
+            if i + 1 < n {
+                col_idx.push(i + 1);
+                values.push(-1.0);
+            }
+            row_ptr[i + 1] = col_idx.len();
+        }
+        (row_ptr, col_idx, values)
+    }
+
+    #[test]
+    fn amg_solver_solves_across_coarsenings() {
+        let n = 16;
+        let (row_ptr, col_idx, values) = laplacian_csr(n);
+        let mut rhs = vec![0.0; n];
+        rhs[0] = 1.0;
+        rhs[n - 1] = 1.0;
+
+        for coarsening in [
+            Coarsening::RugeStuben,
+            Coarsening::SmoothedAggregation,
+            Coarsening::Aggregation,
+        ] {
+            let mut solver =
+                AmgSolver::setup(n, &row_ptr, &col_idx, &values, 1, coarsening).unwrap();
+            let mut x = vec![0.0; n];
+            let (iters, rel_resid) = solver
+                .solve(KrylovMethod::Cg, &rhs, &mut x, 1e-9, 500)
+                .unwrap();
+            assert!(
+                iters > 0 && rel_resid < 1e-9,
+                "{coarsening:?}: iters={iters}, rel_resid={rel_resid}"
+            );
+            for (i, &xi) in x.iter().enumerate() {
+                assert!(
+                    (xi - 1.0).abs() < 1e-6,
+                    "{coarsening:?}: x[{i}] = {xi}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn amg_solver_rejects_dimension_mismatch() {
+        let n = 8;
+        let (row_ptr, col_idx, values) = laplacian_csr(n);
+        let mut solver =
+            AmgSolver::setup(n, &row_ptr, &col_idx, &values, 1, Coarsening::RugeStuben).unwrap();
+
+        let mut x = vec![0.0; n];
+        assert!(matches!(
+            solver.solve(KrylovMethod::Cg, &[1.0; 7], &mut x, 1e-8, 50),
+            Err(LinError::Dimension(_))
+        ));
+        let mut bad_x = vec![0.0; 9];
+        assert!(matches!(
+            solver.solve(KrylovMethod::Cg, &[1.0; 8], &mut bad_x, 1e-8, 50),
+            Err(LinError::Dimension(_))
+        ));
+    }
+
+    fn verify_eigenpairs(a_orig: &[f64], evecs: &[f64], evals: &[f64], n: usize) {
+        // algebra_linear::lapack::sym::dsyev stores the k-th eigenvector in row k (slice [k*n..(k+1)*n]).
+        for k in 0..n {
+            let vk = &evecs[k * n..(k + 1) * n];
+            let mut av = vec![0.0; n];
+            for i in 0..n {
+                for j in 0..n {
+                    av[i] += a_orig[i * n + j] * vk[j];
+                }
+            }
+            let max_err = (0..n)
+                .map(|i| (av[i] - evals[k] * vk[i]).abs())
+                .fold(0.0f64, f64::max);
+            assert!(
+                max_err < 1e-11,
+                "mode {k} eigenresidual {max_err:.3e}"
+            );
+            for m in 0..n {
+                let vm = &evecs[m * n..(m + 1) * n];
+                let dot: f64 = (0..n).map(|i| vk[i] * vm[i]).sum();
+                let expected = if k == m { 1.0 } else { 0.0 };
+                assert!(
+                    (dot - expected).abs() < 1e-11,
+                    "dot(v_{k}, v_{m}) = {dot}, expected {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn symmetric_eigen_matches_analytical_2x2_and_3x3() {
+        // 2×2: [[2, 1], [1, 2]] -> eigenvalues 1.0, 3.0
+        let a2_orig = [2.0, 1.0, 1.0, 2.0];
+        let mut a2 = a2_orig;
+        let mut w2 = [0.0; 2];
+        symmetric_eigen(&mut a2, &mut w2, 2).unwrap();
+        assert!((w2[0] - 1.0).abs() < 1e-12, "w2[0] = {}", w2[0]);
+        assert!((w2[1] - 3.0).abs() < 1e-12, "w2[1] = {}", w2[1]);
+        verify_eigenpairs(&a2_orig, &a2, &w2, 2);
+
+        // 3×3 tridiagonal: [2, -1, 0; -1, 2, -1; 0, -1, 2]
+        // analytical eigenvalues: 2 - sqrt(2), 2, 2 + sqrt(2)
+        let a3_orig = [2.0, -1.0, 0.0, -1.0, 2.0, -1.0, 0.0, -1.0, 2.0];
+        let mut a3 = a3_orig;
+        let mut w3 = [0.0; 3];
+        symmetric_eigen(&mut a3, &mut w3, 3).unwrap();
+        let s2 = std::f64::consts::SQRT_2;
+        let expect3 = [2.0 - s2, 2.0, 2.0 + s2];
+        for k in 0..3 {
+            assert!(
+                (w3[k] - expect3[k]).abs() < 1e-12,
+                "w3[{k}] = {}, expected {}",
+                w3[k],
+                expect3[k]
+            );
+        }
+        verify_eigenpairs(&a3_orig, &a3, &w3, 3);
+    }
+
+    #[test]
+    fn symmetric_eigen_rejects_dimension_mismatch() {
+        let mut a = [1.0, 0.0, 0.0];
+        let mut w = [0.0, 0.0];
+        assert!(matches!(
+            symmetric_eigen(&mut a, &mut w, 2),
+            Err(LinError::Dimension(_))
+        ));
+
+        let mut a_ok = [1.0, 0.0, 0.0, 1.0];
+        let mut w_bad = [0.0];
+        assert!(matches!(
+            symmetric_eigen(&mut a_ok, &mut w_bad, 2),
+            Err(LinError::Dimension(_))
+        ));
+    }
+
+    #[test]
+    fn sparse_solver_handles_n0_and_rejects_nan_inf() {
+        // n = 0
+        let mut s0 = SparseSolver::analyze(0, &[0], &[]).unwrap();
+        s0.factorize(&[0], &[], &[]).unwrap();
+        let mut b0: [f64; 0] = [];
+        s0.solve(&mut b0).unwrap();
+
+        // NaN / Inf values rejected cleanly
+        let mut s_nan = SparseSolver::analyze(1, &[0, 1], &[0]).unwrap();
+        assert!(matches!(
+            s_nan.factorize(&[0, 1], &[0], &[f64::NAN]),
+            Err(LinError::Sparse(_))
+        ));
+        assert!(matches!(
+            s_nan.factorize(&[0, 1], &[0], &[f64::INFINITY]),
+            Err(LinError::Sparse(_))
+        ));
+    }
+
+    #[test]
+    fn symmetric_eigen_handles_n0_and_n1() {
+        let mut a0: [f64; 0] = [];
+        let mut w0: [f64; 0] = [];
+        symmetric_eigen(&mut a0, &mut w0, 0).unwrap();
+
+        let mut a1 = [5.0];
+        let mut w1 = [0.0];
+        symmetric_eigen(&mut a1, &mut w1, 1).unwrap();
+        assert!((w1[0] - 5.0).abs() < 1e-12);
+        assert!((a1[0] - 1.0).abs() < 1e-12);
     }
 }

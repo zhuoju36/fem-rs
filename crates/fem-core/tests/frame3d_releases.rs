@@ -56,6 +56,7 @@ fn eb(id: u32, n1: u32, n2: u32, r1: Releases3D, r2: Releases3D) -> Frame3D {
         .with_releases(r1, r2)
 }
 
+#[allow(dead_code)]
 fn new_model(n: usize) -> Model {
     let mut m = Model::new(6);
     for i in 1..=n {
@@ -65,7 +66,7 @@ fn new_model(n: usize) -> Model {
     m
 }
 
-fn load(mut m: Model, comps: &[(u32, usize, f64)]) -> (Model, Loads) {
+fn load(m: Model, comps: &[(u32, usize, f64)]) -> (Model, Loads) {
     let mut loads = Loads::new();
     for &(node, comp, v) in comps {
         loads.insert((node, comp), v);

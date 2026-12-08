@@ -78,8 +78,19 @@ jobs:
         if: matrix.smoke
         shell: bash
         run: |
+          set -euo pipefail
           BIN="target/${{ matrix.target }}/release/femrs${{ matrix.bin_ext }}"
-          "$BIN" --help || "$BIN"
+          "$BIN" --version
+          OUT=$(printf '%s\n' \
+            '{"type":"ping","id":"p1"}' \
+            '{"type":"solve","id":"s1","model":{"ndf":1,"nodes":[{"id":1,"coords":[0,0,0]},{"id":2,"coords":[5,0,0]}],"elements":[{"kind":"truss","id":1,"nodes":[1,2],"e":200000000000,"a":0.01,"dim":1}],"restraints":[{"node":1,"dofs":[0]}]},"loads":[{"node":2,"dof":0,"value":1000}]}' \
+            '{"type":"shutdown","id":"q1"}' \
+            | "$BIN" --sidecar)
+          echo "$OUT"
+          echo "$OUT" | grep -q '"type":"ready"'
+          echo "$OUT" | grep -q '"type":"pong"'
+          echo "$OUT" | grep -q '"type":"result"'
+          echo "$OUT" | grep -q '"type":"bye"'
 
       - name: Package archive & SHA-256 checksum
         shell: bash

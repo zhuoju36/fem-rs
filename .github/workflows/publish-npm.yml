@@ -66,8 +66,11 @@ jobs:
 
       - name: Run Node.js WASM smoke tests
         run: |
-          node scripts/smoke-truss.mjs
-          node scripts/smoke-solid-p52b.mjs
+          set -euo pipefail
+          for script in scripts/smoke-*.mjs; do
+            echo "=== Running $script ==="
+            node "$script"
+          done
 
       - name: Prepare npm package directory
         run: |

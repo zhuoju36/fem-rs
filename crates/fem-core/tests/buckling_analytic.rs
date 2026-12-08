@@ -7,7 +7,6 @@
 use fem_core::analysis::{solve_linear, Loads};
 use fem_core::buckling::{solve_buckling, solve_buckling_with_displacements, BucklingOptions};
 use fem_core::element::frame2d::Frame2D;
-use fem_core::element::Element;
 use fem_core::model::Model;
 
 const E: f64 = 200e9;

@@ -108,6 +108,11 @@ jobs:
         with:
           tool: wasm-bindgen-cli@0.2.130
 
+      - name: Run fem-wasm wasm32 tests (Node.js)
+        env:
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
+        run: cargo test -p fem-wasm --target wasm32-unknown-unknown
+
       - name: Build fem-wasm for Node.js
         run: |
           cargo build -p fem-wasm --target wasm32-unknown-unknown --release
@@ -118,8 +123,11 @@ jobs:
 
       - name: Run Node.js WASM smoke tests
         run: |
-          node scripts/smoke-truss.mjs
-          node scripts/smoke-solid-p52b.mjs
+          set -euo pipefail
+          for script in scripts/smoke-*.mjs; do
+            echo "=== Running $script ==="
+            node "$script"
+          done
 
       - name: Package WASM bundle & checksum
         run: |

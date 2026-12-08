@@ -6,19 +6,13 @@
 //!
 //! 集中质量有限元模型的频率通常略高于解析解（模型偏刚），容差按此设定。
 
-use fem_core::analysis::Loads;
+mod common;
+
+use common::assert_rel;
 use fem_core::element::frame2d::{Frame2D, Releases2D};
 use fem_core::element::truss::Truss;
 use fem_core::modal::{solve_modal, ModalOptions};
 use fem_core::model::Model;
-
-fn assert_rel(actual: f64, expected: f64, tol: f64, what: &str) {
-    let err = (actual - expected).abs() / expected.abs().max(1e-30);
-    assert!(
-        err < tol,
-        "{what}: 实际 {actual:.6e}，期望 {expected:.6e}，相对误差 {err:.3e} > {tol:.1e}"
-    );
-}
 
 /// 单自由度：f = √(k/m)/(2π)，必须精确到 1e-10。
 #[test]

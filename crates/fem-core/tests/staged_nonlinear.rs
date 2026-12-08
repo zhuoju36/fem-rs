@@ -12,6 +12,9 @@
 //!
 //! 另外验证索 / 共旋桁架的阶段化与"出生无应力"。
 
+mod common;
+
+use common::{assert_close, dof, staged_opts as opts};
 use fem_core::analysis::Loads;
 use fem_core::element::frame3d::Frame3D;
 use fem_core::element::frame3d_corotational::Frame3DCorotational;
@@ -25,16 +28,8 @@ use fem_core::staged::{
 };
 
 // ======================================================================
-// 工具
+// 工具（通用 helper 已移至 common）
 // ======================================================================
-
-fn opts(max_iter: usize, tolerance: f64, substeps: usize) -> StagedNonlinearOptions {
-    StagedNonlinearOptions {
-        max_iter,
-        tolerance,
-        substeps,
-    }
-}
 
 /// 与 `solve_staged_nonlinear` 单阶段逐位等价的 `NonlinearOptions`（模块文档 §7）。
 fn equivalent_nonlinear_options(o: &StagedNonlinearOptions) -> NonlinearOptions {
@@ -45,11 +40,6 @@ fn equivalent_nonlinear_options(o: &StagedNonlinearOptions) -> NonlinearOptions 
         load_steps: o.substeps,
         max_cutbacks: 8,
     }
-}
-
-fn dof(model: &Model, node: u32, comp: usize) -> usize {
-    let pos = model.node_pos(node).unwrap();
-    model.dof_index(pos, comp)
 }
 
 /// 该单元在位移 `u` 下的**全局分量**内力（`tangent` 的返回值，用于取杆端弯矩；
@@ -80,15 +70,6 @@ fn element_stage_state(model: &Model, id: u32) -> Vec<f64> {
         .unwrap_or_else(|| panic!("没有单元 {id}"));
     el.export_stage_state()
         .unwrap_or_else(|| panic!("单元 {id} 没有跨阶段状态"))
-}
-
-fn assert_close(actual: f64, expected: f64, tol: f64, what: &str) {
-    let scale = expected.abs().max(1.0);
-    assert!(
-        (actual - expected).abs() <= tol * scale,
-        "{what}: 实际 {actual:.17e}，期望 {expected:.17e}（相对误差 {:.3e} > {tol:.1e}）",
-        (actual - expected).abs() / scale
-    );
 }
 
 fn assert_bits(actual: &[f64], expected: &[f64], what: &str) {
@@ -1376,3 +1357,391 @@ fn staged_mpc_reaction_transmits_to_fixed_master() {
 
     assert_close(res.stages[0].reactions[dof(&m, 1, 0)], -50e3, 1e-10, "MPC transmitted reaction");
 }
+
+// ======================================================================
+// 扩展覆盖：Shell4 新激活节点 / 面荷载 / 膜荷载 / 温度 / 重力 / 错误路径 / 跨阶段约束变更探针
+// ======================================================================
+
+#[test]
+fn staged_shell4_with_newly_activated_nodes_born_stress_free() {
+    use fem_core::element::shell4::Shell4;
+
+    let build = |with_cantilever_slab: bool| {
+        let mut m = Model::new(6);
+        let pts = [
+            (1, [0.0, 0.0, 0.0]),
+            (2, [0.0, 2.0, 0.0]),
+            (3, [0.0, 0.0, 3.0]),
+            (4, [0.0, 2.0, 3.0]),
+            (5, [2.0, 2.0, 3.0]),
+            (6, [2.0, 0.0, 3.0]),
+        ];
+        for (id, xyz) in pts {
+            m.add_node(id, xyz).unwrap();
+        }
+        m.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+        m.fix(2, &[0, 1, 2, 3, 4, 5]).unwrap();
+        m.add_element(Box::new(Frame3D::new(
+            1, [1, 3], 30e9, 0.2, 0.25, 5.2e-3, 5.2e-3, 8.8e-3,
+        )))
+        .unwrap();
+        m.add_element(Box::new(Frame3D::new(
+            2, [2, 4], 30e9, 0.2, 0.25, 5.2e-3, 5.2e-3, 8.8e-3,
+        )))
+        .unwrap();
+        if with_cantilever_slab {
+            m.add_element(Box::new(Shell4::new(3, [3, 4, 5, 6], 30e9, 0.2, 0.15)))
+                .unwrap();
+        }
+        m
+    };
+
+    let m1 = build(false);
+    let m2 = build(true);
+    let m3 = build(true);
+
+    let mut l1 = Loads::new();
+    l1.insert((3, 0), 40e3);
+    l1.insert((4, 0), 40e3);
+    let l2 = Loads::new();
+    let mut l3 = Loads::new();
+    l3.insert((5, 2), -25e3);
+    l3.insert((6, 2), -25e3);
+
+    let res = solve_staged_nonlinear(
+        &[
+            StagedNonlinearStage { model: &m1, loads: &l1, gravity: 0.0 },
+            StagedNonlinearStage { model: &m2, loads: &l2, gravity: 0.0 },
+            StagedNonlinearStage { model: &m3, loads: &l3, gravity: 0.0 },
+        ],
+        &opts(20, 1e-9, 1),
+    )
+    .unwrap();
+
+    // 阶段 1：悬挑节点 5, 6 尚未激活，位移为 0；柱顶 3, 4 已产生 x 向平移与绕 y 转角
+    let u3x = res.stages[0].displacements[dof(&m1, 3, 0)];
+    let th3y = res.stages[0].displacements[dof(&m1, 3, 4)];
+    assert!(u3x > 0.0 && th3y > 0.0);
+
+    // 阶段 2：Shell4 连同新节点 5, 6 激活且无荷载：新节点通过刚体延伸定位，壳端力精确为 0
+    let u5z_2 = res.stages[1].displacements[dof(&m2, 5, 2)];
+    let expected_u5z = -th3y * 2.0; // θ_y × (2, 0, 0) 的 z 分量 = -θ_y * Δx
+    assert_close(u5z_2, expected_u5z, 1e-9, "新节点 5 刚体延伸竖向位移");
+    let slab_f2 = &res.stages[1].element_forces[2].local;
+    let max_f2 = slab_f2.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+    assert!(max_f2 < 1e-7, "新节点激活 Shell4 出生应无应力，max|f| = {max_f2}");
+
+    // 阶段 3：端载 50 kN 后整体平衡成立
+    let rx_sum: f64 = [1, 2].iter().map(|&id| res.stages[2].reactions[dof(&m3, id, 0)]).sum();
+    let rz_sum: f64 = [1, 2].iter().map(|&id| res.stages[2].reactions[dof(&m3, id, 2)]).sum();
+    assert_close(rx_sum, -80e3, 1e-8, "stage3 sum Rx");
+    assert_close(rz_sum, 50e3, 1e-8, "stage3 sum Rz");
+}
+
+#[test]
+fn staged_shell4_pressure_membrane_load_temperature_and_gravity() {
+    use fem_core::element::shell4::Shell4;
+
+    let (lx, ly, t, e, nu, rho, g) = (2.0, 2.0, 0.2, 30e9, 0.2, 2500.0, 9.81);
+    let area = lx * ly;
+    let q_press = -5000.0; // 沿局部 +z（全局 +z）的面压力（取负号即向下）
+    let (qx, qy) = (1200.0, -800.0);
+    let (alpha, dt) = (1.0e-5, 20.0);
+
+    let build = |with_slab: bool| {
+        let mut m = Model::new(6);
+        let pts = [
+            (1, [0.0, 0.0, 0.0]),
+            (2, [lx, 0.0, 0.0]),
+            (3, [lx, ly, 0.0]),
+            (4, [0.0, ly, 0.0]),
+        ];
+        for (id, xyz) in pts {
+            m.add_node(id, xyz).unwrap();
+        }
+        m.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+        m.fix(2, &[1, 2, 3, 4, 5]).unwrap();
+        m.fix(3, &[2, 3, 4, 5]).unwrap();
+        m.fix(4, &[0, 2, 3, 4, 5]).unwrap();
+        if with_slab {
+            let sh = Shell4::new(1, [1, 2, 3, 4], e, nu, t)
+                .with_density(rho)
+                .with_pressure(q_press)
+                .with_membrane_load(qx, qy)
+                .with_thermal_expansion(alpha)
+                .with_temperature(dt, 0.0);
+            m.add_element(Box::new(sh)).unwrap();
+        }
+        m
+    };
+
+    let m1 = build(true);
+    let res = solve_staged_nonlinear(
+        &[StagedNonlinearStage {
+            model: &m1,
+            loads: &Loads::new(),
+            gravity: g,
+        }],
+        &opts(20, 1e-10, 2),
+    )
+    .unwrap();
+    assert!(res.converged);
+
+    // 全局平衡：支座反力之和 = -(压力 + 膜荷载 + 自重)（温度荷载为自平衡等效内荷载，不进入外力平衡）
+    let rx_sum: f64 = (1..=4).map(|id| res.stages[0].reactions[dof(&m1, id, 0)]).sum();
+    let ry_sum: f64 = (1..=4).map(|id| res.stages[0].reactions[dof(&m1, id, 1)]).sum();
+    let rz_sum: f64 = (1..=4).map(|id| res.stages[0].reactions[dof(&m1, id, 2)]).sum();
+    let sw_total = rho * t * area * g;
+    assert_close(rx_sum, -(qx * area), 1e-6, "Shell4 膜荷载 Rx 平衡");
+    assert_close(ry_sum, -(qy * area), 1e-6, "Shell4 膜荷载 Ry 平衡");
+    assert_close(rz_sum, -(q_press * area - sw_total), 1e-6, "Shell4 压力+自重 Rz 平衡");
+}
+
+#[test]
+fn staged_error_paths_validation_and_cutbacks() {
+    use fem_core::error::FemError;
+    use fem_core::model::DofRef;
+
+    let base_model = || {
+        let mut m = Model::new(3);
+        m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+        m.add_node(2, [2.0, 0.0, 0.0]).unwrap();
+        m.fix(1, &[0, 1, 2]).unwrap();
+        m.add_element(Box::new(Truss::new(1, [1, 2], 200e9, 0.01, 3)))
+            .unwrap();
+        m
+    };
+    let m = base_model();
+    let mut loads = Loads::new();
+    loads.insert((2, 0), 1000.0);
+
+    // 1) max_iter == 0
+    let e = solve_staged_nonlinear(
+        &[StagedNonlinearStage { model: &m, loads: &loads, gravity: 0.0 }],
+        &opts(0, 1e-8, 1),
+    )
+    .unwrap_err();
+    assert!(matches!(e, FemError::Invalid(_)), "max_iter=0: {e}");
+
+    // 2) 非有限 / 非正 tolerance
+    for bad_tol in [0.0, -1e-8, f64::NAN, f64::INFINITY] {
+        let e = solve_staged_nonlinear(
+            &[StagedNonlinearStage { model: &m, loads: &loads, gravity: 0.0 }],
+            &opts(20, bad_tol, 1),
+        )
+        .unwrap_err();
+        assert!(matches!(e, FemError::Invalid(_)), "tol={bad_tol}: {e}");
+    }
+
+    // 3) 非有限 gravity
+    for bad_g in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let e = solve_staged_nonlinear(
+            &[StagedNonlinearStage { model: &m, loads: &loads, gravity: bad_g }],
+            &opts(20, 1e-8, 1),
+        )
+        .unwrap_err();
+        assert!(matches!(e, FemError::Invalid(_)), "gravity={bad_g}: {e}");
+    }
+
+    // 4) 同一阶段内重复单元 id
+    let mut m_dup = base_model();
+    m_dup
+        .add_element(Box::new(Truss::new(1, [1, 2], 200e9, 0.01, 3)))
+        .unwrap();
+    let e = solve_staged_nonlinear(
+        &[StagedNonlinearStage { model: &m_dup, loads: &loads, gravity: 0.0 }],
+        &opts(20, 1e-8, 1),
+    )
+    .unwrap_err();
+    assert!(matches!(e, FemError::Invalid(_)), "dup eid: {e}");
+    assert!(e.to_string().contains("重复"), "{e}");
+
+    // 5) 跨阶段同 id 单元结点不匹配
+    let mut m_diff = Model::new(3);
+    m_diff.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    m_diff.add_node(2, [2.0, 0.0, 0.0]).unwrap();
+    m_diff.add_node(3, [4.0, 0.0, 0.0]).unwrap();
+    m_diff.fix(1, &[0, 1, 2]).unwrap();
+    m_diff
+        .add_element(Box::new(Truss::new(1, [1, 2], 200e9, 0.01, 3)))
+        .unwrap();
+    let mut m_diff2 = Model::new(3);
+    m_diff2.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    m_diff2.add_node(2, [2.0, 0.0, 0.0]).unwrap();
+    m_diff2.add_node(3, [4.0, 0.0, 0.0]).unwrap();
+    m_diff2.fix(1, &[0, 1, 2]).unwrap();
+    m_diff2
+        .add_element(Box::new(Truss::new(1, [1, 3], 200e9, 0.01, 3)))
+        .unwrap();
+    let e = solve_staged_nonlinear(
+        &[
+            StagedNonlinearStage { model: &m_diff, loads: &Loads::new(), gravity: 0.0 },
+            StagedNonlinearStage { model: &m_diff2, loads: &Loads::new(), gravity: 0.0 },
+        ],
+        &opts(20, 1e-8, 1),
+    )
+    .unwrap_err();
+    assert!(matches!(e, FemError::Invalid(_)), "node mismatch: {e}");
+
+    // 6) k > 0 阶段的 MPC 带非零 rhs → NotImplemented
+    let mpc_base = || {
+        let mut mm = Model::new(1);
+        mm.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+        mm.add_node(2, [2.0, 0.0, 0.0]).unwrap();
+        mm.add_node(3, [2.0, 0.0, 0.0]).unwrap();
+        mm.fix(1, &[0]).unwrap();
+        mm.add_element(Box::new(Truss::new(1, [1, 2], 200e9, 0.01, 1)))
+            .unwrap();
+        mm
+    };
+    let s1_mpc = mpc_base();
+    let mut s2_mpc = mpc_base();
+    s2_mpc
+        .add_mpc(DofRef::new(3, 0), &[(DofRef::new(2, 0), 1.0)], 0.01)
+        .unwrap();
+    let e = solve_staged_nonlinear(
+        &[
+            StagedNonlinearStage { model: &s1_mpc, loads: &Loads::new(), gravity: 0.0 },
+            StagedNonlinearStage { model: &s2_mpc, loads: &Loads::new(), gravity: 0.0 },
+        ],
+        &opts(20, 1e-8, 1),
+    )
+    .unwrap_err();
+    assert!(matches!(e, FemError::NotImplemented(_)), "k>0 rhs!=0: {e}");
+
+    // 7) MPC 从自由度同时被强约束（注意 Model::add_mpc / fix 已在建模期拦截，构造与检验）
+    let mut m_slave_fix = mpc_base();
+    m_slave_fix
+        .add_mpc(DofRef::new(3, 0), &[(DofRef::new(2, 0), 1.0)], 0.0)
+        .unwrap();
+    let e_model = m_slave_fix.fix(3, &[0]).unwrap_err();
+    assert!(matches!(e_model, FemError::Invalid(_)), "MPC slave fix: {e_model}");
+
+    // 8) 全自由度被固定但有非零外荷载 → Invalid
+    let mut m_all_fixed = base_model();
+    m_all_fixed.fix(2, &[0, 1, 2]).unwrap();
+    let e = solve_staged_nonlinear(
+        &[StagedNonlinearStage { model: &m_all_fixed, loads: &loads, gravity: 0.0 }],
+        &opts(20, 1e-8, 1),
+    )
+    .unwrap_err();
+    assert!(matches!(e, FemError::Invalid(_)), "all fixed + load: {e}");
+
+    // 9) 折半耗尽 / 不收敛（强几何非线性模型 + max_iter = 1）
+    let mut arch = common::build_arch(false);
+    arch.model.fix(3, &[0, 2]).unwrap();
+    let (p_cr, _) = common::arch_critical();
+    let mut arch_loads = Loads::new();
+    arch_loads.insert((arch.apex, 1), -0.9 * p_cr);
+    let e = solve_staged_nonlinear(
+        &[StagedNonlinearStage { model: &arch.model, loads: &arch_loads, gravity: 0.0 }],
+        &opts(1, 1e-12, 1),
+    )
+    .unwrap_err();
+    assert!(matches!(e, FemError::Invalid(_)), "cutback exhaustion: {e}");
+    assert!(
+        e.to_string().contains("不收敛") || e.to_string().contains("折半"),
+        "{e}"
+    );
+}
+
+/// 探针：跨阶段删除或修改弹簧 / MPC / 支座约束时 `check_monotone_growth` 的真实行为。
+///
+/// 当前源码 `staged.rs::check_monotone_growth` 只校验单元 id 与节点 id 单调增长，
+/// **未校验**跨阶段弹簧、MPC 或位移支座的移除/突变。本测试如实记录当前行为
+/// （不留失败断言破坏 CI）。
+#[test]
+fn staged_probe_cross_stage_removal_of_spring_mpc_support() {
+    use fem_core::model::DofRef;
+
+    // A) 跨阶段移除弹簧
+    let make_spring = |with_spring: bool| {
+        let mut m = Model::new(1);
+        m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+        m.add_node(2, [2.0, 0.0, 0.0]).unwrap();
+        m.fix(1, &[0]).unwrap();
+        m.add_element(Box::new(Truss::new(1, [1, 2], 200e9, 0.01, 1)))
+            .unwrap();
+        if with_spring {
+            m.add_spring(2, 0, 1e9).unwrap();
+        }
+        m
+    };
+    let s1 = make_spring(true);
+    let s2 = make_spring(false);
+    let mut l1 = Loads::new();
+    l1.insert((2, 0), 100e3);
+    // BUG: staged.rs check_monotone_growth does not reject removing a spring across stages.
+    let spring_res = solve_staged_nonlinear(
+        &[
+            StagedNonlinearStage { model: &s1, loads: &l1, gravity: 0.0 },
+            StagedNonlinearStage { model: &s2, loads: &Loads::new(), gravity: 0.0 },
+        ],
+        &opts(20, 1e-10, 1),
+    );
+    assert!(
+        spring_res.is_ok(),
+        "探针：若源码已修复为拒绝移除弹簧，请更新为 assert!(is_err)"
+    );
+
+    // B) 跨阶段移除 MPC
+    let make_mpc = |with_mpc: bool| {
+        let mut m = Model::new(1);
+        m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+        m.add_node(2, [2.0, 0.0, 0.0]).unwrap();
+        m.add_node(3, [2.0, 0.0, 0.0]).unwrap();
+        m.fix(1, &[0]).unwrap();
+        m.add_element(Box::new(Truss::new(1, [1, 2], 200e9, 0.01, 1)))
+            .unwrap();
+        if with_mpc {
+            m.add_mpc(DofRef::new(3, 0), &[(DofRef::new(2, 0), 1.0)], 0.0)
+                .unwrap();
+        } else {
+            m.fix(3, &[0]).unwrap();
+        }
+        m
+    };
+    let m1 = make_mpc(true);
+    let m2 = make_mpc(false);
+    // BUG: staged.rs check_monotone_growth does not reject removing/mutating MPCs across stages.
+    let mpc_res = solve_staged_nonlinear(
+        &[
+            StagedNonlinearStage { model: &m1, loads: &l1, gravity: 0.0 },
+            StagedNonlinearStage { model: &m2, loads: &Loads::new(), gravity: 0.0 },
+        ],
+        &opts(20, 1e-10, 1),
+    );
+    assert!(mpc_res.is_ok(), "探针：若源码已修复为拒绝移除 MPC，请更新为 assert!(is_err)");
+
+    // C) 跨阶段移除支座约束（fix）
+    let make_sup = |extra_fix: bool| {
+        let mut m = Model::new(3);
+        m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+        m.add_node(2, [2.0, 0.0, 0.0]).unwrap();
+        m.add_node(3, [4.0, 0.0, 0.0]).unwrap();
+        m.fix(1, &[0, 1, 2]).unwrap();
+        if extra_fix {
+            m.fix(2, &[0, 1, 2]).unwrap();
+        } else {
+            m.fix(2, &[1, 2]).unwrap();
+        }
+        m.fix(3, &[1, 2]).unwrap();
+        m.add_element(Box::new(Truss::new(1, [1, 2], 200e9, 0.01, 3)))
+            .unwrap();
+        m.add_element(Box::new(Truss::new(2, [2, 3], 200e9, 0.01, 3)))
+            .unwrap();
+        m
+    };
+    let sup1 = make_sup(true);
+    let sup2 = make_sup(false);
+    // BUG: staged.rs check_monotone_growth does not reject removing/mutating supports across stages.
+    let sup_res = solve_staged_nonlinear(
+        &[
+            StagedNonlinearStage { model: &sup1, loads: &Loads::new(), gravity: 0.0 },
+            StagedNonlinearStage { model: &sup2, loads: &Loads::new(), gravity: 0.0 },
+        ],
+        &opts(20, 1e-10, 1),
+    );
+    assert!(sup_res.is_ok(), "探针：若源码已修复为拒绝移除支座，请更新为 assert!(is_err)");
+}
+

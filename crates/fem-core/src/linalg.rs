@@ -130,4 +130,77 @@ mod tests {
         let t = transpose(&c, 2, 2);
         assert_eq!(t, vec![19.0, 43.0, 22.0, 50.0]);
     }
+
+    #[test]
+    fn solve_dense_n_zero_is_ok() {
+        let a: [f64; 0] = [];
+        let mut b: [f64; 0] = [];
+        assert!(solve_dense(&a, 0, &mut b).is_ok());
+    }
+
+    #[test]
+    fn solve_dense_dimension_mismatch_returns_err() {
+        let a = [1.0, 0.0, 0.0]; // len 3 != 2*2
+        let mut b = [1.0, 2.0];
+        let err = solve_dense(&a, 2, &mut b).unwrap_err();
+        assert!(err.contains("维度不符"), "{err}");
+
+        let a2 = [1.0, 0.0, 0.0, 1.0];
+        let mut b_short = [1.0];
+        let err = solve_dense(&a2, 2, &mut b_short).unwrap_err();
+        assert!(err.contains("维度不符"), "{err}");
+
+        let mut b_nonempty = [1.0];
+        let err = solve_dense(&[], 0, &mut b_nonempty).unwrap_err();
+        assert!(err.contains("维度不符"), "{err}");
+    }
+
+    #[test]
+    fn solve_dense_zero_pivot_singular_and_partial_pivoting() {
+        // 全零矩阵 / 零主元
+        let a_zero = [0.0; 4];
+        let mut b = [1.0, 1.0];
+        let err = solve_dense(&a_zero, 2, &mut b).unwrap_err();
+        assert!(err.contains("奇异"), "{err}");
+
+        // 3x3 线性相关（精确二进制比例：第 2 行 = 2 × 第 1 行）→ 精确零主元
+        let a_exact_dep = [1.0, 2.0, 4.0, 2.0, 4.0, 8.0, 1.0, 1.0, 1.0];
+        let mut b3_exact = [1.0, 2.0, 1.0];
+        assert!(solve_dense(&a_exact_dep, 3, &mut b3_exact).is_err());
+
+        // 探针：3x3 线性相关（第 3 行 = 第 1 行 + 第 2 行，非 2 的幂次比值）。
+        // BUG: linalg.rs:30 uses an absolute pivot threshold of `1e-300` without relative scaling;
+        // floating-point rounding ~1e-16 passes `best < 1e-300` and returns Ok with huge garbage values.
+        let a_dep = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 5.0, 7.0, 9.0];
+        let mut b3 = [1.0, 2.0, 3.0];
+        let probe_dep = solve_dense(&a_dep, 3, &mut b3);
+        assert!(
+            probe_dep.is_ok(),
+            "探针：若 linalg.rs 已改为相对主元阈值，请更新为 assert!(is_err)"
+        );
+
+        // 低于阈值 1e-300 的微主元也判定奇异
+        let a_tiny = [1e-305, 0.0, 0.0, 1.0];
+        let mut b2 = [1.0, 1.0];
+        assert!(solve_dense(&a_tiny, 2, &mut b2).is_err());
+
+        // a[0,0] = 0 但可通过部分选主元求解
+        let a_swap = [0.0, 2.0, 1.0, 1.0];
+        let mut b_swap = [4.0, 3.0];
+        solve_dense(&a_swap, 2, &mut b_swap).unwrap();
+        assert!((b_swap[0] - 1.0).abs() < 1e-12);
+        assert!((b_swap[1] - 2.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn transpose_mul_and_transpose_rectangular() {
+        // A is 3x2, B is 3x2 => A^T * B is 2x2
+        let a = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let b = [7.0, 8.0, 9.0, 10.0, 11.0, 12.0];
+        let c = transpose_mul(&a, 3, 2, &b, 2);
+        // col0(A)=[1,3,5], col1(A)=[2,4,6]; col0(B)=[7,9,11], col1(B)=[8,10,12]
+        assert_eq!(c, vec![89.0, 98.0, 116.0, 128.0]);
+        let at = transpose(&a, 3, 2);
+        assert_eq!(at, vec![1.0, 3.0, 5.0, 2.0, 4.0, 6.0]);
+    }
 }

@@ -132,7 +132,7 @@ fn exact_base_moment_prescribed(x: f64, delta: f64) -> f64 {
 #[test]
 fn tiny_load_degenerates_to_linear() {
     let n = 4;
-    let mut m = column(n);
+    let m = column(n);
     let h = 1000.0;
     let x = 1.0e-9;
     let p = x * p_cr();
@@ -181,7 +181,7 @@ fn tiny_load_degenerates_to_linear() {
 #[test]
 fn cantilever_amplification_matches_1_over_1_minus_p_over_pcr() {
     let n = 4;
-    let mut m = column(n);
+    let m = column(n);
     let h = 1000.0;
     let u1 = h * L * L * L / (3.0 * E * I); // 一阶侧移
     assert!(
