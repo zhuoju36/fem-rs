@@ -548,18 +548,14 @@ fn inclined_3d_shell4_and_membrane4_initial_strain_local_transform() {
                 );
             }
         }
-        // BUG: crates/fem-core/src/element/shell4.rs:788-790 drops `r` (`let (lxy, _) = self.local_xy(ctx)?;`)
-        // and uses `ctx.local_u()` (global DOFs) instead of rotating displacements into the element local frame.
-        // As a result, Shell4::membrane_stress on an inclined/3D-rotated element with nonzero displacement returns
-        // nonzero spurious stresses instead of 0.
         let sig_inclined = shell4_stress(&mfree, &probe, &rfree.displacements);
         let max_s = sig_inclined
             .iter()
             .flat_map(|v| v.iter())
             .fold(0.0f64, |a, v| a.max(v.abs()));
         assert!(
-            max_s > 1e3,
-            "探针：若 shell4.rs::membrane_stress 已修复局部坐标旋转，请改为 assert!(max_s <= 1e-9 * E * uscale)"
+            max_s <= 1e-9 * E * uscale,
+            "倾斜自由 Shell4 膜应力应为 0，实测 max |σ| = {max_s:.3e}"
         );
     }
 

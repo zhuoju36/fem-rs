@@ -784,10 +784,25 @@ impl Shell4 {
     ///
     /// 用途：温度/面内荷载下的膜应力恢复。顺序为 Gauss 点
     /// `(−,−), (+,−), (−,+), (+,+)`（与 `local_stiffness` 的遍历顺序一致）。
+    /// 把全局位移向量变换到**局部分量**（`u_local = R·u_global`，结果恢复与几何刚度用）。
+    fn local_u_vector(r: &[[f64; 3]; 3], ctx: &ElemCtx) -> Vec<f64> {
+        let ug = ctx.local_u();
+        let mut ul = vec![0.0f64; 24];
+        for i in 0..4 {
+            for a in 0..3 {
+                for b in 0..3 {
+                    ul[6 * i + a] += r[a][b] * ug[6 * i + b];
+                    ul[6 * i + 3 + a] += r[a][b] * ug[6 * i + 3 + b];
+                }
+            }
+        }
+        ul
+    }
+
     pub fn membrane_stress(&self, ctx: &ElemCtx) -> Result<Vec<[f64; 3]>> {
-        let (lxy, _) = self.local_xy(ctx)?;
+        let (lxy, r) = self.local_xy(ctx)?;
         let dp = self.d_plane();
-        let u = ctx.local_u();
+        let u = Self::local_u_vector(&r, ctx);
         let e0 = if self.alpha != 0.0 {
             self.alpha * self.dt_uniform
         } else {
@@ -1487,7 +1502,7 @@ impl Element for Shell4 {
         let (lxy, r) = self.local_xy(ctx)?;
         let dp = self.d_plane();
         let t = self.thickness;
-        let u = ctx.local_u();
+        let u = Self::local_u_vector(&r, ctx);
         let n = 24usize;
         let mut kg = vec![0.0f64; n * n];
         for &gx in &[-GP, GP] {
