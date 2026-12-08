@@ -63,10 +63,13 @@ impl Ldlt {
             }
             None => (0..n).collect(),
         };
-        let mut iperm = vec![0usize; n];
+        let mut iperm = vec![usize::MAX; n];
         for (new, &old) in perm.iter().enumerate() {
             if old >= n {
                 return Err(LinError::Dimension("LDL^T: 置换越界".into()));
+            }
+            if iperm[old] != usize::MAX {
+                return Err(LinError::Dimension("LDL^T: 置换存在重复下标".into()));
             }
             iperm[old] = new;
         }
@@ -132,9 +135,9 @@ impl Ldlt {
                 cols[k].push((j, l));
             }
             d[j] = djj;
-            if djj.abs() < 1e-300 {
+            if !djj.is_finite() || djj.abs() < 1e-300 {
                 return Err(LinError::Dense(format!(
-                    "LDL^T: 第 {j} 个主元为零（矩阵奇异或非正定）"
+                    "LDL^T: 第 {j} 个主元无效或为零（d={djj}，矩阵奇异或含非有限值）"
                 )));
             }
         }
@@ -522,6 +525,11 @@ mod tests {
             Ldlt::factorize(2, &col_ptr, &row_idx, &values, Some(&[0, 2])),
             Err(LinError::Dimension(_))
         ));
+        // duplicate perm entry
+        assert!(matches!(
+            Ldlt::factorize(2, &col_ptr, &row_idx, &values, Some(&[0, 0])),
+            Err(LinError::Dimension(_))
+        ));
 
         // solve: b.len() != n
         let ldlt = Ldlt::factorize(2, &col_ptr, &row_idx, &values, None).unwrap();
@@ -560,5 +568,15 @@ mod tests {
             Ldlt::factorize(2, &[0, 2, 3], &[0, 1, 1], &[2.0, f64::NAN, 2.0], None),
             Err(LinError::Dense(_))
         ));
+        // Uncoupled NaN / Inf diagonal pivots in n = 1
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(
+                matches!(
+                    Ldlt::factorize(1, &[0, 1], &[0], &[bad], None),
+                    Err(LinError::Dense(_))
+                ),
+                "n=1 pivot {bad} should be rejected"
+            );
+        }
     }
 }
