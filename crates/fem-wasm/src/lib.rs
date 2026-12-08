@@ -8021,8 +8021,24 @@ mod wasm_coverage_tests {
         ])]);
         let bad_convoy = arr_of(vec![arr_of(vec![JsValue::from_f64(0.0), JsValue::from_f64(f64::NAN)])]);
         let err = m
-            .solve_moving_envelope_js(&[1, 2], 1, -1.0, bad_convoy, ok_resp, None)
+            .solve_moving_envelope_js(&[1, 2], 1, -1.0, bad_convoy, ok_resp.clone(), None)
             .unwrap_err();
         assert!(format!("{err:?}").contains("INVALID_MODEL"));
+
+        // non-finite gravity rejections
+        let err_sg = match m.solve_static_with_gravity(f64::NAN) {
+            Err(e) => e,
+            Ok(_) => panic!("solve_static_with_gravity(NaN) should return Err"),
+        };
+        assert!(format!("{err_sg:?}").contains("INVALID_MODEL"));
+        let err_ig = m
+            .solve_influence_lines_js(&[1, 2], 1, -1.0, ok_resp.clone(), Some(f64::NAN))
+            .unwrap_err();
+        assert!(format!("{err_ig:?}").contains("INVALID_MODEL"));
+        let ok_convoy = arr_of(vec![arr_of(vec![JsValue::from_f64(0.0), JsValue::from_f64(1.0)])]);
+        let err_eg = m
+            .solve_moving_envelope_js(&[1, 2], 1, -1.0, ok_convoy, ok_resp, Some(f64::INFINITY))
+            .unwrap_err();
+        assert!(format!("{err_eg:?}").contains("INVALID_MODEL"));
     }
 }

@@ -298,6 +298,11 @@ function expectError(name, fn, code) {
   expectError("7. convoy[0][0] = 0.5 → INVALID_MODEL", () => m.solveMovingEnvelope(path, 1, -1, [[0.5, 1]], okResp), "INVALID_MODEL");
   expectError("7. convoy[0][1] = '1' → INVALID_MODEL", () => m.solveMovingEnvelope(path, 1, -1, [[0, "1"]], okResp), "INVALID_MODEL");
   expectError("7. convoy[0][1] = NaN → INVALID_MODEL", () => m.solveMovingEnvelope(path, 1, -1, [[0, NaN]], okResp), "INVALID_MODEL");
+
+  // 非有限 gravity 拒绝
+  expectError("7. solveStaticWithGravity(NaN) → INVALID_MODEL", () => m.solveStaticWithGravity(NaN), "INVALID_MODEL");
+  expectError("7. solveInfluenceLines(gravity=NaN) → INVALID_MODEL", () => m.solveInfluenceLines(path, 1, -1, okResp, NaN), "INVALID_MODEL");
+  expectError("7. solveMovingEnvelope(gravity=Infinity) → INVALID_MODEL", () => m.solveMovingEnvelope(path, 1, -1, [[0, 1]], okResp, Infinity), "INVALID_MODEL");
 }
 
 console.log(failures === 0 ? "\n全部通过" : `\n${failures} 项失败`);

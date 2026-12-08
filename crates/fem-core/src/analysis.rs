@@ -1564,6 +1564,18 @@ pub(crate) fn ensure_no_node_axes(model: &Model) -> Result<()> {
 /// 保证既有模型装配值**逐位不变**。恢复结果（反力/弹簧力/单元端力）一律按
 /// **全局**分量输出。
 fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
+    if !gravity.is_finite() {
+        return Err(FemError::Invalid(format!(
+            "重力加速度 gravity 必须为有限值（实际 {gravity}）"
+        )));
+    }
+    for (&(node, comp), &v) in loads.iter() {
+        if !v.is_finite() {
+            return Err(FemError::Invalid(format!(
+                "节点 {node} 分量 {comp} 荷载值必须有限（实际 {v}）"
+            )));
+        }
+    }
     // P5.2b：材料非线性实体 `hex8_j2` 不进线性装配 —— 线性静力不调用
     // `set_trial`/`commit`，没有返回映射与每步 commit/rollback 的塑性状态机，
     // 屈服后按线弹性算会静默错误（fail-closed）。非线性静力 / 弧长法自建装配，

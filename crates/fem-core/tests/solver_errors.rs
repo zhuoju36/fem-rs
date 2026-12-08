@@ -302,3 +302,45 @@ fn probe_material_section_and_shell4_three_collinear_validation() {
         "探针：若 Shell4 已拦截三点共线退化，请更新为 assert!(is_err)"
     );
 }
+
+#[test]
+fn non_finite_gravity_and_linear_loads_are_rejected() {
+    let mut m = Model::new(3);
+    m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    m.add_node(2, [5.0, 0.0, 0.0]).unwrap();
+    m.add_element(Box::new(
+        Frame2D::new(1, [1, 2], 200e9, 0.01, 1e-4).with_density(7850.0),
+    ))
+    .unwrap();
+    m.fix(1, &[0, 1, 2]).unwrap();
+
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let e = fem_core::analysis::solve_linear_with(&m, &Loads::new(), bad).unwrap_err();
+        assert_eq!(e.code(), "INVALID_MODEL", "solve_linear_with({bad}): {e}");
+
+        let mut bad_loads = Loads::new();
+        bad_loads.insert((2, 1), bad);
+        let e_l = solve_linear(&m, &bad_loads).unwrap_err();
+        assert_eq!(e_l.code(), "INVALID_MODEL", "solve_linear(load={bad}): {e_l}");
+
+        let resp = vec![fem_core::influence::InfluenceResponse::Displacement { node: 2, comp: 1 }];
+        let req = fem_core::influence::InfluenceRequest {
+            path: vec![1, 2],
+            comp: 1,
+            sign: -1.0,
+            responses: resp.clone(),
+        };
+        let ei = fem_core::influence::solve_influence_lines(&m, bad, &req).unwrap_err();
+        assert_eq!(ei.code(), "INVALID_MODEL", "influence({bad}): {ei}");
+
+        let env = fem_core::influence::MovingLoadRequest {
+            path: vec![1, 2],
+            comp: 1,
+            sign: -1.0,
+            convoy: vec![(0, 1.0)],
+            responses: resp,
+        };
+        let ee = fem_core::influence::solve_moving_envelope(&m, bad, &env).unwrap_err();
+        assert_eq!(ee.code(), "INVALID_MODEL", "moving_envelope({bad}): {ee}");
+    }
+}
