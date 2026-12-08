@@ -301,8 +301,6 @@ pub fn solve_modal(model: &Model, opts: &ModalOptions) -> Result<ModalResult> {
     let mut lambda = vec![0.0f64; q];
     let mut converged = false;
     let mut iterations = 0;
-    let mut z: Vec<Vec<f64>> = vec![Vec::new(); p];
-    let mut y_ritz: Vec<f64> = Vec::new();
 
     for iter in 0..opts.max_iter {
         iterations = iter + 1;
@@ -341,7 +339,7 @@ pub fn solve_modal(model: &Model, opts: &ModalOptions) -> Result<ModalResult> {
             }
             zt.push(va);
         }
-        z = zt;
+        let z = zt;
 
         // ---- Rayleigh–Ritz：Kp = Zᵀ K Z（p×p）
         let mut kp = vec![0.0f64; p * p];
@@ -361,8 +359,7 @@ pub fn solve_modal(model: &Model, opts: &ModalOptions) -> Result<ModalResult> {
                 kp[b * p + a] = s;
             }
         }
-        let (mu, vecs) = jacobi_eigen(&mut kp, p);
-        y_ritz = vecs;
+        let (mu, y_ritz) = jacobi_eigen(&mut kp, p);
 
         // ---- 更新子空间：X = Z·Y_ritz
         let mut x_new: Vec<Vec<f64>> = vec![vec![0.0f64; nf]; p];

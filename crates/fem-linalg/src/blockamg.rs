@@ -219,7 +219,6 @@ struct Prolongator {
 #[derive(Debug, Clone)]
 struct Level {
     a: Csc,
-    diag_inv: Vec<f64>,
     /// 插值算子；最粗层为 `None`
     prolong: Option<Prolongator>,
     /// 最粗层的稠密 LU
@@ -258,7 +257,7 @@ impl NodalBlockAmg {
         let mut a = Csc::new(n, col_ptr.to_vec(), row_idx.to_vec(), values.to_vec());
 
         loop {
-            let diag_inv = Csc::diagonal(&a)
+            let diag_inv: Vec<f64> = Csc::diagonal(&a)
                 .into_iter()
                 .map(|d| if d.abs() > 1e-300 { 1.0 / d } else { 0.0 })
                 .collect();
@@ -282,7 +281,6 @@ impl NodalBlockAmg {
                 });
                 levels.push(Level {
                     a,
-                    diag_inv,
                     prolong: None,
                     dense_lu: Some(dense),
                 });
@@ -310,7 +308,6 @@ impl NodalBlockAmg {
             });
             levels.push(Level {
                 a,
-                diag_inv,
                 prolong: Some(prolong),
                 dense_lu: None,
             });
@@ -444,7 +441,7 @@ fn vcycle(levels: &[Level], params: &BlockAmgParams, level: usize, b: &[f64], x:
     // 残差
     let mut ax = vec![0.0; b.len()];
     lv.a.matvec(x, &mut ax);
-    let mut r: Vec<f64> = b.iter().zip(ax.iter()).map(|(b, a)| b - a).collect();
+    let r: Vec<f64> = b.iter().zip(ax.iter()).map(|(b, a)| b - a).collect();
 
     let p = lv.prolong.as_ref().expect("非最粗层必有插值算子");
     // 限制：r_c = Pᵀ r（CSR：逐细行散加到粗列）

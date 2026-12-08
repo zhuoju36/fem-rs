@@ -4628,7 +4628,7 @@ mod tests {
     #[cfg(target_arch = "wasm32")]
     #[wasm_bindgen_test]
     fn frame3d_iyz_couples_bending_through_wasm_api() {
-        let (e, nu, by, hz, l) = (2.0e11, 0.3, 0.40, 0.20, 4.0);
+        let (e, _nu, by, hz, l) = (2.0e11, 0.3, 0.40, 0.20, 4.0);
         let a = by * hz;
         let i_y0 = by * hz * hz * hz / 12.0;
         let i_z0 = hz * by * by * by / 12.0;
@@ -4691,7 +4691,7 @@ mod tests {
     #[cfg(target_arch = "wasm32")]
     #[wasm_bindgen_test]
     fn frame3d_offset_end_force_via_wasm_api() {
-        let (e, nu, by, hz, l, p, ecc) = (2.0e11, 0.3, 0.30, 0.40, 4.0, 1.0e3, 0.25);
+        let (e, _nu, by, hz, l, p, ecc) = (2.0e11, 0.3, 0.30, 0.40, 4.0, 1.0e3, 0.25);
         let a = by * hz;
         let iy = by * hz * hz * hz / 12.0;
         let iz = hz * by * by * by / 12.0;

@@ -819,7 +819,7 @@ impl Element for Frame2D {
     }
 
     fn self_weight(&self, ctx: &ElemCtx, g: f64) -> Result<Vec<f64>> {
-        let mut f = vec![0.0; ctx.dof_index.len()];
+        let f = vec![0.0; ctx.dof_index.len()];
         if self.density <= 0.0 || g == 0.0 {
             self.self_weight_applied.borrow_mut().clear();
             return Ok(f);

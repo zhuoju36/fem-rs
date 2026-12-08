@@ -3230,13 +3230,13 @@ fn solve_with_assembly(
     }
 
     let t_total = Instant::now();
-    let mut csc_total = 0.0;
+    let csc_total;
     let mut solution = vec![0.0f64; n];
-    let mut symbolic_ms = 0.0;
-    let mut numeric_ms = 0.0;
-    let mut solve_ms = 0.0;
+    let symbolic_ms;
+    let numeric_ms;
+    let solve_ms;
     let mut fill_ratio = 0.0;
-    let mut nnz = 0usize;
+    let nnz;
     let mut iterations = 0usize;
     let mut relative_residual = 0.0;
 

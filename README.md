@@ -2,7 +2,7 @@
 
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![coverage](https://img.shields.io/badge/coverage-pending-lightgrey)](docs/coverage.md)
-[![tests](https://img.shields.io/badge/tests-728%20passing-brightgreen)](#测试算例与基准验证结果)
+[![tests](https://img.shields.io/badge/tests-737%20passing-brightgreen)](#测试算例与基准验证结果)
 
 **Rust 结构有限元内核 → WASM → TypeScript**
 
@@ -110,7 +110,7 @@ wasm-pack build crates/fem-wasm --target web --release     # 产出 .wasm（当�
 
 ## 测试算例与基准验证结果
 
-当前全仓自动化测试基线：`cargo test --workspace` **728 passed / 0 ignored**，另含 `fem-wasm` `wasm32` 测试（`cargo test -p fem-wasm --target wasm32-unknown-unknown`，13 个 `#[wasm_bindgen_test]` + 19 个原生 `#[test]`）与 **32 个** Node.js WASM 端到端冒烟脚本（`scripts/smoke-*.mjs`）。以下汇总各专业分析路径与单元类型的代表性解析解 / 参考解验证结果：
+当前全仓自动化测试基线：`cargo test --workspace` **737 passed / 0 ignored**，另含 `fem-wasm` `wasm32` 测试（`cargo test -p fem-wasm --target wasm32-unknown-unknown`，13 个 `#[wasm_bindgen_test]` + 19 个原生 `#[test]`）与 **32 个** Node.js WASM 端到端冒烟脚本（`scripts/smoke-*.mjs`）。以下汇总各专业分析路径与单元类型的代表性解析解 / 参考解验证结果：
 
 ### 1. 线性静力、框架端部释放、弹簧、指定位移与 Link
 
