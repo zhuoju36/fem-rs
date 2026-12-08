@@ -177,9 +177,86 @@ impl SparseSolver {
 ///     assert!((xi - 1.0).abs() < 1e-6);
 /// }
 /// ```
+enum AmgBackend {
+    Amg(Amg),
+    /// 无预条件（identity）：保存 CSR 矩阵直接执行无预条件 CG。
+    Identity {
+        row_ptr: Vec<usize>,
+        col_idx: Vec<usize>,
+        values: Vec<f64>,
+    },
+}
+
 pub struct AmgSolver {
-    amg: Amg,
+    backend: AmgBackend,
     n: usize,
+}
+
+fn csr_matvec(n: usize, row_ptr: &[usize], col_idx: &[usize], values: &[f64], x: &[f64], y: &mut [f64]) {
+    for i in 0..n {
+        let mut s = 0.0f64;
+        for idx in row_ptr[i]..row_ptr[i + 1] {
+            s += values[idx] * x[col_idx[idx]];
+        }
+        y[i] = s;
+    }
+}
+
+fn unpreconditioned_cg(
+    n: usize,
+    row_ptr: &[usize],
+    col_idx: &[usize],
+    values: &[f64],
+    rhs: &[f64],
+    x: &mut [f64],
+    tolerance: f64,
+    max_iterations: usize,
+) -> Result<(usize, f64)> {
+    if n == 0 {
+        return Ok((0, 0.0));
+    }
+    let b_norm = rhs.iter().map(|v| v * v).sum::<f64>().sqrt();
+    if b_norm == 0.0 {
+        x.fill(0.0);
+        return Ok((0, 0.0));
+    }
+    let mut r = vec![0.0; n];
+    csr_matvec(n, row_ptr, col_idx, values, x, &mut r);
+    for i in 0..n {
+        r[i] = rhs[i] - r[i];
+    }
+    let mut rz: f64 = r.iter().map(|v| v * v).sum();
+    let mut rel = rz.sqrt() / b_norm;
+    if rel <= tolerance {
+        return Ok((0, rel));
+    }
+    let mut p = r.clone();
+    let mut ap = vec![0.0; n];
+    for iter in 1..=max_iterations {
+        csr_matvec(n, row_ptr, col_idx, values, &p, &mut ap);
+        let pap: f64 = p.iter().zip(ap.iter()).map(|(pi, api)| pi * api).sum();
+        if !pap.is_finite() || pap <= 0.0 {
+            return Err(LinError::Dense(format!(
+                "unpreconditioned CG breakdown at iter {iter}: p^T A p = {pap}"
+            )));
+        }
+        let alpha = rz / pap;
+        for i in 0..n {
+            x[i] += alpha * p[i];
+            r[i] -= alpha * ap[i];
+        }
+        let rz_new: f64 = r.iter().map(|v| v * v).sum();
+        rel = rz_new.sqrt() / b_norm;
+        if rel <= tolerance {
+            return Ok((iter, rel));
+        }
+        let beta = rz_new / rz;
+        for i in 0..n {
+            p[i] = r[i] + beta * p[i];
+        }
+        rz = rz_new;
+    }
+    Ok((max_iterations, rel))
 }
 
 impl AmgSolver {
@@ -197,6 +274,29 @@ impl AmgSolver {
         cycles: usize,
         coarsening: Coarsening,
     ) -> Result<Self> {
+        if matches!(coarsening, Coarsening::None) {
+            if row_ptr.len() != n + 1 || col_idx.len() != values.len() {
+                return Err(LinError::Dimension(format!(
+                    "CSR dimension mismatch: n={n}, row_ptr={}, col_idx={}, values={}",
+                    row_ptr.len(),
+                    col_idx.len(),
+                    values.len()
+                )));
+            }
+            if row_ptr.last().copied().unwrap_or(0) != col_idx.len() {
+                return Err(LinError::Dimension(
+                    "CSR row_ptr tail does not match col_idx length".into(),
+                ));
+            }
+            return Ok(Self {
+                backend: AmgBackend::Identity {
+                    row_ptr: row_ptr.to_vec(),
+                    col_idx: col_idx.to_vec(),
+                    values: values.to_vec(),
+                },
+                n,
+            });
+        }
         let mut params = AmgParams::default();
         params.preconditioner_cycles = cycles.max(1);
         params.coarsening = match coarsening {
@@ -209,11 +309,14 @@ impl AmgSolver {
             Coarsening::Aggregation => {
                 algebra_linear::sparse::amgcl::Coarsening::Aggregation(Default::default())
             }
-            Coarsening::None => unreachable!("None 在上面已提前返回"),
+            Coarsening::None => unreachable!("handled above"),
         };
         let amg = amg_setup(row_ptr, col_idx, values, Some(params))
             .map_err(|e| LinError::Dense(format!("{e:?}")))?;
-        Ok(Self { amg, n })
+        Ok(Self {
+            backend: AmgBackend::Amg(amg),
+            n,
+        })
     }
 
     /// 求解 `A x = rhs`（`x` 原地被覆盖）。
@@ -235,14 +338,32 @@ impl AmgSolver {
                 self.n
             )));
         }
-        let params = SolverParams {
-            max_iterations,
-            tolerance,
-            ..Default::default()
-        };
-        let report = krylov_solve(method, &mut self.amg, rhs, x, params)
-            .map_err(|e| LinError::Dense(format!("{e:?}")))?;
-        Ok((report.iterations, report.relative_residual))
+        match &mut self.backend {
+            AmgBackend::Identity {
+                row_ptr,
+                col_idx,
+                values,
+            } => unpreconditioned_cg(
+                self.n,
+                row_ptr,
+                col_idx,
+                values,
+                rhs,
+                x,
+                tolerance,
+                max_iterations,
+            ),
+            AmgBackend::Amg(amg) => {
+                let params = SolverParams {
+                    max_iterations,
+                    tolerance,
+                    ..Default::default()
+                };
+                let report = krylov_solve(method, amg, rhs, x, params)
+                    .map_err(|e| LinError::Dense(format!("{e:?}")))?;
+                Ok((report.iterations, report.relative_residual))
+            }
+        }
     }
 }
 
@@ -394,6 +515,7 @@ mod tests {
             Coarsening::RugeStuben,
             Coarsening::SmoothedAggregation,
             Coarsening::Aggregation,
+            Coarsening::None,
         ] {
             let mut solver =
                 AmgSolver::setup(n, &row_ptr, &col_idx, &values, 1, coarsening).unwrap();
@@ -429,6 +551,10 @@ mod tests {
         let mut bad_x = vec![0.0; 9];
         assert!(matches!(
             solver.solve(KrylovMethod::Cg, &[1.0; 8], &mut bad_x, 1e-8, 50),
+            Err(LinError::Dimension(_))
+        ));
+        assert!(matches!(
+            AmgSolver::setup(n, &row_ptr[..n], &col_idx, &values, 1, Coarsening::None),
             Err(LinError::Dimension(_))
         ));
     }
