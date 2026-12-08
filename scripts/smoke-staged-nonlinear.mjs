@@ -552,5 +552,28 @@ function twoStory(corotational, staged) {
   );
 }
 
+// ============================================================================
+// 8. StagedFemModel.newWithDim & stageCount
+// ============================================================================
+{
+  const st = StagedFemModel.newWithDim(3, 2);
+  ok("8. newWithDim(3, 2) 初始 stageCount = 0", st.stageCount === 0, `${st.stageCount}`);
+  st.addNode(1, 0, 0, 0);
+  st.addNode(2, 4, 0, 0);
+  st.fixNode(1, [0, 1, 2]);
+  st.fixNode(2, [0, 1]); // 节点 2 只留 θz 自由；若按 3D 桁架就会奇异，dim=2 时桁架不碰 θz
+  const s1 = st.beginStage(0);
+  ok("8. 第 1 次 beginStage 返回 1 且 stageCount = 1", s1 === 1 && st.stageCount === 1, `${s1}/${st.stageCount}`);
+  st.addTruss(1, 1, 2, E, A);
+  const s2 = st.beginStage(9.81);
+  ok("8. 第 2 次 beginStage 返回 2 且 stageCount = 2", s2 === 2 && st.stageCount === 2, `${s2}/${st.stageCount}`);
+  // 第 2 阶段在节点 2 加一点侧向力，但节点 2 只有 θz 自由且桁架不碰 θz ⇒ 无奇异
+  st.fixNode(2, [2]);
+  const r = st.solve(20, 1e-10, 2);
+  ok("8. newWithDim(3, 2) 求解收敛", r.converged && r.stageCount === 2);
+
+  throws("8. newWithDim(2, 3) 非法维数 → INVALID_MODEL", () => StagedFemModel.newWithDim(2, 3), "INVALID_MODEL");
+}
+
 console.log(failures === 0 ? "\n全部通过" : `\n${failures} 项失败`);
 process.exit(failures === 0 ? 0 : 1);

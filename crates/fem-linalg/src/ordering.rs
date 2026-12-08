@@ -164,4 +164,57 @@ mod tests {
         let deg = |v: usize| adj[v].len();
         assert!(deg(order[0]) <= 2, "首个消去节点度 = {}", deg(order[0]));
     }
+
+    fn assert_valid_permutation(order: &[usize], n: usize) {
+        assert_eq!(order.len(), n);
+        let mut seen = vec![false; n];
+        for &v in order {
+            assert!(v < n, "out of range index {v} >= {n}");
+            assert!(!seen[v], "duplicate index {v}");
+            seen[v] = true;
+        }
+    }
+
+    #[test]
+    fn handles_empty_and_single_vertex() {
+        assert!(min_degree_order(0, &[]).is_empty());
+        assert!(node_graph(0, 3, &[0], &[]).is_empty());
+        assert!(node_order_to_dof(&[], 3).is_empty());
+
+        let order1 = min_degree_order(1, &[vec![]]);
+        assert_eq!(order1, vec![0]);
+        assert_eq!(node_order_to_dof(&order1, 3), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn handles_disconnected_components_and_isolated_vertices() {
+        // 0-1-2 chain, 3 isolated, 4-5-6 triangle
+        let mut adj = vec![Vec::new(); 7];
+        adj[0] = vec![1];
+        adj[1] = vec![0, 2];
+        adj[2] = vec![1];
+        // adj[3] is empty (isolated)
+        adj[4] = vec![5, 6];
+        adj[5] = vec![4, 6];
+        adj[6] = vec![4, 5];
+
+        let order = min_degree_order(7, &adj);
+        assert_valid_permutation(&order, 7);
+        // Degree-0 isolated vertex must be eliminated first
+        assert_eq!(order[0], 3);
+
+        let dof_perm = node_order_to_dof(&order, 2);
+        assert_valid_permutation(&dof_perm, 14);
+    }
+
+    #[test]
+    fn node_graph_builds_deduplicated_node_adjacency() {
+        // 2 nodes, ndf = 2 (n = 4): multiple DOF couplings between node 0 and node 1
+        let col_ptr = [0usize, 3, 6, 9, 12];
+        let row_idx = [0, 1, 2, 0, 1, 3, 0, 2, 3, 1, 2, 3];
+        let adj = node_graph(4, 2, &col_ptr, &row_idx);
+        assert_eq!(adj.len(), 2);
+        assert_eq!(adj[0], vec![1]);
+        assert_eq!(adj[1], vec![0]);
+    }
 }

@@ -7,8 +7,9 @@
 | 指标 | 数值 |
 |---|---|
 | 行覆盖 | 由 GitHub Actions `coverage` job（`cargo-llvm-cov --workspace`）每次推送 / PR 自动生成并汇总到 Job Summary，同时打包产物 `femrs-coverage`（`lcov.info`、`coverage.json`、`html/`、`summary.txt`）；实测后也可填入 `README.md` 顶部徽章 |
-| 单元测试 | `cargo test --workspace` **656 passed / 2 ignored**（基线 `9947214`） |
-| WASM 冒烟 | `scripts/smoke-*.mjs`（30 个 Node.js WASM 端到端冒烟脚本） |
+| 单元测试 | `cargo test --workspace` **728 passed / 0 ignored** |
+| WASM 绑定测试 | `crates/fem-wasm`：19 个原生 `#[test]` + 13 个 `wasm32` `#[wasm_bindgen_test]`（`wasm-bindgen-test-runner`） |
+| WASM 冒烟 | `scripts/smoke-*.mjs`（32 个 Node.js WASM 端到端冒烟脚本） |
 
 ## CI 自动覆盖率（推荐）
 
@@ -35,4 +36,4 @@ cargo tarpaulin --workspace --out Json --out Lcov --out Html --output-dir covera
 ## 说明
 
 - 覆盖率以**本机实测**为准，绝不估算或编造；新增核心特性后请重新生成并更新 `README.md` 徽章；
-- `crates/fem-wasm/src/lib.rs` 中仅面向 `wasm32` 的绑定胶水代码在原生 tarpaulin 下不计入命中，由 `scripts/smoke-*.mjs` 在 Node.js WASM 环境中端到端验证。
+- `crates/fem-wasm/src/lib.rs` 中仅面向 `wasm32` 的绑定胶水代码在原生 tarpaulin 下不计入命中，由 `cargo test -p fem-wasm --target wasm32-unknown-unknown`（`wasm-bindgen-test-runner`）与 `scripts/smoke-*.mjs` 在 Node.js WASM 环境中端到端验证。

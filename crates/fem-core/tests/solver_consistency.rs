@@ -2,6 +2,9 @@
 //!
 //! 迭代法的正确性判据不是"跑完了"，而是**与直接法解一致**。
 
+mod common;
+
+use common::max_abs;
 use fem_core::analysis::{solve_linear, solve_linear_iterative, CoarseningKind, IterativeOptions};
 use fem_core::bench;
 
@@ -32,7 +35,7 @@ fn direct_and_iterative_agree() {
     }
 }
 
-/// 迭代法在大一点的框架网上必须能收敛（否则说明 AMG 预条件对框架类模型不适用）。
+/// 迭代法在大一点的框架网上必须能收敛，且位移必须与直接法一致。
 #[test]
 fn iterative_converges_on_frame_grid() {
     let (model, loads) = bench::build("frame-grid", 30).unwrap();
@@ -42,9 +45,20 @@ fn iterative_converges_on_frame_grid() {
         preconditioner_cycles: 1,
         coarsening: CoarseningKind::RugeStuben,
     };
+    let direct = solve_linear(&model, &loads).unwrap();
     let r = solve_linear_iterative(&model, &loads, &opts).unwrap();
-    let max_abs = r.displacements.iter().fold(0.0f64, |a, v| a.max(v.abs()));
-    assert!(max_abs > 0.0, "迭代解不应全为零");
+    let max_u = max_abs(&r.displacements);
+    assert!(max_u > 0.0, "迭代解不应全为零");
+
+    let mut max_rel = 0.0f64;
+    for (a, b) in direct.displacements.iter().zip(r.displacements.iter()) {
+        let scale = a.abs().max(1e-12);
+        max_rel = max_rel.max((a - b).abs() / scale);
+    }
+    assert!(
+        max_rel < 1e-4,
+        "frame-grid n=30: 直接法与迭代法位移不一致，最大相对误差 {max_rel:.3e}"
+    );
 }
 
 /// 求解器横向对比（只报告数据，不做耗时断言 —— 耗时随机器状态抖动，

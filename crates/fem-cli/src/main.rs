@@ -188,3 +188,26 @@ fn pick_coarsening(args: &[String]) -> fem_core::analysis::CoarseningKind {
         CoarseningKind::RugeStuben
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fem_core::analysis::CoarseningKind;
+
+    #[test]
+    fn cli_solver_flag_helpers_select_expected_modes() {
+        let s = |vals: &[&str]| vals.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+
+        assert!(!use_ldlt(&s(&["truss-chain", "10"])));
+        assert!(use_ldlt(&s(&["truss-chain", "10", "--ldlt"])));
+
+        assert_eq!(pick_coarsening(&s(&[])), CoarseningKind::RugeStuben);
+        assert_eq!(pick_coarsening(&s(&["--block"])), CoarseningKind::NodalBlock);
+        assert_eq!(pick_coarsening(&s(&["--noprec"])), CoarseningKind::None);
+        assert_eq!(
+            pick_coarsening(&s(&["--sa"])),
+            CoarseningKind::SmoothedAggregation
+        );
+        assert_eq!(pick_coarsening(&s(&["--agg"])), CoarseningKind::Aggregation);
+    }
+}

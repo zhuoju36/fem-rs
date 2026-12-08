@@ -344,32 +344,31 @@ mod tests {
         (col_ptr, row_idx, values)
     }
 
-    /// 极小算例：打印 CSR / 消去树 / 主元，用于定位
+    /// 极小 3×3 三对角算例：验证 CSR/消去树/分解主元与回代精确解
     #[test]
-    fn debug_tiny() {
+    fn solves_tiny_3x3_tridiagonal() {
         let n = 3;
         let a = vec![4.0, -1.0, 0.0, -1.0, 4.0, -1.0, 0.0, -1.0, 4.0];
-        // 下三角 CSC
-        let mut col_ptr = vec![0usize; n + 1];
-        let mut row_idx = Vec::new();
-        let mut values = Vec::new();
-        for j in 0..n {
-            for i in j..n {
-                if a[i * n + j] != 0.0 {
-                    row_idx.push(i);
-                    values.push(a[i * n + j]);
-                }
-            }
-            col_ptr[j + 1] = row_idx.len();
+        let (col_ptr, row_idx, values) = lower_csc(n, &a);
+        let ldlt = Ldlt::factorize(n, &col_ptr, &row_idx, &values, None).unwrap();
+
+        let expected_d = [4.0, 15.0 / 4.0, 56.0 / 15.0];
+        for (i, (&got, &exp)) in ldlt.diagonal().iter().zip(expected_d.iter()).enumerate() {
+            assert!((got - exp).abs() < 1e-12, "d[{i}] = {got}, expected {exp}");
         }
-        let iperm: Vec<usize> = (0..n).collect();
-        let (arow, acol, aval) = build_lower_csr(n, &col_ptr, &row_idx, &values, &iperm);
-        println!("arow={arow:?} acol={acol:?} aval={aval:?}");
-        let parent = elimination_tree(n, &arow, &acol);
-        println!("parent={parent:?}");
-        match Ldlt::factorize(n, &col_ptr, &row_idx, &values, None) {
-            Ok(f) => println!("d={:?} nnz_l={}", f.diagonal(), f.nnz_l()),
-            Err(e) => println!("失败 {e}"),
+        assert_eq!(ldlt.nnz_l(), 2);
+
+        // A * [1.0, 2.0, 3.0] = [2.0, 4.0, 10.0]
+        let mut b = [2.0, 4.0, 10.0];
+        ldlt.solve(&mut b).unwrap();
+        let expect_x = [1.0, 2.0, 3.0];
+        for i in 0..n {
+            assert!(
+                (b[i] - expect_x[i]).abs() < 1e-12,
+                "x[{i}] = {}, expected {}",
+                b[i],
+                expect_x[i]
+            );
         }
     }
 
@@ -490,5 +489,76 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn rejects_dimension_mismatches_and_bad_perm() {
+        let col_ptr = [0usize, 2, 3];
+        let row_idx = [0usize, 1, 1];
+        let values = [4.0, 1.0, 4.0];
+
+        // n = 0
+        assert!(matches!(
+            Ldlt::factorize(0, &[0], &[], &[], None),
+            Err(LinError::Dimension(_))
+        ));
+        // col_ptr.len() != n + 1
+        assert!(matches!(
+            Ldlt::factorize(2, &[0, 2], &row_idx, &values, None),
+            Err(LinError::Dimension(_))
+        ));
+        // row_idx.len() != values.len()
+        assert!(matches!(
+            Ldlt::factorize(2, &col_ptr, &row_idx, &[4.0, 1.0], None),
+            Err(LinError::Dimension(_))
+        ));
+        // bad perm length
+        assert!(matches!(
+            Ldlt::factorize(2, &col_ptr, &row_idx, &values, Some(&[0])),
+            Err(LinError::Dimension(_))
+        ));
+        // out-of-range perm
+        assert!(matches!(
+            Ldlt::factorize(2, &col_ptr, &row_idx, &values, Some(&[0, 2])),
+            Err(LinError::Dimension(_))
+        ));
+
+        // solve: b.len() != n
+        let ldlt = Ldlt::factorize(2, &col_ptr, &row_idx, &values, None).unwrap();
+        assert!(matches!(
+            ldlt.solve(&mut [1.0]),
+            Err(LinError::Dimension(_))
+        ));
+        assert!(matches!(
+            ldlt.solve(&mut [1.0, 2.0, 3.0]),
+            Err(LinError::Dimension(_))
+        ));
+    }
+
+    #[test]
+    fn handles_n1_and_rejects_zero_pivot_or_singular() {
+        // n = 1
+        let ldlt1 = Ldlt::factorize(1, &[0, 1], &[0], &[5.0], None).unwrap();
+        let mut b1 = [10.0];
+        ldlt1.solve(&mut b1).unwrap();
+        assert!((b1[0] - 2.0).abs() < 1e-12);
+
+        // Zero diagonal pivot [[0, 0], [0, 1]]
+        assert!(matches!(
+            Ldlt::factorize(2, &[0, 1, 2], &[0, 1], &[0.0, 1.0], None),
+            Err(LinError::Dense(_))
+        ));
+
+        // Singular matrix [[1, 1], [1, 1]] -> second pivot becomes 0
+        assert!(matches!(
+            Ldlt::factorize(2, &[0, 2, 3], &[0, 1, 1], &[1.0, 1.0, 1.0], None),
+            Err(LinError::Dense(_))
+        ));
+
+        // Coupled NaN off-diagonal triggers non-finite error during elimination
+        assert!(matches!(
+            Ldlt::factorize(2, &[0, 2, 3], &[0, 1, 1], &[2.0, f64::NAN, 2.0], None),
+            Err(LinError::Dense(_))
+        ));
     }
 }

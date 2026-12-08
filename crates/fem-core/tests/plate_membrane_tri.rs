@@ -343,6 +343,7 @@ fn tri_rigid_body_rotation_zero_internal_force() {
 // 5–7. 简支方板 / 对称 / 悬臂
 // ======================================================================
 
+#[allow(dead_code)]
 struct Mesh {
     model: Model,
 }

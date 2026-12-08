@@ -6,7 +6,6 @@
 //!
 //! 本项目曾因此漏掉一个 3D 框架单元的真实缺陷（最小特征值 -6.9e8）。
 
-use fem_core::analysis::Loads;
 use fem_core::bench;
 use fem_core::element::continuum::{Hex8, Quad4};
 use fem_core::element::shell4::Shell4;

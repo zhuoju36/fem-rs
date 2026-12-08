@@ -708,3 +708,67 @@ fn write_json_line<W: Write>(writer: &mut W, value: &SidecarResponse) -> std::io
     writer.write_all(b"\n")?;
     writer.flush()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn available_threads_is_at_least_one() {
+        assert!(available_threads() >= 1);
+    }
+
+    #[test]
+    fn serve_ndjson_stops_on_shutdown_and_skips_blank_lines() {
+        let input = "\n   \n{\"type\":\"ping\",\"id\":\"p1\"}\n{\"type\":\"shutdown\",\"id\":\"s1\"}\n{\"type\":\"ping\",\"id\":\"ignored\"}\n";
+        let mut out = Vec::new();
+        serve_ndjson(Cursor::new(input.as_bytes()), &mut out).unwrap();
+
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0]["type"], "ready");
+        assert_eq!(lines[0]["protocolVersion"], PROTOCOL_VERSION);
+        assert_eq!(lines[1]["type"], "pong");
+        assert_eq!(lines[1]["id"], "p1");
+        assert_eq!(lines[2]["type"], "bye");
+        assert_eq!(lines[2]["id"], "s1");
+    }
+
+    #[test]
+    fn build_loads_accumulates_duplicate_dof_entries() {
+        let loads = build_loads(&[
+            LoadSpec { node: 2, dof: 0, value: 400.0 },
+            LoadSpec { node: 2, dof: 0, value: 600.0 },
+            LoadSpec { node: 3, dof: 1, value: -50.0 },
+        ]);
+        assert_eq!(loads.get(&(2, 0)).copied(), Some(1000.0));
+        assert_eq!(loads.get(&(3, 1)).copied(), Some(-50.0));
+    }
+
+    #[test]
+    fn handle_line_rejects_unknown_tag_and_invalid_ndf_gt_6() {
+        let (resp_unknown, exit_u) = handle_line("{\"type\":\"unknown\"}");
+        assert!(!exit_u);
+        match resp_unknown {
+            SidecarResponse::Error { code, .. } => assert_eq!(code, "invalid_json"),
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        let (resp_ndf7, exit_7) = handle_line(
+            "{\"type\":\"solve\",\"id\":\"ndf7\",\"model\":{\"ndf\":7,\"nodes\":[]}}",
+        );
+        assert!(!exit_7);
+        match resp_ndf7 {
+            SidecarResponse::Error { code, id, .. } => {
+                assert_eq!(id.as_deref(), Some("ndf7"));
+                assert_eq!(code, "invalid_model");
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+    }
+}
