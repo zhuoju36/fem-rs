@@ -125,8 +125,8 @@
 //! ```
 //!
 //! 单元分布荷载的等效节点力 `f_equiv` 不参与反力平衡（它已在 `f_int` 里扣过
-//! 一次）；自重按 `f_applied` 计（与线性路径同口径）。弹簧支座 / MPC 在 v1
-//! 显式拒绝（§5），所以不会出现弹簧反力项。
+//! 一次）；自重按 `f_applied` 计（与线性路径同口径）；若模型含弹簧支座或 MPC，
+//! 按与静力分析一致的支座/传递口径计入反力（见 §5）。
 //!
 //! # 5. 已知局限（显式不做，遇到即报错，绝不静默降级）
 //!
@@ -280,7 +280,7 @@ pub struct StagedNonlinearResult {
 /// * `INVALID_MODEL`：阶段为空、选项非法（`substeps == 0` 等）、活动集收缩
 ///   （拆除/钝化）、同 id 单元结点不一致、荷载施加在无效自由度上、某阶段
 ///   不可平衡（全约束但有外荷载）、含**非零指定位移**（支座移动）；
-/// * `NOT_IMPLEMENTED`：含壳/实体/`Link`/MPC/节点弹簧等不支持阶段化的对象；
+/// * `NOT_IMPLEMENTED`：含共旋壳/纯板/纯膜/实体等不支持阶段化的对象；
 /// * `MATRIX_SINGULAR` / `LINEAR_ALGEBRA`：切线矩阵奇异（结构失稳等）；
 /// * 不收敛（迭代超限且折半耗尽）报 `INVALID_MODEL`，消息给出阶段号与载荷因子。
 pub fn solve_staged_nonlinear(
@@ -661,26 +661,27 @@ fn check_stage_capabilities(m: &Model, k: usize) -> Result<()> {
     Ok(())
 }
 
-/// 活动集**单调增长**校验：上一阶段的单元必须全部出现在本阶段，且同 id 单元
-/// 引用相同结点（v1 只允许"新增单元"）。
+/// 活动集**单调增长**校验：上一阶段的单元、支座约束、节点弹簧与 MPC 必须全部保留在本阶段
+/// （v1 只允许"新增"，不支持拆除/钝化或篡改已有边界条件）。
 fn check_monotone_growth(stages: &[StagedNonlinearStage<'_>]) -> Result<()> {
-    let mut prev: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut prev_elems: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut prev_model: Option<&Model> = None;
     for (k, st) in stages.iter().enumerate() {
         let m = st.model;
-        let mut cur: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut cur_elems: HashMap<u32, Vec<u32>> = HashMap::new();
         for el in &m.elements {
             let id = el.id();
             let mut ids = Vec::new();
             el.node_ids(&mut ids);
-            if cur.insert(id, ids).is_some() {
+            if cur_elems.insert(id, ids).is_some() {
                 return Err(FemError::Invalid(format!(
                     "施工阶段 {}: 单元 id {id} 在同一阶段模型里重复",
                     k + 1
                 )));
             }
         }
-        for (id, pids) in &prev {
-            match cur.get(id) {
+        for (id, pids) in &prev_elems {
+            match cur_elems.get(id) {
                 None => {
                     return Err(FemError::Invalid(format!(
                         "施工阶段 {}: 上一阶段的单元 id {id} 在本阶段消失了。\
@@ -701,7 +702,62 @@ fn check_monotone_growth(stages: &[StagedNonlinearStage<'_>]) -> Result<()> {
                 Some(_) => {}
             }
         }
-        prev = cur;
+        if let Some(pm) = prev_model {
+            let nn = m.n_nodes();
+            let ndf = m.ndf;
+            for pos in 0..nn {
+                for comp in 0..ndf {
+                    if let Some(vp) = pm.constraint_value(pos, comp) {
+                        match m.constraint_value(pos, comp) {
+                            None => {
+                                return Err(FemError::Invalid(format!(
+                                    "施工阶段 {}: 节点下标 {pos} 分量 {comp} 上一阶段的支座约束在本阶段消失了（不支持拆除支座）",
+                                    k + 1
+                                )));
+                            }
+                            Some(vc) if (vc - vp).abs() > 1e-12 * (1.0 + vp.abs()) => {
+                                return Err(FemError::Invalid(format!(
+                                    "施工阶段 {}: 节点下标 {pos} 分量 {comp} 约束值从 {vp} 变为 {vc}（不支持变更已有支座约束）",
+                                    k + 1
+                                )));
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                    let kp = pm.spring_stiffness(pos, comp);
+                    if kp > 0.0 {
+                        let kc = m.spring_stiffness(pos, comp);
+                        if kc < kp {
+                            return Err(FemError::Invalid(format!(
+                                "施工阶段 {}: 节点下标 {pos} 分量 {comp} 弹簧刚度从 {kp} 减小为 {kc}（不支持拆除或削弱弹簧）",
+                                k + 1
+                            )));
+                        }
+                    }
+                }
+            }
+            for pm_mpc in &pm.mpcs {
+                match m.mpcs.iter().find(|cm| cm.slave == pm_mpc.slave) {
+                    None => {
+                        return Err(FemError::Invalid(format!(
+                            "施工阶段 {}: 从自由度 {} 上的 MPC 在本阶段消失了（不支持拆除 MPC）",
+                            k + 1,
+                            pm_mpc.slave
+                        )));
+                    }
+                    Some(cm) if cm != pm_mpc => {
+                        return Err(FemError::Invalid(format!(
+                            "施工阶段 {}: 从自由度 {} 上的 MPC 定义与上一阶段不一致（不支持修改已有 MPC）",
+                            k + 1,
+                            pm_mpc.slave
+                        )));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        prev_elems = cur_elems;
+        prev_model = Some(m);
     }
     Ok(())
 }

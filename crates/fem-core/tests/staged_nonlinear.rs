@@ -1645,16 +1645,13 @@ fn staged_error_paths_validation_and_cutbacks() {
     );
 }
 
-/// 探针：跨阶段删除或修改弹簧 / MPC / 支座约束时 `check_monotone_growth` 的真实行为。
-///
-/// 当前源码 `staged.rs::check_monotone_growth` 只校验单元 id 与节点 id 单调增长，
-/// **未校验**跨阶段弹簧、MPC 或位移支座的移除/突变。本测试如实记录当前行为
-/// （不留失败断言破坏 CI）。
+/// 跨阶段删除弹簧 / MPC / 支座约束均应被 `check_monotone_growth` 显式拒绝。
 #[test]
 fn staged_probe_cross_stage_removal_of_spring_mpc_support() {
+    use fem_core::error::FemError;
     use fem_core::model::DofRef;
 
-    // A) 跨阶段移除弹簧
+    // A) 跨阶段移除弹簧 → 拒绝
     let make_spring = |with_spring: bool| {
         let mut m = Model::new(1);
         m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
@@ -1671,20 +1668,18 @@ fn staged_probe_cross_stage_removal_of_spring_mpc_support() {
     let s2 = make_spring(false);
     let mut l1 = Loads::new();
     l1.insert((2, 0), 100e3);
-    // BUG: staged.rs check_monotone_growth does not reject removing a spring across stages.
-    let spring_res = solve_staged_nonlinear(
+    let err_spring = solve_staged_nonlinear(
         &[
             StagedNonlinearStage { model: &s1, loads: &l1, gravity: 0.0 },
             StagedNonlinearStage { model: &s2, loads: &Loads::new(), gravity: 0.0 },
         ],
         &opts(20, 1e-10, 1),
-    );
-    assert!(
-        spring_res.is_ok(),
-        "探针：若源码已修复为拒绝移除弹簧，请更新为 assert!(is_err)"
-    );
+    )
+    .unwrap_err();
+    assert!(matches!(err_spring, FemError::Invalid(_)), "spring removal: {err_spring}");
+    assert!(err_spring.to_string().contains("弹簧"), "{err_spring}");
 
-    // B) 跨阶段移除 MPC
+    // B) 跨阶段移除 MPC → 拒绝
     let make_mpc = |with_mpc: bool| {
         let mut m = Model::new(1);
         m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
@@ -1703,17 +1698,18 @@ fn staged_probe_cross_stage_removal_of_spring_mpc_support() {
     };
     let m1 = make_mpc(true);
     let m2 = make_mpc(false);
-    // BUG: staged.rs check_monotone_growth does not reject removing/mutating MPCs across stages.
-    let mpc_res = solve_staged_nonlinear(
+    let err_mpc = solve_staged_nonlinear(
         &[
             StagedNonlinearStage { model: &m1, loads: &l1, gravity: 0.0 },
             StagedNonlinearStage { model: &m2, loads: &Loads::new(), gravity: 0.0 },
         ],
         &opts(20, 1e-10, 1),
-    );
-    assert!(mpc_res.is_ok(), "探针：若源码已修复为拒绝移除 MPC，请更新为 assert!(is_err)");
+    )
+    .unwrap_err();
+    assert!(matches!(err_mpc, FemError::Invalid(_)), "MPC removal: {err_mpc}");
+    assert!(err_mpc.to_string().contains("MPC"), "{err_mpc}");
 
-    // C) 跨阶段移除支座约束（fix）
+    // C) 跨阶段移除支座约束（fix）→ 拒绝
     let make_sup = |extra_fix: bool| {
         let mut m = Model::new(3);
         m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
@@ -1734,14 +1730,15 @@ fn staged_probe_cross_stage_removal_of_spring_mpc_support() {
     };
     let sup1 = make_sup(true);
     let sup2 = make_sup(false);
-    // BUG: staged.rs check_monotone_growth does not reject removing/mutating supports across stages.
-    let sup_res = solve_staged_nonlinear(
+    let err_sup = solve_staged_nonlinear(
         &[
             StagedNonlinearStage { model: &sup1, loads: &Loads::new(), gravity: 0.0 },
             StagedNonlinearStage { model: &sup2, loads: &Loads::new(), gravity: 0.0 },
         ],
         &opts(20, 1e-10, 1),
-    );
-    assert!(sup_res.is_ok(), "探针：若源码已修复为拒绝移除支座，请更新为 assert!(is_err)");
+    )
+    .unwrap_err();
+    assert!(matches!(err_sup, FemError::Invalid(_)), "support removal: {err_sup}");
+    assert!(err_sup.to_string().contains("支座约束"), "{err_sup}");
 }
 
