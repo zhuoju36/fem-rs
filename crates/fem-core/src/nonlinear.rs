@@ -349,6 +349,11 @@ pub(crate) fn external_load(model: &Model, loads: &crate::analysis::Loads) -> Re
                 model.ndf
             )));
         }
+        if !v.is_finite() {
+            return Err(FemError::Invalid(format!(
+                "节点 {node} 分量 {comp} 荷载值必须有限（收到 {v}）"
+            )));
+        }
         applied[model.dof_index(pos, comp)] += v;
     }
     // 分布荷载的等效节点力（与位移无关，常数）
@@ -859,6 +864,11 @@ fn solve_static_nonlinear_impl(
             // 没有这条地板时，`tol` 一收紧（或载荷步一变小）求解器就会在噪声
             // 上反复"不收敛 → 折半 → 更不收敛"，最终在载荷因子 0 处假失败。
             let tol_abs = opts.tol * fscale.max(f_ref * 1e-12);
+            if !rnorm.is_finite() || !tol_abs.is_finite() {
+                return Err(FemError::Invalid(format!(
+                    "非线性残差非有限（rnorm={rnorm}, tol_abs={tol_abs}）"
+                )));
+            }
             if rnorm <= tol_abs.max(sys.noise) {
                 converged = true;
                 break;

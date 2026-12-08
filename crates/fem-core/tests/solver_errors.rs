@@ -75,25 +75,15 @@ fn nonlinear_probe_non_finite_nodal_loads() {
         m
     };
 
-    // NaN 荷载
-    let m_nan = make_bar();
-    let mut l_nan = Loads::new();
-    l_nan.insert((2, 0), f64::NAN);
-    // BUG: nonlinear.rs external_load does not validate load finiteness; NaN falls through to cutback exhaustion.
-    let res_nan = solve_static_nonlinear(&m_nan, &l_nan, &nl_opts(1, 10));
-    assert!(res_nan.is_err(), "NaN 荷载应失败，当前返回 {res_nan:?}");
-
-    // Inf 荷载
-    let m_inf = make_bar();
-    let mut l_inf = Loads::new();
-    l_inf.insert((2, 0), f64::INFINITY);
-    // BUG: nonlinear.rs:862 evaluates `rnorm <= tol_abs` as `Inf <= Inf` == true, returning Ok with 0 iterations!
-    let res_inf = solve_static_nonlinear(&m_inf, &l_inf, &nl_opts(1, 10));
-    println!("Inf load probe result: {:?}", res_inf.as_ref().map(|r| (r.converged, r.total_iterations, r.reactions.clone())));
-    assert!(
-        res_inf.is_ok(),
-        "探针：若源码已修复为入口拒绝 Inf 荷载，请更新为 assert!(is_err)"
-    );
+    // NaN / Inf / -Inf 荷载应在入口直接返回 Invalid
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let m_bad = make_bar();
+        let mut l_bad = Loads::new();
+        l_bad.insert((2, 0), bad);
+        let err = solve_static_nonlinear(&m_bad, &l_bad, &nl_opts(1, 10)).unwrap_err();
+        assert!(matches!(err, FemError::Invalid(_)), "load({bad}): {err}");
+        assert_eq!(err.code(), "INVALID_MODEL");
+    }
 }
 
 #[test]
