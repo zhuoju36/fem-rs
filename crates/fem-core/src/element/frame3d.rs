@@ -1742,6 +1742,12 @@ impl Element for Frame3D {
     /// [`Model::add_element`](crate::model::Model::add_element) 就会报
     /// `INVALID_MODEL`（不必等到求解）。
     fn validate_model(&self, _model: &crate::model::Model) -> Result<()> {
+        super::validate_positive("frame3d", self.id, "E", self.e)?;
+        super::validate_poisson("frame3d", self.id, self.nu)?;
+        super::validate_positive("frame3d", self.id, "A", self.a)?;
+        super::validate_positive("frame3d", self.id, "Iy", self.iy)?;
+        super::validate_positive("frame3d", self.id, "Iz", self.iz)?;
+        super::validate_positive("frame3d", self.id, "J", self.j)?;
         self.check_release_mechanism()
     }
 

@@ -608,3 +608,21 @@ pub trait Element: std::fmt::Debug {
         Ok(ctx.local_u())
     }
 }
+
+pub(crate) fn validate_positive(label: &str, id: u32, field: &str, value: f64) -> Result<()> {
+    if !value.is_finite() || value <= 0.0 {
+        return Err(FemError::Invalid(format!(
+            "{label} {id} 的参数 {field} 必须为正的有限值（实际 {value}）"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_poisson(label: &str, id: u32, nu: f64) -> Result<()> {
+    if !nu.is_finite() || nu <= -1.0 || nu >= 0.5 {
+        return Err(FemError::Invalid(format!(
+            "{label} {id} 的泊松比 ν 必须在 (-1, 0.5) 内（实际 {nu}）"
+        )));
+    }
+    Ok(())
+}

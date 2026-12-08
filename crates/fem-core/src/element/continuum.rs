@@ -419,6 +419,12 @@ impl Element for Quad4 {
         &[0, 1]
     }
 
+    fn validate_model(&self, _model: &crate::model::Model) -> Result<()> {
+        super::validate_positive("quad4", self.id, "E", self.e)?;
+        super::validate_poisson("quad4", self.id, self.nu)?;
+        super::validate_positive("quad4", self.id, "t", self.thickness)
+    }
+
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
         let d = d_plane(self.e, self.nu, self.plane);
         let n = 8;
@@ -571,6 +577,12 @@ impl Element for Tri3 {
 
     fn comps(&self) -> &[usize] {
         &[0, 1]
+    }
+
+    fn validate_model(&self, _model: &crate::model::Model) -> Result<()> {
+        super::validate_positive("tri3", self.id, "E", self.e)?;
+        super::validate_poisson("tri3", self.id, self.nu)?;
+        super::validate_positive("tri3", self.id, "t", self.thickness)
     }
 
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
@@ -915,6 +927,8 @@ impl Element for Hex8 {
     /// `ndf = 4/5` 无法表达实体（3 平动）或实体-框架混合（6 分量）的自由度
     /// 语义，`comps = [0,1,2]` 不会越界却会静默算错，因此在建模期显式拒绝。
     fn validate_model(&self, model: &crate::model::Model) -> Result<()> {
+        super::validate_positive("hex8", self.id, "E", self.e)?;
+        super::validate_poisson("hex8", self.id, self.nu)?;
         if !matches!(model.ndf, 3 | 6) {
             return Err(FemError::Invalid(format!(
                 "hex8 {} 需要模型 ndf = 3（纯实体，每结点 u,v,w）或 6（实体与框架/壳\
@@ -1272,6 +1286,8 @@ impl Element for Tet4 {
 
     /// 实体单元只接受 `ndf = 3` 或 `ndf = 6`，否则 `INVALID_MODEL` 点名单元与 ndf。
     fn validate_model(&self, model: &crate::model::Model) -> Result<()> {
+        super::validate_positive("tet4", self.id, "E", self.e)?;
+        super::validate_poisson("tet4", self.id, self.nu)?;
         if !matches!(model.ndf, 3 | 6) {
             return Err(FemError::Invalid(format!(
                 "tet4 {} 需要模型 ndf = 3（纯实体，每结点 u,v,w）或 6（实体与框架/壳\

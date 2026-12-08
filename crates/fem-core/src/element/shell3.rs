@@ -1285,6 +1285,9 @@ impl Element for Shell3 {
     /// 三角形恒为平面，因此没有四边形"翘曲面拒绝"的对应检查；退化几何
     /// （零面积）由 `local_frame` 显式拒绝。完整三角壳不做任何检查。
     fn validate_model(&self, model: &crate::model::Model) -> Result<()> {
+        super::validate_positive(self.behavior.label(), self.id, "E", self.e)?;
+        super::validate_poisson(self.behavior.label(), self.id, self.nu)?;
+        super::validate_positive(self.behavior.label(), self.id, "t", self.thickness)?;
         if !self.behavior.is_pure() {
             return Ok(());
         }

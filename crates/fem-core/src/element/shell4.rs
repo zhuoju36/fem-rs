@@ -21,8 +21,7 @@
 //! 翘曲越大，这个近似越差；需要严格曲面壳时应让网格跟随曲面（细分），
 //! 而不是指望单个翘曲单元。约束见 bio 仓 `docs/adr/0021-sign-conventions.md` §5.2。
 //!
-//! 已知不拦的退化：`p1,p2,p3` 恰好三点共线（数学上对角线叉积仍非零）；
-//! 只拒「1-2 边长≈0」与「对角线叉积≈0」。
+//! 退化拒绝：「1-2 边长≈0」、「对角线叉积≈0」以及任意三点共线/零长边（`local_xy`）。
 
 //! ## 为什么用 MITC4 而不是普通 Q4 板
 //!
@@ -885,6 +884,30 @@ impl Shell4 {
         let e2 = cross(e3, e1);
         let l2 = norm(e2);
         let e2 = [e2[0] / l2, e2[1] / l2, e2[2] / l2];
+        // 拒绝任意相邻三点共线或零长度边（如 p1, p2, p3 共线形成退化三角形）
+        for i in 0..4 {
+            let q0 = p[i];
+            let q1 = p[(i + 1) % 4];
+            let q2 = p[(i + 2) % 4];
+            let a = [
+                e1[0] * (q1[0] - q0[0]) + e1[1] * (q1[1] - q0[1]) + e1[2] * (q1[2] - q0[2]),
+                e2[0] * (q1[0] - q0[0]) + e2[1] * (q1[1] - q0[1]) + e2[2] * (q1[2] - q0[2]),
+            ];
+            let b = [
+                e1[0] * (q2[0] - q1[0]) + e1[1] * (q2[1] - q1[1]) + e1[2] * (q2[2] - q1[2]),
+                e2[0] * (q2[0] - q1[0]) + e2[1] * (q2[1] - q1[1]) + e2[2] * (q2[2] - q1[2]),
+            ];
+            let l_a = (a[0] * a[0] + a[1] * a[1]).sqrt();
+            let l_b = (b[0] * b[0] + b[1] * b[1]).sqrt();
+            let area2 = (a[0] * b[1] - a[1] * b[0]).abs();
+            if l_a < 1e-300 || l_b < 1e-300 || area2 <= 1e-12 * l_a * l_b {
+                return Err(FemError::DegenerateElement(format!(
+                    "shell4 {} 存在零长度边或三点共线（顶点 {} 退化）",
+                    self.id,
+                    (i + 1) % 4 + 1
+                )));
+            }
+        }
         Ok((p[0], [e1, e2, e3]))
     }
 
@@ -1389,6 +1412,9 @@ impl Element for Shell4 {
     ///
     /// 完整壳不做任何检查（既有行为逐位不变）。
     fn validate_model(&self, model: &crate::model::Model) -> Result<()> {
+        super::validate_positive(self.behavior.label(), self.id, "E", self.e)?;
+        super::validate_poisson(self.behavior.label(), self.id, self.nu)?;
+        super::validate_positive(self.behavior.label(), self.id, "t", self.thickness)?;
         if !self.behavior.is_pure() {
             return Ok(());
         }

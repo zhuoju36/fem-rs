@@ -175,6 +175,8 @@ impl Truss {
     ///
     /// 返回 [`FemError::Invalid`]（错误码 `INVALID_MODEL`），消息里给出正确用法。
     pub fn validate(&self) -> Result<()> {
+        super::validate_positive("truss", self.id, "E", self.e)?;
+        super::validate_positive("truss", self.id, "A", self.a)?;
         let ndim = self.comps.len();
         if !(1..=3).contains(&ndim) {
             return Err(FemError::Invalid(format!(
@@ -290,6 +292,11 @@ impl Element for Truss {
 
     fn comps(&self) -> &[usize] {
         &self.comps
+    }
+
+    fn validate_model(&self, _model: &crate::model::Model) -> Result<()> {
+        super::validate_positive("truss", self.id, "E", self.e)?;
+        super::validate_positive("truss", self.id, "A", self.a)
     }
 
     /// 支持施工阶段（单元出生 / 安装构形）语义，见

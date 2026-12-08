@@ -675,6 +675,9 @@ impl Element for Frame2D {
     /// 平面框架要求 `ndf == 3` 且模型几何为 2D（`dim = 2`）；见
     /// [`check_plane_frame_ndf`] 的兼容说明。
     fn validate_model(&self, model: &Model) -> Result<()> {
+        super::validate_positive("frame2d", self.id, "E", self.e)?;
+        super::validate_positive("frame2d", self.id, "A", self.a)?;
+        super::validate_positive("frame2d", self.id, "I", self.i)?;
         check_plane_frame_ndf("frame2d", self.id, model)
     }
 

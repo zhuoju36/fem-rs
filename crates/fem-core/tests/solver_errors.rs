@@ -222,22 +222,18 @@ fn probe_material_section_and_shell4_three_collinear_validation() {
     assert!(solve_static_nonlinear(&make_cable(0.0, 0.01), &cl, &nl_opts(1, 10)).is_err());
     assert!(solve_static_nonlinear(&make_cable(200e9, -0.01), &cl, &nl_opts(1, 10)).is_err());
 
-    // 3) 探针：Truss / Frame2D / Shell4 / Quad4 / Tet4 对 E<=0, A<=0, t<=0, nu 越界的校验现状
-    // BUG: Truss::new, Frame2D::new, Shell4::new, Quad4::new, Tet4::new do not validate E<=0, A<=0, t<=0, or nu out of (-1, 0.5).
+    // 3) Truss / Frame2D / Shell4 / Quad4 / Tet4 对 E<=0, A<=0, t<=0, nu 越界的建模期校验
     let mut m_truss_bad = Model::new(3);
     m_truss_bad.add_node(1, [0.0, 0.0, 0.0]).unwrap();
     m_truss_bad.add_node(2, [1.0, 0.0, 0.0]).unwrap();
-    m_truss_bad.fix(1, &[0, 1, 2]).unwrap();
-    m_truss_bad.fix(2, &[1, 2]).unwrap();
     let add_bad_truss = m_truss_bad.add_element(Box::new(Truss::new(1, [1, 2], -200e9, -0.01, 3)));
-    assert!(add_bad_truss.is_ok(), "探针：若 Truss 已增加参数校验，请更新断言");
+    assert!(matches!(add_bad_truss, Err(FemError::Invalid(_))), "Truss bad params: {add_bad_truss:?}");
 
     let mut m_f2_bad = Model::new(3);
     m_f2_bad.add_node(1, [0.0, 0.0, 0.0]).unwrap();
     m_f2_bad.add_node(2, [1.0, 0.0, 0.0]).unwrap();
-    m_f2_bad.fix(1, &[0, 1, 2]).unwrap();
     let add_bad_f2 = m_f2_bad.add_element(Box::new(Frame2D::new(1, [1, 2], 0.0, 0.0, 0.0)));
-    assert!(add_bad_f2.is_ok(), "探针：若 Frame2D 已增加参数校验，请更新断言");
+    assert!(matches!(add_bad_f2, Err(FemError::Invalid(_))), "Frame2D bad params: {add_bad_f2:?}");
 
     let mut m_sh_bad = Model::new(6);
     for (i, p) in [
@@ -252,7 +248,7 @@ fn probe_material_section_and_shell4_three_collinear_validation() {
         m_sh_bad.add_node(i as u32 + 1, *p).unwrap();
     }
     let add_bad_sh = m_sh_bad.add_element(Box::new(Shell4::new(1, [1, 2, 3, 4], 200e9, 0.8, -0.1)));
-    assert!(add_bad_sh.is_ok(), "探针：若 Shell4 已增加参数校验，请更新断言");
+    assert!(matches!(add_bad_sh, Err(FemError::Invalid(_))), "Shell4 bad params: {add_bad_sh:?}");
 
     let mut m_q4_bad = Model::new(2);
     for (i, p) in [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]]
@@ -269,7 +265,7 @@ fn probe_material_section_and_shell4_three_collinear_validation() {
         0.0,
         PlaneKind::Strain,
     )));
-    assert!(add_bad_q4.is_ok(), "探针：若 Quad4 已增加参数校验，请更新断言");
+    assert!(matches!(add_bad_q4, Err(FemError::Invalid(_))), "Quad4 bad params: {add_bad_q4:?}");
 
     let mut m_tet_bad = Model::new(3);
     for (i, p) in [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
@@ -279,10 +275,9 @@ fn probe_material_section_and_shell4_three_collinear_validation() {
         m_tet_bad.add_node(i as u32 + 1, *p).unwrap();
     }
     let add_bad_tet = m_tet_bad.add_element(Box::new(Tet4::new(1, [1, 2, 3, 4], -1.0, 1.2)));
-    assert!(add_bad_tet.is_ok(), "探针：若 Tet4 已增加参数校验，请更新断言");
+    assert!(matches!(add_bad_tet, Err(FemError::Invalid(_))), "Tet4 bad params: {add_bad_tet:?}");
 
-    // 4) 探针：Shell4 恰好三点共线（p1, p2, p3 共线，p4 在外侧形成退化三角形）
-    // 见 shell4.rs:24 文档说明："已知不拦的退化：p1,p2,p3 恰好三点共线"
+    // 4) Shell4 恰好三点共线（p1, p2, p3 共线，p4 在外侧形成退化三角形）→ DegenerateElement
     let mut m_col3 = Model::new(6);
     m_col3.add_node(1, [0.0, 0.0, 0.0]).unwrap();
     m_col3.add_node(2, [0.5, 0.0, 0.0]).unwrap();
@@ -294,13 +289,8 @@ fn probe_material_section_and_shell4_three_collinear_validation() {
     m_col3
         .add_element(Box::new(Shell4::new(1, [1, 2, 3, 4], 200e9, 0.3, 0.1)))
         .unwrap();
-    let res_col3 = solve_linear(&m_col3, &Loads::new());
-    println!("Shell4 3-collinear probe: {:?}", res_col3.as_ref().err());
-    // BUG: Shell4 allows 3 collinear vertices (p1, p2, p3) at Gauss points / local_frame if diagonal cross product is nonzero.
-    assert!(
-        res_col3.is_ok(),
-        "探针：若 Shell4 已拦截三点共线退化，请更新为 assert!(is_err)"
-    );
+    let res_col3 = solve_linear(&m_col3, &Loads::new()).unwrap_err();
+    assert!(matches!(res_col3, FemError::DegenerateElement(_)), "Shell4 3-collinear: {res_col3}");
 }
 
 #[test]
