@@ -13,6 +13,18 @@ pub fn solve_dense(a: &[f64], n: usize, b: &mut [f64]) -> Result<(), String> {
     if n == 0 {
         return Ok(());
     }
+    let mut row_scale = vec![0.0f64; n];
+    for i in 0..n {
+        let mut s = 0.0f64;
+        for j in 0..n {
+            let v = a[i * n + j];
+            if !v.is_finite() {
+                return Err(format!("solve_dense: 矩阵元素非有限值 ({v})"));
+            }
+            s = s.max(v.abs());
+        }
+        row_scale[i] = s;
+    }
     let mut m = a.to_vec();
     let mut x = b.to_vec();
 
@@ -27,7 +39,8 @@ pub fn solve_dense(a: &[f64], n: usize, b: &mut [f64]) -> Result<(), String> {
                 piv = i;
             }
         }
-        if best < 1e-300 {
+        let thresh = (row_scale[piv] * 1e-13).max(1e-300);
+        if !best.is_finite() || best <= thresh {
             return Err("solve_dense: 矩阵奇异（主元为 0）".to_string());
         }
         if piv != k {
@@ -35,6 +48,7 @@ pub fn solve_dense(a: &[f64], n: usize, b: &mut [f64]) -> Result<(), String> {
                 m.swap(k * n + j, piv * n + j);
             }
             x.swap(k, piv);
+            row_scale.swap(k, piv);
         }
         let akk = m[k * n + k];
         for i in (k + 1)..n {
@@ -168,16 +182,11 @@ mod tests {
         let mut b3_exact = [1.0, 2.0, 1.0];
         assert!(solve_dense(&a_exact_dep, 3, &mut b3_exact).is_err());
 
-        // 探针：3x3 线性相关（第 3 行 = 第 1 行 + 第 2 行，非 2 的幂次比值）。
-        // BUG: linalg.rs:30 uses an absolute pivot threshold of `1e-300` without relative scaling;
-        // floating-point rounding ~1e-16 passes `best < 1e-300` and returns Ok with huge garbage values.
+        // 3x3 线性相关（第 3 行 = 第 1 行 + 第 2 行，非 2 的幂次比值）：按行相对主元阈值应判为奇异
         let a_dep = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 5.0, 7.0, 9.0];
         let mut b3 = [1.0, 2.0, 3.0];
-        let probe_dep = solve_dense(&a_dep, 3, &mut b3);
-        assert!(
-            probe_dep.is_ok(),
-            "探针：若 linalg.rs 已改为相对主元阈值，请更新为 assert!(is_err)"
-        );
+        let err_dep = solve_dense(&a_dep, 3, &mut b3).unwrap_err();
+        assert!(err_dep.contains("奇异"), "{err_dep}");
 
         // 低于阈值 1e-300 的微主元也判定奇异
         let a_tiny = [1e-305, 0.0, 0.0, 1.0];
