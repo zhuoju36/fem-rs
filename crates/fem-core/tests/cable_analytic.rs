@@ -202,7 +202,10 @@ fn cable_switch_point_matches_zero_force_with_parallel_spring() {
     let (u, n_c, _r) = solve_at(p_near);
     let n_expected = ea_c * (p_near - p_switch) / (ea_c + ea_s);
     let u_expected = (p_near + ea_c * eps0) * l / (ea_c + ea_s);
-    assert!(n_c > 0.0 && n_c < 1.0, "接近切换点时索力应为正的小量：{n_c}");
+    assert!(
+        n_c > 0.0 && n_c < 1.0,
+        "接近切换点时索力应为正的小量：{n_c}"
+    );
     assert!(
         (n_c - n_expected).abs() <= 1e-9 * p_switch.abs(),
         "切换点附近的索力应与解析相差 ≤ 1e-9·|P_switch|：{n_c} vs {n_expected}"
@@ -264,7 +267,7 @@ fn cable_stiffness_switch_is_exactly_at_zero_force() {
     m.fix(1, &[0]).unwrap();
 
     let u_star = eps0 * l; // N = 0 的位移（εm = 0）
-    // 切换点本身：R ≡ 0（松弛）
+                           // 切换点本身：R ≡ 0（松弛）
     m.set_constraint(2, 0, u_star).unwrap();
     let r = solve_static_nonlinear(&m, &Loads::new(), &opts(1)).unwrap();
     assert_eq!(r.reactions[dof(&m, 2, 0)], 0.0, "u* 处反力精确为 0");
@@ -321,7 +324,12 @@ fn cable_large_displacement_matches_closed_form() {
     assert_rel(ry, n_expected * ny, 1e-12, "R_y = N·δ/l");
     assert_rel(rx, n_expected * nx, 1e-12, "R_x = N·L₀/l");
     let n_solver = (rx * rx + ry * ry).sqrt();
-    assert_rel(n_solver, n_expected, 1e-12, "|R| = N = EA(√(L₀²+δ²)/L₀ − 1)");
+    assert_rel(
+        n_solver,
+        n_expected,
+        1e-12,
+        "|R| = N = EA(√(L₀²+δ²)/L₀ − 1)",
+    );
 
     // 一致切线（含几何刚度）对中心差分
     let coords = [[0.0, 0.0, 0.0], [l0, 0.0, 0.0]];

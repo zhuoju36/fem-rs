@@ -813,11 +813,11 @@ fn influence_lines_with_mpc_match_analytic() {
 
     // 单位荷载在结点 2（从自由度）或结点 3（主自由度）时 Tᵀf = 1，
     // 于是 u2 = u3 = 1/k1、R1 = −1、杆 1 端力 local[0] = −N = −1。
-    for kk in 0..2 {
-        assert_rel(line.values[kk][0], 1.0 / k1, 1e-12, "u2");
-        assert_rel(line.values[kk][1], 1.0 / k1, 1e-12, "u3");
-        assert_rel(line.values[kk][2], -1.0, 1e-12, "R1 = −1");
-        assert_rel(line.values[kk][3], -1.0, 1e-12, "杆端力 local[0] = −1");
+    for vals in line.values.iter().take(2) {
+        assert_rel(vals[0], 1.0 / k1, 1e-12, "u2");
+        assert_rel(vals[1], 1.0 / k1, 1e-12, "u3");
+        assert_rel(vals[2], -1.0, 1e-12, "R1 = −1");
+        assert_rel(vals[3], -1.0, 1e-12, "杆端力 local[0] = −1");
     }
 
     // 与逐次 solve_linear_with 一致（从自由度上加载也要被接受并正确凝聚）。

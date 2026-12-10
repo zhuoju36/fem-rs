@@ -90,8 +90,7 @@ impl Ldlt {
         for j in 0..n {
             // ereach：L 第 j 行涉及的列 k（< j），沿消去树向上
             stack.clear();
-            for p in arow[j]..arow[j + 1] {
-                let i = acol[p];
+            for &i in &acol[arow[j]..arow[j + 1]] {
                 if i >= j {
                     break;
                 }
@@ -218,8 +217,7 @@ fn build_lower_csr(
     // 若 nr < nc 则按对称性交换位置。
     let mut arow = vec![0usize; n + 1];
     for c in 0..n {
-        for p in col_ptr[c]..col_ptr[c + 1] {
-            let r = row_idx[p];
+        for &r in &row_idx[col_ptr[c]..col_ptr[c + 1]] {
             if r < c {
                 continue;
             }
@@ -236,8 +234,8 @@ fn build_lower_csr(
     let mut next = arow.clone();
     let _ = n;
     for c in 0..n {
-        for p in col_ptr[c]..col_ptr[c + 1] {
-            let r = row_idx[p];
+        let range = col_ptr[c]..col_ptr[c + 1];
+        for (&r, &val) in row_idx[range.clone()].iter().zip(&values[range]) {
             if r < c {
                 continue;
             }
@@ -245,7 +243,7 @@ fn build_lower_csr(
             let (row_new, col_new) = if i >= j { (i, j) } else { (j, i) };
             let pos = next[row_new];
             acol[pos] = col_new;
-            aval[pos] = values[p];
+            aval[pos] = val;
             next[row_new] += 1;
         }
     }
@@ -272,8 +270,8 @@ fn elimination_tree(n: usize, arow: &[usize], acol: &[usize]) -> Vec<usize> {
     let mut parent = vec![usize::MAX; n];
     let mut mark = vec![usize::MAX; n];
     for k in 0..n {
-        for p in arow[k]..arow[k + 1] {
-            let mut i = acol[p];
+        for &col in &acol[arow[k]..arow[k + 1]] {
+            let mut i = col;
             if i >= k {
                 break;
             }

@@ -73,6 +73,7 @@ fn assert_rel(actual: f64, expected: f64, tol: f64, what: &str) {
 }
 
 /// 轴对齐方形纯板网格（法向 +Z），返回模型与节点编号函数。
+#[allow(clippy::too_many_arguments)]
 fn plate_square_model(
     n: usize,
     l: f64,

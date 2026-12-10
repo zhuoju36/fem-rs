@@ -1727,8 +1727,8 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
 
     let mut sys_of_dof = vec![usize::MAX; n];
     let mut sys_to_dof: Vec<usize> = Vec::new();
-    for pos in 0..model.n_nodes() {
-        for c in 0..model.ndf {
+    for (pos, node_states) in states.iter().enumerate().take(model.n_nodes()) {
+        for (c, state) in node_states.iter().enumerate().take(model.ndf) {
             let d = model.dof_index(pos, c);
             let in_mpc = mpc.as_ref().map(|m| m.is_mpc_dof(d)).unwrap_or(false);
             // 被纯板/纯膜或实体单元声明为无刚度的分量也必须进入方程组：
@@ -1737,10 +1737,7 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
                 .as_ref()
                 .map(|s| !s[d].is_empty())
                 .unwrap_or(false);
-            if states[pos][c].contributes_stiffness()
-                || model.has_spring(pos, c)
-                || in_mpc
-                || declared_zero
+            if state.contributes_stiffness() || model.has_spring(pos, c) || in_mpc || declared_zero
             {
                 sys_of_dof[d] = sys_to_dof.len();
                 sys_to_dof.push(d);
@@ -1907,8 +1904,8 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
     // ---- 3. 约束自由度集合
     let mut fixed = vec![false; n];
     let mut n_fixed = 0usize;
-    for pos in 0..model.n_nodes() {
-        for c in 0..model.ndf {
+    for (pos, node_states) in states.iter().enumerate().take(model.n_nodes()) {
+        for (c, state) in node_states.iter().enumerate().take(model.ndf) {
             if model.is_fixed(pos, c) {
                 let d = model.dof_index(pos, c);
                 if sys_of_dof[d] == usize::MAX {
@@ -1916,7 +1913,7 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
                     // 不进入方程组、位移恒为 0，与 `fix`（约束 0）完全一致；构件
                     // 释放端内力为 0。非零指定位移没有力学意义（端部自由度已被
                     // 凝聚掉），显式拒绝而不是静默丢弃。
-                    let is_released = states[pos][c] == DofState::Released;
+                    let is_released = *state == DofState::Released;
                     if is_released {
                         if let Some(v) = model.constraint_value(pos, c) {
                             if v != 0.0 {
@@ -2462,7 +2459,7 @@ fn check_mechanism_probe(
         }
     }
     for (si, &d) in diag.iter().enumerate() {
-        if !(d > 0.0) {
+        if d.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
             // 用单位模式指向该自由度，让错误消息给出节点 / 分量 / 相邻单元。
             let mut mode = vec![0.0f64; ns];
             mode[si] = 1.0;
@@ -2535,7 +2532,10 @@ fn check_mechanism_probe(
     } else {
         f64::INFINITY
     };
-    if !(mu > 0.0) || !cond.is_finite() || cond > MECHANISM_SCALED_COND_MAX {
+    if mu.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)
+        || !cond.is_finite()
+        || cond > MECHANISM_SCALED_COND_MAX
+    {
         return Err(mechanism_error(
             model,
             assembly,
@@ -2578,11 +2578,6 @@ fn solve_with_ldlt(model: &Model, assembly: &Assembly) -> Result<LinearResult> {
         assembly_ms,
         prescribed,
         // 弹簧刚度 / MPC 消元表统一由 `recover_results` 通过 `assembly` 读取
-        spring_k: _,
-        f_mpc: _,
-        mpc: _,
-        mpc_rows: _,
-        dof_in_system: _,
         // 结点局部坐标轴相关的字段只经 `assembly.xxx` 读取（不在各求解路径里解构）
         ..
     } = assembly;
@@ -2931,11 +2926,6 @@ fn solve_with_block_amg(
         assembly_ms,
         prescribed,
         // 弹簧刚度 / MPC 消元表统一由 `recover_results` 通过 `assembly` 读取
-        spring_k: _,
-        f_mpc: _,
-        mpc: _,
-        mpc_rows: _,
-        dof_in_system: _,
         // 结点局部坐标轴相关的字段只经 `assembly.xxx` 读取（不在各求解路径里解构）
         ..
     } = assembly;
@@ -3194,11 +3184,6 @@ fn solve_with_assembly(
         assembly_ms,
         prescribed,
         // 弹簧刚度 / MPC 消元表统一由 `recover_results` 通过 `assembly` 读取
-        spring_k: _,
-        f_mpc: _,
-        mpc: _,
-        mpc_rows: _,
-        dof_in_system: _,
         // 结点局部坐标轴相关的字段只经 `assembly.xxx` 读取（不在各求解路径里解构）
         ..
     } = assembly;

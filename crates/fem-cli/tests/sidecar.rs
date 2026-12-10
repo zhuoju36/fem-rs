@@ -209,7 +209,8 @@ fn sidecar_ignores_trailing_requests_sent_with_shutdown() {
     let _ready = proc.read_json();
 
     // Write shutdown + trailing ping in one buffer before sidecar reads the second line
-    let batch_input = "{\"type\":\"shutdown\",\"id\":\"s1\"}\n{\"type\":\"ping\",\"id\":\"after-shutdown\"}\n";
+    let batch_input =
+        "{\"type\":\"shutdown\",\"id\":\"s1\"}\n{\"type\":\"ping\",\"id\":\"after-shutdown\"}\n";
     {
         let stdin = proc.stdin.as_mut().unwrap();
         stdin.write_all(batch_input.as_bytes()).unwrap();
@@ -271,7 +272,10 @@ fn sidecar_supports_frame3d_shell4_link_and_springs() {
     let ux_f3d = disp_f3d[6].as_f64().unwrap();
     let uy_f3d = disp_f3d[7].as_f64().unwrap();
     let expect_ux = 2000.0 * 4.0 / (200e9 * 0.01);
-    assert!((ux_f3d - expect_ux).abs() / expect_ux < 1e-10, "ux={ux_f3d}");
+    assert!(
+        (ux_f3d - expect_ux).abs() / expect_ux < 1e-10,
+        "ux={ux_f3d}"
+    );
     assert!(uy_f3d > 0.0, "uy={uy_f3d}");
     let rx_f3d = f3d["payload"]["reactions"][0].as_f64().unwrap();
     assert!((rx_f3d + 2000.0).abs() < 1e-7, "rx={rx_f3d}");
@@ -306,10 +310,10 @@ fn sidecar_supports_frame3d_shell4_link_and_springs() {
     assert_eq!(sh4["type"], "result");
     let disp_sh4 = sh4["payload"]["displacements"].as_array().unwrap();
     assert_eq!(disp_sh4.len(), 24);
-    assert!(disp_sh4[1 * 6 + 2].as_f64().unwrap() > 0.0);
+    assert!(disp_sh4[6 + 2].as_f64().unwrap() > 0.0);
     assert!(disp_sh4[2 * 6 + 2].as_f64().unwrap() > 0.0);
     let react_sh4 = sh4["payload"]["reactions"].as_array().unwrap();
-    let rz_sum = react_sh4[0 * 6 + 2].as_f64().unwrap() + react_sh4[3 * 6 + 2].as_f64().unwrap();
+    let rz_sum = react_sh4[2].as_f64().unwrap() + react_sh4[3 * 6 + 2].as_f64().unwrap();
     assert!((rz_sum + 2000.0).abs() < 1e-6, "rz_sum={rz_sum}");
 
     // 3. Link element + ModelSpec.springs
@@ -664,7 +668,9 @@ fn sidecar_modal_buckling_pdelta_and_bench_modes() {
     assert!(pdelta["payload"]["displacements"][12].as_f64().unwrap() > 0.0);
 
     // 4. Native bench via sidecar: direct, ldlt, iterative, invalid kind
-    proc.send_json(&json!({ "type": "bench", "id": "bench-direct", "kind": "truss-chain", "n": 200 }));
+    proc.send_json(
+        &json!({ "type": "bench", "id": "bench-direct", "kind": "truss-chain", "n": 200 }),
+    );
     let bench_direct = proc.read_json();
     assert_eq!(bench_direct["type"], "bench_result");
     assert_eq!(bench_direct["dofs"], 200);
@@ -680,7 +686,9 @@ fn sidecar_modal_buckling_pdelta_and_bench_modes() {
     assert_eq!(bench_iter["dofs"], 50);
     assert!(bench_iter["iterations"].as_u64().unwrap() >= 1);
 
-    proc.send_json(&json!({ "type": "bench", "id": "bench-bad", "kind": "nonexistent-bench", "n": 10 }));
+    proc.send_json(
+        &json!({ "type": "bench", "id": "bench-bad", "kind": "nonexistent-bench", "n": 10 }),
+    );
     let bench_err = proc.read_json();
     assert_eq!(bench_err["type"], "error");
     assert_eq!(bench_err["id"], "bench-bad");

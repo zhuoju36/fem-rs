@@ -82,7 +82,10 @@ fn stiffness_is_positive_definite() {
         let mut a = free_dense(&m);
         let nf = (a.len() as f64).sqrt() as usize;
         let lam_min = min_eigenvalue(&mut a, nf);
-        assert!(lam_min > 0.0, "壳单元刚度矩阵非正定，最小特征值 {lam_min:.3e}");
+        assert!(
+            lam_min > 0.0,
+            "壳单元刚度矩阵非正定，最小特征值 {lam_min:.3e}"
+        );
     }
 
     // 连续体：四边形与六面体的约束后刚度也必须正定

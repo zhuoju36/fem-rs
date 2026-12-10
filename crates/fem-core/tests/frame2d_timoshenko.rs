@@ -66,7 +66,12 @@ fn deep_cantilever_matches_timoshenko_closed_form() {
 
     assert_rel(r.displacements[4], -delta, 1e-9, "Timoshenko 悬臂挠度");
     // 截面转角：剪切只贡献滑移角，不改变截面转角
-    assert_rel(r.displacements[5], -P * L * L / (2.0 * E * I), 1e-9, "悬臂端截面转角");
+    assert_rel(
+        r.displacements[5],
+        -P * L * L / (2.0 * E * I),
+        1e-9,
+        "悬臂端截面转角",
+    );
 }
 
 /// 剪切变形占比：`δ_shear/δ_bending = φ/4`（本算例 8%）。
@@ -93,7 +98,10 @@ fn shear_deflection_share_is_phi_over_four() {
     let timo = build(Some((shear_modulus(), AS_)));
     let share = (timo - bending) / bending;
     assert_rel(share, phi() / 4.0, 1e-9, "剪切挠度占比 φ/4");
-    assert!((share - 0.08).abs() < 1e-12, "φ=0.32 ⇒ 剪切占比 8%，实际 {share}");
+    assert!(
+        (share - 0.08).abs() < 1e-12,
+        "φ=0.32 ⇒ 剪切占比 8%，实际 {share}"
+    );
 }
 
 /// `A_s = ∞` ⇒ `φ = 0` ⇒ 精确退化为 Euler–Bernoulli（与漏乘因子的错误实现无关）。
@@ -133,5 +141,10 @@ fn regression_old_missing_factor_was_24_percent_low() {
     let phi = phi();
     assert_rel(phi, 0.32, 1e-12, "深梁 φ");
     let deficit = 1.0 - 1.0 / (1.0 + phi);
-    assert_rel(deficit, 0.242_424_242_424_242_42, 1e-12, "旧实现挠度偏低比例");
+    assert_rel(
+        deficit,
+        0.242_424_242_424_242_42,
+        1e-12,
+        "旧实现挠度偏低比例",
+    );
 }

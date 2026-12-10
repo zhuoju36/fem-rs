@@ -196,7 +196,7 @@ fn pure_tri_has_exact_zero_suppressed_rows() {
 #[test]
 fn plate3_dkt_patch_constant_curvature() {
     // 正方形 patch 由 4 个三角形组成（与 shell3 测试同一布局）
-    let coords = vec![
+    let coords = [
         [0.0, 0.0, 0.0],
         [2.0, 0.0, 0.0],
         [2.0, 2.0, 0.0],
@@ -862,11 +862,8 @@ fn inclined_tri_plate_static_and_modal_match_horizontal() {
     // 自动基法向 = 面法向
     let s3 = 1.0 / 3.0f64.sqrt();
     for a in &ri.auto_local_axes {
-        for k in 0..3 {
-            assert!(
-                (a.axes[2][k] - s3).abs() < 1e-12,
-                "自动基 e3 应为 (1,1,1)/√3"
-            );
+        for &val in &a.axes[2] {
+            assert!((val - s3).abs() < 1e-12, "自动基 e3 应为 (1,1,1)/√3");
         }
     }
 

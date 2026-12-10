@@ -797,10 +797,10 @@ fn assign_rigid_extension(
             known[cur.node_pos(id)?] = true;
         }
     }
-    for pos in 0..n_nodes {
+    for (pos, is_known) in known.iter_mut().enumerate().take(n_nodes) {
         for c in 0..ndf {
             if cur.constraint_value(pos, c).is_some() {
-                known[pos] = true;
+                *is_known = true;
             }
         }
     }
@@ -1522,7 +1522,7 @@ fn recover_staged(
     Ok((f_int, out))
 }
 
-fn find_element<'a>(model: &'a Model, id: u32) -> Option<&'a dyn Element> {
+fn find_element(model: &Model, id: u32) -> Option<&dyn Element> {
     model
         .elements
         .iter()

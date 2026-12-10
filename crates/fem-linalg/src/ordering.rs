@@ -18,8 +18,8 @@ pub fn node_graph(n: usize, ndf: usize, col_ptr: &[usize], row_idx: &[usize]) ->
     let mut mark = vec![usize::MAX; n_nodes];
     for j in 0..n {
         let nj = j / ndf;
-        for p in col_ptr[j]..col_ptr[j + 1] {
-            let ni = row_idx[p] / ndf;
+        for &row in &row_idx[col_ptr[j]..col_ptr[j + 1]] {
+            let ni = row / ndf;
             if ni != nj && mark[ni] != nj {
                 mark[ni] = nj;
                 adj[nj].push(ni);
@@ -58,8 +58,8 @@ pub fn min_degree_order(n_nodes: usize, adj: &[Vec<usize>]) -> Vec<usize> {
     let mut removed = vec![false; n_nodes];
     let mut degree: Vec<usize> = adj.iter().map(|l| l.len()).collect();
     let mut heap: BinaryHeap<Reverse<(usize, usize)>> = BinaryHeap::with_capacity(n_nodes);
-    for i in 0..n_nodes {
-        heap.push(Reverse((degree[i], i)));
+    for (i, &deg) in degree.iter().enumerate() {
+        heap.push(Reverse((deg, i)));
     }
     let mut order = Vec::with_capacity(n_nodes);
 
@@ -77,8 +77,7 @@ pub fn min_degree_order(n_nodes: usize, adj: &[Vec<usize>]) -> Vec<usize> {
         // 邻居两两连边（产生填充）
         for a in 0..nbrs.len() {
             let u = nbrs[a];
-            for b in (a + 1)..nbrs.len() {
-                let w = nbrs[b];
+            for &w in &nbrs[a + 1..] {
                 if insert_sorted(&mut adj[u], w) {
                     insert_sorted(&mut adj[w], u);
                     degree[u] += 1;
@@ -92,8 +91,8 @@ pub fn min_degree_order(n_nodes: usize, adj: &[Vec<usize>]) -> Vec<usize> {
     }
     // 兜底
     if order.len() < n_nodes {
-        for i in 0..n_nodes {
-            if !removed[i] {
+        for (i, &is_removed) in removed.iter().enumerate() {
+            if !is_removed {
                 order.push(i);
             }
         }

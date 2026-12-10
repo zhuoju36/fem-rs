@@ -94,7 +94,10 @@ fn j2_block_plastic_range_hardening_and_unloading() {
 
     let eps_p_expect = (sigma_target - FY) / H;
     let eps_z_expect = sigma_target / E + eps_p_expect;
-    assert!(sigma_target < E * eps_z_expect, "屈服后应力必须低于弹性试探");
+    assert!(
+        sigma_target < E * eps_z_expect,
+        "屈服后应力必须低于弹性试探"
+    );
     for n in 5..=8u32 {
         assert_rel(
             rf.displacements[(n as usize - 1) * 3 + 2],
@@ -105,7 +108,12 @@ fn j2_block_plastic_range_hardening_and_unloading() {
     }
     let stresses_f = m_force.solid_stresses(&rf.displacements).unwrap();
     for (gp, pt) in stresses_f[0].points.iter().enumerate() {
-        assert_rel(pt.sigma[2], sigma_target, 1e-6, &format!("力控制 GP{gp} σzz"));
+        assert_rel(
+            pt.sigma[2],
+            sigma_target,
+            1e-6,
+            &format!("力控制 GP{gp} σzz"),
+        );
         assert_rel(
             pt.equivalent_plastic_strain.unwrap(),
             eps_p_expect,
@@ -135,12 +143,22 @@ fn j2_block_plastic_range_hardening_and_unloading() {
 
     // 塑性不可压（ν_p = 0.5）：侧向应变 = -ν·σ/E - 0.5·εp
     let lat_expect = -NU * (sigma_d / E) - 0.5 * eps_p_d;
-    assert_rel(rd.displacements[3], lat_expect, 1e-5, "侧向收缩（node 2 ux）");
+    assert_rel(
+        rd.displacements[3],
+        lat_expect,
+        1e-5,
+        "侧向收缩（node 2 ux）",
+    );
 
     let stresses_d = m_disp.solid_stresses(&rd.displacements).unwrap();
     for (gp, pt) in stresses_d[0].points.iter().enumerate() {
         assert_rel(pt.sigma[2], sigma_d, 1e-5, &format!("位移控制 GP{gp} σzz"));
-        assert_rel(pt.von_mises, FY + H * eps_p_d, 1e-5, &format!("GP{gp} 屈服面"));
+        assert_rel(
+            pt.von_mises,
+            FY + H * eps_p_d,
+            1e-5,
+            &format!("GP{gp} 屈服面"),
+        );
         assert_rel(
             pt.equivalent_plastic_strain.unwrap(),
             eps_p_d,
@@ -154,8 +172,9 @@ fn j2_block_plastic_range_hardening_and_unloading() {
     for n in 5..=8u32 {
         m_disp.prescribe(n, 2, eps_unload).unwrap();
     }
-    let ru = solve_static_nonlinear_from(&m_disp, &Loads::new(), &rd.displacements, &nl_opts(2, 40))
-        .unwrap();
+    let ru =
+        solve_static_nonlinear_from(&m_disp, &Loads::new(), &rd.displacements, &nl_opts(2, 40))
+            .unwrap();
     assert!(ru.converged);
     let stresses_u = m_disp.solid_stresses(&ru.displacements).unwrap();
     assert_rel(

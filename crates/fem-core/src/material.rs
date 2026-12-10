@@ -456,10 +456,8 @@ impl PlasticJ2 {
             let mut em = *strain;
             em[j] -= hstep;
             let (b, _, _) = self.return_map(&em, state);
-            for i in 0..6 {
-                sp[i] = a[i];
-                sm[i] = b[i];
-            }
+            sp.copy_from_slice(&a);
+            sm.copy_from_slice(&b);
             for i in 0..6 {
                 dep[i * 6 + j] = (sp[i] - sm[i]) / (2.0 * hstep);
             }

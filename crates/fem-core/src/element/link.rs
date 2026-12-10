@@ -129,8 +129,7 @@ impl Element for Link {
         let mut k = vec![0.0f64; n * n];
         let mut f = vec![0.0f64; n];
         let u = ctx.local_u();
-        for c in 0..nc {
-            let kc = self.k[c];
+        for (c, &kc) in self.k.iter().enumerate() {
             if kc == 0.0 {
                 // k = 0：该自由度不连接（不是无穷大刚度），整行整列为 0
                 continue;
@@ -182,11 +181,7 @@ impl Element for Link {
 mod tests {
     use super::*;
 
-    fn ctx_with<'a>(
-        coords: &'a [[f64; 3]],
-        u: &'a [f64],
-        dof_index: &'a [usize],
-    ) -> ElemCtx<'a> {
+    fn ctx_with<'a>(coords: &'a [[f64; 3]], u: &'a [f64], dof_index: &'a [usize]) -> ElemCtx<'a> {
         ElemCtx {
             coords,
             u,
@@ -213,8 +208,8 @@ mod tests {
             assert_eq!(k[(6 + c) * 12 + c], -kc, "节点2-1 耦合 k{}", c + 1);
         }
         // 不同分量之间没有耦合
-        assert_eq!(k[0 * 12 + 1], 0.0);
-        assert_eq!(k[0 * 12 + 6 + 1], 0.0);
+        assert_eq!(k[1], 0.0);
+        assert_eq!(k[6 + 1], 0.0);
         // 矩阵对称
         for a in 0..12 {
             for b in 0..12 {
@@ -228,11 +223,16 @@ mod tests {
     fn rigid_translation_gives_no_internal_force() {
         let link = Link::new(1, 1, 2, [1e6, 2e6, 3e6, 4e6, 5e6, 6e6]);
         let coords = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
-        let u = vec![1e-3, -2e-3, 3e-3, 1e-4, -2e-4, 3e-4, 1e-3, -2e-3, 3e-3, 1e-4, -2e-4, 3e-4];
+        let u = vec![
+            1e-3, -2e-3, 3e-3, 1e-4, -2e-4, 3e-4, 1e-3, -2e-3, 3e-3, 1e-4, -2e-4, 3e-4,
+        ];
         let dof_index: Vec<usize> = (0..12).collect();
         let ctx = ctx_with(&coords, &u, &dof_index);
         let (_, f) = link.tangent(&ctx).unwrap();
-        assert!(f.iter().all(|v| v.abs() < 1e-9), "刚体平移内力应为 0: {f:?}");
+        assert!(
+            f.iter().all(|v| v.abs() < 1e-9),
+            "刚体平移内力应为 0: {f:?}"
+        );
     }
 
     /// 只有 k3（全局 Z 平动）连接时，端力只在 Z 分量上、两端等值反号。
@@ -248,7 +248,10 @@ mod tests {
         let (_, f) = link.tangent(&ctx).unwrap();
         assert_eq!(f[2], -k3 * 1e-3);
         assert_eq!(f[6 + 2], k3 * 1e-3);
-        assert!(f.iter().enumerate().all(|(i, v)| i == 2 || i == 8 || *v == 0.0));
+        assert!(f
+            .iter()
+            .enumerate()
+            .all(|(i, v)| i == 2 || i == 8 || *v == 0.0));
         // local_end_forces 默认即全局分量
         let local = link.local_end_forces(&ctx, &f).unwrap();
         assert_eq!(local.len(), 12);

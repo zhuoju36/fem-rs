@@ -165,7 +165,7 @@ fn williams_load_control_above_limit_flags_snap_through() {
     );
     assert!(r.snap_through_suspected, "1.5·P_first 应标记疑似跳支");
     assert!(
-        r.negative_pivots.iter().any(|&c| c == 0) && r.negative_pivots.iter().any(|&c| c >= 1),
+        r.negative_pivots.contains(&0) && r.negative_pivots.iter().any(|&c| c >= 1),
         "负主元序列应出现 0 → ≥1 的变化，实际 {:?}",
         r.negative_pivots
     );
@@ -210,7 +210,7 @@ fn arch_load_control_above_limit_flags_snap_through() {
     );
     assert!(r.snap_through_suspected);
     assert!(
-        r.negative_pivots.iter().any(|&c| c == 0) && r.negative_pivots.iter().any(|&c| c >= 1),
+        r.negative_pivots.contains(&0) && r.negative_pivots.iter().any(|&c| c >= 1),
         "负主元序列应出现 0 → ≥1 的变化，实际 {:?}",
         r.negative_pivots
     );

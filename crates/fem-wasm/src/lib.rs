@@ -820,7 +820,10 @@ impl FemModel {
         &self,
         disp: &[f64],
     ) -> Result<js_sys::Array, wasm_bindgen::JsError> {
-        let results = self.inner.tension_membrane_results(disp).map_err(to_js_error)?;
+        let results = self
+            .inner
+            .tension_membrane_results(disp)
+            .map_err(to_js_error)?;
         let out = js_sys::Array::new();
         for r in &results {
             let obj = js_sys::Object::new();
@@ -1076,6 +1079,7 @@ impl FemModel {
     /// const stresses = m.solidStresses(r.displacements);
     /// // stresses[0].points[0].equivalentPlasticStrain >= 0
     /// ```
+    #[allow(clippy::too_many_arguments)]
     #[wasm_bindgen(js_name = addHex8J2)]
     pub fn add_hex8_j2(
         &mut self,
@@ -1618,13 +1622,13 @@ impl FemModel {
                 "铰接处请拆成两个节点（各自建模），或用带释放的线性 addFrame3D（仅小位移）",
             ));
         }
-        if udl_y.map_or(false, |w| w != 0.0) || udl_z.map_or(false, |w| w != 0.0) {
+        if udl_y.is_some_and(|w| w != 0.0) || udl_z.is_some_and(|w| w != 0.0) {
             return Err(unsupported(
                 "共旋单元不支持 udl（局部均布荷载）",
                 "请用 addLoad 施加等效节点力（两端剪力 + 端弯矩），见报告里的等效公式",
             ));
         }
-        if density.map_or(false, |r| r > 0.0) {
+        if density.is_some_and(|r| r > 0.0) {
             return Err(unsupported(
                 "共旋单元不支持 density（自重 / 集中质量）",
                 "非线性求解没有重力项；自重请用 addLoad 施加等效节点力",
@@ -1640,7 +1644,7 @@ impl FemModel {
                 }
             }
         }
-        if iyz.map_or(false, |v| v != 0.0) {
+        if iyz.is_some_and(|v| v != 0.0) {
             return Err(unsupported(
                 "共旋单元不支持惯性积 Iyz（局部应变能只有对角弯曲刚度 EIy/EIz）",
                 "斜交截面的耦合弯曲只能用线性 addFrame3D（小位移）；                 或先用主轴方向建单元（Iyz = 0）再用 addFrame3DCorotational",
@@ -1654,7 +1658,7 @@ impl FemModel {
             (oj_y, "oj_y"),
             (oj_z, "oj_z"),
         ] {
-            if v.map_or(false, |e| e != 0.0) {
+            if v.is_some_and(|e| e != 0.0) {
                 return Err(unsupported(
                     &format!("共旋单元不支持端部刚域偏移 {name}"),
                     "共旋应变能按两节点连线定义构件，刚臂需另行建模：                     在偏移点建节点 + 用 addLink/addTruss 刚性连接，或改用线性 addFrame3D",
@@ -1686,7 +1690,7 @@ impl FemModel {
         density: Option<f64>,
     ) -> Result<(), wasm_bindgen::JsError> {
         use fem_core::element::truss_corotational::TrussCorotational;
-        if density.map_or(false, |r| r > 0.0) {
+        if density.is_some_and(|r| r > 0.0) {
             return Err(unsupported(
                 "共旋桁架不支持 density（自重 / 集中质量）",
                 "非线性求解没有重力项；自重请用 addLoad 施加等效节点力",
@@ -1728,6 +1732,7 @@ impl FemModel {
     ///   张紧-松弛切换；`solveLinear` 只按 `u = 0` 状态线性化（不追踪松弛）。
     ///
     /// 错误：参数非有限、`e/a` 非正、`ndim` 非法 → `INVALID_MODEL`（不静默）。
+    #[allow(clippy::too_many_arguments)]
     #[wasm_bindgen(js_name = addCable)]
     pub fn add_cable(
         &mut self,
@@ -5927,25 +5932,6 @@ impl ArcLengthResultJs {
     }
 }
 
-/// **几何非线性静力分析结果**（JS 侧）。
-///
-/// 字段命名与线性 [`StaticResult`] 对齐，便于 bio 侧共用结果读取代码。
-///
-/// ## 稳定性诊断（bio 侧必须读取）
-///
-/// 载荷控制下若给定荷载超过结构极限荷载，主平衡路径上不存在解；Newton 可能
-/// 静默收敛到**跳跃后**的另一条平衡分支并返回 `converged = true`。此时：
-///
-/// * [`Self::snap_through_suspected`] `=== true` —— 本次结果疑似落在跳跃后的
-///   分支。静力设计结果应判为**不可用**（不要展示位移云图/配筋），提示用户
-///   减小荷载、改用位移控制或弧长法；
-/// * [`Self::instability_detected`] `=== true` —— 加载路径跨过了切线刚度奇异点
-///   （极限点）；位移控制下越过载荷极限点也会为 true，但那是连续路径、无换支，
-///   此时 `snapThroughSuspected` 为 false；
-/// * [`Self::negative_pivots`] —— 每个成功增量步的切线刚度负主元数（0 = 稳定），
-///   可用来定位失稳发生在哪一步；
-/// * [`Self::warning`] —— 当载荷因子达到 1 且检测到失稳时给出的可操作文案
-///   （`undefined` = 无警告）。
 /// 把内核 [`fem_core::nonlinear::NonlinearResult`] 转成 JS 结构。
 ///
 /// 端力与残差历史都用 CSR（扁平 values + offsets）跨 wasm 边界，避免
@@ -6001,6 +5987,25 @@ fn nonlinear_to_js(r: fem_core::nonlinear::NonlinearResult) -> NonlinearResultJs
     }
 }
 
+/// **几何非线性静力分析结果**（JS 侧）。
+///
+/// 字段命名与线性 [`StaticResult`] 对齐，便于 bio 侧共用结果读取代码。
+///
+/// ## 稳定性诊断（bio 侧必须读取）
+///
+/// 载荷控制下若给定荷载超过结构极限荷载，主平衡路径上不存在解；Newton 可能
+/// 静默收敛到**跳跃后**的另一条平衡分支并返回 `converged = true`。此时：
+///
+/// * [`Self::snap_through_suspected`] `=== true` —— 本次结果疑似落在跳跃后的
+///   分支。静力设计结果应判为**不可用**（不要展示位移云图/配筋），提示用户
+///   减小荷载、改用位移控制或弧长法；
+/// * [`Self::instability_detected`] `=== true` —— 加载路径跨过了切线刚度奇异点
+///   （极限点）；位移控制下越过载荷极限点也会为 true，但那是连续路径、无换支，
+///   此时 `snapThroughSuspected` 为 false；
+/// * [`Self::negative_pivots`] —— 每个成功增量步的切线刚度负主元数（0 = 稳定），
+///   可用来定位失稳发生在哪一步；
+/// * [`Self::warning`] —— 当载荷因子达到 1 且检测到失稳时给出的可操作文案
+///   （`undefined` = 无警告）。
 #[wasm_bindgen]
 pub struct NonlinearResultJs {
     displacements: Float64Array,
@@ -6809,6 +6814,7 @@ impl StagedFemModel {
     ///
     /// * `density` —— 可选末位参数（kg/m³，省略 = 无质量）；`> 0` 时在出生阶段
     ///   按 `beginStage(gravity)` 产生自重。旧调用（直到 `eps0`）仍然有效。
+    #[allow(clippy::too_many_arguments)]
     #[wasm_bindgen(js_name = addCable)]
     pub fn add_cable(
         &mut self,
@@ -6856,7 +6862,7 @@ impl StagedFemModel {
                 "[UNKNOWN_ELEMENT] 单元 {id} 尚未添加"
             )));
         }
-        if q1.is_finite() == false || q2.is_finite() == false {
+        if !q1.is_finite() || !q2.is_finite() {
             return Err(wasm_bindgen::JsError::new(
                 "[INVALID_MODEL] 分布荷载集度必须为有限值",
             ));
@@ -7364,9 +7370,13 @@ mod shell_initial_strain_tests {
                 .unwrap_err();
             assert!(format!("{err:?}").contains("INVALID_MODEL"));
         }
-        let err = m.set_element_initial_strain_2d(2, 1e-3, 0.0, 0.0).unwrap_err();
+        let err = m
+            .set_element_initial_strain_2d(2, 1e-3, 0.0, 0.0)
+            .unwrap_err();
         assert!(format!("{err:?}").contains("INVALID_MODEL"));
-        let err = m.set_element_initial_strain_2d(3, 1e-3, 0.0, 0.0).unwrap_err();
+        let err = m
+            .set_element_initial_strain_2d(3, 1e-3, 0.0, 0.0)
+            .unwrap_err();
         assert!(format!("{err:?}").contains("INVALID_MODEL"));
         let err = m
             .set_element_initial_strain_2d(999, 1e-3, 0.0, 0.0)
@@ -7562,8 +7572,8 @@ mod wasm_coverage_tests {
         mf.add_node(1, 0.0, 0.0, 0.0).unwrap();
         mf.add_node(2, l, 0.0, 0.0).unwrap();
         mf.add_frame3d(
-            1, 1, 2, e, a, iy, iz, j, false, false, None, None, None, None, None, None, None,
-            None, None, None, None, None, None, None, None,
+            1, 1, 2, e, a, iy, iz, j, false, false, None, None, None, None, None, None, None, None,
+            None, None, None, None, None, None, None,
         )
         .unwrap();
         mf.set_frame_section_depth(1, depth).unwrap();
@@ -7638,7 +7648,9 @@ mod wasm_coverage_tests {
 
     #[test]
     fn staged_new_with_dim_and_stage_count_binding() {
-        use fem_core::staged::{solve_staged_nonlinear, StagedNonlinearOptions, StagedNonlinearStage};
+        use fem_core::staged::{
+            solve_staged_nonlinear, StagedNonlinearOptions, StagedNonlinearStage,
+        };
 
         let mut st = StagedFemModel::new_with_dim(3, 2).unwrap();
         assert_eq!(st.stage_count(), 0);
@@ -7776,7 +7788,9 @@ mod wasm_coverage_tests {
         ms.fix_node(1, &[0, 1, 2]).unwrap();
         ms.fix_node(2, &[1, 2]).unwrap();
         ms.fix_node(4, &[2]).unwrap();
-        assert!((ms.solve_static().unwrap().displacements().to_vec()[6] - alpha * 25.0).abs() < 1e-12);
+        assert!(
+            (ms.solve_static().unwrap().displacements().to_vec()[6] - alpha * 25.0).abs() < 1e-12
+        );
         let err = ms.set_frame_section_depth(1, 0.3).unwrap_err();
         assert!(format!("{err:?}").contains("NOT_IMPLEMENTED"));
 
@@ -7784,8 +7798,8 @@ mod wasm_coverage_tests {
         mf.add_node(1, 0.0, 0.0, 0.0).unwrap();
         mf.add_node(2, 4.0, 0.0, 0.0).unwrap();
         mf.add_frame3d(
-            1, 1, 2, e, 0.01, 2e-4, 1e-4, 1e-4, false, false, None, None, None, None, None,
-            None, None, None, None, None, None, None, None, None, None,
+            1, 1, 2, e, 0.01, 2e-4, 1e-4, 1e-4, false, false, None, None, None, None, None, None,
+            None, None, None, None, None, None, None, None, None,
         )
         .unwrap();
         mf.set_frame_section_depth(1, 0.5).unwrap();
@@ -7793,7 +7807,10 @@ mod wasm_coverage_tests {
         mf.fix_node(1, &[0, 1, 2, 3, 4, 5]).unwrap();
         mf.fix_node(2, &[0, 1, 2, 3, 4, 5]).unwrap();
         let m_exp = e * 2e-4 * alpha * 30.0 / 0.5;
-        assert!((mf.solve_static().unwrap().reactions().to_vec()[4].abs() - m_exp).abs() / m_exp < 1e-10);
+        assert!(
+            (mf.solve_static().unwrap().reactions().to_vec()[4].abs() - m_exp).abs() / m_exp
+                < 1e-10
+        );
         for bad in [0.0, -0.1, f64::NAN, f64::INFINITY] {
             let err = mf.set_frame_section_depth(1, bad).unwrap_err();
             assert!(format!("{err:?}").contains("INVALID_MODEL"));
@@ -7883,8 +7900,31 @@ mod wasm_coverage_tests {
         mp.add_node(1, 0.0, 0.0, 0.0).unwrap();
         mp.add_node(2, 0.0, 0.0, l).unwrap();
         mp.add_frame3d(
-            1, 1, 2, e, a, i, i, 2.0 * i, false, false, None, None, None, None, None, None, None,
-            None, None, None, None, None, None, None, None,
+            1,
+            1,
+            2,
+            e,
+            a,
+            i,
+            i,
+            2.0 * i,
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
         )
         .unwrap();
         mp.fix_node(1, &[0, 1, 2, 3, 4, 5]).unwrap();
@@ -7892,17 +7932,44 @@ mod wasm_coverage_tests {
         mp.add_load(2, 2, -0.5 * pcr).unwrap();
         let pd = mp.solve_p_delta(0, 1e-10).unwrap();
         assert!(pd.converged());
-        assert_eq!(pd.iteration_history().to_vec().len(), pd.iterations() as usize);
+        assert_eq!(
+            pd.iteration_history().to_vec().len(),
+            pd.iterations() as usize
+        );
 
         // ---- BucklingResultJs.modes ----
         let mut mb = FemModel::new(6);
         for k_i in 0..=6u32 {
-            mb.add_node(k_i + 1, l * k_i as f64 / 6.0, 0.0, 0.0).unwrap();
+            mb.add_node(k_i + 1, l * k_i as f64 / 6.0, 0.0, 0.0)
+                .unwrap();
         }
         for k_i in 1..=6u32 {
             mb.add_frame3d(
-                k_i, k_i, k_i + 1, e, a, i, i, 2.0 * i, false, false, None, None, None, None, None,
-                None, None, None, None, None, None, None, None, None, None,
+                k_i,
+                k_i,
+                k_i + 1,
+                e,
+                a,
+                i,
+                i,
+                2.0 * i,
+                false,
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
             )
             .unwrap();
         }
@@ -7914,7 +7981,10 @@ mod wasm_coverage_tests {
         assert!(bk.iterations() > 0);
         assert!(!bk.factors().to_vec().is_empty());
         assert!(bk.modes().length() >= 1);
-        assert_eq!(Float64Array::from(bk.modes().get(0)).to_vec().len(), mb.n_dofs() as usize);
+        assert_eq!(
+            Float64Array::from(bk.modes().get(0)).to_vec().len(),
+            mb.n_dofs() as usize
+        );
 
         // ---- ArcLengthResultJs.{limitPoints, totalMs} ----
         let mut ma = FemModel::new(2);
@@ -7935,11 +8005,26 @@ mod wasm_coverage_tests {
         assert!(arc.instability_detected());
         assert_eq!(arc.point_count(), arc.steps() + 1);
         assert_eq!(arc.dofs_per_point(), 6);
-        assert_eq!(arc.load_factors().to_vec().len(), arc.point_count() as usize);
-        assert_eq!(arc.displacements().to_vec().len(), (arc.point_count() * 6) as usize);
-        assert_eq!(arc.displacement_norms().to_vec().len(), arc.point_count() as usize);
-        assert_eq!(arc.point_iterations().to_vec().len(), arc.point_count() as usize);
-        assert_eq!(arc.negative_pivots().to_vec().len(), arc.point_count() as usize);
+        assert_eq!(
+            arc.load_factors().to_vec().len(),
+            arc.point_count() as usize
+        );
+        assert_eq!(
+            arc.displacements().to_vec().len(),
+            (arc.point_count() * 6) as usize
+        );
+        assert_eq!(
+            arc.displacement_norms().to_vec().len(),
+            arc.point_count() as usize
+        );
+        assert_eq!(
+            arc.point_iterations().to_vec().len(),
+            arc.point_count() as usize
+        );
+        assert_eq!(
+            arc.negative_pivots().to_vec().len(),
+            arc.point_count() as usize
+        );
         assert_eq!(arc.arc_lengths().to_vec().len(), arc.steps() as usize);
         assert!(arc.arc_scale() > 0.0 && arc.initial_radius() > 0.0);
         assert_eq!(arc.final_displacements().to_vec().len(), 6);
@@ -7948,7 +8033,12 @@ mod wasm_coverage_tests {
         assert_eq!(arc.final_element_ids().to_vec(), vec![1, 2]);
         assert_eq!(arc.final_element_force_offsets().to_vec(), vec![0, 4, 8]);
         assert_eq!(arc.final_element_forces().to_vec().len(), 8);
-        let _ = (arc.failed_attempts(), arc.retried_steps(), arc.iterations(), arc.failure());
+        let _ = (
+            arc.failed_attempts(),
+            arc.retried_steps(),
+            arc.iterations(),
+            arc.failure(),
+        );
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -7975,37 +8065,65 @@ mod wasm_coverage_tests {
         assert!(parse_influence_responses(&arr_of(vec![JsValue::NULL])).is_err());
         assert!(parse_influence_responses(&arr_of(vec![JsValue::UNDEFINED])).is_err());
         assert!(parse_influence_responses(&arr_of(vec![JsValue::from_f64(1.0)])).is_err());
-        assert!(parse_influence_responses(&arr_of(vec![obj_with(&[("kind", JsValue::from_f64(1.0))])])).is_err());
-        assert!(parse_influence_responses(&arr_of(vec![obj_with(&[("kind", JsValue::from_str("bad"))])])).is_err());
+        assert!(parse_influence_responses(&arr_of(vec![obj_with(&[(
+            "kind",
+            JsValue::from_f64(1.0)
+        )])]))
+        .is_err());
+        assert!(parse_influence_responses(&arr_of(vec![obj_with(&[(
+            "kind",
+            JsValue::from_str("bad")
+        )])]))
+        .is_err());
         assert!(parse_influence_responses(&arr_of(vec![obj_with(&[
             ("kind", JsValue::from_str("displacement")),
             ("node", JsValue::NULL),
             ("comp", JsValue::from_f64(0.0)),
-        ])])).is_err());
+        ])]))
+        .is_err());
         assert!(parse_influence_responses(&arr_of(vec![obj_with(&[
             ("kind", JsValue::from_str("reaction")),
             ("node", JsValue::from_f64(-1.0)),
             ("comp", JsValue::from_f64(0.0)),
-        ])])).is_err());
+        ])]))
+        .is_err());
         assert!(parse_influence_responses(&arr_of(vec![obj_with(&[
             ("kind", JsValue::from_str("endForce")),
             ("element", JsValue::from_f64(1.5)),
             ("index", JsValue::from_f64(0.0)),
-        ])])).is_err());
+        ])]))
+        .is_err());
         assert!(parse_influence_responses(&arr_of(vec![obj_with(&[
             ("kind", JsValue::from_str("endForce")),
             ("element", JsValue::from_f64(1.0)),
             ("index", JsValue::from_f64(f64::NAN)),
-        ])])).is_err());
+        ])]))
+        .is_err());
 
         // parse_convoy invalid cases
         assert!(parse_convoy(&JsValue::NULL).is_err());
         assert!(parse_convoy(&arr_of(vec![JsValue::from_str("bad")])).is_err());
         assert!(parse_convoy(&arr_of(vec![arr_of(vec![JsValue::from_f64(0.0)])])).is_err());
-        assert!(parse_convoy(&arr_of(vec![arr_of(vec![JsValue::UNDEFINED, JsValue::from_f64(1.0)])])).is_err());
-        assert!(parse_convoy(&arr_of(vec![arr_of(vec![JsValue::from_f64(-1.0), JsValue::from_f64(1.0)])])).is_err());
-        assert!(parse_convoy(&arr_of(vec![arr_of(vec![JsValue::from_f64(0.5), JsValue::from_f64(1.0)])])).is_err());
-        assert!(parse_convoy(&arr_of(vec![arr_of(vec![JsValue::from_f64(0.0), JsValue::from_str("1")])])).is_err());
+        assert!(parse_convoy(&arr_of(vec![arr_of(vec![
+            JsValue::UNDEFINED,
+            JsValue::from_f64(1.0)
+        ])]))
+        .is_err());
+        assert!(parse_convoy(&arr_of(vec![arr_of(vec![
+            JsValue::from_f64(-1.0),
+            JsValue::from_f64(1.0)
+        ])]))
+        .is_err());
+        assert!(parse_convoy(&arr_of(vec![arr_of(vec![
+            JsValue::from_f64(0.5),
+            JsValue::from_f64(1.0)
+        ])]))
+        .is_err());
+        assert!(parse_convoy(&arr_of(vec![arr_of(vec![
+            JsValue::from_f64(0.0),
+            JsValue::from_str("1")
+        ])]))
+        .is_err());
 
         // solve_moving_envelope_js rejects NaN magnitude
         let mut m = FemModel::new(3);
@@ -8019,7 +8137,10 @@ mod wasm_coverage_tests {
             ("node", JsValue::from_f64(2.0)),
             ("comp", JsValue::from_f64(1.0)),
         ])]);
-        let bad_convoy = arr_of(vec![arr_of(vec![JsValue::from_f64(0.0), JsValue::from_f64(f64::NAN)])]);
+        let bad_convoy = arr_of(vec![arr_of(vec![
+            JsValue::from_f64(0.0),
+            JsValue::from_f64(f64::NAN),
+        ])]);
         let err = m
             .solve_moving_envelope_js(&[1, 2], 1, -1.0, bad_convoy, ok_resp.clone(), None)
             .unwrap_err();
@@ -8035,7 +8156,10 @@ mod wasm_coverage_tests {
             .solve_influence_lines_js(&[1, 2], 1, -1.0, ok_resp.clone(), Some(f64::NAN))
             .unwrap_err();
         assert!(format!("{err_ig:?}").contains("INVALID_MODEL"));
-        let ok_convoy = arr_of(vec![arr_of(vec![JsValue::from_f64(0.0), JsValue::from_f64(1.0)])]);
+        let ok_convoy = arr_of(vec![arr_of(vec![
+            JsValue::from_f64(0.0),
+            JsValue::from_f64(1.0),
+        ])]);
         let err_eg = m
             .solve_moving_envelope_js(&[1, 2], 1, -1.0, ok_convoy, ok_resp, Some(f64::INFINITY))
             .unwrap_err();

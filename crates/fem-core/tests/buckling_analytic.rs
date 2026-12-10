@@ -140,19 +140,25 @@ fn frame3d_cantilever_column_euler() {
     let n = 10usize;
     let mut m = Model::new(6);
     for k in 0..=n {
-        m.add_node(
-            k as u32 + 1,
-            [k as f64 * L / n as f64, 0.0, 0.0],
-        )
-        .unwrap();
+        m.add_node(k as u32 + 1, [k as f64 * L / n as f64, 0.0, 0.0])
+            .unwrap();
     }
     // 临界荷载解析式 `π²EI/(4L²)` 是**Euler–Bernoulli** 柱的结果，故显式关闭剪切变形
     // （`A_s = ∞`）；Timoshenko 柱的 `P_cr` 还含 `1/(1+P_E/(κGA))` 折减，
     // 与几何刚度无关，放在这里只会稀释判据。ν = 0.3 显式给出（内核不再缺省 0.3）。
     for k in 0..n {
         m.add_element(Box::new(
-            Frame3D::new(k as u32 + 1, [k as u32 + 1, k as u32 + 2], E, 0.3, A, iy, iz, 1.0e-4)
-                .with_euler_bernoulli(),
+            Frame3D::new(
+                k as u32 + 1,
+                [k as u32 + 1, k as u32 + 2],
+                E,
+                0.3,
+                A,
+                iy,
+                iz,
+                1.0e-4,
+            )
+            .with_euler_bernoulli(),
         ))
         .unwrap();
     }
@@ -183,8 +189,17 @@ fn frame3d_pinned_pinned_column_euler() {
     // 同上：`π²EI/L²` 是 Euler–Bernoulli 柱的解析解。
     for k in 0..n {
         m.add_element(Box::new(
-            Frame3D::new(k as u32 + 1, [k as u32 + 1, k as u32 + 2], E, 0.3, A, i, i, 1.0e-4)
-                .with_euler_bernoulli(),
+            Frame3D::new(
+                k as u32 + 1,
+                [k as u32 + 1, k as u32 + 2],
+                E,
+                0.3,
+                A,
+                i,
+                i,
+                1.0e-4,
+            )
+            .with_euler_bernoulli(),
         ))
         .unwrap();
     }

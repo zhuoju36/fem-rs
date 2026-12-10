@@ -111,13 +111,17 @@ fn h_props(b: f64, tf: f64, tw: f64, h: f64) -> (f64, f64, f64) {
 /// 杆沿全局 +x，局部 y = 全局 y、局部 z = 全局 z（温度梯度沿局部 +z）。
 /// `depth` 为 None 时走内核的矩形等效；`Some(h)` 走 `Element::set_section_depth`
 /// （与 wasm `setFrameSectionDepth` 同一 trait 方法）。
-fn beam_model(
+struct BeamSection {
     a: f64,
     iy: f64,
     iz: f64,
     j: f64,
     depth: Option<f64>,
     iyz: f64,
+}
+
+fn beam_model(
+    sec: BeamSection,
     dt_gradient: f64,
     fix_j: &[usize],
     tip_fz: Option<f64>,
@@ -125,13 +129,13 @@ fn beam_model(
     let mut model = Model::new(6);
     model.add_node(1, [0.0, 0.0, 0.0]).unwrap();
     model.add_node(2, [L, 0.0, 0.0]).unwrap();
-    let mut el = Frame3D::new(1, [1, 2], E, NU, a, iy, iz, j)
+    let mut el = Frame3D::new(1, [1, 2], E, NU, sec.a, sec.iy, sec.iz, sec.j)
         .with_thermal_expansion(ALPHA)
         .with_temperature(0.0, dt_gradient);
-    if iyz != 0.0 {
-        el = el.with_iyz(iyz);
+    if sec.iyz != 0.0 {
+        el = el.with_iyz(sec.iyz);
     }
-    if let Some(h) = depth {
+    if let Some(h) = sec.depth {
         el.set_section_depth(h).unwrap();
     }
     model.add_element(Box::new(el)).unwrap();
@@ -156,12 +160,36 @@ fn propped(
     iyz: f64,
     dtg: f64,
 ) -> LinearResult {
-    beam_model(a, iy, iz, j, depth, iyz, dtg, &[0, 1, 2], None)
+    beam_model(
+        BeamSection {
+            a,
+            iy,
+            iz,
+            j,
+            depth,
+            iyz,
+        },
+        dtg,
+        &[0, 1, 2],
+        None,
+    )
 }
 
 /// 悬臂（节点 2 自由）：端部横向力 + 温度梯度（位移非零、静定杆热内力为零）。
 fn cantilever(a: f64, iy: f64, iz: f64, j: f64, depth: Option<f64>, dtg: f64) -> LinearResult {
-    beam_model(a, iy, iz, j, depth, 0.0, dtg, &[], Some(-1000.0))
+    beam_model(
+        BeamSection {
+            a,
+            iy,
+            iz,
+            j,
+            depth,
+            iyz: 0.0,
+        },
+        dtg,
+        &[],
+        Some(-1000.0),
+    )
 }
 
 // ---------------------------------------------------------------------------

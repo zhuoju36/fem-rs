@@ -413,23 +413,40 @@ fn model_set_element_initial_strain_2d_api_and_errors() {
         .unwrap();
     m.add_element(Box::new(Plate4::new(2, [1, 2, 3, 4], E, NU, T)))
         .unwrap();
-    m.add_element(Box::new(Frame3D::new(3, [2, 5], E, NU, 0.01, 1e-4, 1e-4, 1e-4)))
-        .unwrap();
+    m.add_element(Box::new(Frame3D::new(
+        3,
+        [2, 5],
+        E,
+        NU,
+        0.01,
+        1e-4,
+        1e-4,
+        1e-4,
+    )))
+    .unwrap();
 
     // 不存在单元
-    let err = m.set_element_initial_strain_2d(99, 1e-4, 0.0, 0.0).unwrap_err();
+    let err = m
+        .set_element_initial_strain_2d(99, 1e-4, 0.0, 0.0)
+        .unwrap_err();
     assert_eq!(err.code(), "UNKNOWN_ELEMENT", "{err}");
 
     // Plate4 拒绝
-    let err = m.set_element_initial_strain_2d(2, 1e-4, 0.0, 0.0).unwrap_err();
+    let err = m
+        .set_element_initial_strain_2d(2, 1e-4, 0.0, 0.0)
+        .unwrap_err();
     assert_eq!(err.code(), "INVALID_MODEL", "{err}");
 
     // Frame3D 拒绝（请用标量初应变）
-    let err = m.set_element_initial_strain_2d(3, 1e-4, 0.0, 0.0).unwrap_err();
+    let err = m
+        .set_element_initial_strain_2d(3, 1e-4, 0.0, 0.0)
+        .unwrap_err();
     assert_eq!(err.code(), "NOT_IMPLEMENTED", "{err}");
 
     // 正常设置 ey / gxy 非有限值拒绝
-    let err = m.set_element_initial_strain_2d(1, 0.0, f64::NAN, 0.0).unwrap_err();
+    let err = m
+        .set_element_initial_strain_2d(1, 0.0, f64::NAN, 0.0)
+        .unwrap_err();
     assert_eq!(err.code(), "INVALID_MODEL", "{err}");
     let err = m
         .set_element_initial_strain_2d(1, 0.0, 0.0, f64::INFINITY)
@@ -451,7 +468,12 @@ fn model_set_element_initial_strain_2d_api_and_errors() {
     let expect = mat3(&d_plane(E, NU), [4e-4, -2e-4, 1e-4]);
     for sig in shell4_stress(&ms, &probe, &rs.displacements) {
         for i in 0..3 {
-            assert_rel(sig[i], -expect[i], 1e-9, "Model::set_element_initial_strain_2d σ");
+            assert_rel(
+                sig[i],
+                -expect[i],
+                1e-9,
+                "Model::set_element_initial_strain_2d σ",
+            );
         }
     }
 }
@@ -509,14 +531,18 @@ fn inclined_3d_shell4_and_membrane4_initial_strain_local_transform() {
         }
         let rf = solve_linear(&mf, &Loads::new()).unwrap();
         assert_all_zero(&rf.displacements, "倾斜 fixed Shell4 位移");
-        let probe =
-            Shell4::new(1, [1, 2, 3, 4], E, NU, T).with_initial_strain_2d(ex, ey, gxy);
+        let probe = Shell4::new(1, [1, 2, 3, 4], E, NU, T).with_initial_strain_2d(ex, ey, gxy);
         for (gp, sig) in shell4_stress(&mf, &probe, &rf.displacements)
             .iter()
             .enumerate()
         {
             for c in 0..3 {
-                assert_rel(sig[c], -expect_stress[c], 1e-9, &format!("倾斜 Shell4 GP{gp} σ[{c}]"));
+                assert_rel(
+                    sig[c],
+                    -expect_stress[c],
+                    1e-9,
+                    &format!("倾斜 Shell4 GP{gp} σ[{c}]"),
+                );
             }
         }
 
@@ -531,9 +557,7 @@ fn inclined_3d_shell4_and_membrane4_initial_strain_local_transform() {
         mfree
             .add_element(Box::new(Shell4::new(1, [1, 2, 3, 4], E, NU, T)))
             .unwrap();
-        mfree
-            .set_element_initial_strain_2d(1, ex, ey, gxy)
-            .unwrap();
+        mfree.set_element_initial_strain_2d(1, ex, ey, gxy).unwrap();
         mfree.fix(1, &[0, 1]).unwrap();
         mfree.fix(2, &[1]).unwrap();
         let rfree = solve_linear(&mfree, &Loads::new()).unwrap();
@@ -572,8 +596,7 @@ fn inclined_3d_shell4_and_membrane4_initial_strain_local_transform() {
             mf.fix(n, &[0, 1, 2, 3, 4, 5]).unwrap();
         }
         let rf = solve_linear(&mf, &Loads::new()).unwrap();
-        let probe =
-            Shell4::new(1, [1, 2, 3, 4], E, NU, T).with_initial_strain_2d(ex, ey, gxy);
+        let probe = Shell4::new(1, [1, 2, 3, 4], E, NU, T).with_initial_strain_2d(ex, ey, gxy);
         for (gp, sig) in shell4_stress(&mf, &probe, &rf.displacements)
             .iter()
             .enumerate()
@@ -595,9 +618,7 @@ fn inclined_3d_shell4_and_membrane4_initial_strain_local_transform() {
         mfree
             .add_element(Box::new(Membrane4::new(1, [1, 2, 3, 4], E, NU, T)))
             .unwrap();
-        mfree
-            .set_element_initial_strain_2d(1, ex, ey, gxy)
-            .unwrap();
+        mfree.set_element_initial_strain_2d(1, ex, ey, gxy).unwrap();
         mfree.fix(1, &[0, 1]).unwrap();
         mfree.fix(2, &[1]).unwrap();
         let rfree = solve_linear(&mfree, &Loads::new()).unwrap();
@@ -640,7 +661,12 @@ fn inclined_3d_shell3_and_membrane3_initial_strain_local_transform() {
         let probe = Shell3::new(1, [1, 2, 3], E, NU, T).with_initial_strain_2d(ex, ey, gxy);
         let sig = shell3_stress(&mf, &probe, &rf.displacements);
         for c in 0..3 {
-            assert_rel(sig[0][c], -expect_stress[c], 1e-9, &format!("倾斜 Shell3 σ[{c}]"));
+            assert_rel(
+                sig[0][c],
+                -expect_stress[c],
+                1e-9,
+                &format!("倾斜 Shell3 σ[{c}]"),
+            );
         }
 
         let mut mfree = Model::new(6);
@@ -653,9 +679,7 @@ fn inclined_3d_shell3_and_membrane3_initial_strain_local_transform() {
         mfree
             .add_element(Box::new(Shell3::new(1, [1, 2, 3], E, NU, T)))
             .unwrap();
-        mfree
-            .set_element_initial_strain_2d(1, ex, ey, gxy)
-            .unwrap();
+        mfree.set_element_initial_strain_2d(1, ex, ey, gxy).unwrap();
         mfree.fix(1, &[0, 1]).unwrap();
         mfree.fix(2, &[1]).unwrap();
         let rfree = solve_linear(&mfree, &Loads::new()).unwrap();
@@ -673,7 +697,8 @@ fn inclined_3d_shell3_and_membrane3_initial_strain_local_transform() {
         // Shell3::membrane_stress 使用 local_u_vector 旋回局部系 → 自由膨胀应力精确为 0
         for c in 0..3 {
             assert!(
-                shell3_stress(&mfree, &probe, &rfree.displacements)[0][c].abs() <= 1e-9 * E * uscale,
+                shell3_stress(&mfree, &probe, &rfree.displacements)[0][c].abs()
+                    <= 1e-9 * E * uscale,
                 "倾斜自由 Shell3 应力应为 0"
             );
         }
@@ -695,7 +720,12 @@ fn inclined_3d_shell3_and_membrane3_initial_strain_local_transform() {
         let probe = Shell3::new(1, [1, 2, 3], E, NU, T).with_initial_strain_2d(ex, ey, gxy);
         let sig = shell3_stress(&mf, &probe, &rf.displacements);
         for c in 0..3 {
-            assert_rel(sig[0][c], -expect_stress[c], 1e-9, &format!("倾斜 Membrane3 σ[{c}]"));
+            assert_rel(
+                sig[0][c],
+                -expect_stress[c],
+                1e-9,
+                &format!("倾斜 Membrane3 σ[{c}]"),
+            );
         }
 
         let mut mfree = Model::new(6);
@@ -705,9 +735,7 @@ fn inclined_3d_shell3_and_membrane3_initial_strain_local_transform() {
         mfree
             .add_element(Box::new(Membrane3::new(1, [1, 2, 3], E, NU, T)))
             .unwrap();
-        mfree
-            .set_element_initial_strain_2d(1, ex, ey, gxy)
-            .unwrap();
+        mfree.set_element_initial_strain_2d(1, ex, ey, gxy).unwrap();
         mfree.fix(1, &[0, 1]).unwrap();
         mfree.fix(2, &[1]).unwrap();
         let rfree = solve_linear(&mfree, &Loads::new()).unwrap();

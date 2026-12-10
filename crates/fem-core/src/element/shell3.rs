@@ -81,6 +81,9 @@ use super::shell4::axis_aligned_normal;
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
 
+/// 局部 2D 节点坐标与 3×3 旋转矩阵 `(local_xy, R)`。
+type LocalXyFrame = ([[f64; 2]; 3], [[f64; 3]; 3]);
+
 /// **刚度构成**（P4.2b 三角板/膜）：完整三角壳 / 纯三角板（只弯曲）/ 纯三角膜（只面内）。
 ///
 /// 三者共用**同一套**局部系、CST 膜块与 DKT 弯曲块，被抑制的项**完全不参与
@@ -513,7 +516,7 @@ impl Shell3 {
     }
 
     /// 局部二维坐标（原点在节点 1）与旋转矩阵。
-    fn local_xy(&self, ctx: &ElemCtx) -> Result<([[f64; 2]; 3], [[f64; 3]; 3])> {
+    fn local_xy(&self, ctx: &ElemCtx) -> Result<LocalXyFrame> {
         let (o, r) = self.local_frame(ctx)?;
         let mut lxy = [[0.0f64; 2]; 3];
         for i in 0..3 {
@@ -1080,8 +1083,8 @@ impl Shell3 {
             for i in 0..3 {
                 let dnx = b[i] * inv2a;
                 let dny = c[i] * inv2a;
-                bm[0 * n + 6 * i] = dnx;
-                bm[1 * n + 6 * i + 1] = dny;
+                bm[6 * i] = dnx; // row 0
+                bm[n + 6 * i + 1] = dny;
                 bm[2 * n + 6 * i] = dny;
                 bm[2 * n + 6 * i + 1] = dnx;
             }
@@ -1109,8 +1112,8 @@ impl Shell3 {
                     for j in 0..3 {
                         let dof = cc + 2 + j; // 局部 w,θx,θy = 6i+2..6i+4
                         let idx = 3 * i + j;
-                        bb[0 * n + dof] = sh.hx_x[idx];
-                        bb[1 * n + dof] = sh.hy_y[idx];
+                        bb[dof] = sh.hx_x[idx]; // row 0
+                        bb[n + dof] = sh.hy_y[idx];
                         bb[2 * n + dof] = sh.hx_y[idx] + sh.hy_x[idx];
                     }
                 }

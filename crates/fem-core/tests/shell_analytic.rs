@@ -27,7 +27,9 @@ fn shell_rigid_translation_has_zero_force() {
         [2.0, 1.0, 0.0],
         [0.0, 1.0, 0.0],
     ];
-    let dof_index = vec![0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23];
+    let dof_index = vec![
+        0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+    ];
     let mut u = vec![0.0f64; 24];
     // 纯平移 (0.1, -0.2, 0.3)
     for i in 0..4 {
@@ -93,7 +95,10 @@ fn simply_supported_square_plate() {
     for j in 0..=n {
         for i in 0..=n {
             model
-                .add_node(id(i, j), [i as f64 * l / n as f64, j as f64 * l / n as f64, 0.0])
+                .add_node(
+                    id(i, j),
+                    [i as f64 * l / n as f64, j as f64 * l / n as f64, 0.0],
+                )
                 .unwrap();
         }
     }
@@ -168,11 +173,7 @@ fn cantilever_plate_strip() {
             model
                 .add_node(
                     id(i, j),
-                    [
-                        i as f64 * l / nx as f64,
-                        j as f64 * b / ny as f64,
-                        0.0,
-                    ],
+                    [i as f64 * l / nx as f64, j as f64 * b / ny as f64, 0.0],
                 )
                 .unwrap();
         }

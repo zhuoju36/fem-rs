@@ -53,7 +53,10 @@ fn portal_frame_global_equilibrium() {
     for (k, p) in pts.iter().enumerate() {
         model.add_node(k as u32 + 1, *p).unwrap();
     }
-    for (k, (n1, n2)) in [(1u32, 4u32), (2, 5), (3, 6), (4, 5), (5, 6)].iter().enumerate() {
+    for (k, (n1, n2)) in [(1u32, 4u32), (2, 5), (3, 6), (4, 5), (5, 6)]
+        .iter()
+        .enumerate()
+    {
         model
             .add_element(Box::new(
                 Frame2D::new(k as u32 + 1, [*n1, *n2], e, a, i).with_density(rho),
@@ -82,7 +85,7 @@ fn portal_frame_global_equilibrium() {
         sum_fx += rx;
         sum_fy += ry;
         sum_m += rm + x * ry - y * rx; // 反力侧对原点的矩
-        // 荷载侧对原点的矩
+                                       // 荷载侧对原点的矩
         sum_m += x * app[pos * 3 + 1] - y * app[pos * 3];
     }
 
@@ -101,12 +104,7 @@ fn spatial_frame_global_equilibrium() {
     let (e, a, iy, iz, j, rho, g) = (200e9, 0.01, 1.0e-3, 2.0e-3, 1.0e-4, 2500.0, 9.81);
     let (h, s) = (3.0, 4.0);
     let mut model = Model::new(6);
-    let pts = [
-        [0.0, 0.0, 0.0],
-        [s, 0.0, 0.0],
-        [0.0, 0.0, h],
-        [s, 0.0, h],
-    ];
+    let pts = [[0.0, 0.0, 0.0], [s, 0.0, 0.0], [0.0, 0.0, h], [s, 0.0, h]];
     for (k, p) in pts.iter().enumerate() {
         model.add_node(k as u32 + 1, *p).unwrap();
     }
@@ -115,8 +113,7 @@ fn spatial_frame_global_equilibrium() {
         model
             .add_element(Box::new(
                 // 默认 Timoshenko；整体平衡与剪切变形无关，ν = 0.3 显式给出
-                Frame3D::new(k as u32 + 1, [*n1, *n2], e, 0.3, a, iy, iz, j)
-                    .with_density(rho),
+                Frame3D::new(k as u32 + 1, [*n1, *n2], e, 0.3, a, iy, iz, j).with_density(rho),
             ))
             .unwrap();
     }
@@ -154,9 +151,7 @@ fn mixed_truss_frame_equilibrium() {
     }
     // 立柱（框架，1-3，竖向）
     model
-        .add_element(Box::new(
-            Frame2D::new(1, [1, 3], e, a, i).with_density(rho),
-        ))
+        .add_element(Box::new(Frame2D::new(1, [1, 3], e, a, i).with_density(rho)))
         .unwrap();
     // 斜撑（桁架，仅用 comps 0/1）
     model
@@ -164,9 +159,7 @@ fn mixed_truss_frame_equilibrium() {
         .unwrap();
     // 框架梁（3-4）
     model
-        .add_element(Box::new(
-            Frame2D::new(3, [3, 4], e, a, i).with_density(rho),
-        ))
+        .add_element(Box::new(Frame2D::new(3, [3, 4], e, a, i).with_density(rho)))
         .unwrap();
     model.fix(1, &[0, 1, 2]).unwrap();
     model.fix(2, &[0, 1]).unwrap(); // 节点2 只被斜撑连接 → 转角无人使用，不约束

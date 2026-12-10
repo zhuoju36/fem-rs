@@ -154,9 +154,7 @@ fn frame3d_torsion_end_actions() {
     model.add_node(1, [0.0, 0.0, 0.0]).unwrap();
     model.add_node(2, [l, 0.0, 0.0]).unwrap();
     model
-        .add_element(Box::new(Frame3D::new(
-            1, [1, 2], E, 0.3, A, 1e-3, 2e-3, jj,
-        )))
+        .add_element(Box::new(Frame3D::new(1, [1, 2], E, 0.3, A, 1e-3, 2e-3, jj)))
         .unwrap();
     model.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
     let mut loads = Loads::new();
@@ -251,13 +249,12 @@ fn multi_element_nodal_equilibrium() {
         node_sum[k + 1][2] += ef.local[5];
     }
     // 中间自由节点：无外荷载 ⇒ 端力和为 0
-    for node in 1..n {
-        for c in 0..3 {
+    for (node, sum) in node_sum.iter().enumerate().take(n).skip(1) {
+        for (c, &val) in sum.iter().enumerate() {
             assert!(
-                node_sum[node][c].abs() < 1e-9,
-                "节点 {} 分量 {c} 端力和 = {}",
+                val.abs() < 1e-9,
+                "节点 {} 分量 {c} 端力和 = {val}",
                 node + 1,
-                node_sum[node][c]
             );
         }
     }
@@ -277,9 +274,7 @@ fn frame3d_combined_loads_end_actions() {
     model.add_node(1, [0.0, 0.0, 0.0]).unwrap();
     model.add_node(2, [l, 0.0, 0.0]).unwrap();
     model
-        .add_element(Box::new(Frame3D::new(
-            1, [1, 2], E, 0.3, A, iy, iz, jj,
-        )))
+        .add_element(Box::new(Frame3D::new(1, [1, 2], E, 0.3, A, iy, iz, jj)))
         .unwrap();
     model.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
     let mut loads = Loads::new();

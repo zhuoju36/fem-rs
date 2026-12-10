@@ -345,8 +345,8 @@ fn k_orthonormalize(
             nrm += z[a][i] * kz[i];
         }
         nrm = nrm.max(1e-300).sqrt();
-        for i in 0..nf {
-            z[a][i] /= nrm;
+        for v in z[a].iter_mut().take(nf) {
+            *v /= nrm;
         }
     }
 }

@@ -458,8 +458,8 @@ impl Element for Quad4 {
                 let deta = s.1 * (1.0 + s.0 * xi) / 4.0;
                 let dnx = i11 * dxi + i12 * deta;
                 let dny = i21 * dxi + i22 * deta;
-                b[0 * 8 + 2 * i] = dnx;
-                b[1 * 8 + 2 * i + 1] = dny;
+                b[2 * i] = dnx;
+                b[8 + 2 * i + 1] = dny;
                 b[2 * 8 + 2 * i] = dny;
                 b[2 * 8 + 2 * i + 1] = dnx;
             }
@@ -607,8 +607,8 @@ impl Element for Tri3 {
         for i in 0..3 {
             let dnx = i11 * dxi[i] + i12 * deta[i];
             let dny = i21 * dxi[i] + i22 * deta[i];
-            b[0 * 6 + 2 * i] = dnx;
-            b[1 * 6 + 2 * i + 1] = dny;
+            b[2 * i] = dnx;
+            b[6 + 2 * i + 1] = dny;
             b[2 * 6 + 2 * i] = dny;
             b[2 * 6 + 2 * i + 1] = dnx;
         }
@@ -875,8 +875,8 @@ impl Hex8 {
             let dny = inv[3] * dxi + inv[4] * deta + inv[5] * dzeta;
             let dnz = inv[6] * dxi + inv[7] * deta + inv[8] * dzeta;
             let c = 3 * i;
-            b[0 * 24 + c] = dnx;
-            b[1 * 24 + c + 1] = dny;
+            b[c] = dnx;
+            b[24 + c + 1] = dny;
             b[2 * 24 + c + 2] = dnz;
             b[3 * 24 + c] = dny;
             b[3 * 24 + c + 1] = dnx;
@@ -1240,8 +1240,8 @@ impl Tet4 {
             let dny = inv[3] * dxi[i] + inv[4] * deta[i] + inv[5] * dzeta[i];
             let dnz = inv[6] * dxi[i] + inv[7] * deta[i] + inv[8] * dzeta[i];
             let c = 3 * i;
-            b[0 * 12 + c] = dnx;
-            b[1 * 12 + c + 1] = dny;
+            b[c] = dnx;
+            b[12 + c + 1] = dny;
             b[2 * 12 + c + 2] = dnz;
             b[3 * 12 + c] = dny;
             b[3 * 12 + c + 1] = dnx;

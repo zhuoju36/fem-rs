@@ -80,6 +80,7 @@ fn assert_rel(actual: f64, expected: f64, tol: f64, what: &str) {
 }
 
 /// 板条网格：`nx` × 1，y ∈ [0, b]，法向 +Z；`rot` 把整个模型转成任意朝向。
+#[allow(clippy::too_many_arguments)]
 fn plate_strip(
     nx: usize,
     l: f64,
@@ -142,7 +143,7 @@ fn nl_opts(steps: usize) -> NonlinearOptions {
 
 /// 共旋纯板的 tip 法向挠度（取 tip 中点/角点任一，均沿法向）。
 fn tip_normal_disp(r: &fem_core::nonlinear::NonlinearResult, nx: usize, rot: Option<&Mat>) -> f64 {
-    let node = (nx + 1 + nx + 1) as usize - 1; // j=1, i=nx
+    let node = (nx + 1 + nx + 1) - 1; // j=1, i=nx
     let u = [
         r.displacements[node * 6],
         r.displacements[node * 6 + 1],
@@ -301,16 +302,15 @@ fn corotational_plate_inclined_matches_horizontal_reference() {
             1e-7,
             &format!("{label} 共旋悬臂板 tip 法向挠度（vs 水平参照）"),
         );
-        let node = (nx + 1 + nx + 1) as usize - 1;
+        let node = (nx + 1 + nx + 1) - 1;
         let ug = [
             ri.displacements[node * 6],
             ri.displacements[node * 6 + 1],
             ri.displacements[node * 6 + 2],
         ];
         let mut in_plane = 0.0f64;
-        for k in 0..2 {
-            in_plane =
-                in_plane.max((ug[0] * rot[k][0] + ug[1] * rot[k][1] + ug[2] * rot[k][2]).abs());
+        for row in rot.iter().take(2) {
+            in_plane = in_plane.max((ug[0] * row[0] + ug[1] * row[1] + ug[2] * row[2]).abs());
         }
         assert!(
             in_plane <= 1e-6 * w_h.abs(),

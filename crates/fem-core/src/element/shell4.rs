@@ -195,6 +195,9 @@ const SHEAR_FACTOR: f64 = 5.0 / 6.0;
 /// （纯板/纯膜的零刚度子空间要精确落在全局分量上，翘曲/斜面不满足）。
 const AXIS_ALIGN_TOL: f64 = 1e-9;
 
+/// 局部 2D 节点坐标与 3×3 旋转矩阵 `(local_xy, R)`。
+type LocalXyFrame = ([[f64; 2]; 4], [[f64; 3]; 3]);
+
 /// **刚度构成**：完整壳 / 纯板（只弯曲）/ 纯膜（只面内）。
 ///
 /// 三者在**同一个**刚度积分里按项组装，被抑制的部分**完全不参与积分**
@@ -702,7 +705,7 @@ impl Shell4 {
         self.check_membrane()?;
         let (lxy, r) = self.local_xy(ctx)?;
         // 先累积局部平动分量（局部 6i = u、6i+1 = v；法向/转动分量为 0）
-        let mut fl = vec![0.0f64; 24];
+        let mut fl = [0.0f64; 24];
         for &gx in &[-GP, GP] {
             for &gy in &[-GP, GP] {
                 let (n, _, _) = shape_q4(gx, gy);
@@ -1094,7 +1097,7 @@ impl Shell4 {
     }
 
     /// 局部 2D 坐标与面积。
-    fn local_xy(&self, ctx: &ElemCtx) -> Result<([[f64; 2]; 4], [[f64; 3]; 3])> {
+    fn local_xy(&self, ctx: &ElemCtx) -> Result<LocalXyFrame> {
         let (_, r) = self.local_frame(ctx)?;
         // 纯板/纯膜要求平面（倾斜平面由自动局部基处理）；完整壳不检查。
         self.p4_geometry(&r)?;
@@ -1190,11 +1193,11 @@ impl Shell4 {
                         *v = -*v;
                     }
                 }
-                for i in 0..4 {
+                for (i, &ni) in n.iter().enumerate() {
                     let c = 6 * i;
-                    f[c] += q * n[i] * a[0];
-                    f[c + 1] += q * n[i] * a[1];
-                    f[c + 2] += q * n[i] * a[2];
+                    f[c] += q * ni * a[0];
+                    f[c + 1] += q * ni * a[1];
+                    f[c + 2] += q * ni * a[2];
                 }
             }
         }
@@ -1266,8 +1269,8 @@ impl Shell4 {
                 let mut bm = vec![0.0f64; 3 * n];
                 for i in 0..4 {
                     let c = 6 * i;
-                    bm[0 * n + c] = dnx[i];
-                    bm[1 * n + c + 1] = dny[i];
+                    bm[c] = dnx[i]; // row 0
+                    bm[n + c + 1] = dny[i];
                     bm[2 * n + c] = dny[i];
                     bm[2 * n + c + 1] = dnx[i];
                 }
@@ -1276,9 +1279,9 @@ impl Shell4 {
                 for i in 0..4 {
                     let c = 6 * i;
                     // κx = ∂θy/∂x
-                    bb[0 * n + c + 4] = dnx[i];
-                    // κy = −∂θx/∂y
-                    bb[1 * n + c + 3] = -dny[i];
+                    bb[c + 4] = dnx[i]; // row 0
+                                        // κy = −∂θx/∂y
+                    bb[n + c + 3] = -dny[i];
                     // κxy = ∂θy/∂y − ∂θx/∂x
                     bb[2 * n + c + 3] = -dnx[i];
                     bb[2 * n + c + 4] = dny[i];
@@ -1315,12 +1318,12 @@ impl Shell4 {
                     let geta2 =
                         0.5 * (1.0 - gx) * beta_d[c12 + 2] + 0.5 * (1.0 + gx) * beta_b[c12 + 2];
                     // [γxz; γyz] = J⁻¹ [γξz; γηz]
-                    bs[0 * n + c24 + 2] = i11 * gxi + i12 * geta;
-                    bs[0 * n + c24 + 3] = i11 * gxi1 + i12 * geta1;
-                    bs[0 * n + c24 + 4] = i11 * gxi2 + i12 * geta2;
-                    bs[1 * n + c24 + 2] = i21 * gxi + i22 * geta;
-                    bs[1 * n + c24 + 3] = i21 * gxi1 + i22 * geta1;
-                    bs[1 * n + c24 + 4] = i21 * gxi2 + i22 * geta2;
+                    bs[c24 + 2] = i11 * gxi + i12 * geta; // row 0
+                    bs[c24 + 3] = i11 * gxi1 + i12 * geta1;
+                    bs[c24 + 4] = i11 * gxi2 + i12 * geta2;
+                    bs[n + c24 + 2] = i21 * gxi + i22 * geta;
+                    bs[n + c24 + 3] = i21 * gxi1 + i22 * geta1;
+                    bs[n + c24 + 4] = i21 * gxi2 + i22 * geta2;
                 }
                 let _ = nn;
 
@@ -1538,8 +1541,8 @@ impl Element for Shell4 {
                 let mut bm = vec![0.0f64; 3 * n];
                 for i in 0..4 {
                     let c = 6 * i;
-                    bm[0 * n + c] = dnx[i];
-                    bm[1 * n + c + 1] = dny[i];
+                    bm[c] = dnx[i]; // row 0
+                    bm[n + c + 1] = dny[i];
                     bm[2 * n + c] = dny[i];
                     bm[2 * n + c + 1] = dnx[i];
                 }
@@ -1567,18 +1570,18 @@ impl Element for Shell4 {
                 let mut bw = vec![0.0f64; 2 * n];
                 for i in 0..4 {
                     let c = 6 * i + 2;
-                    bw[0 * n + c] = dnx[i];
-                    bw[1 * n + c] = dny[i];
+                    bw[c] = dnx[i]; // row 0
+                    bw[n + c] = dny[i];
                 }
                 for a in 0..n {
-                    if bw[0 * n + a] == 0.0 && bw[1 * n + a] == 0.0 {
+                    if bw[a] == 0.0 && bw[n + a] == 0.0 {
                         continue;
                     }
                     for c in 0..n {
-                        let v = bw[0 * n + a] * nx * bw[0 * n + c]
-                            + bw[0 * n + a] * nxy * bw[1 * n + c]
-                            + bw[1 * n + a] * nxy * bw[0 * n + c]
-                            + bw[1 * n + a] * ny * bw[1 * n + c];
+                        let v = bw[a] * nx * bw[c]
+                            + bw[a] * nxy * bw[n + c]
+                            + bw[n + a] * nxy * bw[c]
+                            + bw[n + a] * ny * bw[n + c];
                         kg[a * n + c] += v * det;
                     }
                 }

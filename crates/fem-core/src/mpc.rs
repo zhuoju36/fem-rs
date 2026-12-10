@@ -752,8 +752,8 @@ impl Model {
                         c[k] += q[k];
                     }
                 }
-                for k in 0..3 {
-                    c[k] /= cnt;
+                for v in &mut c {
+                    *v /= cnt;
                 }
                 let max_id = (0..self.n_nodes())
                     .map(|p| self.node(p).id)
@@ -1043,7 +1043,7 @@ mod tests {
             .iter()
             .map(|&(d, c)| (m.node(d / 6).id, c))
             .collect();
-        got.sort_by(|a, b| a.0.cmp(&b.0));
+        got.sort_by_key(|a| a.0);
         assert_eq!(got, vec![(5, 1.0), (5, 1.5)]);
 
         // 不共面 → 拒绝

@@ -39,7 +39,11 @@ fn corotational_frame_rigid_rotation_is_objective() {
     u[2] = theta;
     u[5] = theta;
     let el = Frame2DCorotational::new(1, [1, 2], E, A, I);
-    let ctx = ElemCtx { coords: &coords, u: &u, dof_index: &dof_index };
+    let ctx = ElemCtx {
+        coords: &coords,
+        u: &u,
+        dof_index: &dof_index,
+    };
     let (_, f) = el.tangent(&ctx).unwrap();
     let fmax = f.iter().fold(0.0f64, |m, v| m.max(v.abs()));
     let scale = E * A; // 量级参考

@@ -78,18 +78,43 @@ fn nonlinear_tip_spring_matches_series_stiffness_and_linear_path() {
 
     let linear = solve_linear(&m, &loads).unwrap();
     assert_rel(linear.displacements[4], expected, 1e-12, "线性位移");
-    assert_rel(linear.spring_forces[4], k * expected, 1e-12, "线性弹簧力 k·u");
+    assert_rel(
+        linear.spring_forces[4],
+        k * expected,
+        1e-12,
+        "线性弹簧力 k·u",
+    );
 
     let nl = solve_static_nonlinear(&m, &loads, &nl_opts(4)).unwrap();
     assert!(nl.converged);
-    assert_rel(nl.displacements[4], expected, 1e-9, "非线性位移 = P/(k+3EI/L³)");
+    assert_rel(
+        nl.displacements[4],
+        expected,
+        1e-9,
+        "非线性位移 = P/(k+3EI/L³)",
+    );
     // 与线性路径同模型结果一致
     for d in 0..m.n_dofs() {
-        assert_rel(nl.displacements[d], linear.displacements[d], 1e-12, &format!("位移自由度 {d} 与线性一致"));
+        assert_rel(
+            nl.displacements[d],
+            linear.displacements[d],
+            1e-12,
+            &format!("位移自由度 {d} 与线性一致"),
+        );
     }
     // 弹簧力 = k·u（结构→地面），反力 = −k·u（地面→结构）
-    assert_rel(nl.spring_forces[4], k * nl.displacements[4], 1e-12, "spring_forces = k·u");
-    assert_rel(nl.reactions[4], -nl.spring_forces[4], 1e-9, "reactions = −spring_forces");
+    assert_rel(
+        nl.spring_forces[4],
+        k * nl.displacements[4],
+        1e-12,
+        "spring_forces = k·u",
+    );
+    assert_rel(
+        nl.reactions[4],
+        -nl.spring_forces[4],
+        1e-9,
+        "reactions = −spring_forces",
+    );
     // 结构整体平衡：固定端竖向反力 + 弹簧反力 = P
     assert_rel(nl.reactions[1] + nl.reactions[4], p, 1e-9, "Σ反力 = P");
     // 线性路径的系数 −EA 不该出现：这里确认数值确实比无弹簧大
@@ -108,7 +133,14 @@ fn beam_3d_corot(ndf6: bool) -> Model {
     m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
     m.add_node(2, [l, 0.0, 0.0]).unwrap();
     m.add_element(Box::new(Frame3DCorotational::new(
-        1, [1, 2], e, nu, a, iy, iz, j,
+        1,
+        [1, 2],
+        e,
+        nu,
+        a,
+        iy,
+        iz,
+        j,
     )))
     .unwrap();
     m.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
@@ -120,7 +152,7 @@ fn nonlinear_large_displacement_spring_matches_link() {
     let (e, iz, l) = (200e9, 1e-3, 5.0);
     let kb = 3.0 * e * iz / (l * l * l);
     let k = kb; // 弹簧与梁刚度同量级：弹簧承担约一半
-    // 目标挠度约 10% 跨长：线性估计 P ≈ 0.1·L·(k + kb)
+                // 目标挠度约 10% 跨长：线性估计 P ≈ 0.1·L·(k + kb)
     let p = 0.1 * l * (k + kb);
 
     let mut loads = Loads::new();
@@ -327,7 +359,12 @@ fn modal_with_spring_matches_sdof_hand_calculation() {
     no_spring.fix(1, &[0]).unwrap();
     no_spring.add_nodal_mass(2, 0, m_mass).unwrap();
     let r0 = solve_modal(&no_spring, &opts).unwrap();
-    assert_rel(r0.eigenvalues[0], k_beam / m_mass, 1e-9, "无弹簧 ω² = k_beam/m");
+    assert_rel(
+        r0.eigenvalues[0],
+        k_beam / m_mass,
+        1e-9,
+        "无弹簧 ω² = k_beam/m",
+    );
     assert!(r.eigenvalues[0] > r0.eigenvalues[0]);
 }
 
@@ -401,7 +438,12 @@ fn transient_with_spring_static_limit_matches_static_solution() {
     .unwrap();
 
     let u_end = r.displacements.last().unwrap()[1];
-    assert_rel(u_end, u_stat, 1e-6, "时程强阻尼静力极限 = 线性静力位移（含弹簧）");
+    assert_rel(
+        u_end,
+        u_stat,
+        1e-6,
+        "时程强阻尼静力极限 = 线性静力位移（含弹簧）",
+    );
     // 弹簧力历程：末态 = k·u，且 = 静力弹簧力
     let sf_end = r.spring_forces.last().unwrap()[1];
     assert_rel(sf_end, f_stat, 1e-6, "时程末态弹簧力 = 静力弹簧力");
@@ -433,7 +475,12 @@ fn pdelta_with_spring_reduces_to_linear_and_reports_spring_force() {
             &format!("零轴力 P-Δ 位移自由度 {d} = 线性"),
         );
     }
-    assert_rel(pd.spring_forces[4], lin.spring_forces[4], 1e-12, "P-Δ 弹簧力");
+    assert_rel(
+        pd.spring_forces[4],
+        lin.spring_forces[4],
+        1e-12,
+        "P-Δ 弹簧力",
+    );
 
     // 有轴压时弹簧力仍严格 = k·u（finalize 的直接口径）
     let mut loads2 = Loads::new();
@@ -446,7 +493,12 @@ fn pdelta_with_spring_reduces_to_linear_and_reports_spring_force() {
         1e-12,
         "P-Δ 弹簧力 = k·u",
     );
-    assert_rel(pd2.reactions[4], -pd2.spring_forces[4], 1e-9, "P-Δ 反力 = −k·u");
+    assert_rel(
+        pd2.reactions[4],
+        -pd2.spring_forces[4],
+        1e-9,
+        "P-Δ 反力 = −k·u",
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -544,6 +596,16 @@ fn nonlinear_spring_on_unused_dof_still_enters_system() {
     let nl = solve_static_nonlinear(&m, &loads, &nl_opts(2)).unwrap();
     assert!(nl.converged);
     assert_rel(nl.displacements[5], theta, 1e-12, "非线性：θ = M/k");
-    assert_rel(nl.spring_forces[5], k_theta * theta, 1e-12, "弹簧力矩 = k·θ");
-    assert_rel(nl.reactions[5], -nl.spring_forces[5], 1e-12, "反力矩 = −k·θ");
+    assert_rel(
+        nl.spring_forces[5],
+        k_theta * theta,
+        1e-12,
+        "弹簧力矩 = k·θ",
+    );
+    assert_rel(
+        nl.reactions[5],
+        -nl.spring_forces[5],
+        1e-12,
+        "反力矩 = −k·θ",
+    );
 }

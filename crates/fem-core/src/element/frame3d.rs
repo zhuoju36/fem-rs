@@ -2114,14 +2114,10 @@ mod tests {
         let f = Frame3D::new(1, [1, 2], 1.0, 0.3, 1.0, 1.0, 1.0, 1.0);
         let c = ctx([[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]], vec![0.0; 12]);
         let t = f.transform(&c).unwrap();
-        for i in 0..12 {
-            for j in 0..12 {
+        for (i, row) in t.iter().enumerate() {
+            for (j, &val) in row.iter().enumerate() {
                 let expect = if i == j { 1.0 } else { 0.0 };
-                assert!(
-                    (t[i][j] - expect).abs() < 1e-12,
-                    "T[{i}][{j}] = {}",
-                    t[i][j]
-                );
+                assert!((val - expect).abs() < 1e-12, "T[{i}][{j}] = {val}");
             }
         }
     }
@@ -2980,11 +2976,10 @@ mod tests {
                 }
             }
             let nrm = f64::sqrt(u.iter().map(|v| v * v).sum::<f64>());
-            for i in 0..12 {
+            for (i, &f_i) in fv.iter().enumerate() {
                 assert!(
-                    fv[i].abs() <= 1e-12 * scale * nrm,
-                    "刚体模态 {t} 的第 {i} 个内力分量不为零：{:.6e}",
-                    fv[i]
+                    f_i.abs() <= 1e-12 * scale * nrm,
+                    "刚体模态 {t} 的第 {i} 个内力分量不为零：{f_i:.6e}"
                 );
             }
         }

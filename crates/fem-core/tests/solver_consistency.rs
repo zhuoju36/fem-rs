@@ -26,8 +26,10 @@ fn direct_and_iterative_agree() {
             let scale = a.abs().max(1e-12);
             max_rel = max_rel.max((a - b).abs() / scale);
         }
-        println!("{kind} n={n}: 最大相对误差 {max_rel:.3e}，直接法 {:.1} ms，迭代法 {:.1} ms",
-            direct.timing.total_ms, iter.timing.total_ms);
+        println!(
+            "{kind} n={n}: 最大相对误差 {max_rel:.3e}，直接法 {:.1} ms，迭代法 {:.1} ms",
+            direct.timing.total_ms, iter.timing.total_ms
+        );
         assert!(
             max_rel < 1e-4,
             "{kind} n={n}: 直接法与迭代法位移不一致，最大相对误差 {max_rel:.3e}"

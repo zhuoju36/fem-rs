@@ -255,8 +255,12 @@ fn b1_nonlinear_nodal_loads_match_linear_nodal_loads() {
     let r_nl = solve_static_nonlinear(&model, &loads, &nl_opts()).unwrap();
 
     let c = plate_center(&model);
-    let rel = assert_rel(r_nl.displacements[c], r_lin.displacements[c], 1e-9,
-        "[B1] 非线性 vs 线性（纯节点荷载）");
+    let rel = assert_rel(
+        r_nl.displacements[c],
+        r_lin.displacements[c],
+        1e-9,
+        "[B1] 非线性 vs 线性（纯节点荷载）",
+    );
     println!(
         "[B1] 纯节点荷载: linear={:.9e} nonlinear={:.9e} ratio={:.12} rel={rel:.3e}",
         r_lin.displacements[c],
@@ -324,12 +328,7 @@ fn b2_nonlinear_shell_pressure_matches_equivalent_nodal_loads() {
         .map(|(_, &v)| v)
         .sum();
     let total_pressure = p * l * l;
-    let rel_sum = assert_rel(
-        sum_w,
-        -total_pressure,
-        1e-9,
-        "[B2] Σ竖向反力 vs −总压力",
-    );
+    let rel_sum = assert_rel(sum_w, -total_pressure, 1e-9, "[B2] Σ竖向反力 vs −总压力");
     println!(
         "[B2] ΣR_w = {sum_w:.9e}，-p·A = {:.9e}（rel {rel_sum:.3e}）",
         -total_pressure
@@ -351,8 +350,12 @@ fn c1_linear_frame3d_udl_equals_equivalent_nodal_loads() {
     let r_e = solve_linear(&model_e, &loads).unwrap();
 
     let tip = cantilever_tip(&model_u);
-    let rel = assert_rel(r_u.displacements[tip], r_e.displacements[tip], 1e-9,
-        "[C1] 线性 frame3d udl vs 等效节点力");
+    let rel = assert_rel(
+        r_u.displacements[tip],
+        r_e.displacements[tip],
+        1e-9,
+        "[C1] 线性 frame3d udl vs 等效节点力",
+    );
     println!(
         "[C1] 线性 frame3d: w_udl={:.9e}  w_equiv={:.9e}  ratio={:.12}  rel={rel:.3e}",
         r_u.displacements[tip],
@@ -417,8 +420,12 @@ fn d_self_weight_is_lost_in_nonlinear_path() {
     let tip = cantilever_tip(&model_g);
     let w_ref = r_lin_g.displacements[tip];
     let w_nl = r_nl.displacements[tip];
-    let rel = assert_rel(w_nl, w_ref, 1e-9,
-        "[D] 非线性 + 折算节点力 vs 线性 + gravity");
+    let rel = assert_rel(
+        w_nl,
+        w_ref,
+        1e-9,
+        "[D] 非线性 + 折算节点力 vs 线性 + gravity",
+    );
     println!(
         "[D] 自重: w_linear_gravity={w_ref:.9e}  w_nonlinear_nodal={w_nl:.9e}  ratio={:.12}  rel={rel:.3e}",
         w_nl / w_ref
@@ -516,7 +523,8 @@ fn e_nonlinear_frame3d_temperature_matches_free_expansion() {
 //   1. **整条路径**逐点 `u_k = λ_k·u_lin`（1e-9）—— 载荷因子不被 2× 扭曲；
 //   2. 末态与"同 λ 下的非线性 + 压力"一致（1e-9）。
 // ===========================================================================
-fn arc_opts() -> ArcLengthOptions {    ArcLengthOptions {
+fn arc_opts() -> ArcLengthOptions {
+    ArcLengthOptions {
         max_steps: 12,
         max_iter: 30,
         tol: 1e-10,

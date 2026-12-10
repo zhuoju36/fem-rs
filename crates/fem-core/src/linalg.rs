@@ -8,7 +8,11 @@
 /// `a` 为行主序 `n × n`（会被复制，不修改），`b` 为右端项（原地被解覆盖）。
 pub fn solve_dense(a: &[f64], n: usize, b: &mut [f64]) -> Result<(), String> {
     if a.len() != n * n || b.len() != n {
-        return Err(format!("solve_dense: 维度不符 (a: {}, n: {n}, b: {})", a.len(), b.len()));
+        return Err(format!(
+            "solve_dense: 维度不符 (a: {}, n: {n}, b: {})",
+            a.len(),
+            b.len()
+        ));
     }
     if n == 0 {
         return Ok(());

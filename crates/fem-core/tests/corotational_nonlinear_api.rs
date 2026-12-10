@@ -170,8 +170,14 @@ fn elastica_reference_reduces_to_linear_theory() {
     // 30% 挠度：端部水平内缩必须与 10 − x_ref 一致（不是刚体转动）
     let (p3, d3, x3, phi3, k3) = elastica_for_deflection(0.3, ei, L);
     assert_rel(d3 / L, 0.3, 1e-9, "目标挠度比");
-    assert!((0.4..0.5).contains(&phi3), "30% 挠度端部转角应约 0.45 rad，实际 {phi3}");
-    assert!((0.84..0.86).contains(&k3), "30% 挠度参数 k 应约 0.849，实际 {k3}");
+    assert!(
+        (0.4..0.5).contains(&phi3),
+        "30% 挠度端部转角应约 0.45 rad，实际 {phi3}"
+    );
+    assert!(
+        (0.84..0.86).contains(&k3),
+        "30% 挠度参数 k 应约 0.849，实际 {k3}"
+    );
     println!(
         "精确解自检：δ/L=0.3 → P={p3:.6e} N, δ={d3:.6} m, x_tip={x3:.6} m, 端部转角={:.4} rad",
         phi3
@@ -256,7 +262,11 @@ fn rigid_rotation_90deg_produces_zero_element_forces() {
     let loads = Loads::new();
     let r = solve_static_nonlinear(&m, &loads, &opts(1, 1e-10)).unwrap();
     assert!(r.converged);
-    assert!((r.load_factor - 1.0).abs() < 1e-12, "载荷因子 {:.16}", r.load_factor);
+    assert!(
+        (r.load_factor - 1.0).abs() < 1e-12,
+        "载荷因子 {:.16}",
+        r.load_factor
+    );
     assert_eq!(r.total_iterations, 0, "无自由自由度 ⇒ 不做 Newton 迭代");
 
     let scale = E * A; // 量级参考：轴向力满量级
@@ -276,7 +286,7 @@ fn rigid_rotation_90deg_produces_zero_element_forces() {
         "刚体旋转下出现伪内力：{fmax:.3e} N（量级参考 EA = {scale:.3e}）"
     );
     // 位移确实被施加了（否则上面的"零内力"没有意义）
-    assert_rel(r.displacements[(n * 6) as usize + 1], L, 1e-12, "端部 y 位移 = L");
+    assert_rel(r.displacements[n * 6 + 1], L, 1e-12, "端部 y 位移 = L");
 }
 
 /// 同一检验，但换成**非正交轴**的刚体旋转（0.6 rad 绕 (1,1,0)/√2）：
@@ -305,7 +315,10 @@ fn rigid_rotation_about_skew_axis_produces_zero_element_forces() {
     };
     let (_, f) = el.tangent(&ctx).unwrap();
     let fmax = f.iter().fold(0.0f64, |m, v| m.max(v.abs()));
-    println!("斜轴刚体旋转 0.6 rad：最大端力 {fmax:.3e} N（相对量级 {:.3e}）", fmax / (E * A));
+    println!(
+        "斜轴刚体旋转 0.6 rad：最大端力 {fmax:.3e} N（相对量级 {:.3e}）",
+        fmax / (E * A)
+    );
     assert!(
         fmax / (E * A) < 1e-6,
         "斜轴刚体旋转下出现伪内力 {fmax:.3e} N"
@@ -346,7 +359,7 @@ fn small_load_solution_matches_linear_theory() {
     // 端部节点：**弯曲主导**的自由度（uz = dof 2、θy = dof 4）按线性解做 1e-6 相对比对。
     // ux（轴向内缩）在**线性理论里恒为 0**，它是 O((δ/L)²) 的二阶量，只能按
     // "远小于挠度"给界 —— 共旋单元的客观性保证它不含一阶伪轴向分量。
-    let base = (n as usize - 1) * 6;
+    let base = (n - 1) * 6;
     for c in [2usize, 4] {
         let (a, b) = (nl.displacements[base + c], lin.displacements[base + c]);
         println!("  端部 dof {c}（弯曲主导）: nl={a:.9e} lin={b:.9e}");
@@ -378,7 +391,12 @@ fn assert_nodal_equilibrium(model: &Model, r: &NonlinearResult, loads: &Loads, t
             .find(|e| e.element_id == el.id())
             .expect("缺少单元端力");
         let ncomp = el.comps().len();
-        assert_eq!(ef.local.len(), ids.len() * ncomp, "单元 {} 端力长度", el.id());
+        assert_eq!(
+            ef.local.len(),
+            ids.len() * ncomp,
+            "单元 {} 端力长度",
+            el.id()
+        );
         for (a, &node) in ids.iter().enumerate() {
             let pos = model.node_pos(node).unwrap();
             for c in 0..ncomp {
@@ -389,8 +407,8 @@ fn assert_nodal_equilibrium(model: &Model, r: &NonlinearResult, loads: &Loads, t
     // 只检查自由节点（被约束节点的平衡由反力承担）
     let mut worst = 0.0f64;
     let mut fscale = 0.0f64;
-    for pos in 0..model.n_nodes() {
-        for c in 0..model.ndf {
+    for (pos, node_acc) in acc.iter().enumerate().take(model.n_nodes()) {
+        for (c, &f_acc) in node_acc.iter().enumerate().take(model.ndf) {
             let node = model.node(pos).id;
             let f_ext = loads.get(&(node, c)).copied().unwrap_or(0.0);
             fscale = fscale.max(f_ext.abs());
@@ -399,7 +417,7 @@ fn assert_nodal_equilibrium(model: &Model, r: &NonlinearResult, loads: &Loads, t
                 // 平衡方程是 `Σ f_int = F_ext`（线性/非线性同口径）。
                 // 换成"单元作用在节点上的力"（取负）才是任务书写的
                 // `Σ 端力 + 外荷载 = 0`；两者等价。
-                let res = acc[pos][c] - f_ext;
+                let res = f_acc - f_ext;
                 worst = worst.max(res.abs());
             }
         }
@@ -536,10 +554,7 @@ fn newton_converges_with_quadratic_order() {
     let orders = observed_order(&last);
     let best = orders.iter().fold(0.0f64, |a, &v| a.max(v));
     println!("  最大观测阶 = {best:.3}（2 = 二次收敛；末点已贴机器精度地板，故略低于 2）");
-    assert!(
-        best >= 1.7,
-        "未观测到 ≈2 的收敛阶（三点估计）：{orders:?}"
-    );
+    assert!(best >= 1.7, "未观测到 ≈2 的收敛阶（三点估计）：{orders:?}");
 
     // ---------- (b) 共旋梁柱：30% 挠度悬臂（差分切线） ----------
     let ei = E * I;
@@ -549,7 +564,10 @@ fn newton_converges_with_quadratic_order() {
     loads.insert((tip, 2), -p);
     let rr = solve_static_nonlinear(&mm, &loads, &opts(40, 1e-12)).unwrap();
     assert!(rr.converged);
-    println!("\n共旋梁柱（6 单元，40 步）每步迭代数：{:?}", rr.step_iterations);
+    println!(
+        "\n共旋梁柱（6 单元，40 步）每步迭代数：{:?}",
+        rr.step_iterations
+    );
     let last = rr.residual_history.last().unwrap().clone();
     println!("最后一步残差序列：{last:?}");
     println!("  三点估计阶：{:?}", observed_order(&last));
@@ -595,7 +613,10 @@ fn solution_is_independent_of_load_steps() {
     for d in 0..u10.len() {
         worst = worst.max((u10[d] - u40[d]).abs());
     }
-    println!("10 步 vs 40 步：最大位移差 {worst:.3e}（位移量级 {scale:.3e}，相对 {:.3e}）", worst / scale);
+    println!(
+        "10 步 vs 40 步：最大位移差 {worst:.3e}（位移量级 {scale:.3e}，相对 {:.3e}）",
+        worst / scale
+    );
     assert!(
         worst / scale < 1e-6,
         "载荷步无关性：最大位移差 {worst:.3e}，相对 {:.3e} > 1e-6",
@@ -819,7 +840,12 @@ fn released_linear_element_works_inside_nonlinear_solver() {
         "端部铰接悬臂：非线性 {:.9e}，线性 {:.9e}，PL³/3EI {ana:.9e}",
         nl.displacements[tip], lin.displacements[tip]
     );
-    assert_rel(nl.displacements[tip], lin.displacements[tip], 1e-8, "释放单元的非线性 vs 线性");
+    assert_rel(
+        nl.displacements[tip],
+        lin.displacements[tip],
+        1e-8,
+        "释放单元的非线性 vs 线性",
+    );
     assert_rel(nl.displacements[tip], ana, 1e-8, "释放单元的解析解");
     assert_eq!(nl.total_iterations, nl.steps, "线性单元每步应 1 次迭代收敛");
 }

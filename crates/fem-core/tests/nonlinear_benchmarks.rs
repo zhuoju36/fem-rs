@@ -28,9 +28,9 @@ mod common;
 
 use common::{
     arch_critical, arch_l0, arch_p, assert_rel, build_arch, build_lee_2d, build_toggle_2d,
-    build_toggle_2d_linear, build_toggle_3d, displacement_path, first_limit_point,
-    nl_opts as opts, rel_err, required_load, LeeFrame, PathPoint, Toggle, ARCH_A, ARCH_AREA,
-    ARCH_E, ARCH_H, LEE_E, LEE_I, LEE_L, LEE_P_REF, LEE_REF_LIMIT_DISP, LEE_REF_LIMIT_LOAD,
+    build_toggle_2d_linear, build_toggle_3d, displacement_path, first_limit_point, nl_opts as opts,
+    rel_err, required_load, LeeFrame, PathPoint, Toggle, ARCH_A, ARCH_AREA, ARCH_E, ARCH_H, LEE_E,
+    LEE_I, LEE_L, LEE_P_REF, LEE_REF_LIMIT_DISP, LEE_REF_LIMIT_LOAD,
 };
 use fem_core::analysis::{recover_element_forces, solve_linear, Loads};
 use fem_core::element::frame3d::Frame3D;
@@ -53,8 +53,8 @@ fn limit_point(path: &[PathPoint]) -> (f64, f64) {
     (best.load, best.disp)
 }
 
-/// 路径上的**第一个**局部极大（snap-through 的极限点；跳跃后曲线还会再升）。
-/// （已移至 `common::first_limit_point`）
+// 路径上的第一个局部极大（snap-through 的极限点；跳跃后曲线还会再升）：
+// 已移至 `common::first_limit_point`
 
 /// 路径上最陡的 `dP/du < 0` 段：返回 `(u, P, dP/du)`。
 fn negative_slope(path: &[PathPoint]) -> Option<(f64, f64, f64)> {
@@ -175,7 +175,14 @@ fn build_lee(n: usize, linear: bool) -> LeeFrame {
             .unwrap();
         } else {
             m.add_element(Box::new(Frame3DCorotational::new(
-                eid, [a, b], LEE_E, 0.0, LEE_AREA, LEE_I, LEE_I, LEE_I,
+                eid,
+                [a, b],
+                LEE_E,
+                0.0,
+                LEE_AREA,
+                LEE_I,
+                LEE_I,
+                LEE_I,
             )))
             .unwrap();
         }
@@ -191,7 +198,14 @@ fn build_lee(n: usize, linear: bool) -> LeeFrame {
             .unwrap();
         } else {
             m.add_element(Box::new(Frame3DCorotational::new(
-                eid, [a, b], LEE_E, 0.0, LEE_AREA, LEE_I, LEE_I, LEE_I,
+                eid,
+                [a, b],
+                LEE_E,
+                0.0,
+                LEE_AREA,
+                LEE_I,
+                LEE_I,
+                LEE_I,
             )))
             .unwrap();
         }
@@ -300,7 +314,10 @@ fn lee_frame_mesh_convergence() {
     let e20 = (limits[2].1 - LEE_REF_LIMIT_LOAD).abs();
     let ratio = e10 / e20;
     println!("  极限荷载误差比 e10/e20 = {ratio:.2}（O(h²) ⇒ ≈4）");
-    assert!((2.5..6.0).contains(&ratio), "极限荷载收敛阶异常：{ratio:.2}");
+    assert!(
+        (2.5..6.0).contains(&ratio),
+        "极限荷载收敛阶异常：{ratio:.2}"
+    );
     // Richardson 外推（O(h²)）与参考 <1e-3
     let p_inf = limits[2].1 + (limits[2].1 - limits[1].1) / 3.0;
     println!(
@@ -632,8 +649,16 @@ fn williams_toggle_mesh_steps_energy_small() {
         println!("Williams 小位移 1/{scale:.0}: u_lin={u_lin:.8e} u_nl={u_nl:.8e} rel={e:.3e}");
         rels.push(e);
     }
-    assert!(rels[0] < 1e-3, "1/1000 荷载相对差应 <1e-3，实际 {:.2e}", rels[0]);
-    assert!(rels[1] < 1e-4, "1/10000 荷载相对差应 <1e-4，实际 {:.2e}", rels[1]);
+    assert!(
+        rels[0] < 1e-3,
+        "1/1000 荷载相对差应 <1e-3，实际 {:.2e}",
+        rels[0]
+    );
+    assert!(
+        rels[1] < 1e-4,
+        "1/10000 荷载相对差应 <1e-4，实际 {:.2e}",
+        rels[1]
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -689,19 +714,14 @@ fn arch_limit_point_matches_closed_form() {
         });
     }
     let (p_max, u_max) = limit_point(&path);
-    let p_min = path
-        .iter()
-        .map(|p| p.load)
-        .fold(f64::INFINITY, f64::min);
+    let p_min = path.iter().map(|p| p.load).fold(f64::INFINITY, f64::min);
     let neg = negative_slope(&path).expect("浅拱在极限点后应出现 dP/dw<0 段");
     println!(
         "  数值：P_max={p_max:.6e} @ w={u_max:.6}，P_min={p_min:.6e}，\
          最陡 dP/dw={:.3e} @ w={:.4}",
         neg.2, neg.0
     );
-    println!(
-        "  采样（w, P, P_analytic）：0.1、0.3、0.5、1.0、1.5 m"
-    );
+    println!("  采样（w, P, P_analytic）：0.1、0.3、0.5、1.0、1.5 m");
     for &w_target in &[0.1f64, 0.3, 0.5, 1.0, 1.5] {
         let p = path
             .iter()
@@ -816,9 +836,20 @@ fn arch_small_displacement() {
         println!("浅拱小位移 1/{scale:.0}: u_lin={u_lin:.8e} u_nl={u_nl:.8e} rel={e:.3e}");
         rels.push(e);
     }
-    assert!(rels[0] < 1e-2, "1/1000 荷载相对差应 <1e-2，实际 {:.2e}", rels[0]);
-    assert!(rels[1] < 1e-3, "1/10000 荷载相对差应 <1e-3，实际 {:.2e}", rels[1]);
+    assert!(
+        rels[0] < 1e-2,
+        "1/1000 荷载相对差应 <1e-2，实际 {:.2e}",
+        rels[0]
+    );
+    assert!(
+        rels[1] < 1e-3,
+        "1/10000 荷载相对差应 <1e-3，实际 {:.2e}",
+        rels[1]
+    );
     let ratio = rels[0] / rels[1].max(1e-30);
     println!("  相对差之比（1/1000 ÷ 1/10000）= {ratio:.2}（浅拱一阶几何效应 ⇒ 应 ≈10）");
-    assert!((5.0..20.0).contains(&ratio), "浅拱小位移标度异常：{ratio:.2}");
+    assert!(
+        (5.0..20.0).contains(&ratio),
+        "浅拱小位移标度异常：{ratio:.2}"
+    );
 }

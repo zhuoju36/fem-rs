@@ -47,8 +47,12 @@ fn main() {
     let r = solve_linear(&model, &loads).unwrap();
     let analytic = 1000.0 * 5.0 / (200e9 * 0.01);
     println!("\n[单杆受拉]");
-    println!("  节点2 位移 = {:.6e} m   解析解 = {:.6e} m   相对误差 = {:.3e}",
-        r.displacements[1], analytic, (r.displacements[1] - analytic).abs() / analytic);
+    println!(
+        "  节点2 位移 = {:.6e} m   解析解 = {:.6e} m   相对误差 = {:.3e}",
+        r.displacements[1],
+        analytic,
+        (r.displacements[1] - analytic).abs() / analytic
+    );
     println!("  节点1 反力 = {:.6e} N  （应 = -1000）", r.reactions[0]);
 
     // ---- 例 2：N 段串联杆（规模伸缩性观察）
@@ -86,7 +90,6 @@ fn main() {
         );
     }
 }
-
 
 /// 性能基准：`femrs bench <kind> <n> [<kind> <n> ...]` 或 `femrs bench --sweep`
 fn bench_main(args: &[String]) {
@@ -159,10 +162,7 @@ fn bench_main(args: &[String]) {
         match res {
             Ok(r) => println!(
                 "{kind} n={n}: dofs={} nnz={} fill={:.3} total={:.1} ms",
-                r.dofs,
-                r.timing.nnz,
-                r.timing.fill_ratio,
-                r.timing.total_ms
+                r.dofs, r.timing.nnz, r.timing.fill_ratio, r.timing.total_ms
             ),
             Err(e) => println!("{kind} n={n}: 失败 {e}"),
         }
@@ -202,7 +202,10 @@ mod tests {
         assert!(use_ldlt(&s(&["truss-chain", "10", "--ldlt"])));
 
         assert_eq!(pick_coarsening(&s(&[])), CoarseningKind::RugeStuben);
-        assert_eq!(pick_coarsening(&s(&["--block"])), CoarseningKind::NodalBlock);
+        assert_eq!(
+            pick_coarsening(&s(&["--block"])),
+            CoarseningKind::NodalBlock
+        );
         assert_eq!(pick_coarsening(&s(&["--noprec"])), CoarseningKind::None);
         assert_eq!(
             pick_coarsening(&s(&["--sa"])),

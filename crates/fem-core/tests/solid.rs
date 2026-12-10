@@ -224,8 +224,8 @@ fn tet4_skewed_patch_stress() {
     for (i, p) in pts.iter().enumerate() {
         let id = i as u32 + 1;
         m.add_node(id, *p).unwrap();
-        for c in 0..3 {
-            let u = a[c][0] * p[0] + a[c][1] * p[1] + a[c][2] * p[2];
+        for (c, row) in a.iter().enumerate() {
+            let u = row[0] * p[0] + row[1] * p[1] + row[2] * p[2];
             m.prescribe(id, c, u).unwrap();
         }
     }
@@ -310,8 +310,8 @@ fn tet4_rotated_geometry_matches_analytic_stress() {
     for (i, p) in pts.iter().enumerate() {
         let id = i as u32 + 1;
         m.add_node(id, *p).unwrap();
-        for comp in 0..3 {
-            let u = a_rot[comp][0] * p[0] + a_rot[comp][1] * p[1] + a_rot[comp][2] * p[2];
+        for (comp, row) in a_rot.iter().enumerate() {
+            let u = row[0] * p[0] + row[1] * p[1] + row[2] * p[2];
             m.prescribe(id, comp, u).unwrap();
         }
     }
@@ -802,7 +802,7 @@ fn solid_stresses_errors_are_explicit() {
     }
     deg.add_element(Box::new(Hex8::new(3, [1, 2, 3, 4, 5, 6, 7, 8], E, NU)))
         .unwrap();
-    let err = deg.solid_stresses(&vec![0.0; 24]).unwrap_err();
+    let err = deg.solid_stresses(&[0.0; 24]).unwrap_err();
     assert_eq!(err.code(), "DEGENERATE_ELEMENT");
     assert!(err.to_string().contains("hex8 3"), "{err}");
 }

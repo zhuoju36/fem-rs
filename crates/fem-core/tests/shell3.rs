@@ -87,10 +87,7 @@ fn mat3_vec(d: &[f64; 9], v: &[f64; 3]) -> [f64; 3] {
 fn strain_to_local(e1: [f64; 3], e2: [f64; 3], g: [f64; 3]) -> [f64; 3] {
     // R 的行 = 局部基在全局中的分量
     let r = [[e1[0], e1[1]], [e2[0], e2[1]]];
-    let mat = [
-        [g[0], 0.5 * g[2]],
-        [0.5 * g[2], g[1]],
-    ];
+    let mat = [[g[0], 0.5 * g[2]], [0.5 * g[2], g[1]]];
     let mut t = [[0.0f64; 2]; 2];
     for i in 0..2 {
         for j in 0..2 {
@@ -111,11 +108,7 @@ fn strain_to_local(e1: [f64; 3], e2: [f64; 3], g: [f64; 3]) -> [f64; 3] {
 #[test]
 fn rigid_body_six_modes_have_zero_force() {
     // 倾斜三角形：局部系不是全局恒等，能顺带验证 R 的正交变换
-    let coords = vec![
-        [0.0, 0.0, 0.0],
-        [2.0, 0.0, 0.0],
-        [0.3, 1.4, 0.5],
-    ];
+    let coords = vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.3, 1.4, 0.5]];
     let dof_index: Vec<usize> = (0..18).collect();
     let zeros = vec![0.0f64; 18];
     let el = Shell3::new(1, [1, 2, 3], E, NU, 0.1).with_drilling_factor(0.0);
@@ -173,7 +166,7 @@ fn rigid_body_six_modes_have_zero_force() {
 #[test]
 fn cst_patch_constant_strain_exact() {
     // 2 个三角形组成的平行四边形 patch（节点 1-4）
-    let coords = vec![
+    let coords = [
         [0.0, 0.0, 0.0],
         [2.0, 0.0, 0.0],
         [2.6, 1.5, 0.0],
@@ -190,17 +183,12 @@ fn cst_patch_constant_strain_exact() {
     for (eid, nodes) in elems.iter().enumerate() {
         let el = Shell3::new(eid as u32 + 1, *nodes, E, NU, 0.1);
         // 该单元自己的坐标
-        let local_coords: Vec<[f64; 3]> =
-            nodes.iter().map(|&n| coords[(n - 1) as usize]).collect();
+        let local_coords: Vec<[f64; 3]> = nodes.iter().map(|&n| coords[(n - 1) as usize]).collect();
         let dof: Vec<usize> = (0..18).collect();
         let mut u = vec![0.0f64; 18];
         let mut global_u = Vec::new();
         for p in &local_coords {
-            global_u.push([
-                a0 + a1 * p[0] + a2 * p[1],
-                b0 + b1 * p[0] + b2 * p[1],
-                0.0,
-            ]);
+            global_u.push([a0 + a1 * p[0] + a2 * p[1], b0 + b1 * p[0] + b2 * p[1], 0.0]);
         }
         for i in 0..3 {
             u[6 * i] = global_u[i][0];
@@ -214,9 +202,17 @@ fn cst_patch_constant_strain_exact() {
         assert_eq!(sig.len(), 1);
         for comp in 0..3 {
             let err = (sig[0][comp] - sig_expect[comp]).abs()
-                / sig_expect[comp].abs().max(sig_expect_global[comp].abs()).max(1e-300);
+                / sig_expect[comp]
+                    .abs()
+                    .max(sig_expect_global[comp].abs())
+                    .max(1e-300);
             worst = worst.max(err);
-            assert!(err < 1e-10, "CST patch 单元 {eid} 分量 {comp}: σ={:.12e} 期望 {:.12e} 误差 {err:.3e}", sig[0][comp], sig_expect[comp]);
+            assert!(
+                err < 1e-10,
+                "CST patch 单元 {eid} 分量 {comp}: σ={:.12e} 期望 {:.12e} 误差 {err:.3e}",
+                sig[0][comp],
+                sig_expect[comp]
+            );
         }
         // 常应变 ⇒ 能量 = ½·V·εᵀDε（V = A·t）
         let k = el.tangent(&c).unwrap().0;
@@ -235,7 +231,10 @@ fn cst_patch_constant_strain_exact() {
         let expect_energy = 0.5 * v * e_de;
         let rel = (energy - expect_energy).abs() / expect_energy.abs().max(1e-300);
         worst = rel.max(worst);
-        assert!(rel < 1e-10, "CST patch 能量：{energy:.12e} 期望 {expect_energy:.12e} 相对 {rel:.3e}");
+        assert!(
+            rel < 1e-10,
+            "CST patch 能量：{energy:.12e} 期望 {expect_energy:.12e} 相对 {rel:.3e}"
+        );
     }
     println!("[Shell3] CST patch 最大相对误差 = {worst:.3e}");
 }
@@ -247,7 +246,7 @@ fn cst_patch_constant_strain_exact() {
 #[test]
 fn dkt_patch_constant_curvature_exact() {
     // 正方形 patch 由 4 个三角形组成（中心节点 5）
-    let coords = vec![
+    let coords = [
         [0.0, 0.0, 0.0],
         [2.0, 0.0, 0.0],
         [2.0, 2.0, 0.0],
@@ -280,17 +279,11 @@ fn dkt_patch_constant_curvature_exact() {
         ]
     };
     let global_k = [kx, ky, kxy];
-    let elems = [
-        [1u32, 2, 5],
-        [2, 3, 5],
-        [3, 4, 5],
-        [4, 1, 5],
-    ];
+    let elems = [[1u32, 2, 5], [2, 3, 5], [3, 4, 5], [4, 1, 5]];
     let mut worst = 0.0f64;
     for (eid, nodes) in elems.iter().enumerate() {
         let el = Shell3::new(eid as u32 + 1, *nodes, E, NU, t);
-        let local_coords: Vec<[f64; 3]> =
-            nodes.iter().map(|&n| coords[(n - 1) as usize]).collect();
+        let local_coords: Vec<[f64; 3]> = nodes.iter().map(|&n| coords[(n - 1) as usize]).collect();
         let dof: Vec<usize> = (0..18).collect();
         let mut u = vec![0.0f64; 18];
         for i in 0..3 {
@@ -307,8 +300,7 @@ fn dkt_patch_constant_curvature_exact() {
         assert_eq!(m.len(), 3);
         for (q, mm) in m.iter().enumerate() {
             for comp in 0..3 {
-                let err = (mm[comp] - m_expect[comp]).abs()
-                    / m_expect[comp].abs().max(1e-300);
+                let err = (mm[comp] - m_expect[comp]).abs() / m_expect[comp].abs().max(1e-300);
                 worst = worst.max(err);
                 assert!(
                     err < 1e-10,
@@ -334,7 +326,9 @@ fn simply_supported_plate(n: usize) -> (f64, f64) {
     let h = l / n as f64;
     for j in 0..=n {
         for i in 0..=n {
-            model.add_node(id(i, j), [i as f64 * h, j as f64 * h, 0.0]).unwrap();
+            model
+                .add_node(id(i, j), [i as f64 * h, j as f64 * h, 0.0])
+                .unwrap();
         }
     }
     let mut eid = 0u32;
@@ -393,7 +387,10 @@ fn simply_supported_square_plate_converges() {
             ratios.push(pe / err);
         }
         prev_err = Some(err);
-        println!("[Shell3] 简支方板 n={n:2}: w = {w:.9e}, 期望 {expect:.9e}, 误差 {:.4}%", err * 100.0);
+        println!(
+            "[Shell3] 简支方板 n={n:2}: w = {w:.9e}, 期望 {expect:.9e}, 误差 {:.4}%",
+            err * 100.0
+        );
         if n == 2 {
             assert!(err < 0.25, "n=2 误差 {:.2}% 过大", err * 100.0);
         } else {
@@ -476,7 +473,10 @@ fn cantilever_plate_strip_within_one_percent() {
     // 20×2 网格（80 个三角形）；端部集中力 P 均分到 3 个端部节点
     let w = cantilever_strip(20, 2);
     let err = (w - expect).abs() / expect.abs();
-    println!("[Shell3] 悬臂板条 20×2: w = {w:.12e}, 梁理论 {expect:.12e}, 误差 {:.4}%", err * 100.0);
+    println!(
+        "[Shell3] 悬臂板条 20×2: w = {w:.12e}, 梁理论 {expect:.12e}, 误差 {:.4}%",
+        err * 100.0
+    );
     assert_rel(w, expect, 0.01, "悬臂板条端部挠度");
 }
 
@@ -491,7 +491,9 @@ fn shell4_plate(n: usize) -> f64 {
     let h = l / n as f64;
     for j in 0..=n {
         for i in 0..=n {
-            model.add_node(id(i, j), [i as f64 * h, j as f64 * h, 0.0]).unwrap();
+            model
+                .add_node(id(i, j), [i as f64 * h, j as f64 * h, 0.0])
+                .unwrap();
         }
     }
     let mut eid = 0u32;
@@ -533,7 +535,10 @@ fn shell3_close_to_shell4_same_dof_scale() {
     let (w3, _) = simply_supported_plate(n);
     let w4 = shell4_plate(n);
     let rel = (w3 - w4).abs() / w4.abs();
-    println!("[Shell3] 对 Shell4（81 节点 / 486 DOF）：w3 = {w3:.9e}, w4 = {w4:.9e}, 差 {:.4}%", rel * 100.0);
+    println!(
+        "[Shell3] 对 Shell4（81 节点 / 486 DOF）：w3 = {w3:.9e}, w4 = {w4:.9e}, 差 {:.4}%",
+        rel * 100.0
+    );
     assert!(rel < 0.05, "与 Shell4 差 {:.2}% > 5%", rel * 100.0);
 }
 
@@ -543,11 +548,7 @@ fn shell3_close_to_shell4_same_dof_scale() {
 
 #[test]
 fn reversed_node_order_gives_same_physics() {
-    let coords = vec![
-        [0.0, 0.0, 0.0],
-        [2.0, 0.0, 0.0],
-        [0.4, 1.5, 0.0],
-    ];
+    let coords = vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.4, 1.5, 0.0]];
     let dof: Vec<usize> = (0..18).collect();
     let zeros = vec![0.0f64; 18];
 
@@ -599,7 +600,9 @@ fn simply_supported_plate_reversed(n: usize) -> (f64, f64) {
     let h = l / n as f64;
     for j in 0..=n {
         for i in 0..=n {
-            model.add_node(id(i, j), [i as f64 * h, j as f64 * h, 0.0]).unwrap();
+            model
+                .add_node(id(i, j), [i as f64 * h, j as f64 * h, 0.0])
+                .unwrap();
         }
     }
     let mut eid = 0u32;
@@ -650,18 +653,17 @@ fn simply_supported_plate_reversed(n: usize) -> (f64, f64) {
 
 #[test]
 fn zero_area_triangle_is_explicit_error() {
-    let coords = vec![
-        [0.0, 0.0, 0.0],
-        [1.0, 0.0, 0.0],
-        [2.0, 0.0, 0.0],
-    ];
+    let coords = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]];
     let dof: Vec<usize> = (0..18).collect();
     let u = vec![0.0f64; 18];
     let el = Shell3::new(7, [1, 2, 3], E, NU, 0.1);
     let c = ctx(&coords, &u, &dof);
     let err = el.tangent(&c).unwrap_err();
     let msg = format!("{err}");
-    assert!(msg.contains("shell3 7 has zero area"), "错误文案不符：{msg}");
+    assert!(
+        msg.contains("shell3 7 has zero area"),
+        "错误文案不符：{msg}"
+    );
     println!("[Shell3] 零面积错误：{msg}");
 }
 
@@ -672,11 +674,7 @@ fn zero_area_triangle_is_explicit_error() {
 #[test]
 fn drilling_stiffness_is_factor_times_max_diagonal() {
     // 平放在 XY 平面的三角形：局部 = 全局，θz 对角可以逐位读出
-    let coords = vec![
-        [0.0, 0.0, 0.0],
-        [2.0, 0.0, 0.0],
-        [0.4, 1.5, 0.0],
-    ];
+    let coords = vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.4, 1.5, 0.0]];
     let dof: Vec<usize> = (0..18).collect();
     let u = vec![0.0f64; 18];
     let c = ctx(&coords, &u, &dof);
@@ -722,7 +720,9 @@ fn mixed_triangle_quad_mesh_works() {
     let h = l / n as f64;
     for j in 0..=n {
         for i in 0..=n {
-            model.add_node(id(i, j), [i as f64 * h, j as f64 * h, 0.0]).unwrap();
+            model
+                .add_node(id(i, j), [i as f64 * h, j as f64 * h, 0.0])
+                .unwrap();
         }
     }
     let mut eid = 0u32;
@@ -798,11 +798,7 @@ fn mixed_triangle_quad_mesh_works() {
 
 #[test]
 fn diagnostics_area_volume_mass_and_self_weight_are_consistent() {
-    let coords = vec![
-        [0.0, 0.0, 0.0],
-        [2.0, 0.0, 0.0],
-        [0.4, 1.5, 0.0],
-    ];
+    let coords = vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.4, 1.5, 0.0]];
     let dof: Vec<usize> = (0..18).collect();
     let u = vec![0.0f64; 18];
     let c = ctx(&coords, &u, &dof);
@@ -857,11 +853,7 @@ fn diagnostics_area_volume_mass_and_self_weight_are_consistent() {
 
 #[test]
 fn local_frame_is_right_handed_and_matches_definition() {
-    let coords = vec![
-        [0.3, -0.2, 0.1],
-        [2.1, 0.4, -0.3],
-        [0.5, 1.7, 0.8],
-    ];
+    let coords = vec![[0.3, -0.2, 0.1], [2.1, 0.4, -0.3], [0.5, 1.7, 0.8]];
     let dof: Vec<usize> = (0..18).collect();
     let u = vec![0.0f64; 18];
     let el = Shell3::new(1, [1, 2, 3], E, NU, 0.1);
@@ -884,7 +876,10 @@ fn local_frame_is_right_handed_and_matches_definition() {
     let e2x = cross(e3, e1);
     for (a, b) in [(e1, n1), (e3, n3), (e2, e2x)] {
         for k in 0..3 {
-            assert!((a[k] - b[k]).abs() < 1e-14, "局部轴与定义不符：{a:?} vs {b:?}");
+            assert!(
+                (a[k] - b[k]).abs() < 1e-14,
+                "局部轴与定义不符：{a:?} vs {b:?}"
+            );
         }
     }
     // 右手正交
@@ -898,5 +893,8 @@ fn local_frame_is_right_handed_and_matches_definition() {
     // 行列式 +1
     let det = dot(e1, cross(e2, e3));
     assert!((det - 1.0).abs() < 1e-14, "局部基非右手：det = {det}");
-    println!("[Shell3] 局部系白盒：e1·e2 = {:.3e}, det = {det:.15}", dot(e1, e2));
+    println!(
+        "[Shell3] 局部系白盒：e1·e2 = {:.3e}, det = {det:.15}",
+        dot(e1, e2)
+    );
 }

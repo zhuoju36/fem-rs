@@ -144,12 +144,7 @@ fn simply_supported_plate(
 }
 
 /// 旧测试侧手工节点力：节点份额 = 相邻单元数 × (单元面积/4)。
-fn manual_nodal_loads(
-    n: usize,
-    l: f64,
-    q: f64,
-    id: impl Fn(usize, usize) -> u32,
-) -> Loads {
+fn manual_nodal_loads(n: usize, l: f64, q: f64, id: impl Fn(usize, usize) -> u32) -> Loads {
     let cell_a = (l / n as f64) * (l / n as f64);
     let mut loads = Loads::new();
     for j in 0..=n {
@@ -198,10 +193,7 @@ fn plate_pressure_matches_manual_nodal_equivalent() {
     assert!(ra.displacements[center * 6 + 2] < 0.0, "向下压力挠度应为负");
 
     // 全自由度比较（允许舍入顺序差异）
-    let scale = rb
-        .displacements
-        .iter()
-        .fold(0.0f64, |a, &v| a.max(v.abs()));
+    let scale = rb.displacements.iter().fold(0.0f64, |a, &v| a.max(v.abs()));
     for (i, (a, b)) in ra
         .displacements
         .iter()
@@ -340,11 +332,7 @@ fn cantilever_strip_end_forces_include_pressure() {
             model
                 .add_node(
                     id(i, j),
-                    [
-                        i as f64 * l / nx as f64,
-                        j as f64 * b / ny as f64,
-                        0.0,
-                    ],
+                    [i as f64 * l / nx as f64, j as f64 * b / ny as f64, 0.0],
                 )
                 .unwrap();
         }
@@ -446,14 +434,8 @@ fn pressure_sign_reverses_displacements() {
             "自由度 {i}: +q 位移 {a:.12e} 与 −q 位移 {b:.12e} 不严格反向"
         );
     }
-    let max_p = rp
-        .displacements
-        .iter()
-        .fold(0.0f64, |a, &v| a.max(v.abs()));
-    let max_n = rn
-        .displacements
-        .iter()
-        .fold(0.0f64, |a, &v| a.max(v.abs()));
+    let max_p = rp.displacements.iter().fold(0.0f64, |a, &v| a.max(v.abs()));
+    let max_n = rn.displacements.iter().fold(0.0f64, |a, &v| a.max(v.abs()));
     assert_rel(max_n, max_p, 1e-15, "|q| 与 |−q| 位移模");
 }
 
@@ -511,7 +493,10 @@ fn missing_pressure_keeps_legacy_behaviour() {
     let (model_zero, id2) = simply_supported_plate(n, l, t, e, nu, Some(0.0));
     let loads2 = manual_nodal_loads(n, l, q, id2);
     let r2 = solve_linear(&model_zero, &loads2).unwrap();
-    assert_eq!(r1.displacements, r2.displacements, "旧调用路径位移应逐位一致");
+    assert_eq!(
+        r1.displacements, r2.displacements,
+        "旧调用路径位移应逐位一致"
+    );
 }
 
 // ---------------------------------------------------------------------------

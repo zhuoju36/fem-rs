@@ -133,11 +133,7 @@ pub fn log_rot(r: &[f64; 9]) -> [f64; 3] {
     }
     let s = th.sin();
     let f = th / (2.0 * s);
-    [
-        f * (r[7] - r[5]),
-        f * (r[2] - r[6]),
-        f * (r[3] - r[1]),
-    ]
+    [f * (r[7] - r[5]), f * (r[2] - r[6]), f * (r[3] - r[1])]
 }
 
 impl Frame3DCorotational {
@@ -272,11 +268,7 @@ impl Frame3DCorotational {
         } else {
             let ang = s.atan2(c);
             let n = s;
-            rot_matrix([
-                ang * kk[0] / n,
-                ang * kk[1] / n,
-                ang * kk[2] / n,
-            ])
+            rot_matrix([ang * kk[0] / n, ang * kk[1] / n, ang * kk[2] / n])
         };
 
         // 端部相对转动（局部坐标）
@@ -288,16 +280,8 @@ impl Frame3DCorotational {
         let gi = log_rot(&rel_i);
         let gj = log_rot(&rel_j);
         // 投影到初始局部轴：θ̄ = T₀ᵀ·g
-        let tbi = [
-            dot3(t0[0], gi),
-            dot3(t0[1], gi),
-            dot3(t0[2], gi),
-        ];
-        let tbj = [
-            dot3(t0[0], gj),
-            dot3(t0[1], gj),
-            dot3(t0[2], gj),
-        ];
+        let tbi = [dot3(t0[0], gi), dot3(t0[1], gi), dot3(t0[2], gi)];
+        let tbj = [dot3(t0[0], gj), dot3(t0[1], gj), dot3(t0[2], gj)];
 
         // 局部转动刚度：扭转 + 两向弯曲。
         // `G = E/(2(1+ν))` 跟随构造参数 `nu`（与 Frame3D 同口径）；
@@ -320,12 +304,10 @@ impl Frame3DCorotational {
         energy += 0.5 * kt * dtx * dtx;
         // 弯曲能量 ½·[θ1;θ2]ᵀ·(EI/l)[4 2; 2 4]·[θ1;θ2]
         //   = ½·k·(4θ1² + 4θ1θ2 + 4θ2²)
-        energy += 0.5
-            * ky
-            * (4.0 * tbi[1] * tbi[1] + 4.0 * tbi[1] * tbj[1] + 4.0 * tbj[1] * tbj[1]);
-        energy += 0.5
-            * kz
-            * (4.0 * tbi[2] * tbi[2] + 4.0 * tbi[2] * tbj[2] + 4.0 * tbj[2] * tbj[2]);
+        energy +=
+            0.5 * ky * (4.0 * tbi[1] * tbi[1] + 4.0 * tbi[1] * tbj[1] + 4.0 * tbj[1] * tbj[1]);
+        energy +=
+            0.5 * kz * (4.0 * tbi[2] * tbi[2] + 4.0 * tbi[2] * tbj[2] + 4.0 * tbj[2] * tbj[2]);
         Ok(energy)
     }
 }
@@ -369,10 +351,8 @@ impl Element for Frame3DCorotational {
         // 初始长度：差分步长按它取相对量（平动）/ 绝对量（转动，无量纲）
         let p1 = ctx.coords[0];
         let p2 = ctx.coords[1];
-        let l0 = ((p2[0] - p1[0]).powi(2)
-            + (p2[1] - p1[1]).powi(2)
-            + (p2[2] - p1[2]).powi(2))
-        .sqrt();
+        let l0 =
+            ((p2[0] - p1[0]).powi(2) + (p2[1] - p1[1]).powi(2) + (p2[2] - p1[2]).powi(2)).sqrt();
         // 内力 = ∂Π/∂u；切线 = ∂²Π/∂u²。
         //
         // ## 差分步长的取舍（踩过的坑）
@@ -388,8 +368,20 @@ impl Element for Frame3DCorotational {
         // * 切线仍用二阶中心差分（Hessian 用 4 阶格式代价是 4 倍），步长 `L₀·1e-4 / 1e-4`，
         //   截断 ≈1e-8、舍入 ≈1e-10 —— Newton 实际收敛阶接近二次（见验收测试）。
         let h_disp = l0;
-        let step_grad = |j: usize| if (3..6).contains(&j) || j >= 9 { 1e-3 } else { h_disp * 1e-3 };
-        let step_hess = |j: usize| if (3..6).contains(&j) || j >= 9 { 1e-4 } else { h_disp * 1e-4 };
+        let step_grad = |j: usize| {
+            if (3..6).contains(&j) || j >= 9 {
+                1e-3
+            } else {
+                h_disp * 1e-3
+            }
+        };
+        let step_hess = |j: usize| {
+            if (3..6).contains(&j) || j >= 9 {
+                1e-4
+            } else {
+                h_disp * 1e-4
+            }
+        };
 
         /// 4 阶 5 点中心差分：f' ≈ [−f(x+2h) + 8f(x+h) − 8f(x−h) + f(x−2h)]/(12h)
         fn grad4(
@@ -539,8 +531,8 @@ mod conventions {
 
     /// `R` 的三行 = `e1/e2/e3`：单位、两两正交、右手（`det = +1`、`e1×e2 = e3`）。
     fn assert_triad(r: &[[f64; 3]; 3], label: &str) {
-        for i in 0..3 {
-            let n = norm3(r[i]);
+        for (i, &row) in r.iter().enumerate() {
+            let n = norm3(row);
             assert!(
                 (n - 1.0).abs() < 1e-12,
                 "{label}: |e{}| = {n:.16e}，期望 1",
@@ -585,7 +577,11 @@ mod conventions {
             ([0.0, 0.0, 0.0], [0.0, 4.0, 0.0], "沿 +Y"),
             ([0.0, 0.0, 0.0], [0.0, -4.0, 0.0], "沿 −Y"),
             ([0.0, 0.0, 0.0], [0.0, 0.0, 4.0], "沿 +Z"),
-            ([0.0, 0.0, 0.0], [0.0, 0.0, -4.0], "向下竖直杆（−Z，历史左手基）"),
+            (
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, -4.0],
+                "向下竖直杆（−Z，历史左手基）",
+            ),
             ([0.0, 0.0, 0.0], [3.0, 0.0, 4.0], "3-4-5 斜杆"),
             ([0.0, 0.0, 0.0], [1.0, 2.0, 3.0], "任意斜向 (1,2,3)"),
             ([1.0, -2.0, 0.5], [1.0, 2.0, 3.5], "任意位置斜杆"),
@@ -610,9 +606,7 @@ mod conventions {
         // （历史缺陷正是"竖直向下杆的 e3 由 e2×e1 算出 ⇒ det = −1"）。
         let r = triad([[0.0, 0.0, 0.0], [0.0, 0.0, -4.0]]);
         assert!(
-            (r[0][0]).abs() < 1e-12
-                && (r[0][1]).abs() < 1e-12
-                && (r[0][2] + 1.0).abs() < 1e-12,
+            (r[0][0]).abs() < 1e-12 && (r[0][1]).abs() < 1e-12 && (r[0][2] + 1.0).abs() < 1e-12,
             "向下竖直杆：e1 = {:?}，期望 (0,0,−1)",
             r[0]
         );

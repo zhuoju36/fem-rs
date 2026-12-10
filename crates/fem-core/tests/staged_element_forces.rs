@@ -191,10 +191,7 @@ fn newly_activated_element_forces_are_exactly_zero_and_old_unchanged() {
         .local;
     for (i, v) in f11.iter().enumerate() {
         // ±0.0 都算"恰好为零"（K·0 可能给 −0.0）；不是 1e-9 量级的"近似 0"。
-        assert!(
-            *v == 0.0,
-            "新柱出生瞬间端力必须恰好为 0：f[{i}] = {v:.3e}"
-        );
+        assert!(*v == 0.0, "新柱出生瞬间端力必须恰好为 0：f[{i}] = {v:.3e}");
     }
 
     // 旧柱（id 10）端力与上一阶段一致（1e-12；无新荷载时应逐位相同）
@@ -301,12 +298,7 @@ fn staged_element_forces_expose_fixed_end_moment() {
     // 竖向荷载（全局 −z）在局部 y 弯曲平面，端弯矩在 ry（索引 4）。
     assert_close(f1[4].abs(), p * 4.0, 1e-9, "固定端弯矩 M = P·L");
     // 与一次性分析逐位一致
-    let one = solve_static_nonlinear(
-        &m,
-        &loads,
-        &equivalent_nonlinear_options(&opts()),
-    )
-    .unwrap();
+    let one = solve_static_nonlinear(&m, &loads, &equivalent_nonlinear_options(&opts())).unwrap();
     let fo = &one
         .element_forces
         .iter()

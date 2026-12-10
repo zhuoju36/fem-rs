@@ -84,6 +84,12 @@ const PLANAR_TOL: f64 = 1e-9;
 /// 松弛状态下的正则刚度比 `ratio`（相对材料刚度尺度 `E·t`）。
 const DEFAULT_RESIDUAL_RATIO: f64 = 1e-6;
 
+/// 参考构形的局部正交基 `[e1, e2, n]` 与 4 结点局部面内坐标 `(frame, local_xy)`。
+type LocalGeometry = ([[f64; 3]; 3], [[f64; 2]; 4]);
+
+/// Gauss 点处的参考 Jacobian 信息：`(detJ, dN/dxy, d(x,y)/d(ξ,η))`。
+type GaussJac = (f64, [[f64; 2]; 4], [[f64; 2]; 2]);
+
 /// 张拉膜的受力状态（诊断 / 结果输出用）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TensionMembraneState {
@@ -280,7 +286,7 @@ impl TensionMembrane4 {
     ///
     /// 要求 4 点**平面**（`|e1·n| ≤ 1e-9`）：翘曲四边形的"面内"没有定义，膜也
     /// 没有横向弯曲刚度去承受翘曲。与 `shell4` 的纯板/纯膜同一条判据。
-    fn geometry(&self, ctx: &ElemCtx) -> Result<([[f64; 3]; 3], [[f64; 2]; 4])> {
+    fn geometry(&self, ctx: &ElemCtx) -> Result<LocalGeometry> {
         let p = ctx.coords;
         let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
         let cross = |a: [f64; 3], b: [f64; 3]| {
@@ -358,11 +364,7 @@ impl TensionMembrane4 {
     /// 参考构形在 Gauss 点 `(gx, gy)` 的 `detJ`、形函数导数与坐标导数。
     ///
     /// 返回 `(detJ, dn, xy_xi_eta)`，其中 `dn[a] = [dN_a/dx, dN_a/dy]`。
-    fn det_j(
-        local: &[[f64; 2]; 4],
-        gx: f64,
-        gy: f64,
-    ) -> Result<(f64, [[f64; 2]; 4], [[f64; 2]; 2])> {
+    fn det_j(local: &[[f64; 2]; 4], gx: f64, gy: f64) -> Result<GaussJac> {
         let mut xs = [0.0f64; 2]; // [x_ξ, x_η]
         let mut ys = [0.0f64; 2];
         for a in 0..4 {
@@ -429,16 +431,18 @@ impl TensionMembrane4 {
                 }
                 // Green–Lagrange 面内应变（含横向位移梯度项）
                 let exx = grad[0][0]
-                    + 0.5 * (grad[0][0] * grad[0][0] + grad[1][0] * grad[1][0]
-                        + grad[2][0] * grad[2][0]);
+                    + 0.5
+                        * (grad[0][0] * grad[0][0]
+                            + grad[1][0] * grad[1][0]
+                            + grad[2][0] * grad[2][0]);
                 let eyy = grad[1][1]
-                    + 0.5 * (grad[0][1] * grad[0][1] + grad[1][1] * grad[1][1]
-                        + grad[2][1] * grad[2][1]);
+                    + 0.5
+                        * (grad[0][1] * grad[0][1]
+                            + grad[1][1] * grad[1][1]
+                            + grad[2][1] * grad[2][1]);
                 let gxy = grad[0][1]
                     + grad[1][0]
-                    + (grad[0][0] * grad[0][1]
-                        + grad[1][0] * grad[1][1]
-                        + grad[2][0] * grad[2][1]);
+                    + (grad[0][0] * grad[0][1] + grad[1][0] * grad[1][1] + grad[2][0] * grad[2][1]);
                 let em = [exx - eps0[0], eyy - eps0[1], gxy - eps0[2]];
                 let mut stress = [0.0f64; 3];
                 for r in 0..3 {
@@ -562,11 +566,7 @@ impl TensionMembrane4 {
                     // u = 0 处的 B 只有线性项
                     let bx = dn[a][0];
                     let by = dn[a][1];
-                    let bl = [
-                        [bx, 0.0, 0.0],
-                        [0.0, by, 0.0],
-                        [by, bx, 0.0],
-                    ];
+                    let bl = [[bx, 0.0, 0.0], [0.0, by, 0.0], [by, bx, 0.0]];
                     let mut floc = [0.0f64; 3];
                     for k in 0..3 {
                         for r in 0..3 {
@@ -575,8 +575,9 @@ impl TensionMembrane4 {
                     }
                     for k in 0..3 {
                         // 局部 → 全局：f_global = Rᵀ·f_local
-                        f[3 * a + k] +=
-                            det.abs() * self.thickness * (frame[0][k] * floc[0]
+                        f[3 * a + k] += det.abs()
+                            * self.thickness
+                            * (frame[0][k] * floc[0]
                                 + frame[1][k] * floc[1]
                                 + frame[2][k] * floc[2]);
                     }
@@ -679,7 +680,11 @@ impl Element for TensionMembrane4 {
     /// 张拉膜只有平动自由度：`ndf > 3` 的模型里 `3..ndf` 分量**精确无刚度**，
     /// 由装配层零刚度自动约束隐式固定（与 `Hex8` 的实体同一套机制）。
     fn suppressed_global_comps(&self, _ctx: &ElemCtx, ndf: usize) -> Result<Vec<usize>> {
-        Ok(if ndf > 3 { (3..ndf).collect() } else { Vec::new() })
+        Ok(if ndf > 3 {
+            (3..ndf).collect()
+        } else {
+            Vec::new()
+        })
     }
 
     fn validate_model(&self, model: &crate::model::Model) -> Result<()> {
@@ -767,17 +772,15 @@ impl Element for TensionMembrane4 {
                         }
                     }
                     for i in 0..3 {
-                        f[3 * a + i] += w * (frame[0][i] * floc[0]
-                            + frame[1][i] * floc[1]
-                            + frame[2][i] * floc[2]);
+                        f[3 * a + i] += w
+                            * (frame[0][i] * floc[0]
+                                + frame[1][i] * floc[1]
+                                + frame[2][i] * floc[2]);
                     }
                 }
                 // 几何刚度 K_geo = δ_{kl}·∫ G_aᵀ·S₂·G_b dA
                 // 在全局坐标下是各向同性块（Rᵀ·(g·I)·R = g·I），无需变换。
-                let s2 = [
-                    [gp.stress[0], gp.stress[2]],
-                    [gp.stress[2], gp.stress[1]],
-                ];
+                let s2 = [[gp.stress[0], gp.stress[2]], [gp.stress[2], gp.stress[1]]];
                 for a in 0..4 {
                     for b in 0..4 {
                         let ga = gp.dn[a];

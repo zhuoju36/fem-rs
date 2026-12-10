@@ -41,7 +41,11 @@ fn sdof_frequency_is_exact() {
     assert_rel(r.frequencies[0], expect, 1e-10, "SDOF 频率");
     // 振型质量归一化：φᵀMφ = 1
     let phi = &r.modes[0];
-    let mphi: f64 = phi.iter().enumerate().map(|(i, v)| if i == 1 { m * v * v } else { 0.0 }).sum();
+    let mphi: f64 = phi
+        .iter()
+        .enumerate()
+        .map(|(i, v)| if i == 1 { m * v * v } else { 0.0 })
+        .sum();
     assert!((mphi - 1.0).abs() < 1e-8, "振型未质量归一化：{mphi}");
 }
 
@@ -53,17 +57,13 @@ fn cantilever_first_frequency() {
     let mut model = Model::new(3);
     for k in 0..=n {
         model
-            .add_node(
-                k as u32 + 1,
-                [k as f64 * l / n as f64, 0.0, 0.0],
-            )
+            .add_node(k as u32 + 1, [k as f64 * l / n as f64, 0.0, 0.0])
             .unwrap();
     }
     for k in 0..n {
         model
             .add_element(Box::new(
-                Frame2D::new(k as u32 + 1, [k as u32 + 1, k as u32 + 2], e, a, i)
-                    .with_density(rho),
+                Frame2D::new(k as u32 + 1, [k as u32 + 1, k as u32 + 2], e, a, i).with_density(rho),
             ))
             .unwrap();
     }
@@ -76,7 +76,12 @@ fn cantilever_first_frequency() {
         * (e * i / (rho * a)).sqrt();
     assert_rel(r.frequencies[0], f1, 0.03, "悬臂梁一阶频率");
     // 第二阶应为 4.694²，比值 ≈ 6.27
-    assert_rel(r.frequencies[1] / r.frequencies[0], 4.693_893f64.powi(2) / 1.875_103_678f64.powi(2), 0.05, "悬臂梁二阶/一阶比值");
+    assert_rel(
+        r.frequencies[1] / r.frequencies[0],
+        4.693_893f64.powi(2) / 1.875_103_678f64.powi(2),
+        0.05,
+        "悬臂梁二阶/一阶比值",
+    );
 }
 
 /// 简支梁：一阶频率（两端铰接、中间节点连续）。
@@ -91,8 +96,16 @@ fn simply_supported_first_frequency() {
             .unwrap();
     }
     for k in 0..n {
-        let r1 = if k == 0 { Releases2D::hinge() } else { Releases2D::fixed() };
-        let r2 = if k + 1 == n { Releases2D::hinge() } else { Releases2D::fixed() };
+        let r1 = if k == 0 {
+            Releases2D::hinge()
+        } else {
+            Releases2D::fixed()
+        };
+        let r2 = if k + 1 == n {
+            Releases2D::hinge()
+        } else {
+            Releases2D::fixed()
+        };
         model
             .add_element(Box::new(
                 Frame2D::new(k as u32 + 1, [k as u32 + 1, k as u32 + 2], e, a, i)
@@ -127,8 +140,7 @@ fn axial_bar_first_frequency_order() {
     for k in 0..n {
         model
             .add_element(Box::new(
-                Truss::new(k as u32 + 1, [k as u32 + 1, k as u32 + 2], e, a, 1)
-                    .with_density(rho),
+                Truss::new(k as u32 + 1, [k as u32 + 1, k as u32 + 2], e, a, 1).with_density(rho),
             ))
             .unwrap();
     }

@@ -115,7 +115,12 @@ fn frame3d_stage_self_weight_reaction_is_rho_a_l_g() {
     );
     // 其余分量无荷载
     for c in [0usize, 1, 3, 4, 5] {
-        assert_close(r.stages[0].reactions[dof(&m, 1, c)], 0.0, 1e-9, "Frame3D 附带反力");
+        assert_close(
+            r.stages[0].reactions[dof(&m, 1, c)],
+            0.0,
+            1e-9,
+            "Frame3D 附带反力",
+        );
     }
 }
 
@@ -154,7 +159,12 @@ fn truss_stage_self_weight_reaction_is_rho_a_l_g() {
         "Truss 阶段自重反力 Rz",
     );
     for c in [0usize, 1] {
-        assert_close(r.stages[0].reactions[dof(&m, 1, c)], 0.0, 1e-9, "Truss 附带反力");
+        assert_close(
+            r.stages[0].reactions[dof(&m, 1, c)],
+            0.0,
+            1e-9,
+            "Truss 附带反力",
+        );
     }
 }
 
@@ -423,11 +433,7 @@ fn stage_gravity_applies_only_to_elements_born_in_that_stage() {
 // 4. 不支持自重的单元：显式 NOT_IMPLEMENTED（绝不静默丢荷载）
 // ======================================================================
 
-fn assert_not_implemented_self_weight(
-    m: &Model,
-    gravity: f64,
-    must_contain: &[&str],
-) -> String {
+fn assert_not_implemented_self_weight(m: &Model, gravity: f64, must_contain: &[&str]) -> String {
     let e = solve_staged_nonlinear(
         &[StagedNonlinearStage {
             model: m,

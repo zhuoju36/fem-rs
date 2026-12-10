@@ -15,9 +15,7 @@ pub mod ordering;
 pub use blockamg::{BlockAmgParams, LevelInfo as BlockLevelInfo, NodalBlockAmg};
 
 use algebra_linear::lapack::sym::dsyev;
-use algebra_linear::sparse::amgcl::{
-    amg_setup, krylov_solve, Amg, AmgParams, SolverParams,
-};
+use algebra_linear::sparse::amgcl::{amg_setup, krylov_solve, Amg, AmgParams, SolverParams};
 use algebra_linear::sparse::{LuMethod, SparseLu};
 
 /// 线性代数错误。
@@ -132,7 +130,9 @@ impl SparseSolver {
                 self.n
             )));
         }
-        self.lu.solve(b).map_err(|e| LinError::Sparse(format!("{e:?}")))
+        self.lu
+            .solve(b)
+            .map_err(|e| LinError::Sparse(format!("{e:?}")))
     }
 
     /// 上游统计（填充率、分解耗时等），用于性能诊断。
@@ -192,7 +192,14 @@ pub struct AmgSolver {
     n: usize,
 }
 
-fn csr_matvec(n: usize, row_ptr: &[usize], col_idx: &[usize], values: &[f64], x: &[f64], y: &mut [f64]) {
+fn csr_matvec(
+    n: usize,
+    row_ptr: &[usize],
+    col_idx: &[usize],
+    values: &[f64],
+    x: &[f64],
+    y: &mut [f64],
+) {
     for i in 0..n {
         let mut s = 0.0f64;
         for idx in row_ptr[i]..row_ptr[i + 1] {
@@ -203,7 +210,6 @@ fn csr_matvec(n: usize, row_ptr: &[usize], col_idx: &[usize], values: &[f64], x:
 }
 
 fn unpreconditioned_cg(
-    n: usize,
     row_ptr: &[usize],
     col_idx: &[usize],
     values: &[f64],
@@ -212,6 +218,7 @@ fn unpreconditioned_cg(
     tolerance: f64,
     max_iterations: usize,
 ) -> Result<(usize, f64)> {
+    let n = rhs.len();
     if n == 0 {
         return Ok((0, 0.0));
     }
@@ -297,19 +304,23 @@ impl AmgSolver {
                 n,
             });
         }
-        let mut params = AmgParams::default();
-        params.preconditioner_cycles = cycles.max(1);
-        params.coarsening = match coarsening {
-            Coarsening::RugeStuben => {
-                algebra_linear::sparse::amgcl::Coarsening::RugeStuben(Default::default())
-            }
-            Coarsening::SmoothedAggregation => {
-                algebra_linear::sparse::amgcl::Coarsening::SmoothedAggregation(Default::default())
-            }
-            Coarsening::Aggregation => {
-                algebra_linear::sparse::amgcl::Coarsening::Aggregation(Default::default())
-            }
-            Coarsening::None => unreachable!("handled above"),
+        let params = AmgParams {
+            preconditioner_cycles: cycles.max(1),
+            coarsening: match coarsening {
+                Coarsening::RugeStuben => {
+                    algebra_linear::sparse::amgcl::Coarsening::RugeStuben(Default::default())
+                }
+                Coarsening::SmoothedAggregation => {
+                    algebra_linear::sparse::amgcl::Coarsening::SmoothedAggregation(
+                        Default::default(),
+                    )
+                }
+                Coarsening::Aggregation => {
+                    algebra_linear::sparse::amgcl::Coarsening::Aggregation(Default::default())
+                }
+                Coarsening::None => unreachable!("handled above"),
+            },
+            ..Default::default()
         };
         let amg = amg_setup(row_ptr, col_idx, values, Some(params))
             .map_err(|e| LinError::Dense(format!("{e:?}")))?;
@@ -343,16 +354,7 @@ impl AmgSolver {
                 row_ptr,
                 col_idx,
                 values,
-            } => unpreconditioned_cg(
-                self.n,
-                row_ptr,
-                col_idx,
-                values,
-                rhs,
-                x,
-                tolerance,
-                max_iterations,
-            ),
+            } => unpreconditioned_cg(row_ptr, col_idx, values, rhs, x, tolerance, max_iterations),
             AmgBackend::Amg(amg) => {
                 let params = SolverParams {
                     max_iterations,
@@ -444,7 +446,9 @@ mod tests {
             Err(LinError::Dimension(_))
         ));
 
-        solver.factorize(&col_ptr, &row_idx, &[2.0, 1.0, 1.0, 3.0]).unwrap();
+        solver
+            .factorize(&col_ptr, &row_idx, &[2.0, 1.0, 1.0, 3.0])
+            .unwrap();
         assert!(solver.stats().is_some());
         assert!(solver.fill_ratio().is_some());
 
@@ -528,10 +532,7 @@ mod tests {
                 "{coarsening:?}: iters={iters}, rel_resid={rel_resid}"
             );
             for (i, &xi) in x.iter().enumerate() {
-                assert!(
-                    (xi - 1.0).abs() < 1e-6,
-                    "{coarsening:?}: x[{i}] = {xi}"
-                );
+                assert!((xi - 1.0).abs() < 1e-6, "{coarsening:?}: x[{i}] = {xi}");
             }
         }
     }
@@ -572,10 +573,7 @@ mod tests {
             let max_err = (0..n)
                 .map(|i| (av[i] - evals[k] * vk[i]).abs())
                 .fold(0.0f64, f64::max);
-            assert!(
-                max_err < 1e-11,
-                "mode {k} eigenresidual {max_err:.3e}"
-            );
+            assert!(max_err < 1e-11, "mode {k} eigenresidual {max_err:.3e}");
             for m in 0..n {
                 let vm = &evecs[m * n..(m + 1) * n];
                 let dot: f64 = (0..n).map(|i| vk[i] * vm[i]).sum();

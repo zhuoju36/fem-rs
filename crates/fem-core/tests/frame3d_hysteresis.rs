@@ -22,7 +22,7 @@
 //!    `solve_static_nonlinear_from`（暖启动）能正确驱动循环加载；作为对照，
 //!    从 `u = 0` 冷启动的反复调用会给出错误的滞回环；
 //! 10. [`warm_start_with_zero_displacements_is_bitwise_identical`] —— 暖启动入口
-//!    在 `u_initial = 0` 时与旧入口逐位一致（重构安全性）。
+//!     在 `u_initial = 0` 时与旧入口逐位一致（重构安全性）。
 //!
 //! ## 约定：一维"单个铰"驱动
 //!
@@ -336,10 +336,20 @@ fn single_hinge_symmetric_cycle_is_stable() {
         );
     }
     for (i, pk) in peaks.iter().enumerate() {
-        assert_rel(*pk, 1.5 * MY, 1e-9, &format!("第 {} 个半循环峰值 |M|", i + 1));
+        assert_rel(
+            *pk,
+            1.5 * MY,
+            1e-9,
+            &format!("第 {} 个半循环峰值 |M|", i + 1),
+        );
     }
     for (i, pk) in peaks.iter().enumerate().skip(1) {
-        assert_rel(*pk, peaks[0], 1e-12, &format!("第 {}/1 半循环峰值相同", i + 1));
+        assert_rel(
+            *pk,
+            peaks[0],
+            1e-12,
+            &format!("第 {}/1 半循环峰值相同", i + 1),
+        );
     }
     // 塑性转角幅值对称、逐循环稳定
     assert_rel(tps[0].abs(), theta_p_max, 1e-9, "正向 θ_p,max");
@@ -485,7 +495,12 @@ fn energy_dissipation_equals_loop_area() {
     assert_rel(w_state, w_analytic, 1e-12, "循环 1：耗散能 = 4·My·θ_p,max");
     assert_rel(area2, w_state2, 1e-6, "循环 2：环面积（数值积分）= 耗散能");
     assert_rel(w_state2, w_analytic, 1e-12, "循环 2：耗散能 = 4·My·θ_p,max");
-    assert_rel(w_state2, w_state, 1e-12, "第 2 个循环耗散能 = 第 1 个（稳定）");
+    assert_rel(
+        w_state2,
+        w_state,
+        1e-12,
+        "第 2 个循环耗散能 = 第 1 个（稳定）",
+    );
 }
 
 // ======================================================================
@@ -557,7 +572,12 @@ fn hardening_moment_and_loop_area_follow_analytic() {
         );
         assert_rel(m_peak, MY + hh * tp_peak, 1e-9, "单调 M = My + H·θ_p");
         assert_rel(tp_peak, theta_p_max, 1e-9, "单调 θ_p 解析值");
-        assert_rel(w_peak, 0.5 * hh * tp_peak * tp_peak + MY * tp_peak, 1e-12, "单调耗散能");
+        assert_rel(
+            w_peak,
+            0.5 * hh * tp_peak * tp_peak + MY * tp_peak,
+            1e-12,
+            "单调耗散能",
+        );
 
         // 从 +φmax 出发跑一个完整对称循环：+φmax → −φmax → +φmax
         let w_cycle_start = w_peak;
@@ -729,7 +749,12 @@ fn portal_frame_push_pull_hysteresis_closes() {
          第二个 V(+δ) = {v_plus_2:.9e}，初始 δ≈0 处 V = {v_zero_after_peak:.6e}"
     );
     // 闭合：再次回到 +δ 时侧向力与第一次相同（稳定环）
-    assert_rel(v_plus_2, v_plus_1, 1e-9, "滞回环闭合：第 2 循环 V(+δ) = 第 1 循环");
+    assert_rel(
+        v_plus_2,
+        v_plus_1,
+        1e-9,
+        "滞回环闭合：第 2 循环 V(+δ) = 第 1 循环",
+    );
     // 对称：V(−δ) = −V(+δ)（理想双线性、无各向同性强化）
     assert_rel(v_minus, -v_plus_1, 1e-9, "推/拉对称：V(−δ) = −V(+δ)");
 

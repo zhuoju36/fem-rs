@@ -565,9 +565,9 @@ fn relative_change(u_new: &[f64], u_old: &[f64], free_global: &[usize]) -> f64 {
 fn count_free_dofs(model: &Model) -> Result<usize> {
     let states = model.dof_states()?;
     let mut count = 0usize;
-    for pos in 0..model.n_nodes() {
-        for c in 0..model.ndf {
-            let in_system = states[pos][c].contributes_stiffness() || model.has_spring(pos, c);
+    for (pos, node_states) in states.iter().enumerate().take(model.n_nodes()) {
+        for (c, state) in node_states.iter().enumerate().take(model.ndf) {
+            let in_system = state.contributes_stiffness() || model.has_spring(pos, c);
             if in_system && !model.is_fixed(pos, c) {
                 count += 1;
             }

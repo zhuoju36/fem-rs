@@ -193,7 +193,12 @@ fn tension_membrane_pretension_analytic() {
     assert_close(sum, 0.0, 1e-6 * e * t * (-eps0), "整体反力自平衡");
     // 固定边节点 1 的 x 向反力 = −N·(1/2)（节点 1、4 各承担一半宽度）
     let rx1 = r.reactions[dof(&m, 1, 0)];
-    assert_rel(rx1.abs(), e * t * (-eps0) * 0.5, 1e-9, "固定边节点反力 = N/2");
+    assert_rel(
+        rx1.abs(),
+        e * t * (-eps0) * 0.5,
+        1e-9,
+        "固定边节点反力 = N/2",
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -204,7 +209,7 @@ fn tension_membrane_pretension_analytic() {
 fn tension_membrane_pure_compression_slack() {
     let (e, nu, t) = (120e9, 0.0, 0.001);
     let eps0 = -1.0e-3; // 预张 1e-3
-    // 压缩位移取 3 倍预张应变：机械应变 = −2e-3（受压）→ 松弛
+                        // 压缩位移取 3 倍预张应变：机械应变 = −2e-3（受压）→ 松弛
     let eps_mech = -2.0e-3;
     let ux = (eps0 + eps_mech) * 1.0;
     let mut m = Model::new(3);
@@ -274,6 +279,7 @@ fn square_membrane_center_deflection(q: f64, n0: f64, a: f64) -> f64 {
 }
 
 /// 网格化方形膜：`n×n` 个单元，返回 `(节点表, 单元表)`。
+#[allow(clippy::type_complexity)]
 fn mesh_square(n: usize, size: f64) -> (Vec<(u32, [f64; 3])>, Vec<[u32; 4]>) {
     let id = |i: usize, j: usize| -> u32 { (j * (n + 1) + i) as u32 + 1 };
     let mut nodes = Vec::new();
@@ -298,7 +304,7 @@ fn tension_membrane_pretensioned_square_transverse_pressure() {
     let (e, nu, t) = (1.0e9, 0.3, 1.0e-3);
     let a = 1.0;
     let eps0 = -0.01; // 等双轴预张应变 1%
-    // 等双轴预张（受约束）⇒ N₀ = E·t·|ε₀|/(1−ν)
+                      // 等双轴预张（受约束）⇒ N₀ = E·t·|ε₀|/(1−ν)
     let n0 = e * t * (-eps0) / (1.0 - nu);
     let q = 2.0e2; // Pa（小变形）
     let n = 12;
@@ -368,14 +374,22 @@ fn tension_membrane_mixed_biaxial_is_element_level() {
     let n = &out[0];
     // 元素级判据：最大主应力 = σx > 0 ⇒ 张紧，Ny 仍保留压应力（< 0）
     assert!(!n.slack, "最大主应力 > 0 时元素判张紧");
-    assert_rel(n.nx, e * t * green(1.0e-3), 1e-10, "σx 方向 N = E·t·(ε+½ε²)（ν=0）");
+    assert_rel(
+        n.nx,
+        e * t * green(1.0e-3),
+        1e-10,
+        "σx 方向 N = E·t·(ε+½ε²)（ν=0）",
+    );
     assert_rel(
         n.ny,
         e * t * green(-2.0e-3),
         1e-10,
         "σy 方向仍按线弹性给出压应力",
     );
-    assert!(n.ny < 0.0, "元素级近似：受压方向不会被单独松弛（不是褶皱模型）");
+    assert!(
+        n.ny < 0.0,
+        "元素级近似：受压方向不会被单独松弛（不是褶皱模型）"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -435,7 +449,10 @@ fn tension_membrane_tangent_matches_finite_difference() {
             worst = worst.max(err);
         }
     }
-    assert!(worst < 5e-4, "切线 vs 中心差分最大相对误差 {worst:.3e} > 5e-4");
+    assert!(
+        worst < 5e-4,
+        "切线 vs 中心差分最大相对误差 {worst:.3e} > 5e-4"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -455,16 +472,22 @@ fn tension_membrane_rejects_linear_and_eigen_paths() {
     }
     // 线性静力
     let err = fem_core::analysis::solve_linear(&m, &Loads::new()).unwrap_err();
-    assert_eq!(err.code(), "NOT_IMPLEMENTED", "线性静力必须拒绝张拉膜：{err}");
+    assert_eq!(
+        err.code(),
+        "NOT_IMPLEMENTED",
+        "线性静力必须拒绝张拉膜：{err}"
+    );
     // 模态
-    let err = solve_modal(&m, &ModalOptions { num_modes: 3, ..Default::default() }).unwrap_err();
-    assert_eq!(err.code(), "NOT_IMPLEMENTED", "模态必须拒绝张拉膜：{err}");
-    // 屈曲
-    let err = solve_buckling(
+    let err = solve_modal(
         &m,
-        &Loads::new(),
-        &BucklingOptions::default(),
+        &ModalOptions {
+            num_modes: 3,
+            ..Default::default()
+        },
     )
     .unwrap_err();
+    assert_eq!(err.code(), "NOT_IMPLEMENTED", "模态必须拒绝张拉膜：{err}");
+    // 屈曲
+    let err = solve_buckling(&m, &Loads::new(), &BucklingOptions::default()).unwrap_err();
     assert_eq!(err.code(), "NOT_IMPLEMENTED", "屈曲必须拒绝张拉膜：{err}");
 }

@@ -82,6 +82,7 @@ struct Grid {
 
 /// 方形网格纯板/纯膜。`rot = Some(R)` 时结点坐标 = `R·(x, y, 0)`（倾斜面）；
 /// `None` 为水平参照模型（法向 +Z）。
+#[allow(clippy::too_many_arguments)]
 fn square_model(
     n: usize,
     l: f64,
@@ -209,8 +210,8 @@ fn inclined_plate_deflection_matches_horizontal_reference() {
     assert_rel(w_i, w_h, 1e-9, "倾斜板中心法向挠度");
     // 面内位移（局部 u/v）应被自动约束为 0：全局位移必须沿法向
     let mut in_plane = 0.0f64;
-    for k in 0..2 {
-        let uk = u_global[0] * rot[k][0] + u_global[1] * rot[k][1] + u_global[2] * rot[k][2];
+    for row in rot.iter().take(2) {
+        let uk = u_global[0] * row[0] + u_global[1] * row[1] + u_global[2] * row[2];
         in_plane = in_plane.max(uk.abs());
     }
     assert!(

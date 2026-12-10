@@ -76,7 +76,12 @@ fn quad4_patch_test_linear_field() {
     // 中心节点位移必须等于线性场 → 单元具有完备性
     let expect = u(coords[4][0], coords[4][1]);
     assert_close(r.displacements[4 * 2], expect[0], 1e-10, "patch test ux");
-    assert_close(r.displacements[4 * 2 + 1], expect[1], 1e-10, "patch test uy");
+    assert_close(
+        r.displacements[4 * 2 + 1],
+        expect[1],
+        1e-10,
+        "patch test uy",
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -103,7 +108,7 @@ fn quad4_uniaxial_tension() {
     model.fix(1, &[0]).unwrap();
     model.fix(4, &[0]).unwrap();
     model.fix(1, &[1]).unwrap(); // 防刚体运动
-    // 右边缘两节点各 F/2
+                                 // 右边缘两节点各 F/2
     let mut loads = Loads::new();
     loads.insert((2, 0), force / 2.0);
     loads.insert((3, 0), force / 2.0);
@@ -112,7 +117,7 @@ fn quad4_uniaxial_tension() {
     // σ = F/(t·h)；u = σ·L/E
     let sigma = force / (t * h);
     let expect = sigma * l / E;
-    assert_close(r.displacements[1 * 2], expect, 1e-10, "单轴拉伸 ux");
+    assert_close(r.displacements[2], expect, 1e-10, "单轴拉伸 ux");
     // 反力 = 总拉力
     let sum_rx = r.reactions[0] + r.reactions[6];
     assert_close(sum_rx, -force, 1e-10, "反力平衡");
@@ -130,7 +135,10 @@ fn quad4_cantilever_vs_beam_theory() {
     for j in 0..=ny {
         for i in 0..=nx {
             model
-                .add_node(id(i, j), [i as f64 * l / nx as f64, j as f64 * h / ny as f64, 0.0])
+                .add_node(
+                    id(i, j),
+                    [i as f64 * l / nx as f64, j as f64 * h / ny as f64, 0.0],
+                )
                 .unwrap();
         }
     }
@@ -229,9 +237,8 @@ fn hex8_cantilever_converges_to_beam_theory() {
     let beam_tip = |nx: usize, ny: usize, nz: usize| -> f64 {
         let (l, b, h, p) = (10.0, 1.0, 1.0, 1000.0);
         let mut model = Model::new(3);
-        let id = |i: usize, j: usize, k: usize| {
-            (k * (nx + 1) * (ny + 1) + j * (nx + 1) + i + 1) as u32
-        };
+        let id =
+            |i: usize, j: usize, k: usize| (k * (nx + 1) * (ny + 1) + j * (nx + 1) + i + 1) as u32;
         for k in 0..=nz {
             for j in 0..=ny {
                 for i in 0..=nx {
@@ -302,6 +309,9 @@ fn hex8_cantilever_converges_to_beam_theory() {
     let err_c = (coarse - expect).abs() / expect.abs();
     let err_f = (fine - expect).abs() / expect.abs();
     println!("Hex8 悬臂：粗网格误差 {err_c:.1}%，细网格误差 {err_f:.1}%");
-    assert!(err_f < err_c, "加密后误差应下降：粗 {err_c:.3} vs 细 {err_f:.3}");
+    assert!(
+        err_f < err_c,
+        "加密后误差应下降：粗 {err_c:.3} vs 细 {err_f:.3}"
+    );
     assert!(err_f < 0.35, "细网格误差 {err_f:.3} 过大");
 }

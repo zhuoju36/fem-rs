@@ -18,13 +18,13 @@
 use fem_core::analysis::{solve_linear, Loads};
 use fem_core::buckling::{solve_buckling, BucklingOptions};
 use fem_core::element::continuum::Quad4;
-use fem_core::material::PlaneKind;
 use fem_core::element::frame2d::Frame2D;
 use fem_core::element::frame2d_corotational::Frame2DCorotational;
 use fem_core::element::frame3d::Frame3D;
 use fem_core::element::shell4::Shell4;
 use fem_core::element::truss::Truss;
 use fem_core::element::truss_corotational::TrussCorotational;
+use fem_core::material::PlaneKind;
 use fem_core::model::Model;
 use fem_core::nonlinear::{solve_static_nonlinear, NonlinearOptions};
 use fem_core::pdelta::{solve_p_delta, PDeltaOptions};
@@ -155,8 +155,16 @@ fn tiny_load_degenerates_to_linear() {
         diff(&pd.displacements, &lin.displacements)
     );
     assert!(diff(&pd.reactions, &lin.reactions) < 1e-6);
-    let f_lin: Vec<f64> = lin.element_forces.iter().flat_map(|e| e.local.clone()).collect();
-    let f_pd: Vec<f64> = pd.element_forces.iter().flat_map(|e| e.local.clone()).collect();
+    let f_lin: Vec<f64> = lin
+        .element_forces
+        .iter()
+        .flat_map(|e| e.local.clone())
+        .collect();
+    let f_pd: Vec<f64> = pd
+        .element_forces
+        .iter()
+        .flat_map(|e| e.local.clone())
+        .collect();
     assert!(diff(&f_pd, &f_lin) < 1e-6);
 
     assert!(pd.converged, "应 1-2 轮收敛");
@@ -184,10 +192,7 @@ fn cantilever_amplification_matches_1_over_1_minus_p_over_pcr() {
     let m = column(n);
     let h = 1000.0;
     let u1 = h * L * L * L / (3.0 * E * I); // 一阶侧移
-    assert!(
-        (m.n_nodes() == n + 1),
-        "模型节点数与单元数不一致"
-    );
+    assert!((m.n_nodes() == n + 1), "模型节点数与单元数不一致");
 
     for x in [0.2, 0.5] {
         let p = x * p_cr();
@@ -204,8 +209,18 @@ fn cantilever_amplification_matches_1_over_1_minus_p_over_pcr() {
         let approx = 1.0 / (1.0 - x);
         let exact = exact_beam_column_amplification(x);
 
-        assert_rel(ratio, approx, 0.02, &format!("P/P_cr = {x} 放大系数 vs 1/(1−x)"));
-        assert_rel(ratio, exact, 1e-3, &format!("P/P_cr = {x} 放大系数 vs 精确梁柱解"));
+        assert_rel(
+            ratio,
+            approx,
+            0.02,
+            &format!("P/P_cr = {x} 放大系数 vs 1/(1−x)"),
+        );
+        assert_rel(
+            ratio,
+            exact,
+            1e-3,
+            &format!("P/P_cr = {x} 放大系数 vs 精确梁柱解"),
+        );
         assert!(pd.converged, "P/P_cr = {x} 应收敛");
         assert!(!pd.near_critical, "P/P_cr = {x} 不应判近临界");
         // 临界因子估计：本荷载工况的 λ_cr = 1/x
@@ -234,7 +249,12 @@ fn cantilever_mesh_convergence() {
         let pd = solve_p_delta(&m, &loads, &PDeltaOptions::default()).unwrap();
         let d = tip_lateral(&m);
         let ratio = pd.displacements[d] / lin.displacements[d];
-        assert_rel(ratio, 1.0 / (1.0 - x), 0.02, &format!("{n} 单元 vs 1/(1−x)"));
+        assert_rel(
+            ratio,
+            1.0 / (1.0 - x),
+            0.02,
+            &format!("{n} 单元 vs 1/(1−x)"),
+        );
         let err = (ratio - exact).abs() / exact;
         assert!(
             err <= last_err * 1.5 + 1e-6,
@@ -269,7 +289,12 @@ fn second_order_end_forces_satisfy_global_equilibrium() {
     assert_rel(pd.reactions[1], p, 1e-9, "柱底竖向反力 = +P");
     // 二阶弯矩平衡：M_base = H·L + P·u_tip
     let m_expected = h * L + p * u_tip;
-    assert_rel(pd.reactions[2], m_expected, 1e-6, "柱底弯矩 = H·L + P·u_tip");
+    assert_rel(
+        pd.reactions[2],
+        m_expected,
+        1e-6,
+        "柱底弯矩 = H·L + P·u_tip",
+    );
     // 与精确梁柱解对拍（4 单元已收敛到 1e-4 量级）
     assert_rel(
         pd.reactions[2].abs(),
@@ -512,7 +537,12 @@ fn multi_column_frame_matches_buckling_factor() {
             roof += pd.displacements[d] / lin.displacements[d];
         }
         let ratio = roof / top_x.len() as f64;
-        assert_rel(ratio, 1.0 / (1.0 - x), 0.02, &format!("框架屋面侧移放大 x = {x}"));
+        assert_rel(
+            ratio,
+            1.0 / (1.0 - x),
+            0.02,
+            &format!("框架屋面侧移放大 x = {x}"),
+        );
         let lam = pd.critical_factor_estimate.unwrap();
         assert_rel(lam, 1.0 / x, 0.01, &format!("框架 λ_cr 估计 x = {x}"));
 
@@ -742,7 +772,12 @@ fn truss_pdelta_is_stress_stiffening() {
         ratio < 0.999,
         "受拉杆应几何刚化（u_PΔ < u_linear），实际比值 {ratio:.6}"
     );
-    assert_rel(pd.displacements[d], nl.displacements[d], 5e-3, "P-Δ vs 共旋桁架");
+    assert_rel(
+        pd.displacements[d],
+        nl.displacements[d],
+        5e-3,
+        "P-Δ vs 共旋桁架",
+    );
     assert!(pd.converged && !pd.near_critical);
     println!(
         "truss: ratio={ratio:.6}, P-Δ vs 共旋 {:+.4}%",

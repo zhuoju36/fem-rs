@@ -173,6 +173,7 @@ use super::frame3d_corotational::{log_rot, rot_matrix};
 use super::shell4::{axis_aligned_normal, Shell4, ShellBehavior};
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
+use std::cmp::Ordering;
 
 /// 单元自由度数（4 节点 × 6）。
 const NF: usize = 24;
@@ -388,7 +389,7 @@ pub(crate) fn average_rotation(rot: &[[[f64; 3]; 3]]) -> [[f64; 3]; 3] {
         }
     }
     let n = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2] + s[3] * s[3]).sqrt();
-    if !(n > 1e-12) {
+    if n.partial_cmp(&1e-12) != Some(Ordering::Greater) {
         return rot[0];
     }
     rot_from_quat([s[0] / n, s[1] / n, s[2] / n, s[3] / n])
@@ -409,12 +410,12 @@ pub(crate) struct Frame {
 
 impl Frame {
     #[inline]
-    pub(crate) fn to_local(&self, v: [f64; 3]) -> [f64; 3] {
+    pub(crate) fn to_local(self, v: [f64; 3]) -> [f64; 3] {
         mat_vec(&self.r, v)
     }
 
     #[inline]
-    pub(crate) fn to_global(&self, v: [f64; 3]) -> [f64; 3] {
+    pub(crate) fn to_global(self, v: [f64; 3]) -> [f64; 3] {
         [
             self.r[0][0] * v[0] + self.r[1][0] * v[1] + self.r[2][0] * v[2],
             self.r[0][1] * v[0] + self.r[1][1] * v[1] + self.r[2][1] * v[2],
@@ -445,7 +446,7 @@ pub(crate) fn frame_from_slice(p: &[[f64; 3]], id: u32, what: &str, label: &str)
     }
     let s = sub(p[1], p[0]);
     let l1 = norm(s);
-    if !(l1 > 1e-300) {
+    if l1.partial_cmp(&1e-300) != Some(Ordering::Greater) {
         return Err(FemError::DegenerateElement(format!(
             "{label} {id}: {what}构形的 1-2 边长度为零，无法确定局部框架"
         )));
@@ -458,7 +459,7 @@ pub(crate) fn frame_from_slice(p: &[[f64; 3]], id: u32, what: &str, label: &str)
     };
     let n = cross(d1, d2);
     let ln = norm(n);
-    if !(ln > 1e-14 * l1 * l1) {
+    if ln.partial_cmp(&(1e-14 * l1 * l1)) != Some(Ordering::Greater) {
         return Err(FemError::DegenerateElement(format!(
             "{label} {id}: {what}构形退化（法向叉积≈0，结点近似共线），\
              无法确定法向"
@@ -467,7 +468,7 @@ pub(crate) fn frame_from_slice(p: &[[f64; 3]], id: u32, what: &str, label: &str)
     let e3r = scale(n, 1.0 / ln);
     let e2v = cross(e3r, e1);
     let l2 = norm(e2v);
-    if !(l2 > 1e-12) {
+    if l2.partial_cmp(&1e-12) != Some(Ordering::Greater) {
         return Err(FemError::DegenerateElement(format!(
             "{label} {id}: {what}构形的局部 2 轴退化（法向与 1-2 边近似平行）"
         )));
@@ -798,12 +799,12 @@ impl Shell4Corotational {
 
         // ---- 1) 平动自由度 ----
         for k in 0..4 {
-            for comp in 0..3 {
-                let col = 6 * k + comp;
-                for j in 0..4 {
-                    for a in 0..3 {
-                        let f = if j == k { 1.0 } else { 0.0 };
-                        b[(6 * j + a) * NF + col] = (f - 0.25) * rc[a][comp];
+            for j in 0..4 {
+                let coeff = (if j == k { 1.0 } else { 0.0 }) - 0.25;
+                for (a, rc_row) in rc.iter().enumerate() {
+                    let row_off = (6 * j + a) * NF + 6 * k;
+                    for (dst, &r_ac) in b[row_off..row_off + 3].iter_mut().zip(rc_row.iter()) {
+                        *dst = coeff * r_ac;
                     }
                 }
             }
@@ -932,19 +933,16 @@ impl Shell4Corotational {
         for &gx in &[-gp, gp] {
             for &gy in &[-gp, gp] {
                 let (mut xs, mut ys, mut xe, mut ye) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
-                for i in 0..4 {
-                    let (sx, sy) = match i {
-                        0 => (-1.0, -1.0),
-                        1 => (1.0, -1.0),
-                        2 => (1.0, 1.0),
-                        _ => (-1.0, 1.0),
-                    };
+                for (pt, (sx, sy)) in
+                    r.a.iter()
+                        .zip([(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)])
+                {
                     let dxi = 0.25 * sx * (1.0 + sy * gy);
                     let deta = 0.25 * sy * (1.0 + sx * gx);
-                    xs += dxi * r.a[i][0];
-                    ys += dxi * r.a[i][1];
-                    xe += deta * r.a[i][0];
-                    ye += deta * r.a[i][1];
+                    xs += dxi * pt[0];
+                    ys += dxi * pt[1];
+                    xe += deta * pt[0];
+                    ye += deta * pt[1];
                 }
                 area += (xs * ye - ys * xe).abs();
             }

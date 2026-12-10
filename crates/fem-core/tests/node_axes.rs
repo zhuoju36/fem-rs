@@ -52,7 +52,13 @@ fn assert_close(actual: f64, expected: f64, tol: f64, scale: f64, what: &str) {
 
 /// `a` 与 `b` 的每个分量 `to_bits` 必须相同（逐位回归）。
 fn assert_bits(a: &[f64], b: &[f64], what: &str) {
-    assert_eq!(a.len(), b.len(), "{what}: 长度不同 {} vs {}", a.len(), b.len());
+    assert_eq!(
+        a.len(),
+        b.len(),
+        "{what}: 长度不同 {} vs {}",
+        a.len(),
+        b.len()
+    );
     for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
         assert_eq!(
             x.to_bits(),
@@ -114,10 +120,7 @@ fn oblique_roller_truss_3d_analytic_45deg() {
 
     // 约束方向：u·x' = 0（机器精度）
     let dot = C * (r.displacements[3] + r.displacements[4]);
-    assert!(
-        dot.abs() < 1e-15 * ux.abs(),
-        "u·x' 应为 0，实际 {dot:.3e}"
-    );
+    assert!(dot.abs() < 1e-15 * ux.abs(), "u·x' 应为 0，实际 {dot:.3e}");
 
     // 反力（全局分量）：结点 2 = (P, P, 0)，结点 1 = (−P, 0, 0)
     assert_rel(r.reactions[3], p, 1e-12, "R2x");
@@ -199,7 +202,10 @@ fn identity_axes_are_bitwise_identical_to_no_axes() {
     let m0 = frame_with_constraint_spring_load(false);
     let m1 = frame_with_constraint_spring_load(true);
     assert!(!m0.has_node_axes());
-    assert!(m1.has_node_axes(), "单位轴仍算『设了轴』（非静力入口会拒绝）");
+    assert!(
+        m1.has_node_axes(),
+        "单位轴仍算『设了轴』（非静力入口会拒绝）"
+    );
 
     let r0 = solve_linear(&m0, &loads).unwrap();
     let r1 = solve_linear(&m1, &loads).unwrap();
@@ -407,8 +413,7 @@ fn non_static_paths_reject_node_axes() {
     assert_not_implemented(err, "solve_transient");
 
     // 非线性静力
-    let err =
-        solve_static_nonlinear(&m, &loads, &NonlinearOptions::default()).unwrap_err();
+    let err = solve_static_nonlinear(&m, &loads, &NonlinearOptions::default()).unwrap_err();
     assert_not_implemented(err, "solve_static_nonlinear");
 
     // 屈曲（先做线性基准，再在模态装配处拒绝）
@@ -429,8 +434,7 @@ fn non_static_paths_reject_node_axes() {
         loads: &loads,
         gravity: 0.0,
     };
-    let err =
-        solve_staged_nonlinear(&[stage], &StagedNonlinearOptions::default()).unwrap_err();
+    let err = solve_staged_nonlinear(&[stage], &StagedNonlinearOptions::default()).unwrap_err();
     assert_not_implemented(err, "solve_staged_nonlinear");
 
     // 影响线
@@ -533,8 +537,12 @@ fn node_axes_with_mpc_is_rejected() {
     m.add_element(Box::new(Frame2D::new(2, [2, 3], 200e9, 0.01, 1e-4)))
         .unwrap();
     m.fix(1, &[0, 1, 2]).unwrap();
-    m.add_mpc(fem_core::model::DofRef::new(3, 1), &[(fem_core::model::DofRef::new(2, 1), 1.0)], 0.0)
-        .unwrap();
+    m.add_mpc(
+        fem_core::model::DofRef::new(3, 1),
+        &[(fem_core::model::DofRef::new(2, 1), 1.0)],
+        0.0,
+    )
+    .unwrap();
     m.set_node_axes(2, axes_45()).unwrap();
 
     let mut loads = Loads::new();

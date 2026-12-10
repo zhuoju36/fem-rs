@@ -30,7 +30,7 @@ fn rel_err(actual: f64, expected: f64) -> f64 {
     (actual - expected).abs() / expected.abs().max(1e-300)
 }
 
-fn force_of<'a>(forces: &'a [ElementForces], id: u32) -> &'a [f64] {
+fn force_of(forces: &[ElementForces], id: u32) -> &[f64] {
     &forces
         .iter()
         .find(|e| e.element_id == id)

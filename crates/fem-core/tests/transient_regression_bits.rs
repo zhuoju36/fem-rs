@@ -33,9 +33,12 @@ fn baseline_model() -> (Model, Vec<f64>) {
     m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
     m.add_node(2, [3.0, 4.0, 0.0]).unwrap();
     m.add_node(3, [6.0, 0.0, 0.0]).unwrap();
-    m.add_element(Box::new(Truss::new(1, [1, 2], 200e9, 0.01, 2))).unwrap();
-    m.add_element(Box::new(Truss::new(2, [2, 3], 200e9, 0.01, 2))).unwrap();
-    m.add_element(Box::new(Truss::new(3, [1, 3], 200e9, 0.01, 2))).unwrap();
+    m.add_element(Box::new(Truss::new(1, [1, 2], 200e9, 0.01, 2)))
+        .unwrap();
+    m.add_element(Box::new(Truss::new(2, [2, 3], 200e9, 0.01, 2)))
+        .unwrap();
+    m.add_element(Box::new(Truss::new(3, [1, 3], 200e9, 0.01, 2)))
+        .unwrap();
     m.fix(1, &[0, 1]).unwrap();
     m.fix(3, &[0, 1]).unwrap();
     m.add_nodal_mass(2, 0, 500.0).unwrap();
@@ -81,7 +84,11 @@ fn no_ground_motion_is_bitwise_identical_to_baseline_4592858() {
     .unwrap();
 
     assert_eq!(r.time.len(), 501);
-    assert_eq!(fnv(r.time.iter().copied()), 0xa26f_ff1c_c9eb_5675, "time 指纹变化");
+    assert_eq!(
+        fnv(r.time.iter().copied()),
+        0xa26f_ff1c_c9eb_5675,
+        "time 指纹变化"
+    );
     assert_eq!(
         fnv(r.displacements.iter().flatten().copied()),
         0x9d5d_b1ca_adbf_34cd,
@@ -113,7 +120,10 @@ fn no_ground_motion_is_bitwise_identical_to_baseline_4592858() {
     assert_eq!(last_u[3].to_bits(), 0xbecf_6cbc_6d38_578d);
     let last_v = r.velocities.last().unwrap();
     assert_eq!(last_v[2].to_bits(), 0x3f62_f562_cbf6_2d65);
-    assert_eq!(r.energy[r.energy.len() / 2].to_bits(), 0x3fa2_b7f5_1445_88c6);
+    assert_eq!(
+        r.energy[r.energy.len() / 2].to_bits(),
+        0x3fa2_b7f5_1445_88c6
+    );
 }
 
 /// 既有瞬态测试（`tests/transient_analytic.rs`）在 ADR-0026 后**未做任何修改**，

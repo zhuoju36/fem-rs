@@ -115,9 +115,7 @@ impl DenseLu {
                 }
             }
             if best < 1e-300 {
-                return Err(LinError::Dense(
-                    "block-AMG: 最粗层矩阵奇异".into(),
-                ));
+                return Err(LinError::Dense("block-AMG: 最粗层矩阵奇异".into()));
             }
             if piv != k {
                 for j in 0..n {
@@ -295,7 +293,6 @@ impl NodalBlockAmg {
                 &agg_of_node,
                 ndf,
                 n_agg,
-                n_coarse,
                 omega,
                 params.truncation,
             );
@@ -504,8 +501,8 @@ fn node_adjacency(a: &Csc, ndf: usize) -> Vec<Vec<usize>> {
     let mut mark = vec![usize::MAX; n_nodes];
     for j in 0..a.n {
         let nj = j / ndf;
-        for p in a.col_ptr[j]..a.col_ptr[j + 1] {
-            let ni = a.row_idx[p] / ndf;
+        for &row in &a.row_idx[a.col_ptr[j]..a.col_ptr[j + 1]] {
+            let ni = row / ndf;
             if ni != nj && mark[ni] != nj {
                 mark[ni] = nj;
                 adj[nj].push(ni);
@@ -568,8 +565,8 @@ fn smooth_omega(a: &Csc, diag_inv: &[f64]) -> f64 {
         if norm == 0.0 {
             return 0.0;
         }
-        for i in 0..n {
-            w[i] /= norm;
+        for wi in &mut w {
+            *wi /= norm;
         }
         v.copy_from_slice(&w);
     }
@@ -587,12 +584,12 @@ fn built_prolongator(
     agg_of_node: &[usize],
     ndf: usize,
     n_agg: usize,
-    n_coarse: usize,
     omega: f64,
     omega_trunc: f64,
 ) -> Prolongator {
     let n = a.n;
     let n_nodes = n / ndf;
+    let n_coarse = n_agg * ndf;
     let mut agg_nodes: Vec<Vec<usize>> = vec![Vec::new(); n_agg];
     for node in 0..n_nodes {
         agg_nodes[agg_of_node[node]].push(node);
@@ -605,11 +602,11 @@ fn built_prolongator(
     let mut vals_csc: Vec<f64> = Vec::new();
     let mut col_rows: Vec<usize> = Vec::new();
 
-    for ag in 0..n_agg {
+    for (ag, nodes) in agg_nodes.iter().enumerate() {
         for c in 0..ndf {
             let coarse = ag * ndf + c;
             col_rows.clear();
-            for &node in &agg_nodes[ag] {
+            for &node in nodes {
                 let fine = node * ndf + c;
                 if mark[fine] != coarse {
                     mark[fine] = coarse;
@@ -839,7 +836,9 @@ mod tests {
         .unwrap();
         let p = amg.levels[0].prolong.as_ref().expect("应有插值");
         let ac = &amg.levels[1].a;
-        let y: Vec<f64> = (0..p.n_coarse).map(|i| ((i * 7 + 3) % 11) as f64 - 5.0).collect();
+        let y: Vec<f64> = (0..p.n_coarse)
+            .map(|i| ((i * 7 + 3) % 11) as f64 - 5.0)
+            .collect();
 
         // z = P y
         let mut z = vec![0.0; p.n_fine];
@@ -864,7 +863,8 @@ mod tests {
             assert!(
                 (u[i] - v[i]).abs() <= 1e-8 * (1.0 + u[i].abs()),
                 "Galerkin 不符：第 {i} 项 PᵀAP = {:.6e}，A_c = {:.6e}",
-                u[i], v[i]
+                u[i],
+                v[i]
             );
         }
     }
@@ -963,7 +963,11 @@ mod tests {
         let mut ax = vec![0.0; n];
         a.matvec(&x, &mut ax);
         for i in 0..n {
-            assert!((ax[i] - b[i]).abs() < 1e-8, "第 {i} 行残差 {}", ax[i] - b[i]);
+            assert!(
+                (ax[i] - b[i]).abs() < 1e-8,
+                "第 {i} 行残差 {}",
+                ax[i] - b[i]
+            );
         }
     }
 
@@ -977,11 +981,25 @@ mod tests {
             Err(LinError::Dimension(_))
         ));
         assert!(matches!(
-            NodalBlockAmg::build(a.n, &a.col_ptr, &a.row_idx, &a.values, 0, BlockAmgParams::default()),
+            NodalBlockAmg::build(
+                a.n,
+                &a.col_ptr,
+                &a.row_idx,
+                &a.values,
+                0,
+                BlockAmgParams::default()
+            ),
             Err(LinError::Dimension(_))
         ));
         assert!(matches!(
-            NodalBlockAmg::build(a.n, &a.col_ptr, &a.row_idx, &a.values, 3, BlockAmgParams::default()),
+            NodalBlockAmg::build(
+                a.n,
+                &a.col_ptr,
+                &a.row_idx,
+                &a.values,
+                3,
+                BlockAmgParams::default()
+            ),
             Err(LinError::Dimension(_))
         ));
 
@@ -1000,28 +1018,26 @@ mod tests {
         // apply / solve_pcg vector length mismatches
         let mut x_bad = vec![0.0; 7];
         assert!(matches!(
-            amg.apply(&vec![1.0; 8], &mut x_bad),
+            amg.apply(&[1.0; 8], &mut x_bad),
             Err(LinError::Dimension(_))
         ));
         let mut x_ok = vec![0.0; 8];
         assert!(matches!(
-            amg.apply(&vec![1.0; 7], &mut x_ok),
+            amg.apply(&[1.0; 7], &mut x_ok),
             Err(LinError::Dimension(_))
         ));
         assert!(matches!(
-            amg.solve_pcg(&vec![1.0; 7], &mut x_ok, 1e-8, 10),
+            amg.solve_pcg(&[1.0; 7], &mut x_ok, 1e-8, 10),
             Err(LinError::Dimension(_))
         ));
         assert!(matches!(
-            amg.solve_pcg(&vec![1.0; 8], &mut x_bad, 1e-8, 10),
+            amg.solve_pcg(&[1.0; 8], &mut x_bad, 1e-8, 10),
             Err(LinError::Dimension(_))
         ));
 
         // Zero RHS returns (0, 0.0) and zero solution
         let mut x_zero = vec![123.0; 8];
-        let (iters_zero, resid_zero) = amg
-            .solve_pcg(&vec![0.0; 8], &mut x_zero, 1e-10, 50)
-            .unwrap();
+        let (iters_zero, resid_zero) = amg.solve_pcg(&[0.0; 8], &mut x_zero, 1e-10, 50).unwrap();
         assert_eq!(iters_zero, 0);
         assert_eq!(resid_zero, 0.0);
         assert!(x_zero.iter().all(|&v| v == 0.0));
@@ -1053,7 +1069,9 @@ mod tests {
             BlockAmgParams::default(),
         )
         .unwrap();
-        let b: Vec<f64> = (0..n).map(|i| if i % 2 == 0 { 1.0 } else { -0.5 }).collect();
+        let b: Vec<f64> = (0..n)
+            .map(|i| if i % 2 == 0 { 1.0 } else { -0.5 })
+            .collect();
         let mut x = vec![0.0; n];
         let (iters, rel_resid) = amg.solve_pcg(&b, &mut x, 1e-15, 1).unwrap();
         assert_eq!(iters, 1);

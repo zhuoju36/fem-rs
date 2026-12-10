@@ -487,7 +487,7 @@ fn eccentric_structure_translation_torsion_coupling_matches_analytic() {
     // 解析：X–扭转块 2 阶 + 独立的 Y 平动 1 阶
     let (l1, l2, me1, me2) = eccentric_x_analytic(&c);
     let ly = c.ky / c.m;
-    let mut expected = vec![(l1, Some(me1)), (l2, Some(me2)), (ly, None)];
+    let mut expected = [(l1, Some(me1)), (l2, Some(me2)), (ly, None)];
     expected.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
 
     for (k, &(lam, meff)) in expected.iter().enumerate() {

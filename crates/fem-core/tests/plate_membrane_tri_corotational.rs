@@ -305,7 +305,7 @@ fn tri_corotational_plate_cantilever_large_deflection() {
         let (m, loads) = tri_strip_point_load(nx, 1, l, b, t, p, true);
         let r = solve_static_nonlinear(&m, &loads, &nl_opts(4)).unwrap();
         assert!(r.converged, "集中力 nx={nx} 非线性未收敛");
-        let w = r.displacements[(1 * (nx + 1) + nx) * 6 + 2];
+        let w = r.displacements[((nx + 1) + nx) * 6 + 2];
         seq.push((nx, w));
         println!("[tri-corot] cantilever 集中力 nx={nx:2}: w = {w:.9e}");
     }
@@ -351,9 +351,8 @@ fn tri_corotational_plate_inclined_matches_horizontal_reference() {
             ri.displacements[node * 6 + 2],
         ];
         let mut in_plane = 0.0f64;
-        for k in 0..2 {
-            in_plane =
-                in_plane.max((ug[0] * rot[k][0] + ug[1] * rot[k][1] + ug[2] * rot[k][2]).abs());
+        for row in rot.iter().take(2) {
+            in_plane = in_plane.max((ug[0] * row[0] + ug[1] * row[1] + ug[2] * row[2]).abs());
         }
         assert!(
             in_plane <= 1e-6 * w_h.abs(),

@@ -148,7 +148,15 @@ fn first_max_load(path: &[(f64, f64)]) -> (f64, f64) {
 // ---------------------------------------------------------------------------
 
 /// 打印路径（压缩：首、尾与等间隔采样）。
-fn print_path(tag: &str, r: &ArcLengthResult, model: &Model, node: u32, comp: usize, sign: f64, every: usize) {
+fn print_path(
+    tag: &str,
+    r: &ArcLengthResult,
+    model: &Model,
+    node: u32,
+    comp: usize,
+    sign: f64,
+    every: usize,
+) {
     println!(
         "\n[{tag}] converged={} steps={} iters={} ψ={:.6e} Δs₀={:.6e} failed={} fallback={} time={:.0}ms",
         r.converged, r.steps, r.total_iterations, r.arc_scale, r.initial_radius,
@@ -161,7 +169,11 @@ fn print_path(tag: &str, r: &ArcLengthResult, model: &Model, node: u32, comp: us
         if !(k == 0 || k + 1 == n || (k + 1) % every == 0) {
             continue;
         }
-        let ds = if k >= 1 { r.arc_lengths[k - 1] } else { f64::NAN };
+        let ds = if k >= 1 {
+            r.arc_lengths[k - 1]
+        } else {
+            f64::NAN
+        };
         println!(
             "  {:4} | {:+.8} | {:+.6e} | {:5} | {:.3e}",
             k, p.lambda, p.disp, p.iters, ds
@@ -311,12 +323,7 @@ fn williams_toggle_arc_length_full_path() {
         at_020.lambda / l_first
     );
     // 二次上升：下降段之后 λ 必须重新上升
-    let trough_idx = idx
-        + 1
-        + post
-            .iter()
-            .position(|p| p.lambda == l_min_after)
-            .unwrap();
+    let trough_idx = idx + 1 + post.iter().position(|p| p.lambda == l_min_after).unwrap();
     let l_max_after = path[trough_idx.min(path.len() - 1)..]
         .iter()
         .fold(f64::NEG_INFINITY, |a, p| a.max(p.lambda));
@@ -328,7 +335,7 @@ fn williams_toggle_arc_length_full_path() {
 
     // 连续性
     check_continuity("Williams", &r, t.apex_dof);
-    assert!(r.limit_points.len() >= 1, "应识别出载荷极限点");
+    assert!(!r.limit_points.is_empty(), "应识别出载荷极限点");
 }
 
 #[test]
@@ -361,10 +368,15 @@ fn williams_toggle_arc_length_matches_displacement_control_3d() {
     print_path("Williams 3D 弧长", &a, &t2.model, t2.apex, 1, -1.0, 6);
     let path = pt_path(&a, &t2.model, t2.apex, 1, -1.0);
     let (l_max, _u_max, idx) = first_lambda_max(&path);
-    println!("3D：位移控制 P_first={p3:.6e}，弧长法 λ_max={l_max:.6}（P={:.4e}）", l_max * p3);
+    println!(
+        "3D：位移控制 P_first={p3:.6e}，弧长法 λ_max={l_max:.6}（P={:.4e}）",
+        l_max * p3
+    );
     assert_rel(l_max * p3, p3, 0.10, "Williams 3D 极限荷载");
     assert!(idx + 1 < path.len());
-    let l_min = path[idx + 1..].iter().fold(f64::INFINITY, |a, p| a.min(p.lambda));
+    let l_min = path[idx + 1..]
+        .iter()
+        .fold(f64::INFINITY, |a, p| a.min(p.lambda));
     assert!(l_min < 0.5 * l_max, "3D 极限点后应下降，实际 {l_min:.4}");
     check_continuity("Williams3D", &a, t2.apex_dof);
 }
@@ -416,7 +428,10 @@ fn arch_arc_length_traces_closed_form() {
     }
     println!(
         "  逐点闭合解：w={:.5} 处 P={:.6e} vs 解析 {:.6e}，最大相对误差 {:.2e}",
-        worst.0, worst.1, arch_p(worst.0), worst.2
+        worst.0,
+        worst.1,
+        arch_p(worst.0),
+        worst.2
     );
     assert!(
         worst.2 < 1e-6,
@@ -500,7 +515,12 @@ fn lee_frame_arc_length_full_path() {
         dc.0, dc.1
     );
     assert_rel(load_n, dc.0, 5e-3, "Lee 弧长 vs 位移控制的极限荷载");
-    assert_rel(u_lim / LEE_L, dc.1, 1e-2, "Lee 弧长 vs 位移控制的极限点位移");
+    assert_rel(
+        u_lim / LEE_L,
+        dc.1,
+        1e-2,
+        "Lee 弧长 vs 位移控制的极限点位移",
+    );
 
     // ---- 极限点之后：λ 必须下降，并且出现 snap-back（u 折返）----
     assert!(idx > 3, "极限点之前应有足够多的路径点（实际 {idx}）");
@@ -653,8 +673,7 @@ fn cantilever_arc_length_matches_load_control() {
     let lam_last = last.load_factor;
     println!(
         "  弧长末态 λ={lam_last:.8}，u_tip={:.10e} m；载荷控制（λ={lam_last:.8}）u_tip={:.10e}",
-        last.displacements[tip_dof],
-        u_lc[tip_dof]
+        last.displacements[tip_dof], u_lc[tip_dof]
     );
     // 同一 λ 下的载荷控制解
     let m3 = build_cantilever(n);

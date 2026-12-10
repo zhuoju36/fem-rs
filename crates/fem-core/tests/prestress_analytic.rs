@@ -179,7 +179,12 @@ fn free_expansion_from_initial_strain_has_no_force() {
     m.fix(1, &[0]).unwrap();
 
     let r = solve_linear(&m, &Loads::new()).unwrap();
-    assert_rel(r.displacements[dof(&m, 2, 0)], eps0 * l, 1e-15, "自由端位移 u = ε0·L");
+    assert_rel(
+        r.displacements[dof(&m, 2, 0)],
+        eps0 * l,
+        1e-15,
+        "自由端位移 u = ε0·L",
+    );
     let local = &one_element_forces(&r).local;
     assert_zero(local[0], e * a, 1e-15, "自由膨胀时 local[0]");
     assert_zero(local[1], e * a, 1e-15, "自由膨胀时 local[1]");
@@ -307,8 +312,14 @@ fn eccentric_prestressed_tendon_cambers_simply_supported_beam() {
     for k in 0..n_seg {
         let n1 = 1 + k as u32;
         let n2 = 2 + k as u32;
-        m.add_element(Box::new(Frame2D::new(10 + k as u32, [n1, n2], e_b, a_b, i_b)))
-            .unwrap();
+        m.add_element(Box::new(Frame2D::new(
+            10 + k as u32,
+            [n1, n2],
+            e_b,
+            a_b,
+            i_b,
+        )))
+        .unwrap();
     }
     m.add_element(Box::new(
         Truss::new(100, [6, 7], e_p, a_p, 2).with_initial_strain(eps0),

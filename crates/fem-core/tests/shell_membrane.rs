@@ -721,7 +721,7 @@ fn zero_membrane_is_bit_identical_to_no_membrane() {
     let fa = a.equivalent_nodal_loads(&ctx).unwrap();
     let fb = b.equivalent_nodal_loads(&ctx).unwrap();
     assert_vec_bits(&fb, &fa, "membrane=(0,0) vs None：等效节点力");
-    assert_vec_bits(&fa, &vec![0.0; 24], "membrane=None：等效节点力全零");
+    assert_vec_bits(&fa, &[0.0; 24], "membrane=None：等效节点力全零");
     let (ka, fia) = a.tangent(&ctx).unwrap();
     let (kb, fib) = b.tangent(&ctx).unwrap();
     assert_vec_bits(&kb, &ka, "membrane=(0,0) vs None：切线刚度");

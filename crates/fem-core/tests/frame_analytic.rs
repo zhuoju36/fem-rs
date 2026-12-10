@@ -111,14 +111,10 @@ fn fixed_fixed_beam_udl() {
     model.add_node(2, [l / 2.0, 0.0, 0.0]).unwrap();
     model.add_node(3, [l, 0.0, 0.0]).unwrap();
     model
-        .add_element(Box::new(
-            Frame2D::new(1, [1, 2], E, A, I2D).with_udl(-w),
-        ))
+        .add_element(Box::new(Frame2D::new(1, [1, 2], E, A, I2D).with_udl(-w)))
         .unwrap();
     model
-        .add_element(Box::new(
-            Frame2D::new(2, [2, 3], E, A, I2D).with_udl(-w),
-        ))
+        .add_element(Box::new(Frame2D::new(2, [2, 3], E, A, I2D).with_udl(-w)))
         .unwrap();
     model.fix(1, &[0, 1, 2]).unwrap();
     model.fix(3, &[0, 1, 2]).unwrap();

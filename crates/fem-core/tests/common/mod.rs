@@ -184,8 +184,7 @@ pub fn toggle_nodes(m: &mut Model, n: usize) -> (Vec<u32>, u32, u32) {
 pub fn build_toggle_2d(n: usize) -> Toggle {
     let mut m = Model::new(3);
     let (nodes, apex, right) = toggle_nodes(&mut m, n);
-    let mut eid = 1u32;
-    for w in nodes.windows(2) {
+    for (eid, w) in (1u32..).zip(nodes.windows(2)) {
         m.add_element(Box::new(Frame2DCorotational::new(
             eid,
             [w[0], w[1]],
@@ -194,7 +193,6 @@ pub fn build_toggle_2d(n: usize) -> Toggle {
             WIL_I,
         )))
         .unwrap();
-        eid += 1;
     }
     m.fix(1, &[0, 1, 2]).unwrap();
     m.fix(right, &[0, 1, 2]).unwrap();
@@ -211,8 +209,7 @@ pub fn build_toggle_2d(n: usize) -> Toggle {
 pub fn build_toggle_2d_linear(n: usize) -> Toggle {
     let mut m = Model::new(3);
     let (nodes, apex, right) = toggle_nodes(&mut m, n);
-    let mut eid = 1u32;
-    for w in nodes.windows(2) {
+    for (eid, w) in (1u32..).zip(nodes.windows(2)) {
         m.add_element(Box::new(Frame2D::new(
             eid,
             [w[0], w[1]],
@@ -221,7 +218,6 @@ pub fn build_toggle_2d_linear(n: usize) -> Toggle {
             WIL_I,
         )))
         .unwrap();
-        eid += 1;
     }
     m.fix(1, &[0, 1, 2]).unwrap();
     m.fix(right, &[0, 1, 2]).unwrap();
@@ -238,8 +234,7 @@ pub fn build_toggle_2d_linear(n: usize) -> Toggle {
 pub fn build_toggle_3d(n: usize) -> Toggle {
     let mut m = Model::new(6);
     let (nodes, apex, right) = toggle_nodes(&mut m, n);
-    let mut eid = 1u32;
-    for w in nodes.windows(2) {
+    for (eid, w) in (1u32..).zip(nodes.windows(2)) {
         m.add_element(Box::new(Frame3DCorotational::new(
             eid,
             [w[0], w[1]],
@@ -251,7 +246,6 @@ pub fn build_toggle_3d(n: usize) -> Toggle {
             WIL_I,
         )))
         .unwrap();
-        eid += 1;
     }
     m.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
     m.fix(right, &[0, 1, 2, 3, 4, 5]).unwrap();

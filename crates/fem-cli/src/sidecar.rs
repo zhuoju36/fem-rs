@@ -37,7 +37,7 @@ pub enum SidecarRequest {
         #[serde(default)]
         id: Option<String>,
     },
-    Solve(SolveRequest),
+    Solve(Box<SolveRequest>),
     BatchSolve {
         #[serde(default)]
         id: Option<String>,
@@ -742,9 +742,21 @@ mod tests {
     #[test]
     fn build_loads_accumulates_duplicate_dof_entries() {
         let loads = build_loads(&[
-            LoadSpec { node: 2, dof: 0, value: 400.0 },
-            LoadSpec { node: 2, dof: 0, value: 600.0 },
-            LoadSpec { node: 3, dof: 1, value: -50.0 },
+            LoadSpec {
+                node: 2,
+                dof: 0,
+                value: 400.0,
+            },
+            LoadSpec {
+                node: 2,
+                dof: 0,
+                value: 600.0,
+            },
+            LoadSpec {
+                node: 3,
+                dof: 1,
+                value: -50.0,
+            },
         ]);
         assert_eq!(loads.get(&(2, 0)).copied(), Some(1000.0));
         assert_eq!(loads.get(&(3, 1)).copied(), Some(-50.0));
@@ -759,9 +771,8 @@ mod tests {
             other => panic!("unexpected response: {other:?}"),
         }
 
-        let (resp_ndf7, exit_7) = handle_line(
-            "{\"type\":\"solve\",\"id\":\"ndf7\",\"model\":{\"ndf\":7,\"nodes\":[]}}",
-        );
+        let (resp_ndf7, exit_7) =
+            handle_line("{\"type\":\"solve\",\"id\":\"ndf7\",\"model\":{\"ndf\":7,\"nodes\":[]}}");
         assert!(!exit_7);
         match resp_ndf7 {
             SidecarResponse::Error { code, id, .. } => {

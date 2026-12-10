@@ -550,15 +550,14 @@ mod tests {
         let (k_c, _) = c.tangent(&ctx(&coords, &[0.0, 0.0, -0.01, 0.0])).unwrap();
         // 横向正则刚度 = ratio·EA/L
         let k_reg = 1e-6 * 200e9 * 1e-4 / 2.0;
-        assert!((k_c[1 * 4 + 1] - k_reg).abs() / k_reg < 1e-14);
+        assert!((k_c[4 + 1] - k_reg).abs() / k_reg < 1e-14);
     }
 
     /// 预张索在 `u = 0` 的轴力 N = −EA·ε0；状态为张紧。
     #[test]
     fn prestressed_cable_is_taut_at_zero_displacement() {
         let coords = [[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]];
-        let c = Cable::new(1, [1, 2], 200e9, 1e-4, 1)
-            .with_initial_strain(-1e-3);
+        let c = Cable::new(1, [1, 2], 200e9, 1e-4, 1).with_initial_strain(-1e-3);
         let u = [0.0, 0.0];
         let cc = ElemCtx {
             coords: &coords,
@@ -574,9 +573,14 @@ mod tests {
     #[test]
     fn invalid_parameters_are_explicit_errors() {
         let coords = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
-        for (ndim, ratio) in [(0usize, 1e-6), (4, 1e-6), (2, 1.0), (2, -1.0), (2, f64::NAN)] {
-            let c = Cable::new(1, [1, 2], 200e9, 1e-4, ndim)
-                .with_residual_stiffness_ratio(ratio);
+        for (ndim, ratio) in [
+            (0usize, 1e-6),
+            (4, 1e-6),
+            (2, 1.0),
+            (2, -1.0),
+            (2, f64::NAN),
+        ] {
+            let c = Cable::new(1, [1, 2], 200e9, 1e-4, ndim).with_residual_stiffness_ratio(ratio);
             let u = vec![0.0; 2 * ndim.max(1)];
             let dofs: Vec<usize> = (0..2 * ndim.max(1)).collect();
             let cc = ElemCtx {

@@ -307,12 +307,12 @@ fn hex8_face_pressure_resultants_point_outward() {
     for (face, n, nodes) in faces {
         let el = Hex8::new(1, [1, 2, 3, 4, 5, 6, 7, 8], E, NU).with_face_pressure(face, q);
         let f = el.equivalent_nodal_loads(&ctx).unwrap();
-        for c in 0..3 {
+        for (c, &nc) in n.iter().enumerate() {
             let sum: f64 = f.iter().skip(c).step_by(3).sum();
             assert!(
-                (sum - q * n[c]).abs() <= 1e-9 * q,
+                (sum - q * nc).abs() <= 1e-9 * q,
                 "面 {face} 合力分量 {c}：{sum:.6e} vs {:.6e}",
-                q * n[c]
+                q * nc
             );
         }
         for (i, p) in f.chunks(3).enumerate() {
@@ -387,7 +387,7 @@ fn hex8_face_pressure_model_reactions_and_stress() {
     m.fix(1, &[1, 2]).unwrap();
     m.fix(2, &[2]).unwrap();
     let r = solve_linear(&m, &Loads::new()).unwrap();
-    let rx: f64 = r.reactions.iter().skip(0).step_by(3).sum();
+    let rx: f64 = r.reactions.iter().step_by(3).sum();
     let ry: f64 = r.reactions.iter().skip(1).step_by(3).sum();
     let rz: f64 = r.reactions.iter().skip(2).step_by(3).sum();
     assert_rel(rx, -1.0e6, 1e-12, "x 向反力合力");
@@ -430,11 +430,11 @@ fn tet4_face_pressure_resultants_point_outward() {
         let el = Tet4::new(1, [1, 2, 3, 4], E, NU).with_face_pressure(face, q);
         let f = el.equivalent_nodal_loads(&ctx).unwrap();
         let nrm = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-        for c in 0..3 {
+        for (c, &nc) in n.iter().enumerate() {
             let sum: f64 = f.iter().skip(c).step_by(3).sum();
             assert_rel(
                 sum,
-                q * area * n[c] / nrm,
+                q * area * nc / nrm,
                 1e-12,
                 &format!("tet4 面 {face} 合力 {c}"),
             );
@@ -665,11 +665,11 @@ fn hex8_thermal_full_constraint_hydrostatic() {
     let sigma = -E * e0 / (1.0 - 2.0 * NU);
     let s = m.solid_stresses(&r.displacements).unwrap();
     for p in &s[0].points {
-        for c in 0..3 {
-            assert_rel(p.sigma[c], sigma, 1e-9, &format!("全约束 σ{c}"));
+        for (c, &s_val) in p.sigma.iter().enumerate().take(3) {
+            assert_rel(s_val, sigma, 1e-9, &format!("全约束 σ{c}"));
         }
-        for c in 3..6 {
-            assert!(p.sigma[c].abs() < 1e-6 * sigma.abs(), "剪应力应≈0");
+        for &s_val in p.sigma.iter().skip(3) {
+            assert!(s_val.abs() < 1e-6 * sigma.abs(), "剪应力应≈0");
         }
     }
     let rx: f64 = (0..m.n_nodes())
@@ -729,8 +729,8 @@ fn tet4_thermal_free_and_uniaxial() {
     let r = solve_linear(&m, &Loads::new()).unwrap();
     let s = m.solid_stresses(&r.displacements).unwrap();
     assert_rel(s[0].points[0].sigma[0], -E * e0, 1e-9, "tet4 单轴 σxx");
-    for c in 1..3 {
-        assert!(s[0].points[0].sigma[c].abs() < 1e-6 * E * e0);
+    for &s_val in s[0].points[0].sigma.iter().take(3).skip(1) {
+        assert!(s_val.abs() < 1e-6 * E * e0);
     }
 }
 

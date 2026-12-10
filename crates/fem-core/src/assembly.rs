@@ -36,7 +36,7 @@ impl CooAssembler {
     /// 重复项按 (列, 行) 合并求和；每列内行索引升序（`SparseLu` 要求）。
     pub fn to_csc(&self) -> (Vec<usize>, Vec<usize>, Vec<f64>) {
         let mut sorted = self.entries.clone();
-        sorted.sort_unstable_by(|a, b| (a.1, a.0).cmp(&(b.1, b.0)));
+        sorted.sort_unstable_by_key(|a| (a.1, a.0));
 
         let mut col_ptr = vec![0usize; self.n + 1];
         let mut row_idx: Vec<usize> = Vec::with_capacity(sorted.len());

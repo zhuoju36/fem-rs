@@ -151,7 +151,7 @@ fn tl_internal_force_is_energy_gradient() {
     let el = Hex8TL::new(1, [1, 2, 3, 4, 5, 6, 7, 8], E, NU);
     let (_, f) = el.tangent(&ctx(&coords, &u0, &dof_index)).unwrap();
     let h = 1e-7;
-    let mut grad = vec![0.0f64; 24];
+    let mut grad = [0.0f64; 24];
     for j in 0..24 {
         let mut up = u0.clone();
         let mut um = u0.clone();

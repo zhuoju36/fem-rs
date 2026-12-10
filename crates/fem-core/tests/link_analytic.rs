@@ -14,7 +14,7 @@ use fem_core::element::frame3d::Frame3D;
 use fem_core::element::link::Link;
 use fem_core::modal::{solve_modal, ModalOptions};
 use fem_core::model::Model;
-use fem_core::transient::{solve_transient, LoadPattern, TransientOptions, TimeSeries};
+use fem_core::transient::{solve_transient, LoadPattern, TimeSeries, TransientOptions};
 
 /// 相对误差断言。
 fn assert_rel(actual: f64, expected: f64, tol: f64, what: &str) {
@@ -57,13 +57,8 @@ fn link_single_axis_equivalent_to_nodal_spring() {
     let mut lm = Model::new(6);
     lm.add_node(1, [0.0, 0.0, 0.0]).unwrap();
     lm.add_node(2, [0.0, 0.0, 0.0]).unwrap();
-    lm.add_element(Box::new(Link::new(
-        1,
-        1,
-        2,
-        [0.0, 0.0, k, 0.0, 0.0, 0.0],
-    )))
-    .unwrap();
+    lm.add_element(Box::new(Link::new(1, 1, 2, [0.0, 0.0, k, 0.0, 0.0, 0.0])))
+        .unwrap();
     lm.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
     // 无刚度的自由度（k1=k2=k4=k5=k6=0）必须显式约束
     lm.fix(2, &[0, 1, 3, 4, 5]).unwrap();
@@ -80,7 +75,12 @@ fn link_single_axis_equivalent_to_nodal_spring() {
     let sr = solve_linear(&sm, &sloads).unwrap();
 
     // 位移逐位一致（节点2 的 Z 平动 vs 单节点的 Z 平动）
-    assert_rel(lr.displacements[6 + 2], sr.displacements[2], 1e-14, "Z 位移");
+    assert_rel(
+        lr.displacements[6 + 2],
+        sr.displacements[2],
+        1e-14,
+        "Z 位移",
+    );
     assert_rel(lr.displacements[6 + 2], p / k, 1e-15, "u = P/k");
     // 地支座反力逐位一致：Link 模型在节点1(固结端)，弹簧模型在弹簧自由度
     assert_rel(lr.reactions[2], sr.reactions[2], 1e-14, "地支座反力");
@@ -180,13 +180,8 @@ fn cantilever_with_tip_link_matches_nodal_spring() {
         Frame3D::new(1, [1, 2], e, nu, a, iy, iz, j).with_euler_bernoulli(),
     ))
     .unwrap();
-    lm.add_element(Box::new(Link::new(
-        2,
-        2,
-        3,
-        [0.0, 0.0, k, 0.0, 0.0, 0.0],
-    )))
-    .unwrap();
+    lm.add_element(Box::new(Link::new(2, 2, 3, [0.0, 0.0, k, 0.0, 0.0, 0.0])))
+        .unwrap();
     lm.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
     lm.fix(3, &[0, 1, 2, 3, 4, 5]).unwrap();
     let mut loads = Loads::new();
@@ -318,8 +313,9 @@ fn mixed_beam_tip_spring_and_middle_settlement_superposes() {
 /// Link 不贡献质量（与无 Link 模型的集中质量向量逐位相同）。
 #[test]
 fn link_with_gravity_modal_and_transient() {
-    let (e, nu, a, iy, iz, j, l, rho, g, k) =
-        (200e9, 0.3, 0.01, 1.0e-3, 1.0e-3, 2.0e-3, 5.0, 7850.0, 9.81, 1.0e7);
+    let (e, nu, a, iy, iz, j, l, rho, g, k) = (
+        200e9, 0.3, 0.01, 1.0e-3, 1.0e-3, 2.0e-3, 5.0, 7850.0, 9.81, 1.0e7,
+    );
     let build = |with_link: bool| {
         let mut m = Model::new(6);
         m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
@@ -332,13 +328,8 @@ fn link_with_gravity_modal_and_transient() {
         ))
         .unwrap();
         if with_link {
-            m.add_element(Box::new(Link::new(
-                2,
-                2,
-                3,
-                [0.0, 0.0, k, 0.0, 0.0, 0.0],
-            )))
-            .unwrap();
+            m.add_element(Box::new(Link::new(2, 2, 3, [0.0, 0.0, k, 0.0, 0.0, 0.0])))
+                .unwrap();
             // 地面节点只在有 Link 时才约束（否则它是无人使用的自由度）
             m.fix(3, &[0, 1, 2, 3, 4, 5]).unwrap();
         }

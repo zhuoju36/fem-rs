@@ -58,10 +58,19 @@ fn newton_reproduces_linear_solution() {
     .unwrap();
     assert!(nl.converged, "Newton 未收敛");
     for d in 0..model.n_dofs() {
-        assert_rel(nl.displacements[d], linear.displacements[d], 1e-8, &format!("自由度 {d}"));
+        assert_rel(
+            nl.displacements[d],
+            linear.displacements[d],
+            1e-8,
+            &format!("自由度 {d}"),
+        );
     }
     // 迭代次数应该很少（线性问题 1 次/步）
-    assert!(nl.total_iterations <= nl.steps * 2, "迭代次数 {} 偏多", nl.total_iterations);
+    assert!(
+        nl.total_iterations <= nl.steps * 2,
+        "迭代次数 {} 偏多",
+        nl.total_iterations
+    );
 }
 
 /// 弹塑性杆：超过屈服后位移对应解析解。
@@ -160,8 +169,24 @@ fn solution_is_independent_of_load_steps() {
     // （否则第二次分析会从上一次的塑性状态继续，结果自然不同）。
     let mut loads = Loads::new();
     loads.insert((2, 0), p);
-    let a = solve_static_nonlinear(&build(), &loads, &NonlinearOptions { load_steps: 1, ..Default::default() }).unwrap();
-    let b = solve_static_nonlinear(&build(), &loads, &NonlinearOptions { load_steps: 20, ..Default::default() }).unwrap();
+    let a = solve_static_nonlinear(
+        &build(),
+        &loads,
+        &NonlinearOptions {
+            load_steps: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let b = solve_static_nonlinear(
+        &build(),
+        &loads,
+        &NonlinearOptions {
+            load_steps: 20,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     assert!(a.converged && b.converged);
     assert_rel(a.displacements[3], b.displacements[3], 1e-6, "增量步无关性");
 }

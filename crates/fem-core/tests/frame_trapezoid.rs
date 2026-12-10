@@ -128,8 +128,8 @@ fn hermite_trap_numeric(q1: f64, q2: f64, l: f64) -> [f64; 4] {
     let nodes = [
         0.06943184420297371,
         0.33000947820757187,
-        0.66999052179242813,
-        0.93056815579702629,
+        0.669_990_521_792_428_1,
+        0.930_568_155_797_026_3,
     ];
     let weights = [
         0.17392742256872693,
@@ -152,7 +152,7 @@ fn hermite_trap_numeric(q1: f64, q2: f64, l: f64) -> [f64; 4] {
 fn trapezoid_closed_form_matches_numerical_integration() {
     // 用等效节点荷载（零位移）反推闭式：水平梁局部 = 全局
     let l = 7.3;
-    let (q1, q2) = (12_345.6789, -9_876.54321);
+    let (q1, q2) = (12_345.678_9, -9_876.543_21);
     let mut model = Model::new(6);
     model.add_node(1, [0.0, 0.0, 0.0]).unwrap();
     model.add_node(2, [l, 0.0, 0.0]).unwrap();
@@ -165,7 +165,12 @@ fn trapezoid_closed_form_matches_numerical_integration() {
     let num = hermite_trap_numeric(q1, q2, l);
     // y 块：f_v1, f_θ1, f_v2, f_θ2 直接映射到 [1, 5, 7, 11]
     for (idx, k) in [1usize, 5, 7, 11].iter().enumerate() {
-        assert_rel(f[*k], num[idx], 1e-12, &format!("梯形闭式 f[{k}] vs 数值积分"));
+        assert_rel(
+            f[*k],
+            num[idx],
+            1e-12,
+            &format!("梯形闭式 f[{k}] vs 数值积分"),
+        );
     }
     // 其余分量为 0
     for (i, v) in f.iter().enumerate() {
@@ -175,9 +180,7 @@ fn trapezoid_closed_form_matches_numerical_integration() {
     }
 
     // 局部 z 向：同一闭式，力矩取反（ry = −dw/ds）
-    model
-        .elements
-        .clear(); // 重新加一个只有 z 向荷载的单元
+    model.elements.clear(); // 重新加一个只有 z 向荷载的单元
     model
         .add_element(Box::new(
             Frame3D::new(2, [1, 2], E, 0.3, A, 1e-3, 1e-3, 1e-4).with_trap_z(q1, q2),
@@ -224,11 +227,7 @@ fn uniform_degenerates_to_udl_bitwise_2d() {
     let (rt, ru) = (solve(mt), solve(mu));
     assert_bit_eq(&rt.displacements, &ru.displacements, "2D 均布退化：位移");
     assert_bit_eq(&rt.reactions, &ru.reactions, "2D 均布退化：反力");
-    assert_bit_eq(
-        &local_of(&rt, 1),
-        &local_of(&ru, 1),
-        "2D 均布退化：端力",
-    );
+    assert_bit_eq(&local_of(&rt, 1), &local_of(&ru, 1), "2D 均布退化：端力");
 }
 
 #[test]
@@ -263,11 +262,7 @@ fn uniform_degenerates_to_udl_bitwise_3d() {
     let (rt, ru) = (solve(mt), solve(mu));
     assert_bit_eq(&rt.displacements, &ru.displacements, "3D 均布退化：位移");
     assert_bit_eq(&rt.reactions, &ru.reactions, "3D 均布退化：反力");
-    assert_bit_eq(
-        &local_of(&rt, 1),
-        &local_of(&ru, 1),
-        "3D 均布退化：端力",
-    );
+    assert_bit_eq(&local_of(&rt, 1), &local_of(&ru, 1), "3D 均布退化：端力");
 }
 
 // ---------------------------------------------------------------------------
@@ -285,8 +280,18 @@ fn triangular_simply_supported_matches_analytic() {
     let r = solve_linear(&model, &Loads::new()).unwrap();
 
     // 反力 1:2
-    assert_rel(r.reactions[1], q0 * l / 6.0, 1e-10, "三角形简支梁 A 反力 q0L/6");
-    assert_rel(r.reactions[7], q0 * l / 3.0, 1e-10, "三角形简支梁 B 反力 q0L/3");
+    assert_rel(
+        r.reactions[1],
+        q0 * l / 6.0,
+        1e-10,
+        "三角形简支梁 A 反力 q0L/6",
+    );
+    assert_rel(
+        r.reactions[7],
+        q0 * l / 3.0,
+        1e-10,
+        "三角形简支梁 B 反力 q0L/3",
+    );
     assert_rel(
         r.reactions[1] + r.reactions[7],
         q0 * l / 2.0,
@@ -296,7 +301,12 @@ fn triangular_simply_supported_matches_analytic() {
 
     // 跨中挠度（节点 2 的 v 自由度 = 全局索引 4）
     let v_mid = -5.0 * q0 * l.powi(4) / (768.0 * E * I2D);
-    assert_rel(r.displacements[4], v_mid, 1e-9, "三角形简支梁跨中挠度 5q0L⁴/768EI");
+    assert_rel(
+        r.displacements[4],
+        v_mid,
+        1e-9,
+        "三角形简支梁跨中挠度 5q0L⁴/768EI",
+    );
 
     // 跨中弯矩：单元 1 右端 M_R = +local[5]；单元 2 左端 M_L = −local[2]
     let f1 = local_of(&r, 1);
@@ -351,7 +361,12 @@ fn trapezoid_fixed_end_moments_match_force_method() {
     let m_a = l * l * (3.0 * qa + 2.0 * qb) / 60.0;
     let m_b = l * l * (2.0 * qa + 3.0 * qb) / 60.0;
     assert_rel(f1[2], m_a, 1e-10, "A 端固端弯矩 local[2] = +L²(3q1+2q2)/60");
-    assert_rel(f2[5], -m_b, 1e-10, "B 端固端弯矩 local[5] = −L²(2q1+3q2)/60");
+    assert_rel(
+        f2[5],
+        -m_b,
+        1e-10,
+        "B 端固端弯矩 local[5] = −L²(2q1+3q2)/60",
+    );
     // 两端反力之和 = 总荷载
     assert_rel(
         f1[1] + f2[4],
@@ -360,8 +375,18 @@ fn trapezoid_fixed_end_moments_match_force_method() {
         "固支梁总反力 = L(q1+q2)/2",
     );
     // 关于反力分配：固定端剪力 3:7（三角形）/ 7:3 等由一致荷载给出
-    assert_rel(f1[1], l * (7.0 * qa + 3.0 * qb) / 20.0, 1e-12, "A 端固端剪力");
-    assert_rel(f2[4], l * (3.0 * qa + 7.0 * qb) / 20.0, 1e-12, "B 端固端剪力");
+    assert_rel(
+        f1[1],
+        l * (7.0 * qa + 3.0 * qb) / 20.0,
+        1e-12,
+        "A 端固端剪力",
+    );
+    assert_rel(
+        f2[4],
+        l * (3.0 * qa + 7.0 * qb) / 20.0,
+        1e-12,
+        "B 端固端剪力",
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -432,8 +457,18 @@ fn frame2d_frame3d_agree_for_trapezoid() {
     let r3 = solve_linear(&m3, &Loads::new()).unwrap();
 
     // 位移：2D (v2, θ2) = 全局 4,5；3D (v2, rz2) = 全局 7,11
-    assert_rel(r2.displacements[4], r3.displacements[7], 1e-10, "2D/3D 端部挠度");
-    assert_rel(r2.displacements[5], r3.displacements[11], 1e-10, "2D/3D 端部转角");
+    assert_rel(
+        r2.displacements[4],
+        r3.displacements[7],
+        1e-10,
+        "2D/3D 端部挠度",
+    );
+    assert_rel(
+        r2.displacements[5],
+        r3.displacements[11],
+        1e-10,
+        "2D/3D 端部转角",
+    );
     // 反力：2D (V, M) = 1,2；3D (V, Mz) = 1,5
     assert_rel(r2.reactions[1], r3.reactions[1], 1e-10, "2D/3D 支座剪力");
     assert_rel(r2.reactions[2], r3.reactions[5], 1e-10, "2D/3D 支座弯矩");

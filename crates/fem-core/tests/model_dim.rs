@@ -288,12 +288,8 @@ fn pure_truss_in_dim2_has_no_singular_matrix() {
     // ---- dim = 2 ----
     let m = hanging_truss(true);
     let states = m.dof_states().unwrap();
-    for pos in 0..2 {
-        assert_eq!(
-            states[pos][2],
-            DofState::Unused,
-            "节点位置 {pos} 的 θz 应为 Unused"
-        );
+    for (pos, row) in states.iter().enumerate().take(2) {
+        assert_eq!(row[2], DofState::Unused, "节点位置 {pos} 的 θz 应为 Unused");
     }
     assert_eq!(states[0][0], DofState::Active);
 

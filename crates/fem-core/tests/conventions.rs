@@ -103,8 +103,8 @@ fn det3(r: &[[f64; 3]; 3]) -> f64 {
 ///
 /// 容差 `1e-12` 是 ADR-0021 §三.1 的要求。**`det = −1` 是左手基，必须判错**。
 fn assert_right_handed_orthonormal(r: &[[f64; 3]; 3], label: &str) {
-    for i in 0..3 {
-        let n = norm3(r[i]);
+    for (i, row) in r.iter().enumerate() {
+        let n = norm3(*row);
         assert!(
             (n - 1.0).abs() < 1e-12,
             "{label}: |e{}| = {n:.16e}，期望 1（轴未归一化）",
@@ -291,7 +291,11 @@ fn local_axes_are_unit_orthonormal_right_handed() {
         ([0.0, 0.0, 0.0], [0.0, 4.0, 0.0], "沿 +Y"),
         ([0.0, 0.0, 0.0], [0.0, -4.0, 0.0], "沿 −Y"),
         ([0.0, 0.0, 0.0], [0.0, 0.0, 4.0], "沿 +Z"),
-        ([0.0, 0.0, 0.0], [0.0, 0.0, -4.0], "向下竖直杆（−Z，历史左手基）"),
+        (
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, -4.0],
+            "向下竖直杆（−Z，历史左手基）",
+        ),
         ([0.0, 0.0, 0.0], [3.0, 0.0, 4.0], "3-4-5 斜杆"),
         ([0.0, 0.0, 0.0], [1.0, 2.0, 3.0], "任意斜向 (1,2,3)"),
         ([1.0, -2.0, 0.5], [1.0, 2.0, 3.5], "任意位置斜杆"),
@@ -330,7 +334,11 @@ fn local_axes_are_unit_orthonormal_right_handed() {
     let q = 2.5;
     let total = shell_pressure_total(q, &coords);
     let area = 1.0; // 单位正方形
-    let e3 = [total[0] / (q * area), total[1] / (q * area), total[2] / (q * area)];
+    let e3 = [
+        total[0] / (q * area),
+        total[1] / (q * area),
+        total[2] / (q * area),
+    ];
     assert!(
         (norm3(e3) - 1.0).abs() < 1e-12,
         "shell4: 由压力荷载反算的 e3 = {e3:?} 不是单位向量（|e3| = {:.16e}）",
@@ -507,11 +515,7 @@ fn shell_normal_follows_corner_order() {
 // 约定 3：两端固定梁的固端弯矩「等值同号」
 // ---------------------------------------------------------------------------
 
-fn local_end_forces_zero_displacement(
-    el: &dyn Element,
-    coords: &[[f64; 3]],
-    n: usize,
-) -> Vec<f64> {
+fn local_end_forces_zero_displacement(el: &dyn Element, coords: &[[f64; 3]], n: usize) -> Vec<f64> {
     let u = vec![0.0f64; n];
     let dofs: Vec<usize> = (0..n).collect();
     let ctx = ElemCtx {
@@ -721,24 +725,23 @@ fn probe_local_dof(local_dof: usize) -> Vec<f64> {
 fn twelve_tuple_dof_positions_have_fixed_meaning() {
     let n = 12;
     let scale = E * A / 2.0; // EA/L 的量级，用于「非零」判断
-    for k in 0..n {
+    for (k, &support) in LOCAL_DOF_SUPPORT.iter().enumerate().take(n) {
         let local = probe_local_dof(k);
-        let support = LOCAL_DOF_SUPPORT[k];
-        for i in 0..n {
+        for (i, &val) in local.iter().enumerate().take(n) {
             if support.contains(&i) {
                 assert!(
-                    local[i].abs() > 1e-6 * scale,
+                    val.abs() > 1e-6 * scale,
                     "局部自由度 {k}（{}）本应激起 local[{i}]，实测 {:.6e} 近似为 0；\
                      若交换了分量位置，这里会变红",
                     dof_name(k),
-                    local[i]
+                    val
                 );
             } else {
                 assert!(
-                    local[i].abs() < 1e-12,
+                    val.abs() < 1e-12,
                     "局部自由度 {k}（{}）不应激起 local[{i}]，实测 {:.6e} ≥ 1e-12",
                     dof_name(k),
-                    local[i]
+                    val
                 );
             }
         }

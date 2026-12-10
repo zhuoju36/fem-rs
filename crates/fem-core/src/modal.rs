@@ -316,15 +316,15 @@ pub fn solve_modal(model: &Model, opts: &ModalOptions) -> Result<ModalResult> {
         }
         // ---- M-正交化（修改 Gram–Schmidt）
         let mut zt: Vec<Vec<f64>> = Vec::with_capacity(p);
-        for a in 0..p {
-            let mut va = y[a].clone();
-            for b in 0..a {
+        for ya in y.iter().take(p) {
+            let mut va = ya.clone();
+            for zb in &zt {
                 let mut c = 0.0;
                 for i in 0..nf {
-                    c += va[i] * asm.mass[i] * zt[b][i];
+                    c += va[i] * asm.mass[i] * zb[i];
                 }
                 for i in 0..nf {
-                    va[i] -= c * zt[b][i];
+                    va[i] -= c * zb[i];
                 }
             }
             let mut nrm = 0.0;
@@ -333,8 +333,8 @@ pub fn solve_modal(model: &Model, opts: &ModalOptions) -> Result<ModalResult> {
             }
             nrm = nrm.sqrt();
             if nrm > 1e-300 {
-                for i in 0..nf {
-                    va[i] /= nrm;
+                for v in va.iter_mut().take(nf) {
+                    *v /= nrm;
                 }
             }
             zt.push(va);
@@ -391,11 +391,11 @@ pub fn solve_modal(model: &Model, opts: &ModalOptions) -> Result<ModalResult> {
 
     // 展开振型（无质量自由度由 Z 已包含，直接取 X 的前 q 列）
     let mut modes: Vec<Vec<f64>> = Vec::with_capacity(q);
-    for k in 0..q {
+    for xk in x.iter().take(q) {
         let mut full = vec![0.0f64; model.n_dofs()];
         // X 现在是 p 列；第 k 列对应第 k 个模态（M-正交化后已归一）
         for (free_idx, &global) in asm.free_global.iter().enumerate() {
-            full[global] = x[k][free_idx];
+            full[global] = xk[free_idx];
         }
         modes.push(full);
     }

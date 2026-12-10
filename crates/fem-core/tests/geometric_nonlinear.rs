@@ -66,7 +66,12 @@ fn corotational_tangent_matches_numeric() {
     for i in 0..6 {
         for j in 0..6 {
             let err = (k[i * 6 + j] - knum[i * 6 + j]).abs() / kmax;
-            assert!(err < 1e-5, "K[{i}][{j}] 解析 {:.6e} vs 数值 {:.6e}", k[i * 6 + j], knum[i * 6 + j]);
+            assert!(
+                err < 1e-5,
+                "K[{i}][{j}] 解析 {:.6e} vs 数值 {:.6e}",
+                k[i * 6 + j],
+                knum[i * 6 + j]
+            );
         }
     }
 }
@@ -84,7 +89,8 @@ fn corotational_reduces_to_linear_for_small_loads() {
             m.add_element(Box::new(TrussCorotational::new(1, [1, 2], e, a, 3)))
                 .unwrap();
         } else {
-            m.add_element(Box::new(Truss::new(1, [1, 2], e, a, 3))).unwrap();
+            m.add_element(Box::new(Truss::new(1, [1, 2], e, a, 3)))
+                .unwrap();
         }
         m.fix(1, &[0, 1, 2]).unwrap();
         m.fix(2, &[1, 2]).unwrap();
@@ -94,7 +100,12 @@ fn corotational_reduces_to_linear_for_small_loads() {
     loads.insert((2, 0), p);
     let lin = solve_linear(&build(false), &loads).unwrap();
     let nl = solve_static_nonlinear(&build(true), &loads, &NonlinearOptions::default()).unwrap();
-    assert_rel(nl.displacements[3], lin.displacements[3], 1e-6, "小变形极限");
+    assert_rel(
+        nl.displacements[3],
+        lin.displacements[3],
+        1e-6,
+        "小变形极限",
+    );
 }
 
 /// von Mises 桁架：浅拱两杆 + 顶点竖向荷载，与解析平衡关系精确对照。
@@ -147,8 +158,10 @@ fn von_mises_truss_matches_analytic_equilibrium() {
     m2.add_node(1, [-a, 0.0, 0.0]).unwrap();
     m2.add_node(2, [a, 0.0, 0.0]).unwrap();
     m2.add_node(3, [0.0, h, 0.0]).unwrap();
-    m2.add_element(Box::new(Truss::new(1, [1, 3], e, area, 3))).unwrap();
-    m2.add_element(Box::new(Truss::new(2, [2, 3], e, area, 3))).unwrap();
+    m2.add_element(Box::new(Truss::new(1, [1, 3], e, area, 3)))
+        .unwrap();
+    m2.add_element(Box::new(Truss::new(2, [2, 3], e, area, 3)))
+        .unwrap();
     m2.fix(1, &[0, 1, 2]).unwrap();
     m2.fix(2, &[0, 1, 2]).unwrap();
     m2.fix(3, &[0, 2]).unwrap();

@@ -794,7 +794,8 @@ const BASELINE_PLATE4: u64 = 0x61f4_cde0_2923_38a5;
 
 #[test]
 fn legacy_models_bitwise_unchanged_p52b() {
-    let cases: [(&str, u64, fn() -> u64); 4] = [
+    type LegacyCase = (&'static str, u64, fn() -> u64);
+    let cases: [LegacyCase; 4] = [
         ("hex8", BASELINE_HEX8, legacy_hex8_bits),
         ("hex8_tl", BASELINE_HEX8_TL, legacy_hex8_tl_bits),
         ("shell4", BASELINE_SHELL4, legacy_shell4_bits),

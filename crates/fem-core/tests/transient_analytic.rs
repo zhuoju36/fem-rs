@@ -6,16 +6,16 @@
 
 use fem_core::element::truss::Truss;
 use fem_core::model::Model;
-use fem_core::transient::{
-    solve_transient, LoadPattern, TimeSeries, TransientOptions,
-};
+use fem_core::transient::{solve_transient, LoadPattern, TimeSeries, TransientOptions};
 
 /// 构造单自由度模型：固支杆 + 自由端集中质量。
 fn sdof(e: f64, a: f64, l: f64, m: f64) -> Model {
     let mut model = Model::new(1);
     model.add_node(1, [0.0, 0.0, 0.0]).unwrap();
     model.add_node(2, [l, 0.0, 0.0]).unwrap();
-    model.add_element(Box::new(Truss::new(1, [1, 2], e, a, 1))).unwrap();
+    model
+        .add_element(Box::new(Truss::new(1, [1, 2], e, a, 1)))
+        .unwrap();
     model.fix(1, &[0]).unwrap();
     model.add_nodal_mass(2, 0, m).unwrap();
     model
@@ -55,7 +55,10 @@ fn sdof_step_response_matches_analytic() {
     }
     let expect = 2.0 * f0 / k;
     let err = (peak - expect).abs() / expect;
-    assert!(err < 0.02, "峰值位移 {peak:.6e}，期望 {expect:.6e}（误差 {err:.3e}）");
+    assert!(
+        err < 0.02,
+        "峰值位移 {peak:.6e}，期望 {expect:.6e}（误差 {err:.3e}）"
+    );
 
     // 解析对比：逐点检查 u(t) = (F₀/k)(1−cos ωt)（前 1/4 周期误差最小）
     let mut max_err = 0.0f64;
@@ -155,8 +158,13 @@ fn rayleigh_damping_decays_amplitude() {
     // 第一个周期峰值与第十个周期峰值之比
     let peak_in = |i0: usize, i1: usize| -> f64 {
         let mut p = 0.0f64;
-        for i in i0..i1.min(r.displacements.len()) {
-            p = p.max(r.displacements[i][1].abs());
+        for disp in r
+            .displacements
+            .iter()
+            .take(i1.min(r.displacements.len()))
+            .skip(i0)
+        {
+            p = p.max(disp[1].abs());
         }
         p
     };

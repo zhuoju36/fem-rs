@@ -73,7 +73,10 @@ fn measure_tangent_cost() {
     let my = f[4] + f[10] - 1.0 * f[8];
     let mz = f[5] + f[11] + 1.0 * f[7];
     for (name, mval) in [("Mx", mx), ("My", my), ("Mz", mz)] {
-        assert!(mval.abs() <= 1e-10 * fscale, "{name} 力矩不平衡：{mval:.3e}");
+        assert!(
+            mval.abs() <= 1e-10 * fscale,
+            "{name} 力矩不平衡：{mval:.3e}"
+        );
     }
 
     // 纯扭转解析对比：T = G * J / L * theta
@@ -122,11 +125,11 @@ fn corotational3d_cantilever_equilibrium_and_tip_accuracy() {
     assert!(r.reactions.iter().all(|v| v.is_finite()));
 
     // 整体静力平衡（固支端反力 vs 端部弯矩）
-    for comp in 0..5 {
+    for (comp, &react) in r.reactions.iter().enumerate().take(5) {
         assert!(
-            r.reactions[comp].abs() <= 1e-6 * tip_moment,
+            react.abs() <= 1e-6 * tip_moment,
             "支座非加载方向反力分量 {comp} 应为 0，实际 {:.3e}",
-            r.reactions[comp]
+            react
         );
     }
     assert_rel(r.reactions[5], -tip_moment, 1e-6, "支座反弯矩 R_mz");

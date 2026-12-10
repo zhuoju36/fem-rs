@@ -110,7 +110,7 @@ fn simply_supported_two_element_beam_udl() {
     let r = solve_linear(&m, &loads).expect("简支梁（两端铰）应求解成功");
 
     // 跨中挠度（+y）
-    let v_mid = r.displacements[1 * 6 + 1];
+    let v_mid = r.displacements[6 + 1];
     assert_rel(
         v_mid,
         5.0 * q * L.powi(4) / (384.0 * E * IZ),
@@ -128,7 +128,7 @@ fn simply_supported_two_element_beam_udl() {
     // 端位移：支座转角 == 解析斜率（节点位移为 0，端位移才是真值）
     let ed = &r.element_end_displacements;
     assert_eq!(ed.len(), 2);
-    assert_near0(r.displacements[0 * 6 + 5], 1.0, "节点 1 的 rz（Released）");
+    assert_near0(r.displacements[5], 1.0, "节点 1 的 rz（Released）");
     assert_rel(
         ed[0].local[5],
         q * L.powi(3) / (24.0 * E * IZ),
@@ -169,7 +169,7 @@ fn simply_supported_two_element_beam_point_load() {
 
     let r = solve_linear(&m, &loads).unwrap();
     assert_rel(
-        r.displacements[1 * 6 + 1],
+        r.displacements[6 + 1],
         -p * L.powi(3) / (48.0 * E * IZ),
         1e-9,
         "跨中挠度",
@@ -204,10 +204,10 @@ fn cantilever_tip_bend_y_release_is_noop() {
 
     let r = solve_linear(&m, &loads).unwrap();
     let expect = -(p * L.powi(3) / (3.0 * E * IY) + p * L / (g_mod() * as_area()));
-    assert_rel(r.displacements[1 * 6 + 2], expect, 1e-10, "悬臂端点 w");
+    assert_rel(r.displacements[6 + 2], expect, 1e-10, "悬臂端点 w");
     assert_near0(r.element_forces[0].local[10], p * L, "释放端 M_y");
     // 端点 ry == 解析转角（端位移出口；节点 ry 为 Released 恒 0）
-    assert_near0(r.displacements[1 * 6 + 4], 1.0, "节点 2 的 ry（Released）");
+    assert_near0(r.displacements[6 + 4], 1.0, "节点 2 的 ry（Released）");
     assert_rel(
         r.element_end_displacements[0].local[10],
         p * L * L / (2.0 * E * IY),
@@ -231,7 +231,7 @@ fn cantilever_tip_bend_z_release_is_noop() {
     let (m, loads) = load(m, &[(2, 1, -p)]);
     let r = solve_linear(&m, &loads).unwrap();
     let expect = -(p * L.powi(3) / (3.0 * E * IZ) + p * L / (g_mod() * as_area()));
-    assert_rel(r.displacements[1 * 6 + 1], expect, 1e-10, "悬臂端点 v");
+    assert_rel(r.displacements[6 + 1], expect, 1e-10, "悬臂端点 v");
     assert_near0(r.element_forces[0].local[11], p * L, "释放端 M_z");
     assert_rel(
         r.element_end_displacements[0].local[11],
@@ -259,7 +259,7 @@ fn shear_y_release_leaves_moment_couple_only() {
 
     let r = solve_linear(&m, &loads).unwrap();
     assert_rel(
-        r.displacements[1 * 6 + 5],
+        r.displacements[6 + 5],
         mom * L / (E * IZ),
         1e-9,
         "保留端 rz（弯矩偶刚度 EIz/L）",
@@ -285,7 +285,7 @@ fn shear_z_release_leaves_moment_couple_only() {
     let (m, loads) = load(m, &[(2, 4, mom)]);
     let r = solve_linear(&m, &loads).unwrap();
     assert_rel(
-        r.displacements[1 * 6 + 4],
+        r.displacements[6 + 4],
         mom * L / (E * IY),
         1e-9,
         "保留端 ry（弯矩偶刚度 EIy/L）",
@@ -488,7 +488,7 @@ fn partial_release_torsion_transfers_only_through_rigid_member() {
     let r = solve_linear(&m, &loads).unwrap();
     let gj = g_mod() * J;
     assert_rel(
-        r.displacements[1 * 6 + 3],
+        r.displacements[6 + 3],
         t * l2 / gj,
         1e-9,
         "节点 2 扭转角（仅刚性轴提供刚度）",
@@ -523,7 +523,7 @@ fn released_dof_with_support_constraint() {
     m.fix(3, &[0, 1, 2, 3, 5]).unwrap();
     let (m, loads) = load(m, &[]);
     let r = solve_linear(&m, &loads).unwrap();
-    assert_near0(r.displacements[0 * 6 + 5], 1.0, "支座 rz 应按约束 = 0");
+    assert_near0(r.displacements[5], 1.0, "支座 rz 应按约束 = 0");
     assert_near0(r.element_forces[0].local[5], q * L * L, "i 端弯矩（释放）");
     assert_near0(r.element_forces[1].local[11], q * L * L, "j 端弯矩（释放）");
 
@@ -563,8 +563,8 @@ fn released_dof_with_spring_support() {
     let states = m.dof_states().unwrap();
     assert_eq!(states[1][0], DofState::Released);
     let r = solve_linear(&m, &loads).expect("Released + 弹簧应允许");
-    assert_rel(r.displacements[1 * 6 + 0], p / k, 1e-12, "弹簧位移");
-    assert_rel(r.spring_forces[1 * 6 + 0], p, 1e-12, "弹簧力");
+    assert_rel(r.displacements[6], p / k, 1e-12, "弹簧位移");
+    assert_rel(r.spring_forces[6], p, 1e-12, "弹簧力");
     assert_near0(r.element_forces[0].local[6], p, "单元 1 j 端轴力");
     assert_near0(r.element_forces[1].local[0], p, "单元 2 i 端轴力");
 }

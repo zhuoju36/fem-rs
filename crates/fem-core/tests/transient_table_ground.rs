@@ -35,7 +35,9 @@ fn sdof(e: f64, a: f64, l: f64, m: f64) -> Model {
     let mut model = Model::new(1);
     model.add_node(1, [0.0, 0.0, 0.0]).unwrap();
     model.add_node(2, [l, 0.0, 0.0]).unwrap();
-    model.add_element(Box::new(Truss::new(1, [1, 2], e, a, 1))).unwrap();
+    model
+        .add_element(Box::new(Truss::new(1, [1, 2], e, a, 1)))
+        .unwrap();
     model.fix(1, &[0]).unwrap();
     if m > 0.0 {
         model.add_nodal_mass(2, 0, m).unwrap();
@@ -149,7 +151,11 @@ fn table_interpolation_nodes_midpoints_and_clamping() {
     // 区间外取端点值（不外推）
     assert_eq!(s.at(-1.0), values[0], "t<首点必须取首点值");
     assert_eq!(s.at(-1e12), values[0]);
-    assert_eq!(s.at(2.0 + 1e-12), values[values.len() - 1], "t>末点必须取末点值");
+    assert_eq!(
+        s.at(2.0 + 1e-12),
+        values[values.len() - 1],
+        "t>末点必须取末点值"
+    );
     assert_eq!(s.at(1e12), values[values.len() - 1]);
 
     // 两点表也合法（至少 2 点）
@@ -212,7 +218,10 @@ fn table_sampled_sine_matches_trig() {
         "[表2] 表格 vs Trig：max|u|={:.6e}，相对差={err:.3e}（判据 < 1e-3）",
         max_abs(&u_trig)
     );
-    assert!(err < 1e-3, "表格（200 点/周期）与闭式简谐相对差 {err:.3e} ≥ 1e-3");
+    assert!(
+        err < 1e-3,
+        "表格（200 点/周期）与闭式简谐相对差 {err:.3e} ≥ 1e-3"
+    );
 }
 
 // ===========================================================================
@@ -222,14 +231,14 @@ fn table_sampled_sine_matches_trig() {
 fn sdof_harmonic_ground_motion_steady_state_amplitude_and_phase() {
     let (model, _k, wn, tn) = sdof_bench();
     let amp = 1.0; // 地面加速度幅值 A = 1 m/s²
-    // 每周期 200 步（与测试 2 同口径）；1 个自由振动周期 = T_n
+                   // 每周期 200 步（与测试 2 同口径）；1 个自由振动周期 = T_n
     let dt = tn / 200.0;
 
     let mut report = String::new();
     for &ratio in &[0.5f64, 2.0f64] {
         let omega = ratio * wn;
         let tf = 2.0 * PI / omega; // 激励周期
-        // 8 个激励周期；窗口取末 2 个激励周期（r=0.5: 4T_n；r=2: 4T_n，均与 ω_n 正交）
+                                   // 8 个激励周期；窗口取末 2 个激励周期（r=0.5: 4T_n；r=2: 4T_n，均与 ω_n 正交）
         let steps = (8.0 * tf / dt).round() as usize;
         let win = (2.0 * tf / dt).round() as usize;
         assert!(
@@ -430,8 +439,7 @@ fn rejects_rotational_direction() {
     model.add_node(2, [5.0, 0.0, 0.0]).unwrap();
     model
         .add_element(Box::new(
-            Frame3D::new(1, [1, 2], SDOF_E, 0.3, SDOF_A, 1e-5, 1e-5, 2e-5)
-                .with_density(7850.0),
+            Frame3D::new(1, [1, 2], SDOF_E, 0.3, SDOF_A, 1e-5, 1e-5, 2e-5).with_density(7850.0),
         ))
         .unwrap();
     model.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();

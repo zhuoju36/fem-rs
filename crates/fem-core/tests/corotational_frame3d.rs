@@ -45,7 +45,11 @@ fn corotational3d_rigid_rotation_is_objective() {
         u[3 + i] = rv[i];
     }
     let el = Frame3DCorotational::new(1, [1, 2], E, 0.3, A, I, I, 1.0e-4);
-    let ctx = ElemCtx { coords: &coords, u: &u, dof_index: &dof_index };
+    let ctx = ElemCtx {
+        coords: &coords,
+        u: &u,
+        dof_index: &dof_index,
+    };
     let (_, f) = el.tangent(&ctx).unwrap();
     let fmax = f.iter().fold(0.0f64, |m, v| m.max(v.abs()));
     let scale = E * A;
@@ -83,8 +87,17 @@ fn corotational3d_small_deflection_matches_linear() {
                 // 共旋单元用的是 Euler–Bernoulli 局部刚度（无剪切变形），
                 // 故线性对照也必须显式 `A_s = ∞`；ν = 0.3 显式给出。
                 m.add_element(Box::new(
-                    Frame3D::new(k as u32 + 1, [k as u32 + 1, k as u32 + 2], E, 0.3, A, I, I, 1.0e-4)
-                        .with_euler_bernoulli(),
+                    Frame3D::new(
+                        k as u32 + 1,
+                        [k as u32 + 1, k as u32 + 2],
+                        E,
+                        0.3,
+                        A,
+                        I,
+                        I,
+                        1.0e-4,
+                    )
+                    .with_euler_bernoulli(),
                 ))
                 .unwrap();
             }
