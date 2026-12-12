@@ -715,7 +715,11 @@ fn check_monotone_growth(stages: &[StagedNonlinearStage<'_>]) -> Result<()> {
                                     k + 1
                                 )));
                             }
-                            Some(vc) if (vc - vp).abs() > 1e-12 * (1.0 + vp.abs()) => {
+                            Some(vc)
+                                if !vc.is_finite()
+                                    || !vp.is_finite()
+                                    || (vc - vp).abs() > 1e-12 * (1.0 + vp.abs()) =>
+                            {
                                 return Err(FemError::Invalid(format!(
                                     "施工阶段 {}: 节点下标 {pos} 分量 {comp} 约束值从 {vp} 变为 {vc}（不支持变更已有支座约束）",
                                     k + 1
@@ -727,7 +731,7 @@ fn check_monotone_growth(stages: &[StagedNonlinearStage<'_>]) -> Result<()> {
                     let kp = pm.spring_stiffness(pos, comp);
                     if kp > 0.0 {
                         let kc = m.spring_stiffness(pos, comp);
-                        if kc < kp {
+                        if !kc.is_finite() || kc < kp {
                             return Err(FemError::Invalid(format!(
                                 "施工阶段 {}: 节点下标 {pos} 分量 {comp} 弹簧刚度从 {kp} 减小为 {kc}（不支持拆除或削弱弹簧）",
                                 k + 1

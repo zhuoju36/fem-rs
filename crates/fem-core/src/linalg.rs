@@ -29,6 +29,11 @@ pub fn solve_dense(a: &[f64], n: usize, b: &mut [f64]) -> Result<(), String> {
         }
         row_scale[i] = s;
     }
+    for (i, &v) in b.iter().enumerate() {
+        if !v.is_finite() {
+            return Err(format!("solve_dense: 右端项[{i}] 非有限值 ({v})"));
+        }
+    }
     let mut m = a.to_vec();
     let mut x = b.to_vec();
 
@@ -73,6 +78,9 @@ pub fn solve_dense(a: &[f64], n: usize, b: &mut [f64]) -> Result<(), String> {
             s -= m[i * n + j] * x[j];
         }
         x[i] = s / m[i * n + i];
+        if !x[i].is_finite() {
+            return Err(format!("solve_dense: 解向量[{i}] 非有限值（溢出或奇异）"));
+        }
     }
     b.copy_from_slice(&x);
     Ok(())
@@ -203,6 +211,30 @@ mod tests {
         solve_dense(&a_swap, 2, &mut b_swap).unwrap();
         assert!((b_swap[0] - 1.0).abs() < 1e-12);
         assert!((b_swap[1] - 2.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn solve_dense_rejects_non_finite_inputs_and_overflow() {
+        let a_nan = [f64::NAN, 0.0, 0.0, 1.0];
+        let mut b = [1.0, 1.0];
+        let err = solve_dense(&a_nan, 2, &mut b).unwrap_err();
+        assert!(err.contains("非有限值"), "{err}");
+
+        let a_ok = [1.0, 0.0, 0.0, 1.0];
+        let mut b_nan = [1.0, f64::NAN];
+        let err = solve_dense(&a_ok, 2, &mut b_nan).unwrap_err();
+        assert!(err.contains("右端项[1] 非有限值"), "{err}");
+
+        let mut b_inf = [f64::INFINITY, 1.0];
+        let err = solve_dense(&a_ok, 2, &mut b_inf).unwrap_err();
+        assert!(err.contains("右端项[0] 非有限值"), "{err}");
+
+        // 回代溢出成 ±inf 时同样不能静默写回 b
+        let a_overflow = [1e-200, 0.0, 0.0, 1.0];
+        let mut b_huge = [1e200, 1.0];
+        let err = solve_dense(&a_overflow, 2, &mut b_huge).unwrap_err();
+        assert!(err.contains("解向量[0] 非有限值"), "{err}");
+        assert_eq!(b_huge, [1e200, 1.0]);
     }
 
     #[test]

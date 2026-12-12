@@ -49,12 +49,16 @@ jobs:
 
       - name: Setup Rust 1.85
         uses: dtolnay/rust-toolchain@1.85
+        with:
+          targets: wasm32-unknown-unknown
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
       - name: Check on minimum supported Rust
-        run: cargo check --workspace --all-targets
+        run: |
+          cargo check --workspace --all-targets
+          cargo check -p fem-wasm --target wasm32-unknown-unknown --all-targets
 
   coverage:
     name: Rust test coverage (llvm-cov)
