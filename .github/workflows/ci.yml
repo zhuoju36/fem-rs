@@ -37,6 +37,25 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace
 
+  msrv:
+    # rust-version = 1.85 是实证过的最低版本：1.80 连依赖解析都过不了
+    # （algebra_linear 需要 Cargo 的 edition2024 支持，1.85 起稳定）。
+    # 没有这个 job，"MSRV 1.85" 只是没有验证的声称。
+    name: MSRV (1.85)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust 1.85
+        uses: dtolnay/rust-toolchain@1.85
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check on minimum supported Rust
+        run: cargo check --workspace --all-targets
+
   coverage:
     name: Rust test coverage (llvm-cov)
     runs-on: ubuntu-latest
