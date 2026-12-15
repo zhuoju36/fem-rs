@@ -83,14 +83,14 @@ const AREA: f64 = B * H;
 /// 扭转常数：只进入 `GJ`，与弯曲方向无关，取一个方便量级即可。
 const J: f64 = 1.0e-4;
 
-/// 绕 **y** 弯曲的惯性矩 `∫z²dA = b·h³/12` ⇒ 控制 **Z 向**挠度（强轴）。
+/// 绕 **v (局部轴 2 = 全局 +Z)** 弯曲的惯性矩 `I_v = h·b³/12` ⇒ 控制 **Y(±w) 向**挠度（弱轴）。
 fn iy() -> f64 {
-    B * H * H * H / 12.0
+    H * B * B * B / 12.0
 }
 
-/// 绕 **z** 弯曲的惯性矩 `∫y²dA = h·b³/12` ⇒ 控制 **Y 向**挠度（弱轴）。
+/// 绕 **w (局部轴 3 = 全局 -Y)** 弯曲的惯性矩 `I_w = b·h³/12` ⇒ 控制 **Z(+v) 向**挠度（强轴）。
 fn iz() -> f64 {
-    H * B * B * B / 12.0
+    B * H * H * H / 12.0
 }
 
 fn assert_rel(actual: f64, expected: f64, tol: f64, what: &str) {
@@ -250,12 +250,11 @@ fn cantilever(n: usize, corotational: bool) -> (Model, u32) {
     (m, n as u32 + 1)
 }
 
-/// 两个荷载方向：`(标签, 全局平动 dof, 该方向挠度用的 EI)`。
-///
-/// * 全局 dof 1 = `v`（Y 向挠度）⇒ 绕 z 弯曲 ⇒ `EIz`
-/// * 全局 dof 2 = `w`（Z 向挠度）⇒ 绕 y 弯曲 ⇒ `EIy`
+/// 两个荷载方向（SAP2000 +X 悬臂 `v=+Z, w=-Y`）：
+/// * 全局 dof 1 = `-w`（Y 向挠度）⇒ 绕 `v` 弯曲 ⇒ `EIy` (`Iv`)
+/// * 全局 dof 2 = `+v`（Z 向挠度）⇒ 绕 `w` 弯曲 ⇒ `EIz` (`Iw`)
 fn directions() -> [(&'static str, usize, f64); 2] {
-    [("Y", 1, E * iz()), ("Z", 2, E * iy())]
+    [("Y", 1, E * iy()), ("Z", 2, E * iz())]
 }
 
 // ============================================================================
@@ -403,18 +402,17 @@ fn bimoment_large_deflection_matches_bisshopp_drucker_both_axes() {
         assert!(*d / L > 0.2, "{name} 向挠度比 {:.3} 未进入大位移区", *d / L);
     }
 
-    // 同一目标挠度下，强轴（Z）所需的力是弱轴（Y）的 Iy/Iz = 6.25 倍。
-    // 若强弱轴再次互换，这个比值会变成 0.16。
+    // 同一目标挠度下，强轴（Z = +v，绕 w）所需的力是弱轴（Y = -w，绕 v）的 Iz/Iy = 6.25 倍。
     let p_ratio = loads_by_dir[1] / loads_by_dir[0];
     println!(
-        "同 30% 挠度所需荷载：Z/Y = {p_ratio:.6}（应 = Iy/Iz = {:.6}），Iy/Iz = {:.6}",
-        iy() / iz(),
-        iy() / iz()
+        "同 30% 挠度所需荷载：Z/Y = {p_ratio:.6}（应 = Iz/Iy = {:.6}），Iz/Iy = {:.6}",
+        iz() / iy(),
+        iz() / iy()
     );
     assert_rel(
         p_ratio,
-        iy() / iz(),
+        iz() / iy(),
         1e-10,
-        "同挠度荷载比 = Iy/Iz（方向性）",
+        "同挠度荷载比 = Iz/Iy（方向性）",
     );
 }

@@ -125,10 +125,10 @@ fn deep_cantilever_matches_timoshenko_closed_form() {
     loads.insert((2, 2), -p); // 局部 z（= 全局 z）
     let r = solve_linear(&model, &loads).unwrap();
 
-    let bend_y = p * rect.l.powi(3) / (3.0 * rect.e * rect.iz());
-    let bend_z = p * rect.l.powi(3) / (3.0 * rect.e * rect.iy());
+    // SAP2000 +X 梁：u=+X, v=+Z(h, 剪切 as_y, 绕 w=iz 弯曲), w=-Y(b, 剪切 as_z, 绕 v=iy 弯曲)
+    let bend_y = p * rect.l.powi(3) / (3.0 * rect.e * rect.iy());
+    let bend_z = p * rect.l.powi(3) / (3.0 * rect.e * rect.iz());
     let shear = p * rect.l / (rect.g() * rect.as_());
-    // 两个方向各自用对应惯性矩，剪切项共用 κGA
     let expected_y = -(bend_y + shear);
     let expected_z = -(bend_z + shear);
 
@@ -136,20 +136,20 @@ fn deep_cantilever_matches_timoshenko_closed_form() {
         r.displacements[UY2],
         expected_y,
         1e-6,
-        "深梁 y 向端部挠度 PL³/3EIz + PL/(κGA)",
+        "深梁 y(局部-w)向端部挠度 PL³/3EIv + PL/(κGA)",
     );
     assert_rel(
         r.displacements[UZ2],
         expected_z,
         1e-6,
-        "深梁 z 向端部挠度 PL³/3EIy + PL/(κGA)",
+        "深梁 z(局部+v)向端部挠度 PL³/3EIw + PL/(κGA)",
     );
 
     // 本测试必须有区分度：剪切项至少要占弯曲项的 5%
     assert!(
-        shear / bend_y > 0.05,
+        shear / bend_z > 0.05,
         "剪切项占比过小（{:.2}%），本测试无法区分 Timoshenko 与 Euler",
-        100.0 * shear / bend_y
+        100.0 * shear / bend_z
     );
 
     println!(
@@ -163,10 +163,10 @@ fn deep_cantilever_matches_timoshenko_closed_form() {
     );
     // 弯曲项与剪切项的量级，供报告引用
     println!(
-        "  弯曲 δy={:.9e}，剪切 δs={:.9e}（占 {:.2}%）",
-        bend_y,
+        "  弯曲 δz={:.9e}，剪切 δs={:.9e}（占 {:.2}%）",
+        bend_z,
         shear,
-        100.0 * shear / bend_y
+        100.0 * shear / bend_z
     );
 }
 
@@ -300,17 +300,17 @@ fn infinite_shear_area_recovers_euler_bernoulli() {
     let torque = 500.0;
     let loads = {
         let mut loads = Loads::new();
-        loads.insert((2, 1), -p);
+        loads.insert((2, 2), -p); // 全局 -Z = 局部 -v（主强轴 w / Iz 弯曲）
         loads.insert((2, 3), torque);
         loads
     };
 
-    // (a) with_euler_bernoulli：弯曲项 = PL³/3EI（旧实现的结果）
+    // (a) with_euler_bernoulli：弯曲项 = PL³/3EIz
     let model_euler = build_cantilever(&rect, |el| el.with_euler_bernoulli());
     let r_euler = solve_linear(&model_euler, &loads).unwrap();
     let euler = -p * rect.l.powi(3) / (3.0 * rect.e * rect.iz());
     assert_rel(
-        r_euler.displacements[UY2],
+        r_euler.displacements[UZ2],
         euler,
         1e-12,
         "A_s=∞ 悬臂挠度 = PL³/3EI",
@@ -350,8 +350,8 @@ fn infinite_shear_area_recovers_euler_bernoulli() {
     let model_timo = build_cantilever(&rect, |el| el);
     let r_timo = solve_linear(&model_timo, &loads).unwrap();
     assert_rel(
-        r_timo.displacements[UY2],
-        r_euler.displacements[UY2] * (1.0 + rect.phi_z() / 4.0),
+        r_timo.displacements[UZ2],
+        r_euler.displacements[UZ2] * (1.0 + rect.phi_z() / 4.0),
         1e-12,
         "Timoshenko/Euler = 1 + φ_z/4",
     );
@@ -359,10 +359,10 @@ fn infinite_shear_area_recovers_euler_bernoulli() {
     println!(
         "Euler 开关: φ_z={:.6}, δ_E={:.9e}（解析 {:.9e}）, δ_T={:.9e}, 比值={:.9}, 1+φ/4={:.9}",
         rect.phi_z(),
-        r_euler.displacements[UY2],
+        r_euler.displacements[UZ2],
         euler,
-        r_timo.displacements[UY2],
-        r_timo.displacements[UY2] / r_euler.displacements[UY2],
+        r_timo.displacements[UZ2],
+        r_timo.displacements[UZ2] / r_euler.displacements[UZ2],
         1.0 + rect.phi_z() / 4.0
     );
 }
@@ -386,15 +386,26 @@ fn explicit_shear_areas_route_to_the_right_plane() {
 
     let p = 1000.0;
     let mut loads = Loads::new();
-    loads.insert((2, 1), -p); // y 向：绕 z 弯曲 ⇒ 用 as_y
-    loads.insert((2, 2), -p); // z 向：绕 y 弯曲 ⇒ 用 as_z
+    // SAP2000 +X 梁：v = +Z（用 as_y / iz）, w = -Y（用 as_z / iy）
+    loads.insert((2, 1), -p); // 全局 -Y = 局部 +w ⇒ 绕 v 弯曲，用 iy 和 as_z
+    loads.insert((2, 2), -p); // 全局 -Z = 局部 -v ⇒ 绕 w 弯曲，用 iz 和 as_y
     let r = solve_linear(&model, &loads).unwrap();
 
     let g = rect.g();
-    let expected_y = -(p * rect.l.powi(3) / (3.0 * rect.e * rect.iz()) + p * rect.l / (g * as_y));
-    let expected_z = -(p * rect.l.powi(3) / (3.0 * rect.e * rect.iy()) + p * rect.l / (g * as_z));
-    assert_rel(r.displacements[UY2], expected_y, 1e-6, "y 向用 A_sy");
-    assert_rel(r.displacements[UZ2], expected_z, 1e-6, "z 向用 A_sz");
+    let expected_y = -(p * rect.l.powi(3) / (3.0 * rect.e * rect.iy()) + p * rect.l / (g * as_z));
+    let expected_z = -(p * rect.l.powi(3) / (3.0 * rect.e * rect.iz()) + p * rect.l / (g * as_y));
+    assert_rel(
+        r.displacements[UY2],
+        expected_y,
+        1e-6,
+        "全局 Y（局部 w）向用 A_sz",
+    );
+    assert_rel(
+        r.displacements[UZ2],
+        expected_z,
+        1e-6,
+        "全局 Z（局部 v）向用 A_sy",
+    );
     println!(
         "显式剪切面积 as_y={as_y}, as_z={as_z}: δy={:.9e} (解析 {:.9e}), δz={:.9e} (解析 {:.9e})",
         r.displacements[UY2], expected_y, r.displacements[UZ2], expected_z

@@ -293,12 +293,13 @@ fn frame3d_combined_loads_end_actions() {
     // 扭转
     assert_close(f[3], -t, 1e-12, "固定端扭矩端力");
     assert_close(f[9], t, 1e-12, "自由端扭矩端力");
-    // 绕 z 弯曲（−y 向力）：与 2D 同号的端力 V1=+P、M1=+PL
-    assert_close(f[1], p, 1e-12, "固定端 y 向剪力端力");
-    assert_close(f[5], p * l, 1e-12, "固定端绕 z 弯矩端力");
-    // 绕 y 弯曲（−z 向力）：6L 项翻号 ⇒ 端弯矩端力为 −PL
-    assert_close(f[2], p, 1e-12, "固定端 z 向剪力端力");
-    assert_close(f[4], -p * l, 1e-12, "固定端绕 y 弯矩端力");
+    // SAP2000 +X 单元：u = +X, v = +Z, w = -Y
+    // −Z 向力（即局部 −v，绕 w 弯曲）：V_v1 = +P、M_w1 = +PL
+    assert_close(f[1], p, 1e-12, "固定端 v(+Z) 向剪力端力");
+    assert_close(f[5], p * l, 1e-12, "固定端绕 w(-Y) 弯矩端力");
+    // −Y 向力（即局部 +w，绕 v 弯曲）：剪力端力为 -P（反力沿 +Y = -w）、弯矩端力为 +PL
+    assert_close(f[2], -p, 1e-12, "固定端 w(-Y) 向剪力端力");
+    assert_close(f[4], p * l, 1e-12, "固定端绕 v(+Z) 弯矩端力");
     // 自由端：弯矩/扭矩为 0
     assert!(f[10].abs() < 1e-6 && f[11].abs() < 1e-6, "自由端弯矩应为 0");
 }

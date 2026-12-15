@@ -1315,7 +1315,8 @@ fn frame3d_release_bits_binding() {
     let as_z = 5.0 / 6.0 * a;
     let p = 5.0e3;
 
-    // j 端释放 bend_y（bit 4 = 0x10）的悬臂：自由端弯矩本来为 0，释放是 no-op
+    // j 端释放 bend_z（bit 5 = 0x20，SAP2000 +X 悬臂下 -Z=-v 绕局部 w 弯曲）：
+    // 自由端弯矩本来为 0，释放是 no-op
     let build = |release_j: Option<u32>, hinge2: bool| {
         let mut m = FemModel::new(6);
         m.add_node(1, 0.0, 0.0, 0.0).unwrap();
@@ -1330,28 +1331,28 @@ fn frame3d_release_bits_binding() {
         m
     };
 
-    let m_bit = build(Some(0x10), false);
+    let m_bit = build(Some(0x20), false);
     let r_bit = solve_linear(&m_bit.inner, &m_bit.loads).unwrap();
-    // 端部位移 = 解析挠度（Timoshenko）
-    let expect = -(p * l * l * l / (3.0 * e * iy) + p * l / (g * as_z));
+    // 端部位移 = 解析挠度（Timoshenko，绕 w 弯曲用 Iz）
+    let expect = -(p * l * l * l / (3.0 * e * iz) + p * l / (g * as_z));
     let got = r_bit.displacements[8]; // 节点 2 的 uz
     assert!(
         (got - expect).abs() / expect.abs() < 1e-10,
-        "位掩码释放 bend_y 的悬臂挠度 {got} vs 解析 {expect}"
+        "位掩码释放 bend_z 的悬臂挠度 {got} vs 解析 {expect}"
     );
-    // 释放端力恒为 0（ry2 = 局部索引 10）
+    // 释放端力恒为 0（rw2 = 局部索引 11）
     assert!(
-        r_bit.element_forces[0].local[10].abs() < 1e-9 * p * l,
+        r_bit.element_forces[0].local[11].abs() < 1e-9 * p * l,
         "释放端弯矩应为 0：{}",
-        r_bit.element_forces[0].local[10]
+        r_bit.element_forces[0].local[11]
     );
-    // 端位移出口：释放端 ry2 是回代得到的真实转角
+    // 端位移出口：释放端 rw2 是回代得到的真实转角
     let ed = &r_bit.element_end_displacements[0].local;
     assert_eq!(ed.len(), 12);
     assert!(
-        (ed[10].abs() - p * l * l / (2.0 * e * iy)).abs() < 1e-9 * p * l * l / (2.0 * e * iy),
-        "端部转角应 = PL²/2EI，实际 {}",
-        ed[10]
+        (ed[11].abs() - p * l * l / (2.0 * e * iz)).abs() < 1e-9 * p * l * l / (2.0 * e * iz),
+        "端部转角应 = PL²/2EIz，实际 {}",
+        ed[11]
     );
 
     // 位掩码 0x30（ry+rz）与旧 hinge2 逐位一致

@@ -179,8 +179,8 @@ mod wasm_coverage_tests {
         let rs = solve_linear(&ms.inner, &ms.loads).unwrap();
         assert!((rs.displacements[6] - alpha * 40.0).abs() < 1e-12);
 
-        // setFrameTemperature + setFrameSectionDepth: 固支梁端弯矩 = E·Iy·α·ΔTg/h
-        let (a, iy, iz, j, l, depth, dtg) = (0.01, 2.0e-4, 1.0e-4, 1e-4, 4.0, 0.5, 30.0);
+        // setFrameTemperature + setFrameSectionDepth: 固支梁端弯矩 = E·Iz·α·ΔTg/h（SAP2000 沿 +v 梯度绕 w 弯曲）
+        let (a, iy, iz, j, l, depth, dtg) = (0.01, 1.0e-4, 2.0e-4, 1e-4, 4.0, 0.5, 30.0);
         let mut mf = FemModel::new(6);
         mf.add_node(1, 0.0, 0.0, 0.0).unwrap();
         mf.add_node(2, l, 0.0, 0.0).unwrap();
@@ -194,7 +194,7 @@ mod wasm_coverage_tests {
         mf.fix_node(1, &[0, 1, 2, 3, 4, 5]).unwrap();
         mf.fix_node(2, &[0, 1, 2, 3, 4, 5]).unwrap();
         let rf = solve_linear(&mf.inner, &mf.loads).unwrap();
-        let m_exp = e * iy * alpha * dtg / depth;
+        let m_exp = e * iz * alpha * dtg / depth;
         assert!((rf.reactions[4].abs() - m_exp).abs() / m_exp < 1e-10);
     }
 

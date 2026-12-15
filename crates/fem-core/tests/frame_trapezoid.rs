@@ -163,34 +163,30 @@ fn trapezoid_closed_form_matches_numerical_integration() {
         .unwrap();
     let f = eq_loads(&model, &*model.elements[0]);
     let num = hermite_trap_numeric(q1, q2, l);
-    // y 块：f_v1, f_θ1, f_v2, f_θ2 直接映射到 [1, 5, 7, 11]
-    for (idx, k) in [1usize, 5, 7, 11].iter().enumerate() {
-        assert_rel(
-            f[*k],
-            num[idx],
-            1e-12,
-            &format!("梯形闭式 f[{k}] vs 数值积分"),
-        );
+    // SAP2000 +X 水平梁：v = +Z, w = -Y ⇒ 局部 v 块 [1,5,7,11] 映射到全局 [2, -4, 8, -10]
+    let exp_y = [(2usize, num[0]), (4, -num[1]), (8, num[2]), (10, -num[3])];
+    for &(k, want) in &exp_y {
+        assert_rel(f[k], want, 1e-12, &format!("梯形闭式 f[{k}] vs 数值积分"));
     }
     // 其余分量为 0
     for (i, v) in f.iter().enumerate() {
-        if ![1usize, 5, 7, 11].contains(&i) {
+        if ![2usize, 4, 8, 10].contains(&i) {
             assert_abs(*v, 1e-9, &format!("无荷载分量 f[{i}]"));
         }
     }
 
-    // 局部 z 向：同一闭式，力矩取反（ry = −dw/ds）
-    model.elements.clear(); // 重新加一个只有 z 向荷载的单元
+    // 局部 w 向（-Y）：f_local=[w:2, ry:-4, w2:8, ry2:-10] 转回全局 [Y:-1, rz:-5, Y2:-7, rz2:-11]
+    model.elements.clear(); // 重新加一个只有 z(w) 向荷载的单元
     model
         .add_element(Box::new(
             Frame3D::new(2, [1, 2], E, 0.3, A, 1e-3, 1e-3, 1e-4).with_trap_z(q1, q2),
         ))
         .unwrap();
     let fz = eq_loads(&model, &*model.elements[0]);
-    assert_rel(fz[2], num[0], 1e-12, "z 向 f_v1");
-    assert_rel(fz[4], -num[1], 1e-12, "z 向 f_ry1 = −f_θ1");
-    assert_rel(fz[8], num[2], 1e-12, "z 向 f_v2");
-    assert_rel(fz[10], -num[3], 1e-12, "z 向 f_ry2 = −f_θ2");
+    assert_rel(fz[1], -num[0], 1e-12, "w 向 f_Y1 = -f_w1");
+    assert_rel(fz[5], -num[1], 1e-12, "w 向 f_rz1 = -f_θ1");
+    assert_rel(fz[7], -num[2], 1e-12, "w 向 f_Y2 = -f_w2");
+    assert_rel(fz[11], -num[3], 1e-12, "w 向 f_rz2 = -f_θ2");
 }
 
 // ---------------------------------------------------------------------------
@@ -456,22 +452,22 @@ fn frame2d_frame3d_agree_for_trapezoid() {
     m3.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
     let r3 = solve_linear(&m3, &Loads::new()).unwrap();
 
-    // 位移：2D (v2, θ2) = 全局 4,5；3D (v2, rz2) = 全局 7,11
+    // SAP2000 +X 3D 单元：v = +Z, w = -Y ⇒ 2D (v2, rz2) 对应 3D 全局 (uz2=8, -ry2=-10)
     assert_rel(
         r2.displacements[4],
-        r3.displacements[7],
+        r3.displacements[8],
         1e-10,
         "2D/3D 端部挠度",
     );
     assert_rel(
         r2.displacements[5],
-        r3.displacements[11],
+        -r3.displacements[10],
         1e-10,
         "2D/3D 端部转角",
     );
-    // 反力：2D (V, M) = 1,2；3D (V, Mz) = 1,5
-    assert_rel(r2.reactions[1], r3.reactions[1], 1e-10, "2D/3D 支座剪力");
-    assert_rel(r2.reactions[2], r3.reactions[5], 1e-10, "2D/3D 支座弯矩");
+    // 反力：2D (V, M) = 1,2；3D 全局 (Rz, -Ry) = 2, -4
+    assert_rel(r2.reactions[1], r3.reactions[2], 1e-10, "2D/3D 支座剪力");
+    assert_rel(r2.reactions[2], -r3.reactions[4], 1e-10, "2D/3D 支座弯矩");
     // 端力：[v1, θ1, v2, θ2] → 3D [1, 5, 7, 11]
     let f2 = local_of(&r2, 1);
     let f3 = local_of(&r3, 1);

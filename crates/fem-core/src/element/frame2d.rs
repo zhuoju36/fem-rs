@@ -866,6 +866,28 @@ impl Element for Frame2D {
         v
     }
 
+    fn released_global_dofs(&self, coords: &[[f64; 3]]) -> Result<Vec<bool>> {
+        let local = self.released_dofs();
+        if coords.len() < 2 {
+            return Ok(local);
+        }
+        let dx = coords[1][0] - coords[0][0];
+        let dy = coords[1][1] - coords[0][1];
+        let len = dx.hypot(dy);
+        if len <= 1e-12 {
+            return Ok(local);
+        }
+        let (c, s) = (dx / len, dy / len);
+        let mut out = vec![false; 6];
+        for end in 0..2 {
+            let off = end * 3;
+            out[off] = (c.abs() <= 1e-12 || local[off]) && (s.abs() <= 1e-12 || local[off + 1]);
+            out[off + 1] = (s.abs() <= 1e-12 || local[off]) && (c.abs() <= 1e-12 || local[off + 1]);
+            out[off + 2] = local[off + 2];
+        }
+        Ok(out)
+    }
+
     /// 局部端位移（6 分量）：被释放自由度的分量回代 `u_b`
     /// （`K_bb·u_b = f_b − K_ba·u_a`），与"释放端力为 0"配套。
     ///

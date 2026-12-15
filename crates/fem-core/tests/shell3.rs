@@ -863,18 +863,22 @@ fn local_frame_is_right_handed_and_matches_definition() {
     let e1 = r[0];
     let e2 = r[1];
     let e3 = r[2];
-    let n1 = sub(coords[1], coords[0]);
-    let n1 = {
-        let l = dot(n1, n1).sqrt();
-        [n1[0] / l, n1[1] / l, n1[2] / l]
-    };
     let n3 = cross(sub(coords[1], coords[0]), sub(coords[2], coords[0]));
     let n3 = {
         let l = dot(n3, n3).sqrt();
         [n3[0] / l, n3[1] / l, n3[2] / l]
     };
-    let e2x = cross(e3, e1);
-    for (a, b) in [(e1, n1), (e3, n3), (e2, e2x)] {
+    let z = [0.0, 0.0, 1.0];
+    let d = dot(z, n3);
+    let mut n2 = [z[0] - d * n3[0], z[1] - d * n3[1], z[2] - d * n3[2]];
+    let l2 = dot(n2, n2).sqrt();
+    if l2 > 1e-12 {
+        n2 = [n2[0] / l2, n2[1] / l2, n2[2] / l2];
+    } else {
+        n2 = [0.0, 1.0, 0.0];
+    }
+    let n1 = cross(n2, n3);
+    for (a, b) in [(e1, n1), (e2, n2), (e3, n3)] {
         for k in 0..3 {
             assert!(
                 (a[k] - b[k]).abs() < 1e-14,

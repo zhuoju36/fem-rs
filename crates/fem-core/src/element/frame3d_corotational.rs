@@ -44,6 +44,7 @@
 //!   或使用线性 [`Frame3D`](super::frame3d::Frame3D)（`with_offsets`）。
 //!   `fem-wasm` 的 `addFrame3DCorotational` 对非零偏移显式报 `NOT_IMPLEMENTED`。
 
+use super::local_axes::sap_frame_axes;
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
 
@@ -64,6 +65,8 @@ pub struct Frame3DCorotational {
     /// `beginStage(g)` 若给共旋单元密度则报 `NOT_IMPLEMENTED`），而不是
     /// 静默返回零荷载、把整阶段自重丢掉。
     pub density: f64,
+    /// 绕局部 `+u` 轴右手旋转角 `beta`（弧度，对齐 SAP2000 `Angle`；缺省 `0`）。
+    pub beta: f64,
 }
 
 // ---------- 旋转工具 ----------
@@ -162,7 +165,14 @@ impl Frame3DCorotational {
             iz,
             j,
             density: 0.0,
+            beta: 0.0,
         }
+    }
+
+    /// 设置绕局部 `+u` 轴右手旋转角 `beta`（弧度，对齐 SAP2000 `Angle`）。
+    pub fn with_beta(mut self, beta: f64) -> Self {
+        self.beta = beta;
+        self
     }
 
     /// 设置材料密度（kg/m³）。
@@ -189,32 +199,12 @@ impl Frame3DCorotational {
         self
     }
 
-    /// 初始三轴（列向量 = 局部轴在全局中的方向），返回 [e1, e2, e3]。
+    /// 初始三轴（行向量 = SAP2000 `(u, v, w)` 局部轴在全局中的方向），返回 `(u, [u, v, w])`。
     fn initial_triad(&self, ctx: &ElemCtx) -> Result<([f64; 3], [[f64; 3]; 3])> {
-        let p1 = ctx.coords[0];
-        let p2 = ctx.coords[1];
-        let d = [p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]];
-        let l0 = norm3(d);
-        if l0 < 1e-300 {
-            return Err(FemError::DegenerateElement(format!(
-                "frame3d_corot {} 初始长度为零",
-                self.id
-            )));
-        }
-        let e1 = [d[0] / l0, d[1] / l0, d[2] / l0];
-        // 参考向量：优先全局 Y，退化时用 Z
-        let up = if e1[1].abs() < 0.9 {
-            [0.0, 1.0, 0.0]
-        } else {
-            [0.0, 0.0, 1.0]
-        };
-        let mut e3 = cross(e1, up);
-        let n3 = norm3(e3);
-        for v in e3.iter_mut() {
-            *v /= n3;
-        }
-        let e2 = cross(e3, e1);
-        Ok((e1, [e1, e2, e3]))
+        let (_, r) = sap_frame_axes(ctx.coords[0], ctx.coords[1], self.beta).ok_or_else(|| {
+            FemError::DegenerateElement(format!("frame3d_corot {} 初始长度为零", self.id))
+        })?;
+        Ok((r[0], r))
     }
 
     /// 单元应变能（客观标量）。

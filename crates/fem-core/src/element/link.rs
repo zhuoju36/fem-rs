@@ -59,6 +59,10 @@
 //! Link 是**弹簧**，不是有质量的构件：`lumped_mass` 与 `self_weight` 均为 0
 //! （默认实现），即**质量不受 Link 影响**；它也不承受分布荷载。
 
+use super::local_axes::{
+    block_diag_transform_12, norm3, sap_link_axes, transform_stiffness_and_force_12,
+    SAP_VERTICAL_TOLERANCE,
+};
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
 
@@ -72,25 +76,31 @@ pub struct Link {
     pub id: u32,
     /// 两个节点（顺序决定 Δ = u2 − u1 的符号）
     pub nodes: [u32; 2],
-    /// 全局坐标对角刚度 `[k1, k2, k3, k4, k5, k6]`
+    /// 局部坐标（或零长全局旋转）对角刚度 `[k_u, k_v, k_w, k_ru, k_rv, k_rw]`
     /// （平动 N/m、转动 N·m/rad；`0` = 该分量不连接）
     pub k: [f64; 6],
+    /// 绕局部 `+u` 轴右手旋转角 `beta`（弧度，对齐 SAP2000 Link Angle；缺省 `0`）。
+    pub beta: f64,
     comps: Vec<usize>,
 }
 
 impl Link {
-    /// 新建 Link。`k = [k1..k6]` 为**全局坐标**下的 6 个对角刚度。
-    ///
-    /// 本构造器**不校验**刚度（与其它单元构造器保持一致，便于在
-    /// 批量建模时先建后校）；非法值（负/非有限）会在
-    /// [`Link::validate`] / [`Element::tangent`] 处报 `INVALID_MODEL`。
+    /// 新建 Link。`k = [k1..k6]` 为局部 `(u, v, w)` 下的 6 个对角刚度；
+    /// 两节点重合且 `beta = 0` 时局部轴等于全局 `(X, Y, Z)`，两节点不重合时按 SAP2000 Frame 规则定 `(u, v, w)`。
     pub fn new(id: u32, n1: u32, n2: u32, k: [f64; 6]) -> Self {
         Self {
             id,
             nodes: [n1, n2],
             k,
+            beta: 0.0,
             comps: LINK_COMPS.to_vec(),
         }
+    }
+
+    /// 设置绕局部 `+u` 轴（或零长绕全局 +X）右手旋转角 `beta`（弧度）。
+    pub fn with_beta(mut self, beta: f64) -> Self {
+        self.beta = beta;
+        self
     }
 
     /// 校验 6 个刚度：必须为**有限非负**值；`0` 合法（表示不连接）。
@@ -106,6 +116,12 @@ impl Link {
             }
         }
         Ok(())
+    }
+    fn is_identity_frame(&self, ctx: &ElemCtx) -> bool {
+        let p1 = ctx.coords[0];
+        let p2 = ctx.coords[1];
+        let d = [p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]];
+        self.beta == 0.0 && norm3(d) <= SAP_VERTICAL_TOLERANCE
     }
 }
 
@@ -126,35 +142,72 @@ impl Element for Link {
         self.validate()?;
         let nc = LINK_COMPS.len(); // 6
         let n = 2 * nc; // 12
-        let mut k = vec![0.0f64; n * n];
-        let mut f = vec![0.0f64; n];
         let u = ctx.local_u();
+        if self.is_identity_frame(ctx) {
+            let mut k = vec![0.0f64; n * n];
+            let mut f = vec![0.0f64; n];
+            for (c, &kc) in self.k.iter().enumerate() {
+                if kc == 0.0 {
+                    continue;
+                }
+                let i = c;
+                let j = nc + c;
+                k[i * n + i] += kc;
+                k[j * n + j] += kc;
+                k[i * n + j] -= kc;
+                k[j * n + i] -= kc;
+                let du = u[j] - u[i];
+                f[i] = -kc * du;
+                f[j] = kc * du;
+            }
+            return Ok((k, f));
+        }
+
+        let r = sap_link_axes(ctx.coords[0], ctx.coords[1], self.beta);
+        let t = block_diag_transform_12(&r);
+        let mut u_loc = [0.0f64; 12];
+        for (i, ui) in u_loc.iter_mut().enumerate() {
+            let mut s = 0.0;
+            for j in 0..n {
+                s += t[i][j] * u[j];
+            }
+            *ui = s;
+        }
+        let mut k_local = [0.0f64; 144];
+        let mut f_local = [0.0f64; 12];
         for (c, &kc) in self.k.iter().enumerate() {
             if kc == 0.0 {
-                // k = 0：该自由度不连接（不是无穷大刚度），整行整列为 0
                 continue;
             }
-            let i = c; // 节点1 的该分量
-            let j = nc + c; // 节点2 的该分量
-            k[i * n + i] += kc;
-            k[j * n + j] += kc;
-            k[i * n + j] -= kc;
-            k[j * n + i] -= kc;
-            // 内力 f_int = K·u（取自 ctx 的位移，非线性/端力恢复路径也用得到）
-            let du = u[j] - u[i]; // u2 − u1
-            f[i] = -kc * du;
-            f[j] = kc * du;
+            let i = c;
+            let j = nc + c;
+            k_local[i * n + i] += kc;
+            k_local[j * n + j] += kc;
+            k_local[i * n + j] -= kc;
+            k_local[j * n + i] -= kc;
+            let du = u_loc[j] - u_loc[i];
+            f_local[i] = -kc * du;
+            f_local[j] = kc * du;
         }
-        Ok((k, f))
+        Ok(transform_stiffness_and_force_12(&k_local, &f_local, &t))
     }
 
-    /// Link **没有局部坐标系**：局部端力就是全局节点分量下的 12 元组
-    /// `[Fx1,Fy1,Fz1,Mx1,My1,Mz1, Fx2,Fy2,Fz2,Mx2,My2,Mz2]`，
-    /// 与 `f_int = K·u` 同号（节点作用在单元上的力）。
-    ///
-    /// 符号：节点1 一侧为 `−k_c·Δ_c`，节点2 一侧为 `+k_c·Δ_c`（`Δ = u2 − u1`）。
-    fn local_end_forces(&self, _ctx: &ElemCtx, f_global: &[f64]) -> Result<Vec<f64>> {
-        Ok(f_global.to_vec())
+    /// Link 局部端力（按 SAP2000 `(u, v, w)` 局部轴变换；零长且 `beta=0` 时等于全局分量）。
+    fn local_end_forces(&self, ctx: &ElemCtx, f_global: &[f64]) -> Result<Vec<f64>> {
+        if self.is_identity_frame(ctx) {
+            return Ok(f_global.to_vec());
+        }
+        let r = sap_link_axes(ctx.coords[0], ctx.coords[1], self.beta);
+        let t = block_diag_transform_12(&r);
+        let mut out = vec![0.0f64; 12];
+        for (i, val) in out.iter_mut().enumerate() {
+            let mut s = 0.0;
+            for (j, &fg) in f_global.iter().enumerate().take(12) {
+                s += t[i][j] * fg;
+            }
+            *val = s;
+        }
+        Ok(out)
     }
 
     /// Link 是 2 结点线性连接单元，内力线性依赖相对位移 `u - u_act`，支持施工阶段出生无应力。

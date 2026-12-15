@@ -183,6 +183,7 @@
 //!
 //! `α == 0` 或 `Δt == ΔT_g == 0` 时热分支被**完全跳过**，与无温度实现逐位一致。
 
+use super::local_axes::sap_area_axes_with_normal;
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
 
@@ -362,6 +363,8 @@ pub struct Shell4 {
     ///
     /// 由调用方按材料给出（[`Self::with_thermal_expansion`]）：内核不查材料表。
     pub alpha: f64,
+    /// 面内绕法向 `w` 右手旋转角 `local_angle`（弧度，对齐 SAP2000 `AREA LOCAL AXES Angle`；缺省 `0`）。
+    pub local_angle: f64,
     /// **均匀升温** `Δt`（沿板厚常数，K）；缺省 `0`。
     pub dt_uniform: f64,
     /// **温度梯度** `ΔT_g = T(+t/2) − T(−t/2)`（K）；缺省 `0`。
@@ -386,6 +389,7 @@ impl Shell4 {
             initial_strain: None,
             drilling_factor: 1e-4,
             alpha: 0.0,
+            local_angle: 0.0,
             dt_uniform: 0.0,
             dt_gradient: 0.0,
         }
@@ -403,6 +407,12 @@ impl Shell4 {
     /// （精确 0，不缩放）。几何轴对齐校验见模块文档 / ADR-0029。
     pub fn with_behavior(mut self, behavior: ShellBehavior) -> Self {
         self.behavior = behavior;
+        self
+    }
+
+    /// 设置面内绕法向 `+w` 右手旋转角（弧度，对齐 SAP2000 `AREA LOCAL AXES`）。
+    pub fn with_local_angle(mut self, angle: f64) -> Self {
+        self.local_angle = angle;
         self
     }
 
@@ -860,33 +870,12 @@ impl Shell4 {
                 a[0] * b[1] - a[1] * b[0],
             ]
         };
-        let norm = |a: [f64; 3]| (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
-        let e1v = sub(p[1], p[0]);
-        let l1 = norm(e1v);
-        if l1 < 1e-300 {
-            return Err(FemError::DegenerateElement(format!(
-                "shell4 {} 的 1-2 边长度为零",
-                self.id
-            )));
-        }
-        let e1 = [e1v[0] / l1, e1v[1] / l1, e1v[2] / l1];
-        // 法向：用对角线叉积（对畸变四边形更稳）
         let d1 = sub(p[2], p[0]);
         let d2 = sub(p[3], p[1]);
-        let mut e3 = cross(d1, d2);
-        let l3 = norm(e3);
-        if l3 < 1e-300 {
-            return Err(FemError::DegenerateElement(format!(
-                "shell4 {} 共线（法向无法确定）",
-                self.id
-            )));
-        }
-        for v in e3.iter_mut() {
-            *v /= l3;
-        }
-        let e2 = cross(e3, e1);
-        let l2 = norm(e2);
-        let e2 = [e2[0] / l2, e2[1] / l2, e2[2] / l2];
+        let diag = cross(d1, d2);
+        let [e1, e2, e3] = sap_area_axes_with_normal(diag, self.local_angle).ok_or_else(|| {
+            FemError::DegenerateElement(format!("shell4 {} 共线（法向无法确定）", self.id))
+        })?;
         // 拒绝任意相邻三点共线或零长度边（如 p1, p2, p3 共线形成退化三角形）
         for i in 0..4 {
             let q0 = p[i];
@@ -937,16 +926,27 @@ impl Shell4 {
     /// 两种行为都要求**平面四边形**（`|e1·e3| ≤ 1e-9`）；翘曲面显式报
     /// [`FemError::InclinedSurface`]（`INCLINED_SURFACE_NOT_SUPPORTED`）——
     /// 纯板/纯膜的方向约束只对平面有定义，翘曲面请用 `shell4` 或细分网格。
-    fn p4_geometry(&self, r: &[[f64; 3]; 3]) -> Result<Option<usize>> {
+    fn p4_geometry(&self, ctx: &ElemCtx, r: &[[f64; 3]; 3]) -> Result<Option<usize>> {
         if !self.behavior.is_pure() {
             return Ok(None);
         }
         let e3 = r[2];
         // 平面性：纯板/纯膜的零刚度子空间必须是一个平面内的固定方向。
-        let dot = e3[0] * r[0][0] + e3[1] * r[0][1] + e3[2] * r[0][2];
+        // 用 1-2 边方向与对角线法向的点积检验四点是否共面（不能用 SAP u·w，因其恒为 0）。
+        let s12 = [
+            ctx.coords[1][0] - ctx.coords[0][0],
+            ctx.coords[1][1] - ctx.coords[0][1],
+            ctx.coords[1][2] - ctx.coords[0][2],
+        ];
+        let l12 = (s12[0] * s12[0] + s12[1] * s12[1] + s12[2] * s12[2]).sqrt();
+        let dot = if l12 > 1e-300 {
+            (e3[0] * s12[0] + e3[1] * s12[1] + e3[2] * s12[2]) / l12
+        } else {
+            0.0
+        };
         if dot.abs() > AXIS_ALIGN_TOL {
             return Err(FemError::InclinedSurface(format!(
-                "{} {} 不是平面四边形（|e1·e3| = {:.6e} > {AXIS_ALIGN_TOL:.0e}）：\
+                "{} {} 不是平面四边形（|e12·w| = {:.6e} > {AXIS_ALIGN_TOL:.0e}）：\
                  纯板/纯膜只支持**平面**（P4.2 的方向约束按面法向生成结点局部基，\
                  对翘曲面没有定义）。翘曲面请用 shell4（完整壳）或细分网格",
                 self.behavior.label(),
@@ -968,7 +968,7 @@ impl Shell4 {
         }
         let (_, r) = self.local_frame(ctx)?;
         // 仍校验平面性：翘曲面没有方向约束的定义。
-        self.p4_geometry(&r)?;
+        self.p4_geometry(ctx, &r)?;
         Ok(Some(r))
     }
 
@@ -992,7 +992,7 @@ impl Shell4 {
             return Ok(Vec::new());
         }
         let (_, r) = self.local_frame(ctx)?;
-        match self.p4_geometry(&r)? {
+        match self.p4_geometry(ctx, &r)? {
             // 轴对齐面（P4.1）：结点无自动局部基，返回全局分量号，P4.1 逐位不变。
             Some(axis) => {
                 let mut out: Vec<usize> = match self.behavior {
@@ -1100,7 +1100,7 @@ impl Shell4 {
     fn local_xy(&self, ctx: &ElemCtx) -> Result<LocalXyFrame> {
         let (_, r) = self.local_frame(ctx)?;
         // 纯板/纯膜要求平面（倾斜平面由自动局部基处理）；完整壳不检查。
-        self.p4_geometry(&r)?;
+        self.p4_geometry(ctx, &r)?;
         let mut lxy = [[0.0f64; 2]; 4];
         for i in 0..4 {
             let p = ctx.coords[i];
@@ -1168,7 +1168,7 @@ impl Shell4 {
             _ => return Ok(f),
         };
         let (_, r) = self.local_frame(ctx)?;
-        self.p4_geometry(&r)?;
+        self.p4_geometry(ctx, &r)?;
         let e3 = r[2];
         for &gx in &[-GP, GP] {
             for &gy in &[-GP, GP] {
@@ -1442,7 +1442,7 @@ impl Element for Shell4 {
             dof_index: &dofs,
         };
         let (_, r) = self.local_frame(&ctx)?;
-        self.p4_geometry(&r)?;
+        self.p4_geometry(&ctx, &r)?;
         self.check_load_support()?;
         self.check_temperature_components(self.dt_uniform, self.dt_gradient)?;
         self.check_initial_strain_support()?;
@@ -1634,7 +1634,7 @@ impl Element for Shell4 {
             return Ok(f);
         }
         let (_, r) = self.local_frame(ctx)?;
-        self.p4_geometry(&r)?;
+        self.p4_geometry(ctx, &r)?;
         // 面积（局部 2D 的 4 点 Gauss）
         let mut lxy = [[0.0f64; 2]; 4];
         for i in 0..4 {
@@ -1670,7 +1670,7 @@ impl Element for Shell4 {
             return Ok(m);
         }
         let (_, r) = self.local_frame(ctx)?;
-        self.p4_geometry(&r)?;
+        self.p4_geometry(ctx, &r)?;
         let mut lxy = [[0.0f64; 2]; 4];
         for i in 0..4 {
             let p = ctx.coords[i];
@@ -1927,19 +1927,11 @@ mod conventions {
         );
     }
 
-    /// **翘曲四边形（一个角点抬起 0.1，边长 1）**：实测数字与理想化记录。
+    /// **翘曲四边形（一个角点抬起 0.1，边长 1）**：SAP2000 `(u, v, w)` 局部轴。
     ///
-    /// 实测（本用例）：
-    /// * `|e1| = |e2| = |e3| = 1`（1e-12 内）；
-    /// * `e1·e3 = 0.1/√4.02 = 4.9875466805e-2`（**明显非零**，`e3` 不垂直于 1-2 边）；
-    /// * `det R = √(1 − (e1·e3)²) = 9.9875499e-1`（**不等于 1**，`R` 非正交）。
-    ///
-    /// 这是"法向取对角线叉积、节点力用投影后的平面"的**理想化**：`e3` 由对角线
-    /// 定，而 `e1` 由 1-2 边定；翘曲时二者不垂直，`R` 不再正交。内核仍然用这个
-    /// 非正交 `R` 做 `Tᵀ·K·T`，属于既有的近似（模块文档尚未写明，见交付报告）。
-    ///
-    /// 断言只要求：`e3` 单位、等于对角线叉积、`e2 = e3×e1` 单位且与 `e3` 正交；
-    /// **不断言** `e1·e3 = 0`（那本来就不成立）。
+    /// 按 ADR-0021 / SAP2000 约定：`w` (`e3`) 取两对角线叉积并归一化；
+    /// `v` (`e2`) 由全局 `+Z`（或参考轴）正交投影到垂直于 `w` 的平面内再单位化；
+    /// `u = v × w`。因此即使单元翘曲，`(u, v, w)` 仍构成严格正交右手系（`det R = +1`、`u·w = 0`）。
     #[test]
     fn warped_quad_e3_is_unit_and_matches_diagonal_cross() {
         let warped = [
@@ -1964,39 +1956,13 @@ mod conventions {
         }
         assert_unit(r[0], "翘曲四边形 e1");
         assert_unit(r[1], "翘曲四边形 e2");
-        // e2 = normalize(e3 × e1)：翘曲时 e3 不垂直于 e1，`e3×e1` 本身不是单位向量，
-        // 代码在 `local_frame` 里做了归一化；这里按同一公式（归一化）对拍。
-        let e2_raw = cross3(r[2], r[0]);
-        let n2 = norm3(e2_raw);
-        let e2_ref = [e2_raw[0] / n2, e2_raw[1] / n2, e2_raw[2] / n2];
-        assert_unit(e2_ref, "翘曲四边形 normalize(e3×e1)");
-        for i in 0..3 {
-            assert!(
-                (r[1][i] - e2_ref[i]).abs() < 1e-12,
-                "翘曲四边形: e2[{i}] = {:.16e}，e3×e1 = {:.16e}",
-                r[1][i],
-                e2_ref[i]
-            );
-        }
-
-        // 实测数字（作为"理想化"记录，同时防止将来无意中把 e3 改成与 e1 垂直）。
-        let e1_dot_e3 = dot3(r[0], r[2]);
-        let expect_dot = 0.1 / 4.02f64.sqrt();
+        assert!(dot3(r[0], r[2]).abs() < 1e-12, "翘曲四边形: u·w 应正交为 0");
+        assert!(dot3(r[1], r[2]).abs() < 1e-12, "翘曲四边形: v·w 应正交为 0");
+        assert!(dot3(r[0], r[1]).abs() < 1e-12, "翘曲四边形: u·v 应正交为 0");
         assert!(
-            (e1_dot_e3 - expect_dot).abs() < 1e-12,
-            "翘曲四边形: e1·e3 = {e1_dot_e3:.16e}，几何期望 0.1/√4.02 = {expect_dot:.16e}"
-        );
-        assert!(
-            e1_dot_e3.abs() > 1e-3,
-            "翘曲四边形: |e1·e3| = {:.3e} 应明显非零（e3 由对角线定，不垂直于 1-2 边）",
-            e1_dot_e3.abs()
-        );
-        let det = det3(&r);
-        let expect_det = (1.0 - expect_dot * expect_dot).sqrt();
-        assert!(
-            (det - expect_det).abs() < 1e-12,
-            "翘曲四边形: det R = {det:.16e}，期望 √(1−(e1·e3)²) = {expect_det:.16e}\
-             （翘曲时 R 非正交，det < 1 是既有的理想化，不是本测试要抓的缺陷）"
+            (det3(&r) - 1.0).abs() < 1e-12,
+            "翘曲四边形: 正交右手系 det R = {:.16e} 应为 +1",
+            det3(&r)
         );
     }
 

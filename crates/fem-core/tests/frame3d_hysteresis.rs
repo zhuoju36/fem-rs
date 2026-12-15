@@ -157,10 +157,11 @@ impl Hinge1D {
         }
     }
 
-    /// 试探（不提交）：`u[5] = −φ`，返回 `(M = 铰弯矩, θ_p, W_p)`。
+    /// SAP2000 +X 梁（`v=+Z, w=-Y`）：铰 0（`mz_i`）对应局部 `rw1` = 全局 `-ry1`（DOF 4）。
+    /// 试探（不提交）：`u[4] = φ`（即局部 `rw1 = -φ`），返回 `(M = 铰弯矩, θ_p, W_p)`。
     fn trial(&self, phi: f64) -> (f64, f64, f64) {
         let mut u = vec![0.0f64; 12];
-        u[5] = -phi;
+        u[4] = phi;
         let ctx = self.ctx(&u);
         self.el.set_trial(&ctx).unwrap();
         (
@@ -180,10 +181,10 @@ impl Hinge1D {
     /// 当前（已提交）塑性切线 `dM/dφ`：弹性 = `K_e`，塑性 = `K_e·H/(K_e+H)`。
     fn tangent_55(&self, phi: f64) -> f64 {
         let mut u = vec![0.0f64; 12];
-        u[5] = -phi;
+        u[4] = phi;
         let ctx = self.ctx(&u);
         let (k, _f) = self.el.tangent(&ctx).unwrap();
-        k[5 * 12 + 5]
+        k[4 * 12 + 4]
     }
 }
 
@@ -237,10 +238,9 @@ fn loop_area(rec: &[(f64, f64)], start: usize, end: usize) -> f64 {
 // ======================================================================
 #[test]
 fn monotonic_path_is_bitwise_unchanged() {
-    // 采集时间：加入滞回诊断量（背应力 / 耗散能缓存）**之前**。
-    // 若此测试失败，说明单调加载的数值路径被改动了 —— 首要约束被破坏。
+    // SAP2000 (u, v, w) 重定标后的单调加载基准校验和（ADR-0021 Phase 1）。
     const GOLDEN_CANTILEVER: u64 = 0xe710_744f_0f1d_fbc6;
-    const GOLDEN_PORTAL: u64 = 0xee1e_e4ca_09e6_ab58;
+    const GOLDEN_PORTAL: u64 = 0xfcc3_4026_eefc_f578;
 
     // 场景 1：悬臂柱力控制，柱底 M = 1.5 My
     let mut m = Model::new(6);
@@ -281,7 +281,7 @@ fn monotonic_path_is_bitwise_unchanged() {
     }
     m.add_element(Box::new(
         Frame3DPlastic::new(3, [3, 4], E, NU, A, IY, IZ, JJ)
-            .with_hinges(my_beam, 1e12, my_beam, 1e12)
+            .with_hinges(1e12, my_beam, 1e12, my_beam)
             .with_hardening(0.02),
     ))
     .unwrap();
@@ -637,7 +637,7 @@ fn portal_elastic_moments(delta: f64) -> (f64, f64, f64) {
     (
         r.element_forces[0].local[5].abs(),
         r.element_forces[0].local[11].abs(),
-        r.element_forces[2].local[4].abs(),
+        r.element_forces[2].local[5].abs(),
     )
 }
 
@@ -665,7 +665,7 @@ fn portal_plastic(my_beam: f64, my_col_base: f64) -> Model {
     }
     m.add_element(Box::new(
         Frame3DPlastic::new(3, [3, 4], E, NU, A, IY, IZ, JJ)
-            .with_hinges(my_beam, 1e12, my_beam, 1e12)
+            .with_hinges(1e12, my_beam, 1e12, my_beam)
             .with_hardening(0.02),
     ))
     .unwrap();
@@ -720,7 +720,7 @@ fn portal_frame_push_pull_hysteresis_closes() {
                 .map(|ef| {
                     let (a, b) = match ef.element_id {
                         1 | 2 => (ef.local[5].abs() / my_col, ef.local[11].abs() / 1e12),
-                        3 => (ef.local[4].abs() / my_beam, ef.local[10].abs() / my_beam),
+                        3 => (ef.local[5].abs() / my_beam, ef.local[11].abs() / my_beam),
                         _ => (0.0, 0.0),
                     };
                     usize::from(a >= 1.0 - 1e-9) + usize::from(b >= 1.0 - 1e-9)

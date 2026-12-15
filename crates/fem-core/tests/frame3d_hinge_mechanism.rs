@@ -203,16 +203,16 @@ fn elements_hinged_at_both_ends_are_mechanism() {
 #[test]
 fn internal_hinge_with_one_fixed_support_rotation_matches_analytic() {
     let mut m = two_element_beam(eb, 0x20, true);
-    // 左端：平动 + 扭转 + rz（转动约束）；右端：平动 + 扭转（rz 自由）。
-    m.fix(1, &[0, 1, 2, 3, 5]).unwrap();
+    // 左端：平动 + 扭转 + 全局 ry(4)（绕局部 w 转动约束）；右端：平动 + 扭转（全局 ry 自由）。
+    m.fix(1, &[0, 1, 2, 3, 4]).unwrap();
     m.fix(3, &[0, 1, 2, 3]).unwrap();
     let loads = Loads::new();
 
     let r = solve_linear(&m, &loads).expect("固端-铰-铰模型应有限可解");
     let want = 7.0 * Q * L.powi(4) / (384.0 * E * IZ);
-    assert_rel(r.displacements[6 + 1], want, 1e-9, "跨中挠度 (7qL⁴/384EI)");
-    assert_rel(r.reactions[1], -3.0 * Q * L / 4.0, 1e-9, "左支座 R_y");
-    assert_rel(r.reactions[2 * 6 + 1], -Q * L / 4.0, 1e-9, "右支座 R_y");
+    assert_rel(r.displacements[6 + 2], want, 1e-9, "跨中挠度 (7qL⁴/384EI)");
+    assert_rel(r.reactions[2], -3.0 * Q * L / 4.0, 1e-9, "左支座 R_z");
+    assert_rel(r.reactions[2 * 6 + 2], -Q * L / 4.0, 1e-9, "右支座 R_z");
     // 铰接端弯矩为 0；右支座（简支）弯矩为 0。
     assert!(
         r.element_forces[0].local[11].abs() < 1e-6 * Q * L * L,
@@ -224,7 +224,7 @@ fn internal_hinge_with_one_fixed_support_rotation_matches_analytic() {
         "右跨 i 端（铰）弯矩应为 0：{}",
         r.element_forces[1].local[5]
     );
-    // 节点 M 的 rz 是 Released（不进入方程组），但构件端转角由各自 u_b 回代。
+    // 节点 M 的 rw(全局 ry) 是 Released（不进入方程组），但构件端转角由各自 u_b 回代。
     let ed = &r.element_end_displacements;
     assert!(ed[0].local[11].abs() > 1e-12, "左跨铰端应有非零真实转角");
     assert!(ed[1].local[5].abs() > 1e-12, "右跨铰端应有非零真实转角");
@@ -261,9 +261,9 @@ fn single_sided_internal_release_is_finite() {
         r.element_forces[1].local[5].abs() < 1e-6 * Q * L * L,
         "右跨 i 端（铰）弯矩应为 0"
     );
-    // 整体竖向平衡：ΣR_y = −qL（+y 荷载）
-    let sum: f64 = (0..3).map(|n| r.reactions[n * 6 + 1]).sum();
-    assert_rel(sum, -Q * L, 1e-9, "ΣR_y");
+    // 整体竖向平衡：ΣR_z = −qL（+v = +Z 荷载）
+    let sum: f64 = (0..3).map(|n| r.reactions[n * 6 + 2]).sum();
+    assert_rel(sum, -Q * L, 1e-9, "ΣR_z");
 }
 
 // ======================================================================
@@ -287,7 +287,7 @@ fn support_hinge_simply_supported_beam_still_matches_analytic() {
     m.fix(3, &[0, 1, 2, 3]).unwrap();
     let r = solve_linear(&m, &Loads::new()).expect("支座铰简支梁应可解");
     assert_rel(
-        r.displacements[6 + 1],
+        r.displacements[6 + 2],
         5.0 * Q * L.powi(4) / (384.0 * E * IZ),
         1e-9,
         "简支梁跨中挠度 5qL⁴/384EI",
@@ -296,7 +296,7 @@ fn support_hinge_simply_supported_beam_still_matches_analytic() {
     // 跨中集中力：PL³/48EI
     let mut loads = Loads::new();
     let p = 20_000.0;
-    loads.insert((2, 1), -p);
+    loads.insert((2, 2), -p);
     let mut m2 = Model::new(6);
     m2.add_node(1, [0.0, 0.0, 0.0]).unwrap();
     m2.add_node(2, [L / 2.0, 0.0, 0.0]).unwrap();
@@ -309,7 +309,7 @@ fn support_hinge_simply_supported_beam_still_matches_analytic() {
     m2.fix(3, &[0, 1, 2, 3]).unwrap();
     let r2 = solve_linear(&m2, &loads).expect("支座铰简支梁应可解");
     assert_rel(
-        r2.displacements[6 + 1],
+        r2.displacements[6 + 2],
         -p * L.powi(3) / (48.0 * E * IZ),
         1e-9,
         "简支梁跨中挠度 PL³/48EI",

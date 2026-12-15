@@ -1071,7 +1071,8 @@ impl Model {
         for element in &self.elements {
             let mut ids = Vec::new();
             element.node_ids(&mut ids);
-            let released = element.released_dofs();
+            let coords = self.element_coords(element.as_ref())?;
+            let released = element.released_global_dofs(&coords)?;
             let comps = element.comps();
             if released.len() != ids.len() * comps.len() {
                 return Err(FemError::Dimension(format!(

@@ -116,10 +116,10 @@ fn portal_plastic(my_beam: f64, my_col_base: f64) -> Model {
         ))
         .unwrap();
     }
-    // 梁：3->4；平面内弯曲 = 局部 y（my）。
+    // 梁：3->4；SAP2000 水平梁 w = -Y，X-Z 平面内弯曲 = 局部 w（mz）。
     m.add_element(Box::new(
         Frame3DPlastic::new(3, [3, 4], E, NU, A, IY, IZ, JJ)
-            .with_hinges(my_beam, 1e12, my_beam, 1e12)
+            .with_hinges(1e12, my_beam, 1e12, my_beam)
             .with_hardening(0.02),
     ))
     .unwrap();
@@ -158,8 +158,8 @@ fn portal_elastic_moments(delta: f64) -> (f64, f64, f64) {
     let r = solve_linear(&m, &Loads::new()).unwrap();
     let col = &r.element_forces[0].local;
     let beam = &r.element_forces[2].local;
-    // 柱：平面内 = 局部 rz（i=5, j=11）；梁：局部 ry（i=4, j=10）
-    (col[5].abs(), col[11].abs(), beam[4].abs())
+    // 柱：平面内 = 局部 rw（i=5, j=11）；梁：SAP2000 w = -Y ⇒ 局部 rw（i=5, j=11）
+    (col[5].abs(), col[11].abs(), beam[5].abs())
 }
 
 /// 平面内塑性铰的 `|M|/My`（按单元 id 取对应分量与容量）。
@@ -190,14 +190,14 @@ fn hinge_ratios(
                 out.push((
                     ef.element_id,
                     "梁端(i)",
-                    ef.local[4].abs(),
-                    ef.local[4].abs() / my_beam,
+                    ef.local[5].abs(),
+                    ef.local[5].abs() / my_beam,
                 ));
                 out.push((
                     ef.element_id,
                     "梁端(j)",
-                    ef.local[10].abs(),
-                    ef.local[10].abs() / my_beam,
+                    ef.local[11].abs(),
+                    ef.local[11].abs() / my_beam,
                 ));
             }
             _ => {}

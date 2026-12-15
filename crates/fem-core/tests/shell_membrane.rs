@@ -128,15 +128,22 @@ fn shape_q4(xi: f64, eta: f64) -> ([f64; 4], [f64; 4], [f64; 4]) {
     (n, dxi, deta)
 }
 
-/// 与内核 `local_frame` 同一约定（独立实现）：`e1` 沿 1-2 边，
-/// `e3 = normalize((p3−p1)×(p4−p2))`，`e2 = normalize(e3×e1)`。
+/// 与内核 `local_frame` 同一 SAP2000 `(u, v, w)` 约定（独立实现）：
+/// `w = normalize((p3−p1)×(p4−p2))`，`v = normalize(Z − (Z·w)w)`（竖向退化取 `+Y`），`u = v × w`。
 fn local_frame_ref(coords: &[[f64; 3]; 4]) -> [[f64; 3]; 3] {
-    let e1 = unit3(sub3(coords[1], coords[0]));
     let e3 = unit3(cross3(
         sub3(coords[2], coords[0]),
         sub3(coords[3], coords[1]),
     ));
-    let e2 = unit3(cross3(e3, e1));
+    let z = [0.0, 0.0, 1.0];
+    let d = dot3(z, e3);
+    let vp = [z[0] - d * e3[0], z[1] - d * e3[1], z[2] - d * e3[2]];
+    let e2 = if norm3(vp) > 1e-12 {
+        unit3(vp)
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let e1 = unit3(cross3(e2, e3));
     [e1, e2, e3]
 }
 

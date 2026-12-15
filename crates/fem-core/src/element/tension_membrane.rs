@@ -72,6 +72,7 @@
 //! * 松弛判据用 **Green 应变 / 第二 Piola 应力**的主值，与工程应力主方向在
 //!   中等转动下一致，但大转动下两者不完全相同（这是 TL 格式的固有口径）。
 
+use super::local_axes::sap_area_axes_with_normal;
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
 
@@ -331,16 +332,9 @@ impl TensionMembrane4 {
                 planar.abs()
             )));
         }
-        let e2v = cross(n, e1);
-        let l2 = norm(e2v);
-        if l2 < 1e-300 {
-            return Err(FemError::DegenerateElement(format!(
-                "tension_membrane4 {} 的局部 e2 轴退化",
-                self.id
-            )));
-        }
-        let e2 = scale(e2v, 1.0 / l2);
-        let frame = [e1, e2, n];
+        let frame @ [e1, e2, _n] = sap_area_axes_with_normal(n, 0.0).ok_or_else(|| {
+            FemError::DegenerateElement(format!("tension_membrane4 {} 法向退化", self.id))
+        })?;
         let mut local = [[0.0f64; 2]; 4];
         for a in 0..4 {
             let r = sub(p[a], p[0]);

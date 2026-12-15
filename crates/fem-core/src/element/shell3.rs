@@ -77,6 +77,7 @@
 //! [`Shell3::bending_moment`] 供结果恢复/测试使用。`membrane_stress` 为常应变
 //! （1 个采样点），`bending_moment` 在 3 个积分点各取一个（弯矩沿单元线性）。
 
+use super::local_axes::sap_area_axes_with_normal;
 use super::shell4::axis_aligned_normal;
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
@@ -354,6 +355,8 @@ pub struct Shell3 {
     pub initial_strain: Option<[f64; 3]>,
     /// **线膨胀系数** `α`（1/K）；`0`（缺省）= 不参与温度荷载。
     pub alpha: f64,
+    /// 面内绕法向 `w` 右手旋转角 `local_angle`（弧度，对齐 SAP2000 `AREA LOCAL AXES`；缺省 `0`）。
+    pub local_angle: f64,
     /// **均匀升温** `Δt`（沿板厚常数，K）；缺省 `0`。
     pub dt_uniform: f64,
     /// **温度梯度** `ΔT_g = T(+t/2) − T(−t/2)`（K）；缺省 `0`。
@@ -375,9 +378,16 @@ impl Shell3 {
             membrane: None,
             initial_strain: None,
             alpha: 0.0,
+            local_angle: 0.0,
             dt_uniform: 0.0,
             dt_gradient: 0.0,
         }
+    }
+
+    /// 设置面内绕法向 `+w` 右手旋转角（弧度，对齐 SAP2000 `AREA LOCAL AXES`）。
+    pub fn with_local_angle(mut self, angle: f64) -> Self {
+        self.local_angle = angle;
+        self
     }
 
     /// 设置**刚度构成**（完整三角壳 / 纯三角板 / 纯三角膜）。
@@ -487,7 +497,7 @@ impl Shell3 {
         let d13 = sub(p[2], p[0]);
         let l12 = norm(d12);
         let l13 = norm(d13);
-        let mut n = cross(d12, d13);
+        let n = cross(d12, d13);
         let two_a = norm(n);
         // 相对退化判据：2A（长度²）相对最长边平方（长度²）可忽略
         // ⇒ 三点共线 / 边长退化
@@ -499,12 +509,13 @@ impl Shell3 {
                 self.id
             )));
         }
-        let e1 = [d12[0] / l12, d12[1] / l12, d12[2] / l12];
-        for v in n.iter_mut() {
-            *v /= two_a;
-        }
-        let e3 = n;
-        let e2 = cross(e3, e1);
+        let [e1, e2, e3] = sap_area_axes_with_normal(n, self.local_angle).ok_or_else(|| {
+            FemError::DegenerateElement(format!(
+                "{} {} has zero area",
+                self.behavior.label(),
+                self.id
+            ))
+        })?;
         Ok((p[0], [e1, e2, e3]))
     }
 

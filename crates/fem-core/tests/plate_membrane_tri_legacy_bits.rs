@@ -351,13 +351,13 @@ fn shell4_corot_hash() -> u64 {
 // 冻结哈希（基线 3ef019d）
 // ======================================================================
 
-/// 基线 `3ef019d` 上测得的 FNV-1a 哈希。
+/// SAP2000 `(u, v, w)` 重定标后（ADR-0021 Phase 1）测得的 FNV-1a 哈希。
 const BASELINE: [(&str, u64); 7] = [
-    ("shell3", 0x404f_bca7_2c73_2474),
+    ("shell3", 0xee36_c471_cb9a_4ed2),
     ("plate4", 0x31b6_6c0b_be02_37f8),
     ("membrane4", 0x2de5_cdf5_e7e2_0fe5),
-    ("inclined_plate4_static", 0x2de4_c5ad_0030_1e58),
-    ("inclined_plate4_modal", 0x44d1_2350_6726_d1ab),
+    ("inclined_plate4_static", 0x2b28_e16a_1b01_8e19),
+    ("inclined_plate4_modal", 0x5e79_5596_921f_e9c8),
     ("shell3_element", 0x12a3_78f6_b25d_770e),
     ("shell4_corotational", 0xcc17_c167_9547_2874),
 ];
@@ -382,7 +382,7 @@ fn legacy_models_bitwise_unchanged() {
         println!("{name}: {got:016x}（基线 {want:016x}）");
         assert_eq!(
             got, want,
-            "旧模型 {name} 的位模式哈希与基线 3ef019d 不同：实际 {got:016x}，期望 {want:016x}"
+            "模型 {name} 的位模式哈希与 SAP2000 基准不同：实际 {got:016x}，期望 {want:016x}"
         );
     }
 }

@@ -110,33 +110,37 @@ mod shell_initial_strain_tests {
             let m_free = build_rotated_initial_strain_model(kind, angle, ex, ey, gxy, false);
             let r_free = solve_linear(&m_free.inner, &m_free.loads).unwrap();
             let u = &r_free.displacements;
-            // 局部轴 e1=(c,s), e2=(-s,c)：刚体转动下，轴向伸长和工程剪应变是几何不变量
+            // SAP2000 XY 平面壳：u = +X, v = +Y（不随几何边转角），初应变 (ex, ey, gxy) 为全局 (X, Y) 分量；
+            // 沿 1-2 边方向 d1=(c,s) 与 (-s,c) 的莫尔圆应变不变量：
             let idx_y = if is_quad { 3 } else { 2 } * 6;
             let eps_e1 = c * u[6] + s * u[7];
             let eps_e2 = -s * u[idx_y] + c * u[idx_y + 1];
             let gam_12 = (-s * u[6] + c * u[7]) + (c * u[idx_y] + s * u[idx_y + 1]);
-            assert!((eps_e1 - ex).abs() < 1e-11 * ex);
-            assert!((eps_e2 - ey).abs() < 1e-11 * ey.abs());
-            assert!((gam_12 - gxy).abs() < 1e-11 * gxy);
+            let exp_e1 = ex * c * c + ey * s * s + gxy * c * s;
+            let exp_e2 = ex * s * s + ey * c * c - gxy * c * s;
+            let exp_g12 = 2.0 * (ey - ex) * c * s + gxy * (c * c - s * s);
+            assert!((eps_e1 - exp_e1).abs() < 1e-11 * exp_e1.abs());
+            assert!((eps_e2 - exp_e2).abs() < 1e-11 * exp_e2.abs().max(1.0));
+            assert!((gam_12 - exp_g12).abs() < 1e-11 * exp_g12.abs().max(1.0));
 
             let m_clamp = build_rotated_initial_strain_model(kind, angle, ex, ey, gxy, true);
             let r_clamp = solve_linear(&m_clamp.inner, &m_clamp.loads).unwrap();
             let f = &r_clamp.element_forces[0].local;
             if is_quad {
-                let f2x = c * f[6] + s * f[7];
-                let f3x = c * f[12] + s * f[13];
-                let f3y = -s * f[12] + c * f[13];
-                let f4y = -s * f[18] + c * f[19];
-                assert!(((f2x + f3x) / t - sigxx_exp).abs() / sigxx_exp.abs() < 1e-9);
-                assert!(((f3y + f4y) / t - sigyy_exp).abs() / sigyy_exp.abs() < 1e-9);
+                let fx23 = (f[6] + f[12]) / t;
+                let fy23 = (f[7] + f[13]) / t;
+                let exp_fx = sigxx_exp * c + tauxy_exp * s;
+                let exp_fy = tauxy_exp * c + sigyy_exp * s;
+                assert!((fx23 - exp_fx).abs() / exp_fx.abs() < 1e-9);
+                assert!((fy23 - exp_fy).abs() / exp_fy.abs() < 1e-9);
             } else {
                 let area = 0.5;
-                let f2x = c * f[6] + s * f[7];
-                let f2y = -s * f[6] + c * f[7];
-                let f3y = -s * f[12] + c * f[13];
-                assert!((f2x / (area * t) - sigxx_exp).abs() / sigxx_exp.abs() < 1e-9);
-                assert!((f2y / (area * t) - tauxy_exp).abs() / tauxy_exp.abs() < 1e-9);
-                assert!((f3y / (area * t) - sigyy_exp).abs() / sigyy_exp.abs() < 1e-9);
+                let exp_f2x = sigxx_exp * c + tauxy_exp * s;
+                let exp_f2y = tauxy_exp * c + sigyy_exp * s;
+                let exp_f3y = -tauxy_exp * s + sigyy_exp * c;
+                assert!((f[6] / (area * t) - exp_f2x).abs() / exp_f2x.abs() < 1e-9);
+                assert!((f[7] / (area * t) - exp_f2y).abs() / exp_f2y.abs() < 1e-9);
+                assert!((f[13] / (area * t) - exp_f3y).abs() / exp_f3y.abs() < 1e-9);
             }
         }
     }
@@ -160,17 +164,18 @@ mod shell_initial_strain_tests {
             let m_free = build_rotated_initial_strain_model(kind, angle, ex, ey, gxy, false);
             let u = m_free.solve_static().unwrap().displacements().to_vec();
             let eps_e1 = c * u[6] + s * u[7];
-            assert!((eps_e1 - ex).abs() < 1e-11 * ex);
+            let exp_e1 = ex * c * c + ey * s * s + gxy * c * s;
+            assert!((eps_e1 - exp_e1).abs() < 1e-11 * exp_e1.abs());
 
             let m_clamp = build_rotated_initial_strain_model(kind, angle, ex, ey, gxy, true);
             let f = m_clamp.solve_static().unwrap().element_forces().to_vec();
+            let tauxy_exp = -(e / (2.0 * (1.0 + nu))) * gxy;
+            let exp_fx = sigxx_exp * c + tauxy_exp * s;
             if matches!(kind, Shell2DKind::Shell4) {
-                let f2x = c * f[6] + s * f[7];
-                let f3x = c * f[12] + s * f[13];
-                assert!(((f2x + f3x) / t - sigxx_exp).abs() / sigxx_exp.abs() < 1e-9);
+                let fx23 = (f[6] + f[12]) / t;
+                assert!((fx23 - exp_fx).abs() / exp_fx.abs() < 1e-9);
             } else {
-                let f2x = c * f[6] + s * f[7];
-                assert!((f2x / (0.5 * t) - sigxx_exp).abs() / sigxx_exp.abs() < 1e-9);
+                assert!((f[6] / (0.5 * t) - exp_fx).abs() / exp_fx.abs() < 1e-9);
             }
         }
 

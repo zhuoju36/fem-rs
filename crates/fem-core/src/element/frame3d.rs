@@ -519,6 +519,7 @@
 //!   共旋/非线性路径）。
 
 use super::condense::{condense, released_displacements};
+use super::local_axes::{block_diag_transform_12, sap_frame_axes};
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
 use crate::linalg::{mat_mul, transpose};
@@ -741,6 +742,8 @@ pub struct Frame3D {
     /// `ε0 > 0` = **预压**。两端固定、`u = 0` 时 `N = −EA·ε0`。
     /// 详见模块文档"初始应变（预应力）"。
     pub eps0: f64,
+    /// 绕局部 +u 轴右手旋转角 `beta`（弧度，对齐 SAP2000 `FRAME LOCAL AXES` Angle；缺省 `0`）。
+    pub beta: f64,
     /// **最近一次自重装配**装入的一致节点荷载（全局分量，长度 12；空 = 无自重）。
     ///
     /// 装配层把 [`Element::self_weight`] 的返回值当作**真实外力**累加进 `f_applied`，
@@ -799,8 +802,15 @@ impl Frame3D {
             dt_gradient: 0.0,
             section_depth: None,
             eps0: 0.0,
+            beta: 0.0,
             self_weight_applied: std::cell::RefCell::new(Vec::new()),
         }
+    }
+
+    /// 设置绕局部 `+u` 轴右手旋转角 `beta`（弧度，对齐 SAP2000 `Angle`）。
+    pub fn with_beta(mut self, beta: f64) -> Self {
+        self.beta = beta;
+        self
     }
 
     /// 设置**惯性积** `Iyz = +∫_A y·z dA`（局部截面坐标）。
@@ -1011,27 +1021,26 @@ impl Frame3D {
         Ok(())
     }
 
-    /// 温度梯度用的截面高度 `h_z`：显式值优先，否则矩形等效 `sqrt(12·Iy/A)`。
-    fn effective_depth_z(&self) -> Result<f64> {
+    /// 温度梯度用的截面高度 `h_v`：显式值优先，否则矩形等效 `sqrt(12·Iw/A)`（`Iw = self.iz` 沿高度方向 `v`）。
+    fn effective_depth_v(&self) -> Result<f64> {
         if let Some(h) = self.section_depth {
             return Ok(h);
         }
-        if self.a > 0.0 && self.iy > 0.0 {
-            Ok((12.0 * self.iy / self.a).sqrt())
+        if self.a > 0.0 && self.iz > 0.0 {
+            Ok((12.0 * self.iz / self.a).sqrt())
         } else {
             Err(FemError::Invalid(format!(
-                "frame3d {} 有温度梯度但无截面高度：请用 with_section_depth(h_z) 显式给出，\
-                 或提供正的 A、Iy 以按矩形等效 h_z = sqrt(12·Iy/A) 反算（A = {}, Iy = {}）",
-                self.id, self.a, self.iy
+                "frame3d {} 有温度梯度但无截面高度：请用 with_section_depth(h_v) 显式给出，\
+                 或提供正的 A、Iw 以按矩形等效 h_v = sqrt(12·Iw/A) 反算（A = {}, Iw = {}）",
+                self.id, self.a, self.iz
             )))
         }
     }
 
     /// 温度荷载的**局部等效节点荷载**（12 分量）。
     ///
-    /// 闭式与推导见模块文档"温度荷载"：均匀升温只进轴向；
-    /// 梯度沿 +z 产生自由曲率 `κ_y0 = −α·ΔT_g/h_z`，在两端各加
-    /// `∓SGN·C′κ0′`（`C′κ0′ = E·(Iyz, Iy)·κ_y0`）。
+    /// 均匀升温只进轴向 `u`；梯度沿 `+v`（高度方向）产生绕 `w` 的自由曲率
+    /// `κ_w0 = −α·ΔT_g/h_v`，在两端各加 `∓SGN·C′κ0′`（`C′κ0′ = E·(Iw, Ivw)·κ_w0`）。
     ///
     /// 未生效时返回全零，且**不执行任何浮点运算**。
     fn local_thermal_load(&self, _l: f64) -> Result<[f64; 12]> {
@@ -1045,18 +1054,18 @@ impl Frame3D {
         f[0] = -n0;
         f[6] = n0;
         if self.dt_gradient != 0.0 {
-            let h = self.effective_depth_z()?;
-            // 自由曲率（绕 y）：κ_y0 = −α·ΔT_g/h_z
-            let k_y0 = -self.alpha * self.dt_gradient / h;
-            // 热弯矩矢量 m0 = C′·κ0′，κ0′ = (κ_z0, κ_y0) = (0, κ_y0)
-            let m_z = self.e * self.iyz * k_y0;
-            let m_y = self.e * self.iy * k_y0;
-            // 节点 1：f = −SGN·[M_z, M_y]，SGN = (1, −1) ⇒ f_rz = −M_z, f_ry = +M_y
-            f[5] = -m_z;
-            f[4] = m_y;
-            // 节点 2：f = +SGN·[M_z, M_y] ⇒ f_rz = +M_z, f_ry = −M_y
-            f[11] = m_z;
-            f[10] = -m_y;
+            let h = self.effective_depth_v()?;
+            // 自由曲率（绕 w）：κ_w0 = −α·ΔT_g/h_v
+            let k_w0 = -self.alpha * self.dt_gradient / h;
+            // 热弯矩矢量 m0 = C′·κ0′，κ0′ = (κ_w0, 0)
+            let m_w = self.e * self.iz * k_w0;
+            let m_v = self.e * self.iyz * k_w0;
+            // 节点 1：f = −SGN·[M_w, M_v]，SGN = (1, −1) ⇒ f_rw = −M_w, f_rv = +M_v
+            f[5] = -m_w;
+            f[4] = m_v;
+            // 节点 2：f = +SGN·[M_w, M_v] ⇒ f_rw = +M_w, f_rv = −M_v
+            f[11] = m_w;
+            f[10] = -m_v;
         }
         Ok(f)
     }
@@ -1400,48 +1409,12 @@ impl Frame3D {
         }
     }
 
-    /// 全局变换矩阵 T（12×12，块对角 4 个 3×3）。
-    fn transform(&self, ctx: &ElemCtx) -> Result<[[f64; 12]; 12]> {
-        let p1 = ctx.coords[0];
-        let p2 = ctx.coords[1];
-        let dx = p2[0] - p1[0];
-        let dy = p2[1] - p1[1];
-        let dz = p2[2] - p1[2];
-        let l = (dx * dx + dy * dy + dz * dz).sqrt();
-        if l <= f64::EPSILON {
-            return Err(FemError::DegenerateElement(format!(
-                "frame3d {} has zero length",
-                self.id
-            )));
-        }
-        let e1 = [dx / l, dy / l, dz / l];
-        let h = (dx * dx + dy * dy).sqrt();
-        let e2 = if h > 1e-12 {
-            [-dy / h, dx / h, 0.0]
-        } else {
-            [1.0, 0.0, 0.0]
-        };
-        // e3 = e1 × e2
-        let e3 = [
-            e1[1] * e2[2] - e1[2] * e2[1],
-            e1[2] * e2[0] - e1[0] * e2[2],
-            e1[0] * e2[1] - e1[1] * e2[0],
-        ];
-        // R 的行 = e1, e2, e3（v_local = R·v_global）
-        let r = [
-            [e1[0], e1[1], e1[2]],
-            [e2[0], e2[1], e2[2]],
-            [e3[0], e3[1], e3[2]],
-        ];
-        let mut t = [[0.0f64; 12]; 12];
-        for b in 0..4 {
-            for i in 0..3 {
-                for j in 0..3 {
-                    t[b * 3 + i][b * 3 + j] = r[i][j];
-                }
-            }
-        }
-        Ok(t)
+    /// 全局变换矩阵 T（12×12，块对角 4 个 3×3 SAP2000 `(u, v, w)` 局部基）。
+    pub(crate) fn transform(&self, ctx: &ElemCtx) -> Result<[[f64; 12]; 12]> {
+        let (_, r) = sap_frame_axes(ctx.coords[0], ctx.coords[1], self.beta).ok_or_else(|| {
+            FemError::DegenerateElement(format!("frame3d {} has zero length", self.id))
+        })?;
+        Ok(block_diag_transform_12(&r))
     }
 
     /// **线性分布荷载的 Hermite 一致节点荷载**（一个弯曲平面）。
@@ -2011,6 +1984,26 @@ impl Element for Frame3D {
             v[r] = true;
         }
         v
+    }
+
+    fn released_global_dofs(&self, coords: &[[f64; 3]]) -> Result<Vec<bool>> {
+        let local = self.released_dofs();
+        if coords.len() < 2 {
+            return Ok(local);
+        }
+        let Some((_, t)) = sap_frame_axes(coords[0], coords[1], self.beta) else {
+            return Ok(local);
+        };
+        let mut out = vec![false; 12];
+        for end in 0..2 {
+            for blk_off in [0usize, 3] {
+                let base = end * 6 + blk_off;
+                for g in 0..3 {
+                    out[base + g] = (0..3).all(|l| t[l][g].abs() <= 1e-12 || local[base + l]);
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn set_local_distributed_load(&mut self, comp: usize, q1: f64, q2: f64) -> Result<()> {

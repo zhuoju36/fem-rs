@@ -472,6 +472,12 @@ impl Frame3DPlastic {
         self
     }
 
+    /// 设置绕局部 `+u` 轴右手旋转角 `beta`（弧度，对齐 SAP2000 `Angle`）。
+    pub fn with_beta(mut self, beta: f64) -> Self {
+        self.elastic = self.elastic.with_beta(beta);
+        self
+    }
+
     /// 设置两端**刚域偏移**（本期只支持零；非零在评估时 `NOT_IMPLEMENTED`）。
     pub fn with_offsets(mut self, oi: [f64; 3], oj: [f64; 3]) -> Self {
         self.offset_i = oi;
@@ -659,46 +665,14 @@ impl Frame3DPlastic {
         Ok(())
     }
 
-    /// 全局 → 局部 12×12 变换矩阵（与 [`Frame3D`] 的 `transform` 同一公式）。
+    /// 全局 → 局部 12×12 变换矩阵（直接复用 [`Frame3D::transform`] 的 SAP2000 `(u, v, w)` 局部基）。
     fn transform(&self, ctx: &ElemCtx) -> Result<[[f64; 12]; 12]> {
-        let p1 = ctx.coords[0];
-        let p2 = ctx.coords[1];
-        let dx = p2[0] - p1[0];
-        let dy = p2[1] - p1[1];
-        let dz = p2[2] - p1[2];
-        let l = (dx * dx + dy * dy + dz * dz).sqrt();
-        if l <= f64::EPSILON {
-            return Err(FemError::DegenerateElement(format!(
-                "frame3d_plastic {} has zero length",
-                self.id
-            )));
-        }
-        let e1 = [dx / l, dy / l, dz / l];
-        let h = (dx * dx + dy * dy).sqrt();
-        let e2 = if h > 1e-12 {
-            [-dy / h, dx / h, 0.0]
-        } else {
-            [1.0, 0.0, 0.0]
-        };
-        let e3 = [
-            e1[1] * e2[2] - e1[2] * e2[1],
-            e1[2] * e2[0] - e1[0] * e2[2],
-            e1[0] * e2[1] - e1[1] * e2[0],
-        ];
-        let r = [
-            [e1[0], e1[1], e1[2]],
-            [e2[0], e2[1], e2[2]],
-            [e3[0], e3[1], e3[2]],
-        ];
-        let mut t = [[0.0f64; 12]; 12];
-        for b in 0..4 {
-            for i in 0..3 {
-                for j in 0..3 {
-                    t[b * 3 + i][b * 3 + j] = r[i][j];
-                }
+        self.elastic.transform(ctx).map_err(|err| match err {
+            FemError::DegenerateElement(_) => {
+                FemError::DegenerateElement(format!("frame3d_plastic {} has zero length", self.id))
             }
-        }
-        Ok(t)
+            other => other,
+        })
     }
 
     /// 提取**局部弹性刚度**。

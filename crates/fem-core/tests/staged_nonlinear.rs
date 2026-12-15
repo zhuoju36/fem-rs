@@ -216,8 +216,8 @@ fn three_stage_cantilever_matches_linear_superposition() {
         let node = [3u32, 5, 7][k];
         let m_expected = w * len * len / 2.0;
         let tip_expected = w * len.powi(4) / (8.0 * ei);
-        let m_actual = st.reactions[dof(&models[k], 1, 5)].abs();
-        let tip_actual = st.displacements[dof(&models[k], node, 1)].abs();
+        let m_actual = st.reactions[dof(&models[k], 1, 4)].abs();
+        let tip_actual = st.displacements[dof(&models[k], node, 2)].abs();
         println!("阶段 {k}: M = {m_actual:.12e}, tip = {tip_actual:.12e}");
         assert_close(m_actual, *moment, 1e-9, &format!("阶段 {k} 固定端弯矩"));
         assert_close(
@@ -563,19 +563,19 @@ fn plastic_column(load: f64, stages: bool) -> (Vec<Model>, Vec<Loads>, f64) {
     };
     let _ = load;
     if stages {
-        // 两个阶段用同一组单元（只加载，不新增构件）
+        // 两个阶段用同一组单元（只加载，不新增构件）；局部 −v 为全局 −Z（分量 2）
         let m1 = build(&[1]);
         let m2 = build(&[1]);
         let mut l1 = Loads::new();
-        l1.insert((2, 1), -50_000.0);
+        l1.insert((2, 2), -50_000.0);
         let mut l2 = Loads::new();
-        l2.insert((2, 1), -25_000.0);
+        l2.insert((2, 2), -25_000.0);
         let base_moment = 3.0 * 75_000.0;
         (vec![m1, m2], vec![l1, l2], base_moment)
     } else {
         let m = build(&[1]);
         let mut l = Loads::new();
-        l.insert((2, 1), -load);
+        l.insert((2, 2), -load);
         (vec![m], vec![l], 3.0 * load)
     }
 }

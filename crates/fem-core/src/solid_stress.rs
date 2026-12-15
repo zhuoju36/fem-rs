@@ -57,6 +57,7 @@
 //! （不产生条目），返回顺序 = `Model::elements` 顺序。
 
 use crate::element::continuum::{Hex8, Tet4, HEX_GAUSS8};
+use crate::element::local_axes::euler_zyx_axes;
 use crate::element::ElemCtx;
 use crate::error::{FemError, Result};
 use crate::material::{d_solid, sigma_solid};
@@ -150,6 +151,34 @@ fn stress_from_b(d: &[f64; 36], b: &[f64], n: usize, u_local: &[f64], eps0: &[f6
     sigma_solid(d, &strain)
 }
 
+fn rotate_stress_voigt(sigma: [f64; 6], angles: [f64; 3]) -> [f64; 6] {
+    if angles == [0.0; 3] {
+        return sigma;
+    }
+    let r = euler_zyx_axes(angles[0], angles[1], angles[2]);
+    let t = [
+        [sigma[0], sigma[3], sigma[5]],
+        [sigma[3], sigma[1], sigma[4]],
+        [sigma[5], sigma[4], sigma[2]],
+    ];
+    // σ_local = R · σ_global · Rᵀ
+    let mut rt = [[0.0f64; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            rt[i][j] = r[i][0] * t[0][j] + r[i][1] * t[1][j] + r[i][2] * t[2][j];
+        }
+    }
+    let mut out = [[0.0f64; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            out[i][j] = rt[i][0] * r[j][0] + rt[i][1] * r[j][1] + rt[i][2] * r[j][2];
+        }
+    }
+    [
+        out[0][0], out[1][1], out[2][2], out[0][1], out[1][2], out[2][0],
+    ]
+}
+
 /// `Hex8` 的应力恢复：8 个 Gauss 点 + 参数原点代表点。
 pub(crate) fn hex8_stress(hex: &Hex8, ctx: &ElemCtx) -> Result<SolidElementStress> {
     let d = d_solid(hex.e, hex.nu);
@@ -166,7 +195,7 @@ pub(crate) fn hex8_stress(hex: &Hex8, ctx: &ElemCtx) -> Result<SolidElementStres
     let mut points = Vec::with_capacity(HEX_GAUSS8.len());
     for &(xi, eta, zeta) in &HEX_GAUSS8 {
         let (b, _det) = hex.b_matrix(ctx, xi, eta, zeta)?;
-        let sigma = stress_from_b(&d, &b, 24, &ul, &eps0);
+        let sigma = rotate_stress_voigt(stress_from_b(&d, &b, 24, &ul, &eps0), hex.local_angles);
         points.push(SolidStressPoint {
             xi,
             eta,
@@ -177,7 +206,7 @@ pub(crate) fn hex8_stress(hex: &Hex8, ctx: &ElemCtx) -> Result<SolidElementStres
         });
     }
     let (b0, _det) = hex.b_matrix(ctx, 0.0, 0.0, 0.0)?;
-    let sigma0 = stress_from_b(&d, &b0, 24, &ul, &eps0);
+    let sigma0 = rotate_stress_voigt(stress_from_b(&d, &b0, 24, &ul, &eps0), hex.local_angles);
     let centroid = SolidStressPoint {
         xi: 0.0,
         eta: 0.0,
@@ -207,7 +236,7 @@ pub(crate) fn tet4_stress(tet: &Tet4, ctx: &ElemCtx) -> Result<SolidElementStres
     }
     let (b, _vol) = tet.b_matrix(ctx)?;
     let eps0 = tet.thermal_strain();
-    let sigma = stress_from_b(&d, &b, 12, &ul, &eps0);
+    let sigma = rotate_stress_voigt(stress_from_b(&d, &b, 12, &ul, &eps0), tet.local_angles);
     let vm = von_mises(&sigma);
     Ok(SolidElementStress {
         element: tet.id,

@@ -129,7 +129,8 @@ fn beam_model(
     let mut model = Model::new(6);
     model.add_node(1, [0.0, 0.0, 0.0]).unwrap();
     model.add_node(2, [L, 0.0, 0.0]).unwrap();
-    let mut el = Frame3D::new(1, [1, 2], E, NU, sec.a, sec.iy, sec.iz, sec.j)
+    // SAP2000 约定：温度梯度沿局部 +v，高度 h 对应的弯曲主惯性矩为 Iz(Iw)，弱轴为 Iy(Iv)。
+    let mut el = Frame3D::new(1, [1, 2], E, NU, sec.a, sec.iz, sec.iy, sec.j)
         .with_thermal_expansion(ALPHA)
         .with_temperature(0.0, dt_gradient);
     if sec.iyz != 0.0 {
@@ -297,9 +298,9 @@ fn i_section_without_explicit_depth_is_off_by_height_ratio() {
     let with_h = propped(a, iy, iz, j, Some(h), 0.0, DT_G);
     let equiv = propped(a, iy, iz, j, None, 0.0, DT_G);
 
-    // 温度端力 ∝ 1/h（线性分析）：local[4] 是节点 1 绕局部 y 的端弯矩
+    // 温度端力 ∝ 1/h（线性分析）：local[5] 是节点 1 绕局部 w 的端弯矩 M_w
     //（节点 2 转角自由、无外力矩 ⇒ 该端弯矩为零，不能用来取比例）。
-    let ratio = local_forces(&with_h)[4] / local_forces(&equiv)[4];
+    let ratio = local_forces(&with_h)[5] / local_forces(&equiv)[5];
     assert_rel(ratio, h_eq / h, 1e-12, "热端力比例应等于 h_eq/h_real");
     assert!(
         (ratio - 1.0).abs() > 1e-3,
@@ -405,7 +406,7 @@ fn set_section_depth_overwrites_previous_value() {
     let mut model = Model::new(6);
     model.add_node(1, [0.0, 0.0, 0.0]).unwrap();
     model.add_node(2, [L, 0.0, 0.0]).unwrap();
-    let mut el = Frame3D::new(1, [1, 2], E, NU, a, iy, iz, j)
+    let mut el = Frame3D::new(1, [1, 2], E, NU, a, iz, iy, j)
         .with_thermal_expansion(ALPHA)
         .with_temperature(0.0, DT_G);
     el.set_section_depth(0.8).unwrap();

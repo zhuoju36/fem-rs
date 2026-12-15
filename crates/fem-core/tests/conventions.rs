@@ -689,16 +689,25 @@ const LOCAL_DOF_SUPPORT: [&[usize]; 12] = [
     &[1, 5, 7, 11],
 ];
 
-/// 在轴对齐的 `frame3d`（`T = I`）上给局部自由度 `k` 一个单位位移/转角，返回局部端力。
+/// 在轴对齐的 `frame3d`（沿 +X，SAP2000 下 `u=+X, v=+Z, w=-Y`）上给局部自由度 `k` 一个单位位移/转角，返回局部端力。
 ///
-/// 轴对齐是刻意的：此时 `T = I` 严格成立，未被激起的端力分量是**精确的 0**
-/// （不是 `1e-7` 量级的 `TᵀKT` 舍入残差），才能用 ADR 要求的 `< 1e-12` 判零。
+/// 通过 `Tᵀ · e_local` 构造全局位移（精确对应唯一局部自由度 `k`），再检验未被激起的端力分量严格 `< 1e-12`。
 fn probe_local_dof(local_dof: usize) -> Vec<f64> {
-    let coords = [[0.0f64, 0.0, 0.0], [2.0, 0.0, 0.0]]; // 沿 +X ⇒ e1=X, e2=Y, e3=Z
+    let coords = [[0.0f64, 0.0, 0.0], [2.0, 0.0, 0.0]];
     let el = Frame3D::new(1, [1, 2], E, NU, A, IY, IZ, J);
     let n = 12;
+    // SAP2000 +X 单元局部轴：u=(1,0,0), v=(0,0,1), w=(0,-1,0)
+    let t = [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]];
+    let mut u_local = vec![0.0f64; n];
+    u_local[local_dof] = 1.0;
     let mut u = vec![0.0f64; n];
-    u[local_dof] = 1.0;
+    for blk in 0..4 {
+        let off = blk * 3;
+        for c in 0..3 {
+            u[off + c] =
+                t[0][c] * u_local[off] + t[1][c] * u_local[off + 1] + t[2][c] * u_local[off + 2];
+        }
+    }
     let dofs: Vec<usize> = (0..n).collect();
     let ctx = ElemCtx {
         coords: &coords,

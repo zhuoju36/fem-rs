@@ -698,6 +698,8 @@ pub struct Hex8 {
     pub alpha: f64,
     /// 均匀升温 `Δt`（K）。
     pub dt_uniform: f64,
+    /// SAP2000 实体局部坐标系欧拉角 `[A, B, C]`（弧度，绕 Z→Y′→X″；缺省 `[0,0,0]` = 全局 `(X,Y,Z)`）。
+    pub local_angles: [f64; 3],
 }
 
 impl Hex8 {
@@ -711,7 +713,14 @@ impl Hex8 {
             face_pressure: [0.0; 6],
             alpha: 0.0,
             dt_uniform: 0.0,
+            local_angles: [0.0; 3],
         }
+    }
+
+    /// 设置实体局部应力输出坐标系欧拉角 `(A, B, C)`（弧度，对齐 SAP2000 Solid Local Axes）。
+    pub fn with_local_angles(mut self, a: f64, b: f64, c: f64) -> Self {
+        self.local_angles = [a, b, c];
+        self
     }
 
     pub fn with_density(mut self, density: f64) -> Self {
@@ -1087,6 +1096,8 @@ pub struct Tet4 {
     pub alpha: f64,
     /// 均匀升温 `Δt`（K）。
     pub dt_uniform: f64,
+    /// SAP2000 实体局部坐标系欧拉角 `[A, B, C]`（弧度，绕 Z→Y′→X″；缺省 `[0,0,0]` = 全局 `(X,Y,Z)`）。
+    pub local_angles: [f64; 3],
 }
 
 impl Tet4 {
@@ -1100,7 +1111,14 @@ impl Tet4 {
             face_pressure: [0.0; 4],
             alpha: 0.0,
             dt_uniform: 0.0,
+            local_angles: [0.0; 3],
         }
+    }
+
+    /// 设置实体局部应力输出坐标系欧拉角 `(A, B, C)`（弧度，对齐 SAP2000 Solid Local Axes）。
+    pub fn with_local_angles(mut self, a: f64, b: f64, c: f64) -> Self {
+        self.local_angles = [a, b, c];
+        self
     }
 
     pub fn with_density(mut self, density: f64) -> Self {

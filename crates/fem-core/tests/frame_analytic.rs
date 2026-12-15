@@ -217,17 +217,18 @@ fn spatial_cantilever_all_loads() {
     model.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
 
     let mut loads = Loads::new();
-    loads.insert((2, 1), -p); // y 向力（绕 z 弯曲，用 Iz）
-    loads.insert((2, 2), -p); // z 向力（绕 y 弯曲，用 Iy）
+    // SAP2000 +X 单元：v = +Z (使用 Iz), w = -Y (使用 Iy)
+    loads.insert((2, 1), -p); // −Y 向力（局部 +w，绕 v 弯曲，用 Iy）
+    loads.insert((2, 2), -p); // −Z 向力（局部 −v，绕 w 弯曲，用 Iz）
     loads.insert((2, 3), t); // 扭矩（绕 x）
 
     let r = solve_linear(&model, &loads).unwrap();
 
     // 节点2 的自由度：6..11 → ux=6, uy=7, uz=8, rx=9, ry=10, rz=11
-    let expected_uy = -p * l.powi(3) / (3.0 * E * iz);
-    let expected_rz = -p * l * l / (2.0 * E * iz);
-    let expected_uz = -p * l.powi(3) / (3.0 * E * iy);
-    let expected_ry = p * l * l / (2.0 * E * iy); // 绕 +y 转动为正
+    let expected_uy = -p * l.powi(3) / (3.0 * E * iy);
+    let expected_rz = -p * l * l / (2.0 * E * iy);
+    let expected_uz = -p * l.powi(3) / (3.0 * E * iz);
+    let expected_ry = p * l * l / (2.0 * E * iz); // 绕 +Y 转动为正
     let expected_rx = t * l / (g * j);
 
     assert_close(r.displacements[7], expected_uy, 1e-10, "空间悬臂 y 向挠度");
@@ -303,8 +304,8 @@ fn spatial_fixed_fixed_beam_center_load() {
     loads.insert((2, 2), -p); // z 向集中力
 
     let r = solve_linear(&model, &loads).unwrap();
-    // 节点2 的自由度：6..11 → uz = index 6+2 = 8
-    let expected = -p * l.powi(3) / (192.0 * E * iy);
+    // SAP2000 +X 单元：竖向 Z = 局部 v（绕 w = Iz 弯曲）
+    let expected = -p * l.powi(3) / (192.0 * E * iz);
     assert_close(r.displacements[8], expected, 1e-10, "空间固支梁跨中挠度");
     // 固端弯矩 = PL/8（绕 y，对应 ry / 由 uz 平衡）
     let m_y = r.reactions[4].abs().max(r.reactions[10].abs());

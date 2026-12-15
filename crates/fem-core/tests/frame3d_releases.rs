@@ -80,15 +80,15 @@ fn load(m: Model, comps: &[(u32, usize, f64)]) -> (Model, Loads) {
 // ======================================================================
 
 /// 2 单元简支梁，两端只约束平动（转角 Released 且**无支座** —— 必须允许，
-/// 这是标准铰接模型），均布荷载 +y。
+/// 这是标准铰接模型），均布荷载 +v（SAP2000 下为全局 +Z，绕 w=-Y 弯曲）。
 ///
 /// * 跨中挠度 `5qL⁴/(384EIz)`；
 /// * 支座转角 `±qL³/(24EIz)` —— 节点自由度上恒为 0（不进入方程组），
 ///   必须由 `element_end_displacements` 给出；
-/// * 两端弯矩 0；ΣR_y = −qL（+y 荷载 ⇒ 支座反力 −y）。
+/// * 两端弯矩 0；ΣR_z = −qL（+Z 荷载 ⇒ 支座反力 −Z）。
 #[test]
 fn simply_supported_two_element_beam_udl() {
-    let q = 12_000.0; // +y，N/m
+    let q = 12_000.0; // +v (+Z), N/m
     let mut m = Model::new(6);
     m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
     m.add_node(2, [L / 2.0, 0.0, 0.0]).unwrap();
@@ -97,29 +97,36 @@ fn simply_supported_two_element_beam_udl() {
         .unwrap();
     m.add_element(Box::new(eb(2, 2, 3, rel(0), rel(0x20)).with_udl(q, 0.0)))
         .unwrap();
-    // 只约束平动 + 扭转（rx）：弯曲转角不约束（Released，应该允许）。
-    // rx 必须约束，否则整根梁绕自身轴是自由刚体转动（奇异）。
+    // 只约束平动 + 扭转（rx）：绕 w(-Y) 的弯曲转角（全局 ry = 4）不约束。
     m.fix(1, &[0, 1, 2, 3]).unwrap();
     m.fix(3, &[0, 1, 2, 3]).unwrap();
     let (m, loads) = load(m, &[]);
 
     let states = m.dof_states().unwrap();
-    assert_eq!(states[0][5], DofState::Released, "支座 rz 应 Released");
-    assert_eq!(states[2][5], DofState::Released, "支座 rz 应 Released");
+    assert_eq!(
+        states[0][4],
+        DofState::Released,
+        "支座全局 ry(局部 rw) 应 Released"
+    );
+    assert_eq!(
+        states[2][4],
+        DofState::Released,
+        "支座全局 ry(局部 rw) 应 Released"
+    );
 
     let r = solve_linear(&m, &loads).expect("简支梁（两端铰）应求解成功");
 
-    // 跨中挠度（+y）
-    let v_mid = r.displacements[6 + 1];
+    // 跨中挠度（+v = +Z）
+    let v_mid = r.displacements[6 + 2];
     assert_rel(
         v_mid,
         5.0 * q * L.powi(4) / (384.0 * E * IZ),
         1e-9,
         "跨中挠度",
     );
-    // 支座反力：+y 荷载 ⇒ 反力 −qL/2
-    assert_rel(r.reactions[1], -q * L / 2.0, 1e-9, "左支座 R_y");
-    assert_rel(r.reactions[2 * 6 + 1], -q * L / 2.0, 1e-9, "右支座 R_y");
+    // 支座反力：+Z 荷载 ⇒ 反力 −qL/2
+    assert_rel(r.reactions[2], -q * L / 2.0, 1e-9, "左支座 R_z");
+    assert_rel(r.reactions[2 * 6 + 2], -q * L / 2.0, 1e-9, "右支座 R_z");
 
     // 端力：释放端弯矩为 0；跨中节点弯矩非零（传递）
     assert_near0(r.element_forces[0].local[5], q * L * L, "单元 1 i 端弯矩");
@@ -128,7 +135,7 @@ fn simply_supported_two_element_beam_udl() {
     // 端位移：支座转角 == 解析斜率（节点位移为 0，端位移才是真值）
     let ed = &r.element_end_displacements;
     assert_eq!(ed.len(), 2);
-    assert_near0(r.displacements[5], 1.0, "节点 1 的 rz（Released）");
+    assert_near0(r.displacements[4], 1.0, "节点 1 的 ry（Released）");
     assert_rel(
         ed[0].local[5],
         q * L.powi(3) / (24.0 * E * IZ),
@@ -154,7 +161,7 @@ fn simply_supported_two_element_beam_udl() {
 /// 2 单元简支梁 + 跨中集中荷载：挠度 `PL³/(48EIz)`、反力各 `P/2`、端弯矩 0。
 #[test]
 fn simply_supported_two_element_beam_point_load() {
-    let p = 20_000.0; // 向下（−y）
+    let p = 20_000.0; // 向下（全局 −Z = 局部 −v）
     let mut m = Model::new(6);
     m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
     m.add_node(2, [L / 2.0, 0.0, 0.0]).unwrap();
@@ -165,20 +172,20 @@ fn simply_supported_two_element_beam_point_load() {
         .unwrap();
     m.fix(1, &[0, 1, 2, 3]).unwrap();
     m.fix(3, &[0, 1, 2, 3]).unwrap();
-    let (m, loads) = load(m, &[(2, 1, -p)]);
+    let (m, loads) = load(m, &[(2, 2, -p)]);
 
     let r = solve_linear(&m, &loads).unwrap();
     assert_rel(
-        r.displacements[6 + 1],
+        r.displacements[6 + 2],
         -p * L.powi(3) / (48.0 * E * IZ),
         1e-9,
         "跨中挠度",
     );
-    assert_rel(r.reactions[1], p / 2.0, 1e-9, "左支座 R_y");
-    assert_rel(r.reactions[2 * 6 + 1], p / 2.0, 1e-9, "右支座 R_y");
-    // 整体平衡：ΣR_y = P（荷载经凝聚分配到两支座，未丢）
-    let sum: f64 = (0..3).map(|n| r.reactions[n * 6 + 1]).sum();
-    assert_rel(sum, p, 1e-10, "ΣR_y");
+    assert_rel(r.reactions[2], p / 2.0, 1e-9, "左支座 R_z");
+    assert_rel(r.reactions[2 * 6 + 2], p / 2.0, 1e-9, "右支座 R_z");
+    // 整体平衡：ΣR_z = P（荷载经凝聚分配到两支座，未丢）
+    let sum: f64 = (0..3).map(|n| r.reactions[n * 6 + 2]).sum();
+    assert_rel(sum, p, 1e-10, "ΣR_z");
     assert_near0(r.element_forces[0].local[5], p * L, "单元 1 i 端弯矩");
     assert_near0(r.element_forces[1].local[11], p * L, "单元 2 j 端弯矩");
 }
@@ -187,7 +194,7 @@ fn simply_supported_two_element_beam_point_load() {
 // 2. 单端释放各分量（悬臂/半解析）
 // ======================================================================
 
-/// 悬臂 + j 端释放 bend_y（绕 y 弯矩）+ 端部 z 向荷载：
+/// 悬臂 + j 端释放 bend_y（绕局部 v=+Z 弯矩）+ 端部全局 −Y（局部 +w）向荷载：
 /// 自由端弯矩本来为 0 ⇒ 释放是 no-op；端点挠度仍为 Timoshenko 解析解。
 #[test]
 fn cantilever_tip_bend_y_release_is_noop() {
@@ -200,23 +207,28 @@ fn cantilever_tip_bend_y_release_is_noop() {
     ))
     .unwrap();
     m.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
-    let (m, loads) = load(m, &[(2, 2, -p)]);
+    let (m, loads) = load(m, &[(2, 1, -p)]);
 
     let r = solve_linear(&m, &loads).unwrap();
     let expect = -(p * L.powi(3) / (3.0 * E * IY) + p * L / (g_mod() * as_area()));
-    assert_rel(r.displacements[6 + 2], expect, 1e-10, "悬臂端点 w");
-    assert_near0(r.element_forces[0].local[10], p * L, "释放端 M_y");
-    // 端点 ry == 解析转角（端位移出口；节点 ry 为 Released 恒 0）
-    assert_near0(r.displacements[6 + 4], 1.0, "节点 2 的 ry（Released）");
+    assert_rel(
+        r.displacements[6 + 1],
+        expect,
+        1e-10,
+        "悬臂端点 -w (全局 Y)",
+    );
+    assert_near0(r.element_forces[0].local[10], p * L, "释放端 M_v");
+    // 端点 rv == 解析转角（端位移出口；全局 rz = 5 为 Released 恒 0）
+    assert_near0(r.displacements[6 + 5], 1.0, "节点 2 的全局 rz（Released）");
     assert_rel(
         r.element_end_displacements[0].local[10],
-        p * L * L / (2.0 * E * IY),
+        -p * L * L / (2.0 * E * IY),
         1e-9,
-        "端点 ry",
+        "端点 rv",
     );
 }
 
-/// 悬臂 + j 端释放 bend_z（绕 z 弯矩）+ 端部 y 向荷载：同样的 no-op + 解析挠度。
+/// 悬臂 + j 端释放 bend_z（绕局部 w=-Y 弯矩）+ 端部全局 −Z（局部 −v）向荷载：同样的 no-op + 解析挠度。
 #[test]
 fn cantilever_tip_bend_z_release_is_noop() {
     let p = 5_000.0;
@@ -228,22 +240,22 @@ fn cantilever_tip_bend_z_release_is_noop() {
     ))
     .unwrap();
     m.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
-    let (m, loads) = load(m, &[(2, 1, -p)]);
+    let (m, loads) = load(m, &[(2, 2, -p)]);
     let r = solve_linear(&m, &loads).unwrap();
     let expect = -(p * L.powi(3) / (3.0 * E * IZ) + p * L / (g_mod() * as_area()));
-    assert_rel(r.displacements[6 + 1], expect, 1e-10, "悬臂端点 v");
-    assert_near0(r.element_forces[0].local[11], p * L, "释放端 M_z");
+    assert_rel(r.displacements[6 + 2], expect, 1e-10, "悬臂端点 v (全局 Z)");
+    assert_near0(r.element_forces[0].local[11], p * L, "释放端 M_w");
     assert_rel(
         r.element_end_displacements[0].local[11],
         -p * L * L / (2.0 * E * IZ),
         1e-9,
-        "端点 rz",
+        "端点 rw",
     );
 }
 
-/// 单端 **shear_y** 释放 + 保留端横向自由度被约束：
-/// 构件不能再传横向力（两端剪力都为零），只剩 `rz1–rz2` 的弯矩偶；
-/// 施加端弯矩 M ⇒ 端转角 `ML/(EIz)`，释放端剪力 0。
+/// 单端 **shear_y**（局部 v = +Z）释放 + 保留端 Z 向被约束：
+/// 构件不能再传 v 向力（两端剪力都为零），只剩 `rw1–rw2` 的弯矩偶；
+/// 施加绕 w 的端弯矩（全局 −Y）⇒ 端转角 `ML/(EIz)`，释放端剪力 0。
 #[test]
 fn shear_y_release_leaves_moment_couple_only() {
     let mom = 8_000.0;
@@ -253,25 +265,25 @@ fn shear_y_release_leaves_moment_couple_only() {
     m.add_element(Box::new(eb(1, 1, 2, rel(0x02), rel(0))))
         .unwrap();
     m.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
-    // 保留端（j）横向平动也必须约束，否则该方向无刚度（构件不能传剪力）
-    m.fix(2, &[1]).unwrap();
-    let (m, loads) = load(m, &[(2, 5, mom)]);
+    // 保留端（j）局部 v（全局 Z = 2）平动必须约束，否则该方向无刚度
+    m.fix(2, &[2]).unwrap();
+    let (m, loads) = load(m, &[(2, 4, -mom)]); // 全局 -Y = 局部 +w
 
     let r = solve_linear(&m, &loads).unwrap();
     assert_rel(
-        r.displacements[6 + 5],
+        -r.displacements[6 + 4],
         mom * L / (E * IZ),
         1e-9,
-        "保留端 rz（弯矩偶刚度 EIz/L）",
+        "保留端 rw（弯矩偶刚度 EIz/L）",
     );
     let local = &r.element_forces[0].local;
-    assert_near0(local[1], mom, "释放端剪力 V_y1");
-    assert_near0(local[7], mom, "保留端剪力 V_y2");
-    assert_rel(local[5], -mom, 1e-9, "i 端弯矩");
-    assert_rel(local[11], mom, 1e-9, "j 端弯矩");
+    assert_near0(local[1], mom, "释放端剪力 V_v1");
+    assert_near0(local[7], mom, "保留端剪力 V_v2");
+    assert_rel(local[5], -mom, 1e-9, "i 端弯矩 M_w");
+    assert_rel(local[11], mom, 1e-9, "j 端弯矩 M_w");
 }
 
-/// 单端 **shear_z** 释放 + 保留端 w 被约束：与 shear_y 对偶。
+/// 单端 **shear_z**（局部 w = -Y）释放 + 保留端 Y 向被约束：与 shear_y 对偶。
 #[test]
 fn shear_z_release_leaves_moment_couple_only() {
     let mom = 8_000.0;
@@ -281,18 +293,18 @@ fn shear_z_release_leaves_moment_couple_only() {
     m.add_element(Box::new(eb(1, 1, 2, rel(0x04), rel(0))))
         .unwrap();
     m.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
-    m.fix(2, &[2]).unwrap();
-    let (m, loads) = load(m, &[(2, 4, mom)]);
+    m.fix(2, &[1]).unwrap();
+    let (m, loads) = load(m, &[(2, 5, mom)]); // 全局 +Z = 局部 +v
     let r = solve_linear(&m, &loads).unwrap();
     assert_rel(
-        r.displacements[6 + 4],
+        r.displacements[6 + 5],
         mom * L / (E * IY),
         1e-9,
-        "保留端 ry（弯矩偶刚度 EIy/L）",
+        "保留端 rv（弯矩偶刚度 EIy/L）",
     );
     let local = &r.element_forces[0].local;
-    assert_near0(local[2], mom, "释放端剪力 V_z1");
-    assert_near0(local[8], mom, "保留端剪力 V_z2");
+    assert_near0(local[2], mom, "释放端剪力 V_w1");
+    assert_near0(local[8], mom, "保留端剪力 V_w2");
 }
 
 /// 单端 **axial** 释放 + 两端固定：杆件不能传轴力（两端轴力都 0），
@@ -445,9 +457,9 @@ fn partial_release_beam_hinge_column_rigid() {
 
     let states = m.dof_states().unwrap();
     assert_eq!(
-        states[1][5],
+        states[1][4],
         DofState::Conflict,
-        "梁铰 + 柱刚接 = Conflict（合法铰接节点）"
+        "梁铰(rw=全局ry) + 柱刚接 = Conflict（合法铰接节点）"
     );
 
     let r = solve_linear(&m, &loads).expect("部分释放节点应允许（旧版报 Conflict）");
@@ -519,11 +531,11 @@ fn released_dof_with_support_constraint() {
     };
     // 支座同时约束转角（Released + 约束 0）：允许，端弯矩仍 0
     let mut m = build();
-    m.fix(1, &[0, 1, 2, 3, 5]).unwrap();
-    m.fix(3, &[0, 1, 2, 3, 5]).unwrap();
+    m.fix(1, &[0, 1, 2, 3, 4]).unwrap();
+    m.fix(3, &[0, 1, 2, 3, 4]).unwrap();
     let (m, loads) = load(m, &[]);
     let r = solve_linear(&m, &loads).unwrap();
-    assert_near0(r.displacements[5], 1.0, "支座 rz 应按约束 = 0");
+    assert_near0(r.displacements[4], 1.0, "支座 ry 应按约束 = 0");
     assert_near0(r.element_forces[0].local[5], q * L * L, "i 端弯矩（释放）");
     assert_near0(r.element_forces[1].local[11], q * L * L, "j 端弯矩（释放）");
 
@@ -531,7 +543,7 @@ fn released_dof_with_support_constraint() {
     let mut m = build();
     m.fix(1, &[0, 1, 2, 3]).unwrap();
     m.fix(3, &[0, 1, 2, 3]).unwrap();
-    m.set_constraint(1, 5, 1e-3).unwrap();
+    m.set_constraint(1, 4, 1e-3).unwrap();
     let err = solve_linear(&m, &Loads::new()).unwrap_err();
     assert_eq!(err.code(), "INVALID_MODEL");
     assert!(

@@ -175,7 +175,7 @@ fn frame3d_fixed_fixed_self_weight_is_mesh_independent() {
         m.fix(n as u32 + 1, &[0, 1, 2, 3, 4, 5]).unwrap();
         let r = solve_linear_with(&m, &Loads::new(), GRAV).unwrap();
 
-        // 竖向（−z）荷载在局部 ry 上产生负号（`ry` 与 `w` 右手系约定）
+        // SAP2000 +X 水平梁：v = +Z, w = -Y，自重(-Z = -v) 绕局部 w 弯曲
         assert_rel(
             r.reactions[4],
             -w() * L * L / 12.0,
@@ -184,19 +184,19 @@ fn frame3d_fixed_fixed_self_weight_is_mesh_independent() {
         assert_rel(r.reactions[2], w() * L / 2.0, &format!("n={n} 左端反力 Fz"));
 
         let f = &r.element_forces[0].local;
-        assert_rel(f[4], -w() * L * L / 12.0, &format!("n={n} 根部 My 端力"));
-        assert_rel(f[2], w() * L / 2.0, &format!("n={n} 根部 Fz 端力"));
+        assert_rel(f[5], w() * L * L / 12.0, &format!("n={n} 根部 Mw 端力"));
+        assert_rel(f[1], w() * L / 2.0, &format!("n={n} 根部 Vv 端力"));
         assert_abs(f[0], 1e-9 * w() * L, &format!("n={n} 根部轴力"));
-        // 竖向荷载只产生绕 y 的弯曲：绕 z 的转角端力应为 0
+        // 竖向荷载只产生绕 w 的弯曲：绕 v 的转角端力应为 0
         assert_abs(
-            f[5],
+            f[4],
             1e-9 * w() * L * L,
-            &format!("n={n} 根部 rz 端力应为 0"),
+            &format!("n={n} 根部 rv 端力应为 0"),
         );
         assert_abs(
-            f[11],
+            f[10],
             1e-9 * w() * L * L,
-            &format!("n={n} 远端 rz 端力应为 0"),
+            &format!("n={n} 远端 rv 端力应为 0"),
         );
     }
 }
@@ -286,11 +286,11 @@ fn frame3d_cantilever_self_weight_both_shear_paths() {
         );
         assert_rel(r.reactions[2], w() * L, &format!("n={n} Timo 根部 Fz"));
         let f = &r.element_forces[0].local;
-        assert_rel(f[4], -w() * L * L / 2.0, &format!("n={n} Timo 弯矩端力"));
-        assert_rel(f[2], w() * L, &format!("n={n} Timo 剪力端力"));
+        assert_rel(f[5], w() * L * L / 2.0, &format!("n={n} Timo 弯矩端力 Mw"));
+        assert_rel(f[1], w() * L, &format!("n={n} Timo 剪力端力 Vv"));
         let tip = n * 6 + 2;
         let defl = -r.displacements[tip];
-        let expected = w() * L.powi(4) / (8.0 * E * IY) + w() * L * L / (2.0 * g * as_);
+        let expected = w() * L.powi(4) / (8.0 * E * IZ) + w() * L * L / (2.0 * g * as_);
         assert_rel(defl, expected, &format!("n={n} Timoshenko 悬臂端挠度"));
 
         // ── 对拍开关：A_s = ∞ ⇒ Euler–Bernoulli ──
@@ -326,7 +326,7 @@ fn frame3d_cantilever_self_weight_both_shear_paths() {
         let defl_e = -re.displacements[tip];
         assert_rel(
             defl_e,
-            w() * L.powi(4) / (8.0 * E * IY),
+            w() * L.powi(4) / (8.0 * E * IZ),
             &format!("n={n} Euler 悬臂端挠度"),
         );
     }
@@ -393,15 +393,11 @@ fn frame3d_simply_supported_self_weight_midspan() {
 
         let mid = n / 2;
         let f_mid = &r.element_forces[mid - 1].local;
-        // 跨中弯矩（单元1 右端 ry = local[10]）：−wL²/8（3D 的 ry 符号约定）
-        assert_rel(
-            f_mid[10],
-            -w() * L * L / 8.0,
-            &format!("n={n} 跨中 My 端力"),
-        );
+        // 跨中弯矩（单元1 右端 rw = local[11]）：+wL²/8（SAP2000 绕 w 弯曲）
+        assert_rel(f_mid[11], w() * L * L / 8.0, &format!("n={n} 跨中 Mw 端力"));
 
         let defl = -r.displacements[mid * 6 + 2];
-        let expected = 5.0 * w() * L.powi(4) / (384.0 * E * IY) + w() * L * L / (8.0 * g * as_);
+        let expected = 5.0 * w() * L.powi(4) / (384.0 * E * IZ) + w() * L * L / (8.0 * g * as_);
         assert_rel(defl, expected, &format!("n={n} 跨中挠度（弯曲 + 剪切）"));
     }
 }

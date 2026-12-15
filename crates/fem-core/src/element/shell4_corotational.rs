@@ -170,6 +170,7 @@
 //! * 壳的转动用**矩阵对数**度量；梁用"初始三角架 + 最短旋转"。
 
 use super::frame3d_corotational::{log_rot, rot_matrix};
+use super::local_axes::sap_area_axes_with_normal;
 use super::shell4::{axis_aligned_normal, Shell4, ShellBehavior};
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
@@ -451,7 +452,6 @@ pub(crate) fn frame_from_slice(p: &[[f64; 3]], id: u32, what: &str, label: &str)
             "{label} {id}: {what}构形的 1-2 边长度为零，无法确定局部框架"
         )));
     }
-    let e1 = scale(s, 1.0 / l1);
     let (d1, d2) = if ns == 4 {
         (sub(p[2], p[0]), sub(p[3], p[1]))
     } else {
@@ -465,16 +465,8 @@ pub(crate) fn frame_from_slice(p: &[[f64; 3]], id: u32, what: &str, label: &str)
              无法确定法向"
         )));
     }
-    let e3r = scale(n, 1.0 / ln);
-    let e2v = cross(e3r, e1);
-    let l2 = norm(e2v);
-    if l2.partial_cmp(&1e-12) != Some(Ordering::Greater) {
-        return Err(FemError::DegenerateElement(format!(
-            "{label} {id}: {what}构形的局部 2 轴退化（法向与 1-2 边近似平行）"
-        )));
-    }
-    let e2 = scale(e2v, 1.0 / l2);
-    let e3 = cross(e1, e2);
+    let [e1, e2, e3] = sap_area_axes_with_normal(n, 0.0)
+        .ok_or_else(|| FemError::DegenerateElement(format!("{label} {id}: {what}构形法向为零")))?;
     let c = if ns == 4 {
         scale(add(add(p[0], p[1]), add(p[2], p[3])), 0.25)
     } else {
@@ -696,15 +688,12 @@ impl Shell4Corotational {
         for i in 0..4 {
             a[i] = f0.to_local(sub(p[i], f0.c));
         }
-        // 局部参考坐标：节点 1 置原点、z=0、节点 2 的 y 精确为 0。
-        // 这样 `Shell4::local_frame` 得到精确的单位阵，局部刚度与全局几何
-        // 只差一个刚体变换，不引入额外舍入。
+        // 局部参考坐标：节点 1 置原点、z = 0（保留 f0 面内 (u, v) 方向，供 Shell4 使用）。
         let mut cl = [[0.0f64; 3]; 4];
         for i in 0..4 {
             cl[i] = [a[i][0] - a[0][0], a[i][1] - a[0][1], 0.0];
         }
         cl[0] = [0.0, 0.0, 0.0];
-        cl[1][1] = 0.0;
 
         let mut sh = Shell4::new(self.id, [1, 2, 3, 4], self.e, self.nu, self.thickness)
             .with_drilling_factor(self.drilling_factor)

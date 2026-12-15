@@ -286,11 +286,11 @@ fn frame2d_gradient_derives_rectangular_depth() {
 fn frame3d_fixed_fixed_gradient_end_moment() {
     let (e, nu, b, h, l) = (200e9, 0.3, 0.3, 0.5, 6.0);
     let a = b * h;
-    let iy = b * h * h * h / 12.0; // 绕 y（沿 z 的高度 h）
-    let iz = h * b * b * b / 12.0;
+    let iy = h * b * b * b / 12.0; // SAP2000：弱轴 2 (v)
+    let iz = b * h * h * h / 12.0; // SAP2000：强轴 3 (w)，高度 h 沿 v(+Z)
     let j = 2.0e-4;
     let (alpha, dt) = (1.2e-5, 20.0);
-    let m0 = e * iy * alpha * dt / h;
+    let m0 = e * iz * alpha * dt / h;
 
     let mut model = Model::new(6);
     model.add_node(1, [0.0, 0.0, 0.0]).unwrap();
@@ -308,28 +308,28 @@ fn frame3d_fixed_fixed_gradient_end_moment() {
 
     let r = solve_linear(&model, &Loads::new()).unwrap();
     let local = &one_element_forces(&r).local;
-    // f_th(ry1) = −EIyαΔT/h ⇒ f_int(ry1) = +EIyαΔT/h
-    assert_rel(local[4], m0, 1e-12, "3D local[4]");
-    assert_rel(local[10], -m0, 1e-12, "3D local[10]");
-    // M_y = −local[4]（右手定则 +y）= −EIyαΔT/h
-    assert_rel(-local[4], -m0, 1e-12, "3D M_y = −local[4]");
-    // Iyz = 0 ⇒ 无绕 z 的端弯矩
-    assert_zero(local[5], m0, 1e-15, "3D local[5]（Iyz=0）");
+    // 温度梯度沿 +v：k_w0 = -αΔT/h，f_th(rw1) = +EIzαΔT/h ⇒ f_int(rw1) = -EIzαΔT/h
+    assert_rel(local[5], -m0, 1e-12, "3D local[5] (Mw1)");
+    assert_rel(local[11], m0, 1e-12, "3D local[11] (Mw2)");
+    // 全局节点 1 绕 +Y 弯矩（w = -Y）：M_Y = -local[5] = +EIzαΔT/h
+    assert_rel(-local[5], m0, 1e-12, "3D M_Y = -local[5]");
+    // Iyz = 0 ⇒ 无绕 v 的端弯矩
+    assert_zero(local[4], m0, 1e-15, "3D local[4]（Iyz=0）");
 }
 
-/// `Iyz ≠ 0`：热曲率通过耦合产生 `M_z = ±E·Iyz·α·ΔT/h`。
+/// `Iyz ≠ 0`：热曲率（沿 +v）通过耦合产生 `M_v = ±E·Iyz·α·ΔT/h`。
 #[test]
 fn frame3d_gradient_with_iyz_produces_coupled_moment() {
     let (e, nu, b, h, l): (f64, f64, f64, f64, f64) = (200e9, 0.3, 0.3, 0.5, 6.0);
     let a = b * h;
-    let iy = b * h * h * h / 12.0;
-    let iz = h * b * b * b / 12.0;
+    let iy = h * b * b * b / 12.0;
+    let iz = b * h * h * h / 12.0;
     let iyz = 0.1 * iy.min(iz); // 小耦合，保证 Iy·Iz > Iyz²
     let j = 2.0e-4;
     let (alpha, dt) = (1.2e-5, 20.0);
-    let k_y0 = -alpha * dt / h;
-    let m_y = e * iy * k_y0;
-    let m_z = e * iyz * k_y0;
+    let k_w0 = -alpha * dt / h;
+    let m_w = e * iz * k_w0;
+    let m_v = e * iyz * k_w0;
 
     let mut model = Model::new(6);
     model.add_node(1, [0.0, 0.0, 0.0]).unwrap();
@@ -348,11 +348,11 @@ fn frame3d_gradient_with_iyz_produces_coupled_moment() {
 
     let r = solve_linear(&model, &Loads::new()).unwrap();
     let local = &one_element_forces(&r).local;
-    // f_th(ry1) = +m_y ⇒ f_int(ry1) = −m_y；f_th(rz1) = −m_z ⇒ f_int(rz1) = +m_z
-    assert_rel(local[4], -m_y, 1e-12, "耦合 local[4]");
-    assert_rel(local[5], m_z, 1e-12, "耦合 local[5]");
-    assert_rel(local[10], m_y, 1e-12, "耦合 local[10]");
-    assert_rel(local[11], -m_z, 1e-12, "耦合 local[11]");
+    // f_th(rw1) = -m_w ⇒ f_int(rw1) = +m_w；f_th(rv1) = +m_v ⇒ f_int(rv1) = -m_v
+    assert_rel(local[5], m_w, 1e-12, "耦合 local[5] (Mw1)");
+    assert_rel(local[4], -m_v, 1e-12, "耦合 local[4] (Mv1)");
+    assert_rel(local[11], -m_w, 1e-12, "耦合 local[11] (Mw2)");
+    assert_rel(local[10], m_v, 1e-12, "耦合 local[10] (Mv2)");
 }
 
 // ---------------------------------------------------------------------------

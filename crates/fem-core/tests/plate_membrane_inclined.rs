@@ -42,23 +42,22 @@ fn transpose(m: &Mat) -> Mat {
     ]
 }
 
-/// 把"水平板平面"（局部 `e1=X, e2=Y, e3=Z`）转到法向 `(1,1,1)/√3` 的旋转。
+/// 把"水平板平面"（局部 `u=X, v=Y, w=Z`）按 SAP2000 局部轴约定转到法向 `(1,1,1)/√3`：
+/// `v = normalize(Z − (Z·w)w)`，`u = v × w`。
 fn inclined_basis() -> Mat {
     let s = 1.0 / 3.0f64.sqrt();
     let e3 = [s, s, s];
-    // e1 = normalize(global X − (X·e3)e3)
-    let x = [1.0f64, 0.0, 0.0];
-    let d = x[0] * e3[0] + x[1] * e3[1] + x[2] * e3[2];
-    let mut e1 = [x[0] - d * e3[0], x[1] - d * e3[1], x[2] - d * e3[2]];
-    let l = (e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2]).sqrt();
-    for v in e1.iter_mut() {
+    let z = [0.0f64, 0.0, 1.0];
+    let d = z[0] * e3[0] + z[1] * e3[1] + z[2] * e3[2];
+    let mut e2 = [z[0] - d * e3[0], z[1] - d * e3[1], z[2] - d * e3[2]];
+    let l = (e2[0] * e2[0] + e2[1] * e2[1] + e2[2] * e2[2]).sqrt();
+    for v in e2.iter_mut() {
         *v /= l;
     }
-    // e2 = e3 × e1
-    let e2 = [
-        e3[1] * e1[2] - e3[2] * e1[1],
-        e3[2] * e1[0] - e3[0] * e1[2],
-        e3[0] * e1[1] - e3[1] * e1[0],
+    let e1 = [
+        e2[1] * e3[2] - e2[2] * e3[1],
+        e2[2] * e3[0] - e2[0] * e3[2],
+        e2[0] * e3[1] - e2[1] * e3[0],
     ];
     [e1, e2, e3]
 }

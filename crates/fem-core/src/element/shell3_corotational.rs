@@ -227,13 +227,12 @@ impl Shell3Corotational {
         for i in 0..3 {
             a[i] = f0.to_local(sub(p[i], f0.c));
         }
-        // 局部参考坐标：节点 1 置原点、z = 0、节点 2 的 y 精确为 0。
+        // 局部参考坐标：节点 1 置原点、z = 0（保留 f0 面内 (u, v) 方向，供 Shell3 使用）。
         let mut cl = [[0.0f64; 3]; 3];
         for i in 0..3 {
             cl[i] = [a[i][0] - a[0][0], a[i][1] - a[0][1], 0.0];
         }
         cl[0] = [0.0, 0.0, 0.0];
-        cl[1][1] = 0.0;
 
         let mut sh = Shell3::new(self.id, [1, 2, 3], self.e, self.nu, self.thickness)
             .with_drilling_factor(self.drilling_factor)

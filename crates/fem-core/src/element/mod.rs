@@ -14,6 +14,7 @@ pub mod frame3d_plastic;
 pub mod hex8_j2;
 pub mod hex8_tl;
 pub mod link;
+pub mod local_axes;
 pub mod plate_membrane;
 pub mod plate_membrane_corotational;
 pub mod shell3;
@@ -568,11 +569,20 @@ pub trait Element: std::fmt::Debug {
         Err(FemError::NotImplemented("该单元未实现几何刚度（屈曲分析）"))
     }
 
-    /// 该单元**被释放**的自由度标记（长度 = 单元自由度，`true` = 释放）。
+    /// 该单元**被释放**的局部自由度标记（长度 = 单元自由度，`true` = 释放）。
     ///
     /// 释放意味着该自由度的内力（力矩）恒为零。
     fn released_dofs(&self) -> Vec<bool> {
         vec![false; self.n_local()]
+    }
+
+    /// 结合节点坐标 `coords`，返回该单元在**全局坐标系**下被完全释放的自由度标记。
+    ///
+    /// 当局部轴与全局轴存在旋转（如 SAP2000 水平梁 `v=+Z, w=-Y` 或竖柱 `u=+Z`）时，
+    /// 仅靠局部索引会错把全局 `ry`/`rz` 或 `ux`/`uz` 标成释放，进而引起约束失配与奇异。
+    /// 全局轴 `g` 被释放当且仅当该轴在所有非零局部方向分量上均被释放。
+    fn released_global_dofs(&self, _coords: &[[f64; 3]]) -> Result<Vec<bool>> {
+        Ok(self.released_dofs())
     }
 
     /// 用**每端位掩码**设置端部释放（`release_i` / `release_j`）。

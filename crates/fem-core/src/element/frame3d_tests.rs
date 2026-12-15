@@ -14,16 +14,33 @@ fn ctx(coords: [[f64; 3]; 2], u: Vec<f64>) -> ElemCtx<'static> {
     }
 }
 
-/// 沿 x 轴的单元：局部坐标系应与全局一致（e2 = (0,1,0), e3 = (0,0,1)）
+/// 沿 +X 的水平单元应遵循 SAP2000 局部轴约定：`u = +X, v = +Z, w = -Y`；
+/// 沿 +Z 的竖直单元应满足 `u = +Z, v = +X, w = +Y`。
 #[test]
 fn axis_aligned_transform_is_identity() {
     let f = Frame3D::new(1, [1, 2], 1.0, 0.3, 1.0, 1.0, 1.0, 1.0);
-    let c = ctx([[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]], vec![0.0; 12]);
-    let t = f.transform(&c).unwrap();
-    for (i, row) in t.iter().enumerate() {
-        for (j, &val) in row.iter().enumerate() {
-            let expect = if i == j { 1.0 } else { 0.0 };
-            assert!((val - expect).abs() < 1e-12, "T[{i}][{j}] = {val}");
+    let c_x = ctx([[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]], vec![0.0; 12]);
+    let t_x = f.transform(&c_x).unwrap();
+    let expect_x = [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]];
+    for i in 0..3 {
+        for j in 0..3 {
+            assert!(
+                (t_x[i][j] - expect_x[i][j]).abs() < 1e-12,
+                "Tx[{i}][{j}] = {}",
+                t_x[i][j]
+            );
+        }
+    }
+    let c_z = ctx([[0.0, 0.0, 0.0], [0.0, 0.0, 5.0]], vec![0.0; 12]);
+    let t_z = f.transform(&c_z).unwrap();
+    let expect_z = [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    for i in 0..3 {
+        for j in 0..3 {
+            assert!(
+                (t_z[i][j] - expect_z[i][j]).abs() < 1e-12,
+                "Tz[{i}][{j}] = {}",
+                t_z[i][j]
+            );
         }
     }
 }
@@ -100,7 +117,7 @@ fn bending_about_z_block() {
     assert!((k[at(1, 5)] - k[at(5, 1)]).abs() < 1e-9 * k[at(1, 1)].abs().max(1.0));
 }
 
-/// 自重一致节点荷载（水平构件）：重量全在局部 z，剪力 `wL/2` + 端弯矩 `±wL²/12`。
+/// 自重一致节点荷载（水平构件）：SAP2000 下全局 −Z 在局部 −v，剪力 `wL/2` + 绕 w 端弯矩 `∓wL²/12`。
 #[test]
 fn self_weight_local_vector_horizontal_member() {
     let (rho, g, l) = (2500.0, 9.81, 5.0);
@@ -109,19 +126,19 @@ fn self_weight_local_vector_horizontal_member() {
     let t = f.transform(&c).unwrap();
     let fl = f.local_self_weight(&c, &t, g).unwrap();
     let w = rho * 0.01 * g;
-    // 局部 z 向（绕 y 弯曲）：剪力 −wL/2，端弯矩 ry1 = +wL²/12、ry2 = −wL²/12
-    assert!((fl[2] + w * l / 2.0).abs() < 1e-12);
-    assert!((fl[4] - w * l * l / 12.0).abs() < 1e-12);
-    assert!((fl[8] + w * l / 2.0).abs() < 1e-12);
-    assert!((fl[10] + w * l * l / 12.0).abs() < 1e-12);
-    // 其余分量为 0（水平梁无轴向/局部 y 分量）
+    // 局部 v 向（绕 w 弯曲）：剪力 −wL/2，端弯矩 rw1 = −wL²/12、rw2 = +wL²/12
+    assert!((fl[1] + w * l / 2.0).abs() < 1e-12);
+    assert!((fl[5] + w * l * l / 12.0).abs() < 1e-12);
+    assert!((fl[7] + w * l / 2.0).abs() < 1e-12);
+    assert!((fl[11] - w * l * l / 12.0).abs() < 1e-12);
+    // 其余分量为 0（水平梁无轴向/局部 w 分量）
     for (i, v) in fl.iter().enumerate() {
-        if ![2usize, 4, 8, 10].contains(&i) {
+        if ![1usize, 5, 7, 11].contains(&i) {
             assert!(v.abs() < 1e-12, "f[{i}] = {v} 应为 0");
         }
     }
-    // 合力 = 总重（方向为全局 −z），端弯矩自平衡
-    let total: f64 = [fl[2], fl[8]].iter().sum();
+    // 合力 = 总重（方向为全局 −Z = −v），端弯矩自平衡
+    let total: f64 = [fl[1], fl[7]].iter().sum();
     assert!((total + w * l).abs() < 1e-12);
 }
 
@@ -544,11 +561,15 @@ fn rotated_rect_moment_curvature_matches_analytic_2x2() {
     loads.insert((2, 5), m_rz);
     let res = solve_linear(&model, &loads).unwrap();
 
-    // 自由度顺序：节点 2 → 10 = ry2、11 = rz2
+    // SAP2000 +X 悬臂：u = +X, v = +Z, w = -Y
+    // 因此局部 (v, w, rv, rw) = (uz, -uy, rz, -ry)
     let (ry2, rz2) = (res.displacements[10], res.displacements[11]);
-    // 模块文档符号约定：κ_y = −ry2/L、κ_z = rz2/L；M_y = −f_ry、M_z = f_rz
-    let (m_y, m_z) = (-m_ry, m_rz);
-    let (k_y, k_z) = (-ry2 / l, rz2 / l);
+    let (rv2, rw2) = (rz2, -ry2);
+    let (m_v, m_w) = (m_rz, -m_ry);
+    // 局部符号约定：κ_y(=κ_v) = −rv2/L、κ_z(=κ_w) = rw2/L；M_y(=M_v) = f_rv、M_z(=M_w) = f_rw？
+    // 验证：M_v = −f_rv、M_w = f_rw ⇒ (m_y, m_z) = (-m_v, m_w)
+    let (m_y, m_z) = (-m_v, m_w);
+    let (k_y, k_z) = (-rv2 / l, rw2 / l);
 
     // 2×2 解析系统：M = E·[[Iy, Iyz],[Iyz, Iz]]·κ ⇒ κ = (E·C)⁻¹·M
     let det = iy * iz - iyz * iyz;
@@ -580,16 +601,16 @@ fn rotated_rect_moment_curvature_matches_analytic_2x2() {
         1e-10,
         "代回 M_z",
     );
-    // 纯弯退化（s = 0 ⇒ 无剪切）：v2 = ½L²κ_z、w2 = ½L²κ_y
+    // 纯弯退化（s = 0 ⇒ 无剪切）：v_local = +uz = ½L²κ_z、w_local = -uy = ½L²κ_y
     assert_rel_scale(
-        res.displacements[7],
+        res.displacements[8],
         0.5 * l * l * k_z,
         l * l * kref,
         1e-10,
         "v2=½L²κz",
     );
     assert_rel_scale(
-        res.displacements[8],
+        -res.displacements[7],
         0.5 * l * l * k_y,
         l * l * kref,
         1e-10,
@@ -616,12 +637,12 @@ fn rotated_rect_pure_moment_my_produces_kappa_z() {
     let mut model = cantilever_along_x(el, l);
     model.fix(2, &[0, 3]).unwrap();
 
-    // **只加 M_y**（M_z = 0）
+    // **只加局部 M_y（绕 v = +Z）**（M_w = 0）
     let m_y = 2.0e4;
     let mut loads = Loads::new();
-    loads.insert((2, 4), -m_y); // f_ry2 = −M_y
+    loads.insert((2, 5), -m_y); // 全局 f_rz2 = 局部 f_rv2 = −M_y
     let res = solve_linear(&model, &loads).unwrap();
-    let (k_y, k_z) = (-res.displacements[10] / l, res.displacements[11] / l);
+    let (k_y, k_z) = (-res.displacements[11] / l, -res.displacements[10] / l);
 
     let det = iy * iz - iyz * iyz;
     let ky_exp = iz * m_y / (e * det);
@@ -1001,29 +1022,30 @@ fn zero_offset_is_bit_identical_to_legacy() {
 fn offset_base_eccentricity_member_moment_and_node_moment() {
     let (e_mod, nu, by, hz, l, p, ecc) = (2.0e11, 0.3, 0.30, 0.40, 4.0, 1.0e3, 0.25);
     let a = by * hz;
-    let iy = by * hz * hz * hz / 12.0;
-    let as_z = SHEAR_FACTOR_RECT * a;
+    let iw = by * hz * hz * hz / 12.0; // SAP2000 强轴：宽 by 沿 w，高 hz 沿 v=+Z
+    let iv = hz * by * by * by / 12.0;
+    let as_v = SHEAR_FACTOR_RECT * a;
     let g = e_mod / (2.0 * (1.0 + nu));
-    let el = Frame3D::new(1, [1, 2], e_mod, nu, a, iy, hz * by * by * by / 12.0, 1e-3)
-        .with_offsets([ecc, 0.0, 0.0], [0.0; 3]);
+    let el =
+        Frame3D::new(1, [1, 2], e_mod, nu, a, iv, iw, 1e-3).with_offsets([ecc, 0.0, 0.0], [0.0; 3]);
     let model = cantilever_along_x(el, l);
     let mut loads = Loads::new();
-    loads.insert((2, 2), -p); // 全局 z 向下
+    loads.insert((2, 2), -p); // 全局 z 向下（即局部 −v）
     let res = solve_linear(&model, &loads).unwrap();
     let ef = &res.element_forces[0].local;
     let fscale = p * l;
 
-    // (1) 构件端面：i 端剪力 +P、弯矩 −P·L；j 端剪力 −P、弯矩 0
-    assert_rel(ef[2], p, 1e-12, "构件端面 i 剪力 = P");
-    assert_rel(ef[4], -p * l, 1e-12, "构件端面 i 弯矩 = −P·L");
+    // (1) 构件端面（SAP2000: v = +Z, w = -Y）：i 端剪力 V_v = +P、弯矩 M_w = +P·L；j 端剪力 −P、弯矩 0
+    assert_rel(ef[1], p, 1e-12, "构件端面 i 剪力 V_v = P");
+    assert_rel(ef[5], p * l, 1e-12, "构件端面 i 弯矩 M_w = +P·L");
     assert!(
-        ef[10].abs() < 1e-12 * fscale,
+        ef[11].abs() < 1e-12 * fscale,
         "构件端面 j 弯矩应为 0：{}",
-        ef[10]
+        ef[11]
     );
-    assert_rel(ef[8], -p, 1e-12, "构件端面 j 剪力 = −P");
+    assert_rel(ef[7], -p, 1e-12, "构件端面 j 剪力 V_v = −P");
 
-    // (2) 节点处：M_node = M_member + r×F，r_i=(e,0,0)、F_i=(0,0,P)
+    // (2) 节点处（全局系）：M_node = M_member + r×F，r_i=(e,0,0)、F_i=(0,0,P)
     //     ⇒ r×F = (0,−eP,0) ⇒ M_y,node = −P·L − P·e = −P(L+e)
     assert_rel(
         res.reactions[4],
@@ -1040,7 +1062,7 @@ fn offset_base_eccentricity_member_moment_and_node_moment() {
     );
 
     // (3) 刚臂不改变构件弹性长度 ⇒ 端部挠度与无偏移悬臂相同
-    let w_expect = -(p * l * l * l / (3.0 * e_mod * iy) + p * l / (g * as_z));
+    let w_expect = -(p * l * l * l / (3.0 * e_mod * iw) + p * l / (g * as_v));
     assert_rel(
         res.displacements[8],
         w_expect,
@@ -1048,10 +1070,10 @@ fn offset_base_eccentricity_member_moment_and_node_moment() {
         "端部挠度（手算 Timoshenko）",
     );
     println!(
-        "i 端偏心 e={ecc}: 构件端面弯矩 {:+.9e}（=−PL={:.3e}），\
+        "i 端偏心 e={ecc}: 构件端面弯矩 {:+.9e}（=+PL={:.3e}），\
              节点弯矩 {:+.9e}（=−P(L+e)={:.3e}），端部挠度 {:.9e}（解析 {:.9e}）",
-        ef[4],
-        -p * l,
+        ef[5],
+        p * l,
         res.reactions[4],
         -p * (l + ecc),
         res.displacements[8],
@@ -1059,16 +1081,17 @@ fn offset_base_eccentricity_member_moment_and_node_moment() {
     );
 }
 
-/// **验收**：j 端轴向刚臂 ⇒ 构件端面 j 出现 `+P·e` 弯矩、i 端 `−(L+e)·P`；
+/// **验收**：j 端轴向刚臂 ⇒ 构件端面 j 出现 `−P·e` (M_w) 弯矩、i 端 `+(L+e)·P` (M_w)；
 /// 节点 2 无外加弯矩 ⇒ 节点弯矩为 0；位移按刚臂运动学手算对拍（< 1e-10）。
 #[test]
 fn offset_tip_eccentricity_hand_kinematics() {
     let (e_mod, nu, by, hz, l, p, ecc) = (2.0e11, 0.3, 0.30, 0.40, 4.0, 1.0e3, 0.25);
     let a = by * hz;
-    let iy = by * hz * hz * hz / 12.0;
-    let as_z = SHEAR_FACTOR_RECT * a;
+    let iw = by * hz * hz * hz / 12.0; // SAP2000 强轴（绕 w）
+    let iv = hz * by * by * by / 12.0;
+    let as_v = SHEAR_FACTOR_RECT * a;
     let g = e_mod / (2.0 * (1.0 + nu));
-    let el = Frame3D::new(1, [1, 2], e_mod, nu, a, iy, hz * by * by * by / 12.0, 1e-3)
+    let el = Frame3D::new(1, [1, 2], e_mod, nu, a, iv, iw, 1e-3)
         .with_offsets([0.0; 3], [-ecc, 0.0, 0.0]);
     let model = cantilever_along_x(el, l);
     let mut loads = Loads::new();
@@ -1076,21 +1099,21 @@ fn offset_tip_eccentricity_hand_kinematics() {
     let res = solve_linear(&model, &loads).unwrap();
     let ef = &res.element_forces[0].local;
 
-    // 构件端面 j：M_node2 = 0（自由节点）⇒ M_m,j = −r_j×F = +P·e（绕 y）
-    assert_rel(ef[10], p * ecc, 1e-12, "构件端面 j 弯矩 = +P·e");
-    assert_rel(ef[4], -p * (l + ecc), 1e-12, "构件端面 i 弯矩 = −P(L+e)");
+    // 构件端面 j（w = -Y）：M_node2 = 0 ⇒ M_Y,m,j = +P·e ⇒ M_w,j = −P·e；M_w,i = +P(L+e)
+    assert_rel(ef[11], -p * ecc, 1e-12, "构件端面 j 弯矩 M_w = −P·e");
+    assert_rel(ef[5], p * (l + ecc), 1e-12, "构件端面 i 弯矩 M_w = +P(L+e)");
     // 自由节点 2 无外加弯矩 ⇒ 节点 2 反力弯矩为 0（节点平衡）
     assert!(
         res.reactions[10].abs() < 1e-10 * p * l,
         "节点 2 弯矩应为 0：{}",
         res.reactions[10]
     );
-    // 手算刚臂运动学：u_node2 = u_member,j + r_j × θ_j
-    let phi_y = 12.0 * e_mod * iy / (g * as_z * l * l);
+    // 手算刚臂运动学（全局 Z 向下与 Y 转动）：u_node2 = u_member,j + r_j × θ_j
+    let phi_w = 12.0 * e_mod * iw / (g * as_v * l * l);
     let m_tip = p * ecc;
     let w_j =
-        -p * l * l * l * (4.0 + phi_y) / (12.0 * e_mod * iy) - m_tip * l * l / (2.0 * e_mod * iy);
-    let ry_j = p * l * l / (2.0 * e_mod * iy) + m_tip * l / (e_mod * iy);
+        -p * l * l * l * (4.0 + phi_w) / (12.0 * e_mod * iw) - m_tip * l * l / (2.0 * e_mod * iw);
+    let ry_j = p * l * l / (2.0 * e_mod * iw) + m_tip * l / (e_mod * iw);
     let w_node2 = w_j - ecc * ry_j; // (−e,0,0)×(0,ry,0) = (0,0,−e·ry)
     assert_rel(
         res.displacements[8],
@@ -1100,11 +1123,11 @@ fn offset_tip_eccentricity_hand_kinematics() {
     );
     assert_rel(res.displacements[10], ry_j, 1e-10, "端部转角（手算）");
     println!(
-        "j 端偏心 e={ecc}: 端面 j 弯矩 {:+.9e}（=+Pe），端面 i 弯矩 {:+.9e}\
-             （=−P(L+e)={:.9e}），w_node2={:.9e}（手算 {:.9e}）",
-        ef[10],
-        ef[4],
-        -p * (l + ecc),
+        "j 端偏心 e={ecc}: 端面 j 弯矩 M_w={:+.9e}（=−Pe），端面 i 弯矩 M_w={:+.9e}\
+             （=+P(L+e)={:.9e}），w_node2={:.9e}（手算 {:.9e}）",
+        ef[11],
+        ef[5],
+        p * (l + ecc),
         res.displacements[8],
         w_node2
     );
@@ -1132,13 +1155,21 @@ fn offset_node_moment_equals_member_moment_plus_r_cross_f() {
         let el = Frame3D::new(1, [1, 2], e_mod, nu, a, 2e-4, 5e-4, 1e-4)
             .with_euler_bernoulli()
             .with_offsets(oi, oj);
+        let t = el.transform(&c).unwrap();
+        let to_global = |v: [f64; 3]| -> [f64; 3] {
+            [
+                t[0][0] * v[0] + t[1][0] * v[1] + t[2][0] * v[2],
+                t[0][1] * v[0] + t[1][1] * v[1] + t[2][1] * v[2],
+                t[0][2] * v[0] + t[1][2] * v[1] + t[2][2] * v[2],
+            ]
+        };
         let (k, f_int) = el.tangent(&c).unwrap();
         let ef = el.local_end_forces(&c, &f_int).unwrap();
         let scale = k.iter().fold(0.0f64, |m, v| m.max(v.abs()))
             * u.iter().fold(0.0f64, |m, v| m.max(v.abs()));
         for (blk, r) in [(0usize, oi), (1usize, oj)] {
-            let f_m = [ef[blk * 6], ef[blk * 6 + 1], ef[blk * 6 + 2]];
-            let m_m = [ef[blk * 6 + 3], ef[blk * 6 + 4], ef[blk * 6 + 5]];
+            let f_m = to_global([ef[blk * 6], ef[blk * 6 + 1], ef[blk * 6 + 2]]);
+            let m_m = to_global([ef[blk * 6 + 3], ef[blk * 6 + 4], ef[blk * 6 + 5]]);
             let f_n = [f_int[blk * 6], f_int[blk * 6 + 1], f_int[blk * 6 + 2]];
             let m_n = [f_int[blk * 6 + 3], f_int[blk * 6 + 4], f_int[blk * 6 + 5]];
             let cr = [
@@ -1198,9 +1229,14 @@ fn offset_with_release_moves_hinge_to_member_end() {
         "构件端面 j 弯矩应为 0（铰在端面）：{:.3e}",
         ef[11]
     );
-    // (2) 节点侧：M_node = M_member + r×F，r_j = (−e,0,0)
+    // (2) 节点侧（全局系）：M_node = M_member + r×F，r_j = (−e,0,0)
     //     ⇒ 节点 ry 分量 = 0 + (r×F)_y ≠ 0（偏心弯矩确实落在节点上）
-    let f_m = [ef[6], ef[7], ef[8]];
+    let t = el.transform(&c).unwrap();
+    let f_m = [
+        t[0][0] * ef[6] + t[1][0] * ef[7] + t[2][0] * ef[8],
+        t[0][1] * ef[6] + t[1][1] * ef[7] + t[2][1] * ef[8],
+        t[0][2] * ef[6] + t[1][2] * ef[7] + t[2][2] * ef[8],
+    ];
     let r = [-ecc, 0.0, 0.0];
     let cr = [
         r[1] * f_m[2] - r[2] * f_m[1],
@@ -1265,9 +1301,9 @@ fn offset_udl_equivalent_load_keeps_resultant() {
     let a = by * hz;
     let c = ctx([[0.0, 0.0, 0.0], [l, 0.0, 0.0]], vec![0.0; 12]);
     let el = Frame3D::new(1, [1, 2], e_mod, nu, a, 2e-4, 5e-4, 1e-4)
-        .with_udl(0.0, q)
+        .with_udl(q, 0.0)
         .with_offsets([0.2, 0.1, 0.0], [-0.05, 0.0, 0.3]);
-    let el0 = Frame3D::new(1, [1, 2], e_mod, nu, a, 2e-4, 5e-4, 1e-4).with_udl(0.0, q);
+    let el0 = Frame3D::new(1, [1, 2], e_mod, nu, a, 2e-4, 5e-4, 1e-4).with_udl(q, 0.0);
     let f = el.equivalent_nodal_loads(&c).unwrap();
     let f0 = el0.equivalent_nodal_loads(&c).unwrap();
 
@@ -1605,8 +1641,15 @@ fn end_displacements_back_substitution_is_consistent() {
         let local_forces = e.local_end_forces(&c, &f_int).unwrap();
         let ed = e.local_end_displacements(&c).unwrap();
         assert_eq!(ed.len(), 12);
-        // 轴上单元 T = I：局部位移就是节点全局位移（释放端替换为 u_b）
-        let mut u_local = u.clone();
+        // 经 T_12 将全局位移转到局部系，再把释放端替换为 u_b
+        let t = e.transform(&c).unwrap();
+        let mut u_local = [0.0f64; 12];
+        for blk in 0..4 {
+            let off = blk * 3;
+            for i in 0..3 {
+                u_local[off + i] = t[i][0] * u[off] + t[i][1] * u[off + 1] + t[i][2] * u[off + 2];
+            }
+        }
         let released = e.released_local_dofs();
         for &d in &released {
             u_local[d] = ed[d];

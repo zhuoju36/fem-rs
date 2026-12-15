@@ -294,9 +294,9 @@ fn staged_element_forces_expose_fixed_end_moment() {
         .find(|f| f.element_id == 1)
         .unwrap()
         .local;
-    // 线性 Frame3D 端力是**局部** 12 元组：[N,Vy,Vz,T,My,Mz]×2；
-    // 竖向荷载（全局 −z）在局部 y 弯曲平面，端弯矩在 ry（索引 4）。
-    assert_close(f1[4].abs(), p * 4.0, 1e-9, "固定端弯矩 M = P·L");
+    // 线性 Frame3D 端力是 SAP2000 局部 12 元组：[N,Vv,Vw,T,Mv,Mw]×2；
+    // 竖向荷载（全局 −Z = 局部 −v）绕局部 w 弯曲，端弯矩在 rw（索引 5）。
+    assert_close(f1[5].abs(), p * 4.0, 1e-9, "固定端弯矩 M = P·L");
     // 与一次性分析逐位一致
     let one = solve_static_nonlinear(&m, &loads, &equivalent_nonlinear_options(&opts())).unwrap();
     let fo = &one
