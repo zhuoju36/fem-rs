@@ -169,8 +169,8 @@ const buildPortal = (plastic, myBeam, myCol) => {
     ]) {
       m.addFrame3DPlastic(id, n1, n2, E, A, IY, IZ, JJ, NU, 1e12, myCol, 1e12, 1e12, 0.02);
     }
-    // 梁：局部 y 为平面内弯曲 ⇒ my；两端都给容量
-    m.addFrame3DPlastic(3, 3, 4, E, A, IY, IZ, JJ, NU, myBeam, 1e12, myBeam, 1e12, 0.02);
+    // 梁：SAP2000 水平梁 w = -Y，X-Z 平面内弯曲 = 局部 w（mz）；两端都给容量
+    m.addFrame3DPlastic(3, 3, 4, E, A, IY, IZ, JJ, NU, 1e12, myBeam, 1e12, myBeam, 0.02);
   } else {
     addFrame3DLinear(m, 1, 1, 3);
     addFrame3DLinear(m, 2, 2, 4);
@@ -188,7 +188,7 @@ cal.prescribeNode(3, 0, 0.06);
 cal.prescribeNode(4, 0, 0.06);
 const rCal = cal.solveStatic();
 const mColBaseEl = Math.abs(elementForce(rCal, 1)[5]);
-const mBeamEl = Math.abs(elementForce(rCal, 3)[4]);
+const mBeamEl = Math.abs(elementForce(rCal, 3)[5]);
 const myCol = 0.7 * mColBaseEl;
 const myBeam = 0.7 * mBeamEl;
 
@@ -207,8 +207,8 @@ const myBeam = 0.7 * mBeamEl;
     ["柱1 柱顶(j)", Math.abs(elementForce(r, 1)[11]) / 1e12],
     ["柱2 柱底(i)", Math.abs(elementForce(r, 2)[5]) / myCol],
     ["柱2 柱顶(j)", Math.abs(elementForce(r, 2)[11]) / 1e12],
-    ["梁 左端(i)", Math.abs(elementForce(r, 3)[4]) / myBeam],
-    ["梁 右端(j)", Math.abs(elementForce(r, 3)[10]) / myBeam],
+    ["梁 左端(i)", Math.abs(elementForce(r, 3)[5]) / myBeam],
+    ["梁 右端(j)", Math.abs(elementForce(r, 3)[11]) / myBeam],
   ];
   for (const [name, ratio] of rows) {
     console.log(`      ${name}: |M|/My = ${ratio.toFixed(4)}`);

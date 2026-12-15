@@ -101,22 +101,23 @@ const INF = Number.POSITIVE_INFINITY;
   const disp = Array.from(r.displacements);
   const reac = Array.from(r.reactions);
 
-  checkRel("3D 三角形：A 反力 q0L/6（1:2 小端）", reac[1], (Q0 * L) / 6, 1e-9);
-  checkRel("3D 三角形：B 反力 q0L/3（1:2 大端）", reac[13], (Q0 * L) / 3, 1e-9);
+  // SAP2000 +X 单元：setFrameLoad(..., "y", ...) 沿局部 v = +Z
+  checkRel("3D 三角形：A 反力 q0L/6（1:2 小端）", reac[2], (Q0 * L) / 6, 1e-9);
+  checkRel("3D 三角形：B 反力 q0L/3（1:2 大端）", reac[14], (Q0 * L) / 3, 1e-9);
   checkRel(
     "3D 三角形：总反力 = q0L/2",
-    reac[1] + reac[13],
+    reac[2] + reac[14],
     (Q0 * L) / 2,
     1e-12,
   );
   checkRel(
     "3D 三角形：跨中挠度 5q0L⁴/(768EI)",
-    disp[7],
+    disp[8],
     (-5 * Q0 * L ** 4) / (768 * E * I),
     1e-9,
   );
 
-  // 单元 1 右端 = 跨中：局部 rz2 = index 11，M_R = +local[11]
+  // 单元 1 右端 = 跨中：局部 rw2 = index 11，M_w = +local[11]
   const f1 = elementForce(r, 1);
   checkRel(
     "3D 三角形：跨中弯矩 q0L²/16",

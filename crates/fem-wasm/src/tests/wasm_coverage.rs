@@ -411,7 +411,7 @@ mod wasm_coverage_tests {
         mf.add_node(1, 0.0, 0.0, 0.0).unwrap();
         mf.add_node(2, 4.0, 0.0, 0.0).unwrap();
         mf.add_frame3d(
-            1, 1, 2, e, 0.01, 2e-4, 1e-4, 1e-4, false, false, None, None, None, None, None, None,
+            1, 1, 2, e, 0.01, 1e-4, 2e-4, 1e-4, false, false, None, None, None, None, None, None,
             None, None, None, None, None, None, None, None, None,
         )
         .unwrap();

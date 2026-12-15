@@ -790,12 +790,13 @@ fn frame3d_iyz_couples_bending_through_wasm_api() {
     .unwrap();
     m.fix_node(1, &[0, 1, 2, 3, 4, 5]).unwrap();
     m.fix_node(2, &[0, 3]).unwrap();
-    m.add_load(2, 4, -2.0e4).unwrap(); // f_ry2 = −M_y，M_z = 0
+    m.add_load(2, 5, -2.0e4).unwrap(); // 全局 rz = 局部 +rv2 = −M_v，M_w = 0
     let r = m.solve_static().unwrap();
     let u = r.displacements().to_vec();
-    // κ_y = −ry2/L、κ_z = rz2/L；纯 M_y 下 κ_z = −Iyz·κ_y/Iz
-    let ky = -u[10] / l;
-    let kz = u[11] / l;
+    // SAP2000 +X 悬臂：u=+X, v=+Z, w=-Y ⇒ κ_y(κ_v) = −rv2/L = −rz2/L，κ_z(κ_w) = rw2/L = −ry2/L；
+    // 纯 M_v 下 κ_z = −Iyz·κ_y/Iz
+    let ky = -u[11] / l;
+    let kz = -u[10] / l;
     let expect = -iyz * ky / iz;
     assert!(
         (kz - expect).abs() / expect.abs() < 1e-10,
@@ -811,8 +812,8 @@ fn frame3d_iyz_couples_bending_through_wasm_api() {
 fn frame3d_offset_end_force_via_wasm_api() {
     let (e, _nu, by, hz, l, p, ecc) = (2.0e11, 0.3, 0.30, 0.40, 4.0, 1.0e3, 0.25);
     let a = by * hz;
-    let iy = by * hz * hz * hz / 12.0;
-    let iz = hz * by * by * by / 12.0;
+    let iy = hz * by * by * by / 12.0; // SAP2000：v = +Z(高 hz)，绕 v 弱轴 Iv = h·b³/12
+    let iz = by * hz * hz * hz / 12.0; // SAP2000：w = -Y(宽 by)，绕 w 强轴 Iw = b·h³/12
     let mut m = FemModel::new(6);
     m.add_node(1, 0.0, 0.0, 0.0).unwrap();
     m.add_node(2, l, 0.0, 0.0).unwrap();
@@ -849,11 +850,11 @@ fn frame3d_offset_end_force_via_wasm_api() {
     let r = m.solve_static().unwrap();
     let ef = r.element_forces().to_vec();
     let re = r.reactions().to_vec();
-    // 构件端面（局部 12 元组）：i 端弯矩 = −P·L
+    // 构件端面（SAP2000: w = -Y ⇒ rw 弯矩 +P·L）：ef[5] = +P·L
     assert!(
-        (ef[4] + p * l).abs() / (p * l) < 1e-12,
-        "构件端面弯矩应为 −P·L：{}",
-        ef[4]
+        (ef[5] - p * l).abs() / (p * l) < 1e-12,
+        "构件端面弯矩 M_w 应为 +P·L：{}",
+        ef[5]
     );
     // 节点 i 弯矩 = −P(L+e)
     assert!(
@@ -1400,7 +1401,7 @@ fn frame3d_release_bits_wasm_runtime() {
     let mut m = FemModel::new(6);
     m.add_node(1, 0.0, 0.0, 0.0).unwrap();
     m.add_node(2, l, 0.0, 0.0).unwrap();
-    // j 端只释放 bend_y（0x10）
+    // j 端释放 bend_z（0x20，SAP2000 +X 悬臂下 -Z=-v 绕 w 弯曲）
     m.add_frame3d(
         1,
         1,
@@ -1426,14 +1427,14 @@ fn frame3d_release_bits_wasm_runtime() {
         None,
         None,
         None,
-        Some(0x10),
+        Some(0x20),
     )
     .unwrap();
     m.fix_node(1, &[0, 1, 2, 3, 4, 5]).unwrap();
     m.add_load(2, 2, -p).unwrap();
     let r = m.solve_static().unwrap();
     let u = r.displacements().to_vec();
-    let expect = -(p * l * l * l / (3.0 * e * iy) + p * l / (g * as_z));
+    let expect = -(p * l * l * l / (3.0 * e * iz) + p * l / (g * as_z));
     let got = u[8];
     assert!(
         (got - expect).abs() / expect.abs() < 1e-9,
@@ -1441,7 +1442,7 @@ fn frame3d_release_bits_wasm_runtime() {
     );
     let ed = r.element_end_displacements().to_vec();
     assert_eq!(ed.len(), 12);
-    assert!(ed[10].abs() > 1e-9, "释放端 ry2 端位移应非零：{}", ed[10]);
+    assert!(ed[11].abs() > 1e-9, "释放端 rw2 端位移应非零：{}", ed[11]);
     assert_eq!(
         r.element_end_displacement_offsets().to_vec(),
         vec![0u32, 12],

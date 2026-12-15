@@ -71,13 +71,13 @@ const BETA = (30 * Math.PI) / 180;
     m.addFrame3D(1, 1, 2, E, A, iy, iz, 1e-3, false, false, null, null, null, NU, null, null, iyz)
   );
   m.fixNode(2, [0, 3]);
-  m.addLoad(2, 4, -2e4); // f_ry2 = −M_y
+  m.addLoad(2, 5, -2e4); // 全局 rz = 局部 rv2 = −M_v
   const r = m.solveStatic();
   const u = r.displacements;
-  // κ_y = −ry2/L、κ_z = rz2/L；纯 M_y ⇒ κ_z = −Iyz·κ_y/Iz
-  const ky = -u[10] / L;
-  const kz = u[11] / L;
-  check("A1 纯 M_y 引起的 κ_z（耦合）", kz, (-iyz * ky) / iz, 1e-10);
+  // SAP2000 +X 悬臂：κ_y(κ_v) = −rz2/L、κ_z(κ_w) = −ry2/L；纯 M_v ⇒ κ_z = −Iyz·κ_y/Iz
+  const ky = -u[11] / L;
+  const kz = -u[10] / L;
+  check("A1 纯 M_y(M_v) 引起的 κ_z（耦合）", kz, (-iyz * ky) / iz, 1e-10);
   checkTrue(
     "A2 耦合量级 κ_z/κ_y ≈ 0.4",
     Math.abs(kz / ky) > 0.1,
@@ -88,16 +88,16 @@ const BETA = (30 * Math.PI) / 180;
     m.addFrame3D(1, 1, 2, E, A, iy, iz, 1e-3, false, false, null, null, null, NU, null, null, iyz)
   );
   m2.fixNode(2, [0, 3]);
-  m2.addLoad(2, 4, 2e4);
-  m2.addLoad(2, 5, -3e4);
+  m2.addLoad(2, 5, 2e4);
+  m2.addLoad(2, 4, 3e4); // 全局 f_ry = +3e4 ⇒ 局部 f_rw = -3e4
   const r2 = m2.solveStatic();
   const det = iy * iz - iyz * iyz;
-  const My = -2e4; // M_y = −f_ry
-  const Mz = -3e4;
+  const My = -2e4; // M_v = −f_rv
+  const Mz = -3e4; // M_w = f_rw = -f_ry
   const kyExp = (iz * My - iyz * Mz) / (E * det);
   const kzExp = (-iyz * My + iy * Mz) / (E * det);
-  check("A3 κ_y 对拍 2×2 解析系统", -r2.displacements[10] / L, kyExp, 1e-10);
-  check("A4 κ_z 对拍 2×2 解析系统", r2.displacements[11] / L, kzExp, 1e-10);
+  check("A3 κ_y 对拍 2×2 解析系统", -r2.displacements[11] / L, kyExp, 1e-10);
+  check("A4 κ_z 对拍 2×2 解析系统", -r2.displacements[10] / L, kzExp, 1e-10);
 }
 
 // ------------------------------------------------- B. Iyz = 0 逐位不变
@@ -127,12 +127,12 @@ const BETA = (30 * Math.PI) / 180;
 // -------------------------------------------------------- C. 刚臂偏移
 const P = 1e3;
 const ECC = 0.25;
-const IY = (BY * HZ ** 3) / 12;
-const IZ = (HZ * BY ** 3) / 12;
+const IW = (BY * HZ ** 3) / 12; // SAP2000 强轴：绕 w = -Y (iz)
+const IV = (HZ * BY ** 3) / 12; // SAP2000 弱轴：绕 v = +Z (iy)
 {
   const m = cantilever(6, L, (m) =>
     m.addFrame3D(
-      1, 1, 2, E, A, IY, IZ, 1e-3, false, false, null, null, null, NU, null, null, null,
+      1, 1, 2, E, A, IV, IW, 1e-3, false, false, null, null, null, NU, null, null, null,
       ECC, 0, 0 // oi = (e,0,0)，j 端无偏移
     )
   );
@@ -140,39 +140,35 @@ const IZ = (HZ * BY ** 3) / 12;
   const r = m.solveStatic();
   const ef = r.elementForces;
   const re = r.reactions;
-  check("C1 构件端面 i 弯矩 = −P·L", ef[4], -P * L, 1e-12);
-  checkTrue("C2 构件端面 j 弯矩 = 0", Math.abs(ef[10]) < 1e-12 * P * L, `ef[10]=${ef[10].toExponential(3)}`);
+  check("C1 构件端面 i 弯矩 M_w = +P·L", ef[5], P * L, 1e-12);
+  checkTrue("C2 构件端面 j 弯矩 = 0", Math.abs(ef[11]) < 1e-12 * P * L, `ef[11]=${ef[11].toExponential(3)}`);
   check("C3 节点 i 弯矩 = −P(L+e)", re[4], -P * (L + ECC), 1e-12);
   check("C4 附加节点弯矩 = −P·e", re[4] - -P * L, -P * ECC, 1e-12);
   // 端部挠度 = 无偏移悬臂的 Timoshenko 解（刚臂不改变构件长度）
   const G = E / (2 * (1 + NU));
   const AS = (5 / 6) * A;
-  const phi = (12 * E * IY) / (G * AS * L * L);
-  const w = (-P * L ** 3 * (4 + phi)) / (12 * E * IY);
+  const phi = (12 * E * IW) / (G * AS * L * L);
+  const w = (-P * L ** 3 * (4 + phi)) / (12 * E * IW);
   check("C5 端部挠度 = 悬臂 Timoshenko 解", r.displacements[8], w, 1e-12);
 }
 
 // ---------------------------------------------- D. 端部铰 + 偏心
 {
-  // 单元：j 端铰（释放两向弯矩）+ j 端轴向刚臂 r_j = (−e,0,0)。
-  // 节点 2 完全自由（只施加平动荷载；被释放的转动自由度不进入方程组）。
-  // 释放作用在**构件端面** ⇒ 构件端面弯矩为 0；刚臂仍把位移按 u_n = u_m + r×θ
-  // 搬回节点，所以节点位移里能看到 −e·θ_j 这一项。
   const G = E / (2 * (1 + NU));
   const AS = (5 / 6) * A;
-  const phi = (12 * E * IY) / (G * AS * L * L);
+  const phi = (12 * E * IW) / (G * AS * L * L);
   const m = cantilever(6, L, (m) =>
     m.addFrame3D(
-      1, 1, 2, E, A, IY, IZ, 1e-3, false, true, null, null, null, NU, null, null, null,
+      1, 1, 2, E, A, IV, IW, 1e-3, false, true, null, null, null, NU, null, null, null,
       null, null, null, -ECC, 0, 0
     )
   );
   m.addLoad(2, 2, -P);
   const r = m.solveStatic();
   const ef = r.elementForces;
-  checkTrue("D1 铰在构件端面 ⇒ 端面 j 弯矩 = 0", Math.abs(ef[10]) < 1e-12 * P * L, `ef[10]=${ef[10].toExponential(3)}`);
+  checkTrue("D1 铰在构件端面 ⇒ 端面 j 弯矩 = 0", Math.abs(ef[11]) < 1e-12 * P * L, `ef[11]=${ef[11].toExponential(3)}`);
   // 端面 j 无弯矩 ⇒ 构件 = 悬臂 + 端部剪力：w_j = −PL³(4+φ)/(12EI)
-  const w_j = (-P * L ** 3 * (4 + phi)) / (12 * E * IY);
+  const w_j = (-P * L ** 3 * (4 + phi)) / (12 * E * IW);
   // ⚠️ 模型层对"端部释放"自由度的既有处理是**剔除**（该节点转动不进方程组，
   //    解出的值为 0）⇒ 铰端刚臂只保留平动传递 u_m = u_n，转动耦合 θ×r 不参与。
   //    这里如实断言这一已知行为（大偏心 + 铰请拆节点建模）。
@@ -186,7 +182,7 @@ const IZ = (HZ * BY ** 3) / 12;
   const rho = 7850;
   const g = 9.81;
   const m = cantilever(6, L, (m) =>
-    m.addFrame3D(1, 1, 2, E, A, IY, IZ, 1e-3, false, false, null, null, rho, NU, null, null, null,
+    m.addFrame3D(1, 1, 2, E, A, IV, IW, 1e-3, false, false, null, null, rho, NU, null, null, null,
       0, 0.2, 0.25, 0, -0.1, 0.15)
   );
   const r = m.solveStaticWithGravity(g);

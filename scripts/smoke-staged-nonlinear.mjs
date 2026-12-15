@@ -174,9 +174,10 @@ const W = 1e4; // 10 kN/m
   for (let k = 0; k < 3; k++) {
     const row = rs.displacements.slice(k * n, (k + 1) * n);
     const reac = rs.reactions.slice(k * n, (k + 1) * n);
-    const tipIdx = (tipNode[k] - 1) * 6 + 1;
+    // SAP2000 +X 悬臂：comp=1 (-v) 为全局 Z(2)，绕局部 w = -Y ⇒ 全局 ry(4)
+    const tipIdx = (tipNode[k] - 1) * 6 + 2;
     checkRel(`2. 阶段 ${k + 1} 端点挠度`, row[tipIdx], tip(Ls[k]), 1e-9);
-    checkRel(`2. 阶段 ${k + 1} 固定端弯矩`, Math.abs(reac[5]), moment(Ls[k]), 1e-9);
+    checkRel(`2. 阶段 ${k + 1} 固定端弯矩`, Math.abs(reac[4]), moment(Ls[k]), 1e-9);
   }
   ok(
     "2. 激活单元分阶段",
@@ -299,12 +300,12 @@ function twoStory(corotational, staged) {
   st.fixNode(1, [0, 1, 2, 3, 4, 5]);
   st.beginStage(0);
   st.addFrame3DPlastic(1, 1, 2, E, A, 1e-4, 1e-4, 1e-4, 0.3, 0, 1.2e5, 0, 1.2e5, 0.02);
-  st.addLoad(2, 1, -50000);
+  st.addLoad(2, 2, -50000);
   st.beginStage(0); // 同一构件继续加载（**不重加单元**：建模器按出生阶段自动带入）
-  st.addLoad(2, 1, -25000);
+  st.addLoad(2, 2, -25000);
   const r = st.solve(60, 1e-10, 4);
   const n = r.dofs;
-  const tipIdx = 6 + 1; // 结点 2（位置 1）分量 1（y）
+  const tipIdx = 6 + 2; // 结点 2（位置 1）全局 Z（局部 v）
   const tip1 = r.displacements[tipIdx]; // 阶段 1（0 基）
   const tip2 = r.displacements[n + tipIdx]; // 阶段 2
   ok("5. 塑性：两个阶段都收敛", r.converged && r.iterations[0] > 0 && r.iterations[1] > 0);

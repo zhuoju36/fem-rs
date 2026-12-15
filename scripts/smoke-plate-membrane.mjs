@@ -138,19 +138,19 @@ function buildMembrane(density = 0.0, rot = null) {
   return m;
 }
 
-// 旋转矩阵（行 = 局部轴）：法向 (1,1,1)/√3
+// SAP2000 局部轴旋转矩阵（行 = u, v, w）：法向 w = (1,1,1)/√3，v = normalize(Z - (Z·w)w)，u = v × w
 function inclinedBasis() {
   const s = 1 / Math.sqrt(3);
   const e3 = [s, s, s];
-  const x = [1, 0, 0];
-  const d = x[0] * e3[0] + x[1] * e3[1] + x[2] * e3[2];
-  let e1 = [x[0] - d * e3[0], x[1] - d * e3[1], x[2] - d * e3[2]];
-  const l = Math.hypot(...e1);
-  e1 = e1.map((v) => v / l);
-  const e2 = [
-    e3[1] * e1[2] - e3[2] * e1[1],
-    e3[2] * e1[0] - e3[0] * e1[2],
-    e3[0] * e1[1] - e3[1] * e1[0],
+  const z = [0, 0, 1];
+  const d = z[0] * e3[0] + z[1] * e3[1] + z[2] * e3[2];
+  let e2 = [z[0] - d * e3[0], z[1] - d * e3[1], z[2] - d * e3[2]];
+  const l = Math.hypot(...e2);
+  e2 = e2.map((v) => v / l);
+  const e1 = [
+    e2[1] * e3[2] - e2[2] * e3[1],
+    e2[2] * e3[0] - e2[0] * e3[2],
+    e2[0] * e3[1] - e2[1] * e3[0],
   ];
   return [...e1, ...e2, ...e3];
 }

@@ -71,19 +71,19 @@ const hashBits = (arr) => {
 const E = 200e9;
 const nu = 0.3;
 
-/** 旋转矩阵（行 = 局部轴）：法向 (1,1,1)/√3。 */
+/** SAP2000 局部轴旋转矩阵（行 = u, v, w）：法向 w = (1,1,1)/√3。 */
 function inclinedBasis() {
   const s = 1 / Math.sqrt(3);
   const e3 = [s, s, s];
-  const x = [1, 0, 0];
-  const d = x[0] * e3[0] + x[1] * e3[1] + x[2] * e3[2];
-  let e1 = [x[0] - d * e3[0], x[1] - d * e3[1], x[2] - d * e3[2]];
-  const l = Math.hypot(...e1);
-  e1 = e1.map((v) => v / l);
-  const e2 = [
-    e3[1] * e1[2] - e3[2] * e1[1],
-    e3[2] * e1[0] - e3[0] * e1[2],
-    e3[0] * e1[1] - e3[1] * e1[0],
+  const z = [0, 0, 1];
+  const d = z[0] * e3[0] + z[1] * e3[1] + z[2] * e3[2];
+  let e2 = [z[0] - d * e3[0], z[1] - d * e3[1], z[2] - d * e3[2]];
+  const l = Math.hypot(...e2);
+  e2 = e2.map((v) => v / l);
+  const e1 = [
+    e2[1] * e3[2] - e2[2] * e3[1],
+    e2[2] * e3[0] - e2[0] * e3[2],
+    e2[0] * e3[1] - e2[1] * e3[0],
   ];
   return [...e1, ...e2, ...e3];
 }
@@ -160,16 +160,16 @@ function localDisp(r, node, rot) {
 // ======================================================================
 function legacyProbe() {
   const BASELINE_BITS = {
-    shell3_u: "179a8163",
-    shell3_r: "aa854542",
+    shell3_u: "b95618e3",
+    shell3_r: "1abefd6c",
     plate4_u: "882ba4ed",
     plate4_r: "16430ad0",
     membrane4_u: "28ff77bd",
     membrane4_r: "f4d723ed",
-    inclined_plate4_u: "e9682869",
-    inclined_plate4_auto: "f01808df",
-    inclined_plate4_modal_f: "8dbdd060",
-    inclined_plate4_modal_e: "3917eb62",
+    inclined_plate4_u: "9683c05f",
+    inclined_plate4_auto: "4cd0133f",
+    inclined_plate4_modal_f: "b4cf8434",
+    inclined_plate4_modal_e: "759babef",
   };
   const actual = {};
   // ---- shell3：4×4 三角网格简支方板 + 一致节点力 ----

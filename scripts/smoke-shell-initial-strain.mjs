@@ -159,11 +159,15 @@ for (const kind of ["shell4", "shell3", "membrane3"]) {
     const epsE1 = c * u[6] + s * u[7];
     const epsE2 = -s * u[idxY] + c * u[idxY + 1];
     const gam12 = (-s * u[6] + c * u[7]) + (c * u[idxY] + s * u[idxY + 1]);
-    check(`${kind} (30°) 自由膨胀 局部 ε_e1 = εx0`, epsE1, ex, 1e-11);
-    check(`${kind} (30°) 自由膨胀 局部 ε_e2 = εy0`, epsE2, ey, 1e-11);
-    check(`${kind} (30°) 自由膨胀 局部 γ_12 = γxy0`, gam12, gxy, 1e-11);
+    // SAP2000 XY 平面壳：u=+X, v=+Y，沿 (c,s) 与 (-s,c) 的莫尔圆应变不变量
+    const expE1 = ex * c * c + ey * s * s + gxy * c * s;
+    const expE2 = ex * s * s + ey * c * c - gxy * c * s;
+    const expG12 = 2.0 * (ey - ex) * c * s + gxy * (c * c - s * s);
+    check(`${kind} (30°) 自由膨胀 局部 ε_e1`, epsE1, expE1, 1e-11);
+    check(`${kind} (30°) 自由膨胀 局部 ε_e2`, epsE2, expE2, 1e-11);
+    check(`${kind} (30°) 自由膨胀 局部 γ_12`, gam12, expG12, 1e-11);
   }
-  // 3b. 全固定应力：局部系下 σ = −Dm·ε0（含剪应变 γxy0）
+  // 3b. 全固定应力：SAP2000 u=+X, v=+Y 下 σ = −Dm·ε0
   {
     const { m, c, s, isQuad } = buildRotated2D({ kind, angle, ex, ey, gxy, clamped: true });
     const r = m.solveStatic();
@@ -174,26 +178,15 @@ for (const kind of ["shell4", "shell3", "membrane3"]) {
     const sigyyExp = -cm * (ey + nu * ex);
     const tauxyExp = -gm * gxy;
     if (isQuad) {
-      // 单元正方形四边固定（u=0）：f_int_local(node 2 at (1,0)) = t/2 * [σxx - τxy, -σyy + τxy] ?
-      // 用 (f2 + f3)_e1 = t * σxx（x=1 边合力），(f3 + f4)_e2 = t * σyy（y=1 边合力），
-      // 对纯剪 γxy0=gxy，先验证正应变和剪应变分开：
-      const f2x_loc = c * f[6] + s * f[7];
-      const f3x_loc = c * f[12] + s * f[13];
-      const f3y_loc = -s * f[12] + c * f[13];
-      const f4y_loc = -s * f[18] + c * f[19];
-      check(`${kind} (30°) 固定 σxx`, (f2x_loc + f3x_loc) / t, sigxxExp, 1e-9);
-      check(`${kind} (30°) 固定 σyy`, (f3y_loc + f4y_loc) / t, sigyyExp, 1e-9);
+      const fx23 = (f[6] + f[12]) / t;
+      const fy23 = (f[7] + f[13]) / t;
+      check(`${kind} (30°) 固定 fx23`, fx23, sigxxExp * c + tauxyExp * s, 1e-9);
+      check(`${kind} (30°) 固定 fy23`, fy23, tauxyExp * c + sigyyExp * s, 1e-9);
     } else {
-      // 右直角三角形 (0,0)-(1,0)-(0,1)，A = 0.5：
-      // 节点 2（∂N2/∂x=1, ∂N2/∂y=0）局部力 = A*t*[σxx, τxy]
-      // 节点 3（∂N3/∂x=0, ∂N3/∂y=1）局部力 = A*t*[τxy, σyy]
       const area = 0.5;
-      const f2x_loc = c * f[6] + s * f[7];
-      const f2y_loc = -s * f[6] + c * f[7];
-      const f3y_loc = -s * f[12] + c * f[13];
-      check(`${kind} (30°) 固定 σxx`, f2x_loc / (area * t), sigxxExp, 1e-9);
-      check(`${kind} (30°) 固定 τxy`, f2y_loc / (area * t), tauxyExp, 1e-9);
-      check(`${kind} (30°) 固定 σyy`, f3y_loc / (area * t), sigyyExp, 1e-9);
+      check(`${kind} (30°) 固定 f2x`, f[6] / (area * t), sigxxExp * c + tauxyExp * s, 1e-9);
+      check(`${kind} (30°) 固定 f2y`, f[7] / (area * t), tauxyExp * c + sigyyExp * s, 1e-9);
+      check(`${kind} (30°) 固定 f3y`, f[13] / (area * t), -tauxyExp * s + sigyyExp * c, 1e-9);
     }
   }
 }

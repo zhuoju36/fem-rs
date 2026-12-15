@@ -109,7 +109,8 @@ function propped({ a, iy, iz, j, depth, dtg, fixJ = [0, 1, 2] }) {
   const m = new FemModel(6);
   m.addNode(1, 0, 0, 0);
   m.addNode(2, L, 0, 0);
-  m.addFrame3D(1, 1, 2, E, a, iy, iz, j, false, false);
+  // SAP2000 局部系：梯度沿 +v，对应绕 w 的强轴惯性矩为 iz
+  m.addFrame3D(1, 1, 2, E, a, iz, iy, j, false, false);
   if (depth !== null && depth !== undefined) m.setFrameSectionDepth(1, depth);
   m.setElementTemperature(1, 0.0, dtg, ALPHA);
   m.fixNode(1, [0, 1, 2, 3, 4, 5]);
@@ -183,12 +184,12 @@ function cantilever({ a, iy, iz, j, depth, dtg }) {
 
   // 不传 h 时的错误比例（证明入口不是空操作）
   const noApi = propped({ a: HA, iy: HIY, iz: 1.5e-5, j: 2e-4, depth: null, dtg: DT_G });
-  const ratio = elementForce(newApi, 1)[4] / elementForce(noApi, 1)[4];
+  const ratio = elementForce(newApi, 1)[5] / elementForce(noApi, 1)[5];
   checkRel("H 型钢：不传 h 时端弯矩按 h_eq/h_real 偏大", ratio, H_EQ / HH, 1e-12);
 }
 
 // ---------------------------------------------------------------------------
-// 3. 物理对拍：两端固定杆，端弯矩 = E·Iy·α·ΔTg/h
+// 3. 物理对拍：两端固定杆，端弯矩 M_w = -E·Iz·α·ΔTg/h
 // ---------------------------------------------------------------------------
 {
   const r = propped({
@@ -200,9 +201,9 @@ function cantilever({ a, iy, iz, j, depth, dtg }) {
     dtg: DT_G,
     fixJ: [0, 1, 2, 3, 4, 5], // 两端全固结
   });
-  // 内核约定（frame3d 模块文档）：local[4] = +E·Iy·α·ΔTg/h
-  const expect = (E * IYR * ALPHA * DT_G) / HR;
-  checkRel("两端固定杆 local[4] = +E·Iy·α·ΔTg/h（显式 h）", elementForce(r, 1)[4], expect, 1e-12);
+  // SAP2000：梯度沿 +v ⇒ f_int(rw1) = local[5] = -E·Iz·α·ΔTg/h
+  const expect = (-E * IYR * ALPHA * DT_G) / HR;
+  checkRel("两端固定杆 local[5] = -E·Iz·α·ΔTg/h（显式 h）", elementForce(r, 1)[5], expect, 1e-12);
 }
 
 // ---------------------------------------------------------------------------
