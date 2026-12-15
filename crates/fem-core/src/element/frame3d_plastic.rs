@@ -675,24 +675,10 @@ impl Frame3DPlastic {
         })
     }
 
-    /// 提取**局部弹性刚度**。
-    ///
-    /// 技巧：给 [`Frame3D`] 一个沿局部 x 轴的合成几何（`T = I`），
-    /// `tangent` 返回的全局矩阵就等于局部矩阵，且与真实构型的局部刚度
-    /// **逐位相同**（`T = I` 时 `Tᵀ·K·T` 只是逐项搬运 0/1）。
-    ///
-    /// 这样弹性刚度完全由 [`Frame3D`] 计算（Timoshenko、`Iy/Iz/J/G` 一处定义），
-    /// 本模块不复制任何刚度公式，也就不会与线性单元漂移。
+    /// 提取**局部弹性刚度**：直接复用 [`Frame3D::local_stiffness`]
+    /// （Timoshenko、`Iy/Iz/J/G` 一处定义，且不依赖 SAP2000 局部基 `T` 是否为单位阵）。
     fn elastic_local_stiffness(&self, l: f64) -> Result<Vec<f64>> {
-        let coords = [[0.0f64, 0.0, 0.0], [l, 0.0, 0.0]];
-        let u = [0.0f64; 12];
-        let dof_index: Vec<usize> = (0..12).collect();
-        let fake = ElemCtx {
-            coords: &coords,
-            u: &u,
-            dof_index: &dof_index,
-        };
-        let (k, _f) = self.elastic.tangent(&fake)?;
+        let k = self.elastic.local_stiffness(l);
         if k.len() != 144 {
             return Err(FemError::Dimension(format!(
                 "frame3d_plastic {}: 弹性刚度维度 {} ≠ 144",

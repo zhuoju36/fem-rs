@@ -1218,7 +1218,7 @@ impl Frame3D {
     }
 
     /// 局部刚度矩阵（12×12，含凝聚结果）。
-    fn local_stiffness(&self, l: f64) -> Vec<f64> {
+    pub(super) fn local_stiffness(&self, l: f64) -> Vec<f64> {
         let n = 12;
         let mut k = vec![0.0; n * n];
         // 轴向：[EA/L, -EA/L; -EA/L, EA/L]
