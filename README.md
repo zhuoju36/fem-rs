@@ -1,4 +1,4 @@
-# femrs
+# fem-rs
 
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![coverage](https://img.shields.io/badge/coverage-pending-lightgrey)](docs/coverage.md)
