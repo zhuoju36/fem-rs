@@ -700,8 +700,12 @@ pub struct Frame3D {
     pub as_y: f64,
     /// 局部 z 向剪切面积 `A_sz`：承担局部 z 向剪力，用于**绕 y** 弯曲；默认 `κ·A`
     pub as_z: f64,
-    /// 剪切模量显式覆盖；`None` → `E/(2(1+ν))`
+    /// 剪切模量显式覆盖；`None` → `E/(2(1+ν))`（默认同时作用于扭转与未单独覆盖的两向弯曲剪切）
     pub g_override: Option<f64>,
+    /// 局部 v(y) 向弯曲剪切模量显式覆盖；`None` → 回退到 `shear_modulus()`
+    pub g_y_override: Option<f64>,
+    /// 局部 w(z) 向弯曲剪切模量显式覆盖；`None` → 回退到 `shear_modulus()`
+    pub g_z_override: Option<f64>,
     /// 两端释放
     pub releases: [Releases3D; 2],
     /// 局部 y 方向**分布荷载的两端集度** `(q1, q2)`（力/长度，沿局部 +y）。
@@ -793,6 +797,8 @@ impl Frame3D {
             as_y: as_,
             as_z: as_,
             g_override: None,
+            g_y_override: None,
+            g_z_override: None,
             releases: [Releases3D::fixed(), Releases3D::fixed()],
             udl_y: None,
             udl_z: None,
@@ -869,6 +875,18 @@ impl Frame3D {
         self
     }
 
+    /// **正交各向异性剪切模量覆盖**（1D 梁独立解耦 `E` / `G_uv` / `G_uw` / `G_t`）：
+    ///
+    /// * `g_y`：局部 `v(y)` 方向剪切模量（用于绕 `w(z)` 弯曲 `φ_z`，与 `as_y` 配对）；
+    /// * `g_z`：局部 `w(z)` 方向剪切模量（用于绕 `v(y)` 弯曲 `φ_y`，与 `as_z` 配对）；
+    /// * `g_torsion`：扭转剪切模量 `G_t`（用于 `G_t·J/L`）。
+    pub fn with_ortho_shear(mut self, g_y: f64, g_z: f64, g_torsion: f64) -> Self {
+        self.g_y_override = Some(g_y);
+        self.g_z_override = Some(g_z);
+        self.g_override = Some(g_torsion);
+        self
+    }
+
     /// 覆盖泊松比 `ν`（同时改变 `G`、扭转刚度与剪切刚度）。
     pub fn with_nu(mut self, nu: f64) -> Self {
         self.nu = nu;
@@ -886,12 +904,28 @@ impl Frame3D {
 
     /// 剪切模量 `G = E/(2(1+ν))`（或显式覆盖值）。
     ///
-    /// 扭转刚度 `GJ/L` 与剪切参数 `φ` 都用它。内核**不**提供缺省 `ν`：
+    /// 扭转刚度 `GJ/L` 与未单独覆盖方向的剪切参数 `φ` 使用它。内核**不**提供缺省 `ν`：
     /// `ν` 由 [`Frame3D::new`] 的 `nu` 参数给出。
     pub fn shear_modulus(&self) -> f64 {
         match self.g_override {
             Some(g) => g,
             None => self.e / (2.0 * (1.0 + self.nu)),
+        }
+    }
+
+    /// 局部 `v(y)` 方向弯曲剪切模量 `G_uv`（未覆盖时回退到 [`Self::shear_modulus`]）。
+    pub fn shear_modulus_y(&self) -> f64 {
+        match self.g_y_override {
+            Some(g) => g,
+            None => self.shear_modulus(),
+        }
+    }
+
+    /// 局部 `w(z)` 方向弯曲剪切模量 `G_uw`（未覆盖时回退到 [`Self::shear_modulus`]）。
+    pub fn shear_modulus_z(&self) -> f64 {
+        match self.g_z_override {
+            Some(g) => g,
+            None => self.shear_modulus(),
         }
     }
 
@@ -1253,9 +1287,10 @@ impl Frame3D {
         // ↓↓↓ 以下为改造前的原始路径，不得修改（零值回归的基线）↓↓↓
         // Timoshenko 剪切参数。`A_s = ∞` → φ = 0 → Euler–Bernoulli。
         // 绕 z 弯曲的横向剪力沿局部 y，用 A_sy；绕 y 弯曲的横向剪力沿局部 z，用 A_sz。
-        let g = self.shear_modulus();
-        let phi_z = Self::phi(self.e, self.iz, g, self.as_y, l);
-        let phi_y = Self::phi(self.e, self.iy, g, self.as_z, l);
+        let g_y = self.shear_modulus_y();
+        let g_z = self.shear_modulus_z();
+        let phi_z = Self::phi(self.e, self.iz, g_y, self.as_y, l);
+        let phi_y = Self::phi(self.e, self.iy, g_z, self.as_z, l);
         // 绕 z 弯曲：v(1,7) 与 rz(5,11)
         self.add_bending_block(&mut k, l, &[1usize, 5, 7, 11], self.iz, phi_z, false);
         // 绕 y 弯曲：w(2,8) 与 ry(4,10)
@@ -1308,9 +1343,10 @@ impl Frame3D {
             self.e * self.iy,
         ];
         let cpi = inv2(cp);
-        // S⁻¹ = diag(1/(G·A_sy), 1/(G·A_sz))；A_s = ∞ ⇒ 0（Euler–Bernoulli）
-        let g = self.shear_modulus();
-        let si = [1.0 / (g * self.as_y), 0.0, 0.0, 1.0 / (g * self.as_z)];
+        // S⁻¹ = diag(1/(G_y·A_sy), 1/(G_z·A_sz))；A_s = ∞ ⇒ 0（Euler–Bernoulli）
+        let g_y = self.shear_modulus_y();
+        let g_z = self.shear_modulus_z();
+        let si = [1.0 / (g_y * self.as_y), 0.0, 0.0, 1.0 / (g_z * self.as_z)];
         // H = (L³/12)·C′⁻¹ + L·S⁻¹（对称）
         let c1 = l * l * l / 12.0;
         let h = [
@@ -1721,6 +1757,15 @@ impl Element for Frame3D {
         super::validate_positive("frame3d", self.id, "Iy", self.iy)?;
         super::validate_positive("frame3d", self.id, "Iz", self.iz)?;
         super::validate_positive("frame3d", self.id, "J", self.j)?;
+        if let Some(g) = self.g_override {
+            super::validate_positive("frame3d", self.id, "G", g)?;
+        }
+        if let Some(gy) = self.g_y_override {
+            super::validate_positive("frame3d", self.id, "G_y", gy)?;
+        }
+        if let Some(gz) = self.g_z_override {
+            super::validate_positive("frame3d", self.id, "G_z", gz)?;
+        }
         self.check_release_mechanism()
     }
 

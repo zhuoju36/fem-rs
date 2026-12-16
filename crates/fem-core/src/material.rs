@@ -162,6 +162,50 @@ impl Material1D for Elastic1D {
     fn revert(&mut self) {}
 }
 
+/// 一维双模量线弹性材料（拉压模量独立，适用于纤维、索、混凝土受拉/压异性简化本构）。
+///
+/// * `strain >= 0.0`：`σ = e_tension · ε`，切线模量 `e_tension`；
+/// * `strain < 0.0`：`σ = e_compression · ε`，切线模量 `e_compression`。
+#[derive(Debug, Clone)]
+pub struct BimodularElastic1D {
+    pub e_tension: f64,
+    pub e_compression: f64,
+}
+
+impl BimodularElastic1D {
+    pub fn new(e_tension: f64, e_compression: f64) -> Self {
+        Self {
+            e_tension,
+            e_compression,
+        }
+    }
+
+    pub fn try_new(e_tension: f64, e_compression: f64) -> Result<Self> {
+        if !e_tension.is_finite()
+            || !e_compression.is_finite()
+            || e_tension <= 0.0
+            || e_compression <= 0.0
+        {
+            return Err(FemError::Invalid(format!(
+                "bimodular 1D moduli must be finite and positive: e_tension={e_tension}, e_compression={e_compression}"
+            )));
+        }
+        Ok(Self::new(e_tension, e_compression))
+    }
+}
+
+impl Material1D for BimodularElastic1D {
+    fn trial(&mut self, strain: f64) -> (f64, f64) {
+        if strain >= 0.0 {
+            (self.e_tension * strain, self.e_tension)
+        } else {
+            (self.e_compression * strain, self.e_compression)
+        }
+    }
+    fn commit(&mut self) {}
+    fn revert(&mut self) {}
+}
+
 /// 一维弹塑性（**各向同性硬化**，关联流动，隐式返回映射）。
 ///
 /// 屈服函数：`f = |σ| − (σ_y + H·|ε_p|)`；
@@ -292,6 +336,21 @@ mod material_1d_tests {
         assert!(s.abs() < 1e-3, "卸载到 ε_p 时应力应为 0，实际 {s:.3e}");
         assert!((et - e).abs() / e < 1e-9, "卸载切线应为 E");
         let _ = sigma_max;
+    }
+
+    #[test]
+    fn bimodular_1d_switches_modulus_between_tension_and_compression() {
+        let mut m = BimodularElastic1D::try_new(200e9, 40e9).unwrap();
+        let (st, kt) = m.trial(1e-3);
+        assert!((st - 200e6).abs() / 200e6 < 1e-12);
+        assert!((kt - 200e9).abs() / 200e9 < 1e-12);
+
+        let (sc, kc) = m.trial(-1e-3);
+        assert!((sc + 40e6).abs() / 40e6 < 1e-12);
+        assert!((kc - 40e9).abs() / 40e9 < 1e-12);
+
+        assert!(BimodularElastic1D::try_new(0.0, 40e9).is_err());
+        assert!(BimodularElastic1D::try_new(200e9, -1.0).is_err());
     }
 }
 

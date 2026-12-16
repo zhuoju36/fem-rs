@@ -67,6 +67,8 @@ pub struct Frame3DCorotational {
     pub density: f64,
     /// 绕局部 `+u` 轴右手旋转角 `beta`（弧度，对齐 SAP2000 `Angle`；缺省 `0`）。
     pub beta: f64,
+    /// 扭转剪切模量显式覆盖；`None` → `E/(2(1+ν))`
+    pub g_override: Option<f64>,
 }
 
 // ---------- 旋转工具 ----------
@@ -166,6 +168,7 @@ impl Frame3DCorotational {
             j,
             density: 0.0,
             beta: 0.0,
+            g_override: None,
         }
     }
 
@@ -188,12 +191,21 @@ impl Frame3DCorotational {
         self
     }
 
-    /// 剪切模量 `G = E/(2(1+ν))`（与 `Frame3D::shear_modulus` 同口径）。
+    /// 剪切模量 `G = E/(2(1+ν))` 或显式覆盖值（与 `Frame3D::shear_modulus` 同口径）。
     pub fn shear_modulus(&self) -> f64 {
-        self.e / (2.0 * (1.0 + self.nu))
+        match self.g_override {
+            Some(g) => g,
+            None => self.e / (2.0 * (1.0 + self.nu)),
+        }
     }
 
-    /// 覆盖泊松比（同时改变扭转刚度 `GJ` 与扭转角）。
+    /// 显式覆盖扭转剪切模量 `G_t`（正交各向异性材料解耦 `E` 与 `G_t`）。
+    pub fn with_shear_modulus(mut self, g: f64) -> Self {
+        self.g_override = Some(g);
+        self
+    }
+
+    /// 覆盖泊松比（未覆盖 `G` 时改变扭转刚度 `GJ` 与扭转角）。
     pub fn with_nu(mut self, nu: f64) -> Self {
         self.nu = nu;
         self
@@ -328,6 +340,19 @@ impl Element for Frame3DCorotational {
 
     fn comps(&self) -> &[usize] {
         &[0, 1, 2, 3, 4, 5]
+    }
+
+    fn validate_model(&self, _model: &crate::model::Model) -> Result<()> {
+        super::validate_positive("frame3d_corot", self.id, "E", self.e)?;
+        super::validate_poisson("frame3d_corot", self.id, self.nu)?;
+        super::validate_positive("frame3d_corot", self.id, "A", self.a)?;
+        super::validate_positive("frame3d_corot", self.id, "Iy", self.iy)?;
+        super::validate_positive("frame3d_corot", self.id, "Iz", self.iz)?;
+        super::validate_positive("frame3d_corot", self.id, "J", self.j)?;
+        if let Some(g) = self.g_override {
+            super::validate_positive("frame3d_corot", self.id, "G", g)?;
+        }
+        Ok(())
     }
 
     /// 支持施工阶段（单元出生 / 安装构形）语义，见
