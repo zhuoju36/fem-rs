@@ -1582,3 +1582,210 @@ fn frame3d_release_bits_wasm_runtime() {
         "非 frame3d 单元应报 NOT_IMPLEMENTED：{err:?}"
     );
 }
+
+/// Native 端冒烟测试：WASM 绑定的 Stage 5 正交各向异性与双模量接口正确落入内核单元并给出解析精度响应。
+#[test]
+fn wasm_orthotropic_builders_and_solves_smoke() {
+    // 1. addTrussBimodular
+    let solve_bar = |force: f64| -> f64 {
+        let mut m = FemModel::new(2);
+        m.add_node(1, 0.0, 0.0, 0.0).unwrap();
+        m.add_node(2, 2.0, 0.0, 0.0).unwrap();
+        m.fix_node(1, &[0, 1]).unwrap();
+        m.fix_node(2, &[1]).unwrap();
+        m.add_truss_bimodular(1, 1, 2, 200e9, 50e9, 1e-4).unwrap();
+        m.add_load(2, 0, force).unwrap();
+        fem_core::nonlinear::solve_static_nonlinear(
+            &m.inner,
+            &m.loads,
+            &fem_core::nonlinear::NonlinearOptions::default(),
+        )
+        .unwrap()
+        .displacements[2]
+    };
+    let u_t = solve_bar(10_000.0);
+    let u_c = solve_bar(-10_000.0);
+    assert!((u_c.abs() / u_t - 4.0).abs() < 1e-10);
+
+    // 2. setFrame3DOrthoShear
+    let mut mf = FemModel::new(6);
+    mf.add_node(1, 0.0, 0.0, 0.0).unwrap();
+    mf.add_node(2, 2.0, 0.0, 0.0).unwrap();
+    mf.fix_node(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+    mf.add_frame3d(
+        1,
+        1,
+        2,
+        12e9,
+        0.08,
+        0.4 * 0.2_f64.powi(3) / 12.0,
+        0.2 * 0.4_f64.powi(3) / 12.0,
+        0.0005,
+        false,
+        false,
+        None,
+        None,
+        None,
+        Some(0.3),
+        Some((5.0 / 6.0) * 0.08),
+        Some((5.0 / 6.0) * 0.08),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    mf.set_frame3d_ortho_shear(1, 0.5e9, 3.0e9, 0.8e9).unwrap();
+    mf.add_load(2, 2, 10_000.0).unwrap();
+    let rf = fem_core::analysis::solve_linear(&mf.inner, &mf.loads).unwrap();
+    let exact_vz = 10_000.0 * 8.0 / (3.0 * 12e9 * (0.2 * 0.4_f64.powi(3) / 12.0))
+        + 10_000.0 * 2.0 / (0.5e9 * (5.0 / 6.0) * 0.08);
+    assert!((rf.displacements[6 + 2] - exact_vz).abs() / exact_vz < 1e-12);
+
+    // 3. setElementOrthotropic2D (Quad4 + Shell4 + Plate4 + Membrane4Corotational)
+    let mut mq = FemModel::new(2);
+    mq.add_node(1, 0.0, 0.0, 0.0).unwrap();
+    mq.add_node(2, 1.0, 0.0, 0.0).unwrap();
+    mq.add_node(3, 1.0, 1.0, 0.0).unwrap();
+    mq.add_node(4, 0.0, 1.0, 0.0).unwrap();
+    mq.fix_node(1, &[0, 1]).unwrap();
+    mq.fix_node(2, &[1]).unwrap();
+    mq.add_quad4(1, &[1, 2, 3, 4], 1.0, 0.0, 1.0, false)
+        .unwrap();
+    mq.set_element_orthotropic_2d(
+        1,
+        140e9,
+        10e9,
+        0.3,
+        5e9,
+        30.0_f64.to_radians(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    mq.add_load(2, 0, 0.5e6).unwrap();
+    mq.add_load(3, 0, 0.5e6).unwrap();
+    mq.add_load(4, 0, -0.5e6).unwrap();
+    let rq = fem_core::analysis::solve_linear(&mq.inner, &mq.loads).unwrap();
+    // 偏轴拉伸引起节点 4 剪切畸变 u_x4 != 0
+    assert!(rq.displacements[6].abs() > 1e-6);
+
+    // 4. setElementOrthotropic3D on Hex8 (自由正交热膨胀 -> 零机械应力)
+    let mut mh = FemModel::new(3);
+    let cube = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 1.0],
+        [1.0, 1.0, 1.0],
+        [0.0, 1.0, 1.0],
+    ];
+    for (i, c) in cube.iter().enumerate() {
+        mh.add_node((i + 1) as u32, c[0], c[1], c[2]).unwrap();
+    }
+    mh.fix_node(1, &[0, 1, 2]).unwrap();
+    mh.fix_node(2, &[1, 2]).unwrap();
+    mh.fix_node(4, &[2]).unwrap();
+    mh.add_hex8(1, &[1, 2, 3, 4, 5, 6, 7, 8], 1.0, 0.0, 0.0)
+        .unwrap();
+    mh.set_element_orthotropic_3d(
+        1,
+        15e9,
+        1.2e9,
+        0.8e9,
+        0.35,
+        0.42,
+        0.45,
+        1.0e9,
+        0.25e9,
+        0.9e9,
+        Some(vec![0.25, -0.1, 0.15]),
+        None,
+        Some(5e-6),
+        Some(2.5e-5),
+        Some(5e-5),
+    )
+    .unwrap();
+    mh.set_solid_temperature(1, 0.0, 100.0).unwrap();
+    let rh = fem_core::analysis::solve_linear(&mh.inner, &mh.loads).unwrap();
+    let stresses = mh.inner.solid_stresses(&rh.displacements).unwrap();
+    assert!(stresses[0].centroid.von_mises < 1e-2);
+}
+
+/// `wasm32` 端验证 Stage 5 正交各向异性 JS API 与错误门禁（`INVALID_MODEL` / `NOT_IMPLEMENTED` / `UNKNOWN_ELEMENT`）。
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen_test]
+fn wasm_orthotropic_api_and_error_gates() {
+    let mut m = FemModel::new(6);
+    m.add_node(1, 0.0, 0.0, 0.0).unwrap();
+    m.add_node(2, 1.0, 0.0, 0.0).unwrap();
+    m.add_node(3, 1.0, 1.0, 0.0).unwrap();
+    m.add_node(4, 0.0, 1.0, 0.0).unwrap();
+    m.fix_node(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+    m.fix_node(4, &[0, 1, 2, 3, 4, 5]).unwrap();
+    m.add_shell4(1, &[1, 2, 3, 4], 1.0, 0.0, 0.1, 0.0, Some(-1000.0))
+        .unwrap();
+    m.set_element_orthotropic_2d(
+        1,
+        120e9,
+        15e9,
+        0.3,
+        6e9,
+        0.0,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(1e8),
+        Some(5e9),
+    )
+    .unwrap();
+    let res = m.solve_static().unwrap();
+    let disp = res.displacements().to_vec();
+    assert!(disp[6 + 2] < 0.0);
+
+    // 未知单元
+    let err = m
+        .set_element_orthotropic_2d(
+            999, 100e9, 10e9, 0.3, 5e9, 0.0, None, None, None, None, None, None, None,
+        )
+        .unwrap_err();
+    assert!(format!("{err:?}").contains("UNKNOWN_ELEMENT"));
+
+    // 非法双模量或部分参数缺失 -> INVALID_MODEL
+    let err_tup = m
+        .set_element_orthotropic_2d(
+            1,
+            100e9,
+            10e9,
+            0.3,
+            5e9,
+            0.0,
+            Some(12e9),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert!(format!("{err_tup:?}").contains("INVALID_MODEL"));
+
+    // 非法单元类型 -> NOT_IMPLEMENTED
+    let err_ni = m.set_frame3d_ortho_shear(1, 1e9, 1e9, 1e9).unwrap_err();
+    assert!(format!("{err_ni:?}").contains("NOT_IMPLEMENTED"));
+}

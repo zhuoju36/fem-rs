@@ -489,6 +489,12 @@ impl Element for Frame3DCorotational {
         }
         Ok(vec![0.0; ctx.dof_index.len()])
     }
+
+    fn set_shear_modulus(&mut self, g: f64) -> Result<()> {
+        super::validate_positive("frame3d_corotational", self.id, "G", g)?;
+        self.g_override = Some(g);
+        Ok(())
+    }
 }
 
 // ======================================================================

@@ -457,6 +457,44 @@ pub trait Element: std::fmt::Debug {
         ))
     }
 
+    /// 设置 3D 框架单元的正交/解耦剪切模量 `(G_y, G_z, G_torsion)`（Pa）。
+    fn set_frame_ortho_shear(&mut self, _g_y: f64, _g_z: f64, _g_t: f64) -> Result<()> {
+        Err(FemError::NotImplemented(
+            "该单元不支持 3D 框架正交解耦剪切模量（仅 Frame3D 支持）",
+        ))
+    }
+
+    /// 显式覆盖单元的剪切模量（用于扭转/剪切解耦；支持 Frame3D / Frame3DCorotational）。
+    fn set_shear_modulus(&mut self, _g: f64) -> Result<()> {
+        Err(FemError::NotImplemented(
+            "该单元不支持独立剪切模量覆盖（仅 Frame3D / Frame3DCorotational 支持）",
+        ))
+    }
+
+    /// 为二维平面/壳/板/膜/张拉膜单元设置正交各向异性材料、材料主轴角 `mat_angle_rad` 与可选横向剪切 `(G13, G23)`。
+    fn set_orthotropic_2d(
+        &mut self,
+        _ortho: crate::material::Orthotropic2D,
+        _mat_angle_rad: f64,
+        _transverse_shear: Option<(f64, f64)>,
+    ) -> Result<()> {
+        Err(FemError::NotImplemented(
+            "该单元不支持二维正交各向异性材料设定（仅 Quad4 / Tri3 / Shell4 / Shell3 / Plate / Membrane / TensionMembrane4 支持）",
+        ))
+    }
+
+    /// 为三维实体单元（`Hex8` / `Tet4` / `Hex8TL`）设置正交各向异性材料与可选方向（`local_angles` 或 `mat_axes`）。
+    fn set_orthotropic_3d(
+        &mut self,
+        _ortho: crate::material::Orthotropic3D,
+        _local_angles: Option<[f64; 3]>,
+        _mat_axes: Option<[[f64; 3]; 3]>,
+    ) -> Result<()> {
+        Err(FemError::NotImplemented(
+            "该单元不支持三维正交各向异性材料设定（仅 Hex8 / Tet4 / Hex8TL 支持）",
+        ))
+    }
+
     /// 本单元是否支持**施工阶段（单元出生 / 安装构形 `u_act`）**语义。
     ///
     /// 施工阶段分析（[`crate::staged::solve_staged_nonlinear`]）要求：

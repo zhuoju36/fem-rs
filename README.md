@@ -139,6 +139,12 @@ wasm-pack build crates/fem-wasm --target web --release     # 产出 .wasm（当�
 | `Hex8J2` 拉-卸-压循环（`5e-3 → 3e-3 → -5e-3`） | 卸载斜率 `E`、`εp` 不变、反向屈服 | 卸载 **1e-15**；反向 `σ`/`εp` **1e-15 / 8e-16** | 塑性应变张量修正 + 失败步逐位回滚 |
 | `Hex8J2` 悬臂实体塑性（`2.0·P_lim`） | 塑性显著柔化 + 网格收敛方向正确 | 细网格 `w = 0.2623 m` vs 弹性 `0.1399 m`（**+87%**） | 详见 [docs/solid-elements.md](./docs/solid-elements.md) |
 
+### 4b. 正交各向异性本构与一/二/三维单元（`Orthotropic2D/3D` & `BimodularElastic1D`）
+
+* **材料本构**：`Orthotropic2D`（工程 4 常数 + 平面应变可选面外参数 `e3/nu13/nu23` + `[alpha1, alpha2]`，支持任意主轴转角）、`Orthotropic3D`（独立 9 常数 + Sylvester 正定性校核 + `[alpha1, alpha2, alpha3]`，支持欧拉角 / 显式右手正交基 `mat_axes` 旋转）与 `BimodularElastic1D`（一维双模量受拉/受压异性弹性）。
+* **覆盖单元**：1D（`Frame3D` 解耦剪切 `G_y / G_z / G_torsion`、`Frame3DCorotational`、`TrussPlastic` 双模量）、2D（`Quad4` / `Tri3` / `Shell4` MITC4 解耦横剪 `G13/G23` 与完整 `D16/D26` / `Shell3` / `Plate*` / `Membrane*` / `TensionMembrane4` 及对应共旋壳/板/膜）、3D（`Hex8` / `Tet4` / `Hex8TL` 及实体局部应力恢复）。
+* **跨界接口**：`fem-wasm` 提供 `addTrussBimodular`、`setFrame3DOrthoShear`、`setElementShearModulus`、`setElementOrthotropic2D`、`setElementOrthotropic3D`；`femrs --sidecar` JSON 协议已内置兼容字段。
+
 ### 5. 模态、屈曲与瞬态动力（Newmark-β）
 
 | 算例 | 解析解 / 参考解 | 实测结果 / 误差 | 说明 |

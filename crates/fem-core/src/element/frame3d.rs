@@ -2126,6 +2126,22 @@ impl Element for Frame3D {
         self.eps0 = eps0;
         Ok(())
     }
+
+    fn set_shear_modulus(&mut self, g: f64) -> Result<()> {
+        super::validate_positive("frame3d", self.id, "G", g)?;
+        self.g_override = Some(g);
+        Ok(())
+    }
+
+    fn set_frame_ortho_shear(&mut self, g_y: f64, g_z: f64, g_t: f64) -> Result<()> {
+        super::validate_positive("frame3d", self.id, "G_y", g_y)?;
+        super::validate_positive("frame3d", self.id, "G_z", g_z)?;
+        super::validate_positive("frame3d", self.id, "G_torsion", g_t)?;
+        self.g_y_override = Some(g_y);
+        self.g_z_override = Some(g_z);
+        self.g_override = Some(g_t);
+        Ok(())
+    }
 }
 
 #[cfg(test)]

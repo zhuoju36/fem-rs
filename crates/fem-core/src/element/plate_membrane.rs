@@ -170,6 +170,16 @@ impl Element for Plate4 {
             self.inner.id()
         )))
     }
+
+    fn set_orthotropic_2d(
+        &mut self,
+        ortho: Orthotropic2D,
+        mat_angle_rad: f64,
+        transverse_shear: Option<(f64, f64)>,
+    ) -> Result<()> {
+        self.inner
+            .set_orthotropic_2d(ortho, mat_angle_rad, transverse_shear)
+    }
 }
 
 /// **纯膜单元（P4.1）**：4 节点，每节点 6 自由度；只有面内（膜）刚度。
@@ -289,6 +299,15 @@ impl Element for Membrane4 {
     }
     fn set_initial_strain_2d(&mut self, ex: f64, ey: f64, gxy: f64) -> Result<()> {
         Element::set_initial_strain_2d(&mut self.inner, ex, ey, gxy)
+    }
+    fn set_orthotropic_2d(
+        &mut self,
+        ortho: Orthotropic2D,
+        mat_angle_rad: f64,
+        transverse_shear: Option<(f64, f64)>,
+    ) -> Result<()> {
+        self.inner
+            .set_orthotropic_2d(ortho, mat_angle_rad, transverse_shear)
     }
 }
 
@@ -433,6 +452,15 @@ impl Element for Plate3 {
             self.inner.id()
         )))
     }
+    fn set_orthotropic_2d(
+        &mut self,
+        ortho: Orthotropic2D,
+        mat_angle_rad: f64,
+        transverse_shear: Option<(f64, f64)>,
+    ) -> Result<()> {
+        self.inner
+            .set_orthotropic_2d(ortho, mat_angle_rad, transverse_shear)
+    }
 }
 
 /// **纯三角膜单元（P4.2b）**：3 节点，每节点 6 自由度；只有 **CST 面内刚度**。
@@ -566,5 +594,14 @@ impl Element for Membrane3 {
     }
     fn set_initial_strain_2d(&mut self, ex: f64, ey: f64, gxy: f64) -> Result<()> {
         Element::set_initial_strain_2d(&mut self.inner, ex, ey, gxy)
+    }
+    fn set_orthotropic_2d(
+        &mut self,
+        ortho: Orthotropic2D,
+        mat_angle_rad: f64,
+        transverse_shear: Option<(f64, f64)>,
+    ) -> Result<()> {
+        self.inner
+            .set_orthotropic_2d(ortho, mat_angle_rad, transverse_shear)
     }
 }

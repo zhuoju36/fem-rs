@@ -715,3 +715,148 @@ fn cli_version_flags_print_version_and_exit_cleanly() {
         );
     }
 }
+
+#[test]
+fn sidecar_orthotropic_elements_solve_accurately() {
+    let mut proc = SidecarChild::spawn();
+    let _ready = proc.read_json();
+
+    // 1. Frame3d with decoupled (gY, gZ, gTorsion)
+    proc.send_json(&json!({
+        "type": "solve",
+        "id": "ortho-frame3d",
+        "analysis": "linear",
+        "model": {
+            "ndf": 6,
+            "nodes": [
+                { "id": 1, "coords": [0.0, 0.0, 0.0] },
+                { "id": 2, "coords": [2.0, 0.0, 0.0] }
+            ],
+            "elements": [{
+                "kind": "frame3d",
+                "id": 1,
+                "nodes": [1, 2],
+                "e": 12e9,
+                "nu": 0.3,
+                "a": 0.08,
+                "iy": 0.0002666666666666667,
+                "iz": 0.0010666666666666668,
+                "j": 0.0005,
+                "asY": 0.06666666666666667,
+                "asZ": 0.06666666666666667,
+                "gY": 0.4e9,
+                "gZ": 2.4e9,
+                "gTorsion": 0.8e9
+            }],
+            "restraints": [{ "node": 1, "dofs": [0, 1, 2, 3, 4, 5] }]
+        },
+        "loads": [{ "node": 2, "dof": 2, "value": 10000.0 }]
+    }));
+    let rf = proc.read_json();
+    assert_eq!(rf["type"], "result");
+    let uz = rf["payload"]["displacements"][8].as_f64().unwrap();
+    let exact_uz = 10000.0 * 8.0 / (3.0 * 12e9 * 0.0010666666666666668)
+        + 10000.0 * 2.0 / (0.4e9 * 0.06666666666666667);
+    assert!((uz - exact_uz).abs() / exact_uz < 1e-12);
+
+    // 2. Quad4 30-deg rotated off-axis orthotropic tension-shear coupling
+    proc.send_json(&json!({
+        "type": "solve",
+        "id": "ortho-quad4",
+        "analysis": "linear",
+        "model": {
+            "ndf": 2,
+            "nodes": [
+                { "id": 1, "coords": [0.0, 0.0, 0.0] },
+                { "id": 2, "coords": [1.0, 0.0, 0.0] },
+                { "id": 3, "coords": [1.0, 1.0, 0.0] },
+                { "id": 4, "coords": [0.0, 1.0, 0.0] }
+            ],
+            "elements": [{
+                "kind": "quad4",
+                "id": 1,
+                "nodes": [1, 2, 3, 4],
+                "e": 1.0,
+                "nu": 0.0,
+                "thickness": 1.0,
+                "ortho": {
+                    "e1": 140e9,
+                    "e2": 10e9,
+                    "nu12": 0.3,
+                    "g12": 5e9,
+                    "matAngle": 0.5235987755982988
+                }
+            }],
+            "restraints": [
+                { "node": 1, "dofs": [0, 1] },
+                { "node": 2, "dofs": [1] }
+            ]
+        },
+        "loads": [
+            { "node": 2, "dof": 0, "value": 5e5 },
+            { "node": 3, "dof": 0, "value": 5e5 },
+            { "node": 4, "dof": 0, "value": -5e5 }
+        ]
+    }));
+    let rq = proc.read_json();
+    assert_eq!(rq["type"], "result");
+    assert!(rq["payload"]["displacements"][6].as_f64().unwrap().abs() > 1e-6);
+
+    // 3. Hex8 rotated orthotropic uniaxial tension
+    proc.send_json(&json!({
+        "type": "solve",
+        "id": "ortho-hex8",
+        "analysis": "linear",
+        "model": {
+            "ndf": 3,
+            "nodes": [
+                { "id": 1, "coords": [0.0, 0.0, 0.0] },
+                { "id": 2, "coords": [1.0, 0.0, 0.0] },
+                { "id": 3, "coords": [1.0, 1.0, 0.0] },
+                { "id": 4, "coords": [0.0, 1.0, 0.0] },
+                { "id": 5, "coords": [0.0, 0.0, 1.0] },
+                { "id": 6, "coords": [1.0, 0.0, 1.0] },
+                { "id": 7, "coords": [1.0, 1.0, 1.0] },
+                { "id": 8, "coords": [0.0, 1.0, 1.0] }
+            ],
+            "elements": [{
+                "kind": "hex8",
+                "id": 1,
+                "nodes": [1, 2, 3, 4, 5, 6, 7, 8],
+                "e": 1.0,
+                "nu": 0.0,
+                "ortho": {
+                    "e1": 15e9,
+                    "e2": 1.2e9,
+                    "e3": 0.8e9,
+                    "nu12": 0.35,
+                    "nu23": 0.42,
+                    "nu13": 0.45,
+                    "g12": 1.0e9,
+                    "g23": 0.25e9,
+                    "g13": 0.9e9,
+                    "localAngles": [0.0, 0.0, 0.0]
+                }
+            }],
+            "restraints": [
+                { "node": 1, "dofs": [0, 1, 2] },
+                { "node": 4, "dofs": [0, 2] },
+                { "node": 5, "dofs": [0, 1] },
+                { "node": 8, "dofs": [0] }
+            ]
+        },
+        "loads": [
+            { "node": 2, "dof": 0, "value": 2.5e5 },
+            { "node": 3, "dof": 0, "value": 2.5e5 },
+            { "node": 6, "dof": 0, "value": 2.5e5 },
+            { "node": 7, "dof": 0, "value": 2.5e5 }
+        ]
+    }));
+    let rh = proc.read_json();
+    assert_eq!(rh["type"], "result");
+    let ux2 = rh["payload"]["displacements"][3].as_f64().unwrap();
+    assert!((ux2 - 1e6 / 15e9).abs() < 1e-13);
+
+    let status = proc.close_stdin_and_wait();
+    assert!(status.success());
+}

@@ -17,7 +17,8 @@ use fem_core::element::plate_membrane::{Membrane4, Plate4};
 use fem_core::element::shell3::Shell3;
 use fem_core::element::shell4::Shell4;
 use fem_core::element::truss::Truss;
-use fem_core::material::PlaneKind;
+use fem_core::element::truss_plastic::TrussPlastic;
+use fem_core::material::{BimodularElastic1D, Orthotropic2D, Orthotropic3D, PlaneKind};
 use fem_core::modal::{solve_modal, ModalOptions};
 use fem_core::model::Model;
 use fem_core::pdelta::{solve_p_delta, PDeltaOptions};
@@ -196,6 +197,35 @@ impl FemModel {
             el = el.with_density(rho);
         }
         // 早失败：ndf = 0 等非法维数在 addTruss 时就报 INVALID_MODEL
+        el.validate().map_err(to_js_error)?;
+        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+    }
+
+    /// 添加**一维双模量（拉压不同弹性模量）桁架单元**（`TrussPlastic + BimodularElastic1D`）。
+    ///
+    /// * `eTension` —— 受拉弹性模量 `E_t > 0`（Pa）；
+    /// * `eCompression` —— 受压弹性模量 `E_c > 0`（Pa）；
+    /// * `a` —— 截面积 `A > 0`（m²）。
+    ///
+    /// 须通过 `solveNonlinear` / `solveNonlinearIncremental` / `solveArcLength` 求解。
+    #[wasm_bindgen(js_name = addTrussBimodular)]
+    pub fn add_truss_bimodular(
+        &mut self,
+        id: u32,
+        n1: u32,
+        n2: u32,
+        e_tension: f64,
+        e_compression: f64,
+        a: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        if !a.is_finite() || a <= 0.0 {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[INVALID_MODEL] addTrussBimodular: 截面积 A 必须是正的有限值，实际 {a}"
+            )));
+        }
+        let mat = BimodularElastic1D::try_new(e_tension, e_compression).map_err(to_js_error)?;
+        let ndim = self.inner.ndf.min(self.inner.dim());
+        let el = TrussPlastic::new(id, [n1, n2], a, Box::new(mat), ndim);
         el.validate().map_err(to_js_error)?;
         self.inner.add_element(Box::new(el)).map_err(to_js_error)
     }
@@ -2462,6 +2492,162 @@ impl FemModel {
             })?;
         // 非 Frame3D 单元由 Element 的默认实现显式报 NOT_IMPLEMENTED（含壳/桁架说明）
         el.set_section_depth(depth).map_err(to_js_error)
+    }
+
+    /// 设置 **`addFrame3D` 单元的正交解耦剪切模量** `(G_y, G_z, G_torsion)`（Pa）。
+    ///
+    /// 分别控制局部 `v(y)` 向弯曲剪变形、局部 `w(z)` 向弯曲剪变形与绕 `u` 轴扭转刚度。
+    #[wasm_bindgen(js_name = setFrame3DOrthoShear)]
+    pub fn set_frame3d_ortho_shear(
+        &mut self,
+        id: u32,
+        g_y: f64,
+        g_z: f64,
+        g_torsion: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        let el = self.find_element_mut("setFrame3DOrthoShear", id)?;
+        el.set_frame_ortho_shear(g_y, g_z, g_torsion)
+            .map_err(to_js_error)
+    }
+
+    /// 显式覆盖 **`addFrame3D` / `addFrame3DCorotational` 的独立剪切模量** `G`（Pa）。
+    #[wasm_bindgen(js_name = setElementShearModulus)]
+    pub fn set_element_shear_modulus(
+        &mut self,
+        id: u32,
+        g: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        let el = self.find_element_mut("setElementShearModulus", id)?;
+        el.set_shear_modulus(g).map_err(to_js_error)
+    }
+
+    /// 为二维实体/壳/板/膜/张拉膜单元设置**正交各向异性材料 `Orthotropic2D`**。
+    ///
+    /// * `matAngleRad` —— 材料主轴 1 相对单元局部 `e1`（2D 实体为全局 `+X`）的逆时针旋转角（弧度）；
+    /// * 可选面外参数 `(e3, nu13, nu23)`：用于 `PlaneKind::Strain`（平面应变）；给出其中任意一项时必须三项齐全；
+    /// * 可选热膨胀 `(alpha1, alpha2)`（1/K）；
+    /// * 可选横向剪切 `(g13, g23)`（Pa，仅 `Shell4`/`Plate4`/对应共旋单元支持，须成对给出）。
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen(js_name = setElementOrthotropic2D)]
+    pub fn set_element_orthotropic_2d(
+        &mut self,
+        id: u32,
+        e1: f64,
+        e2: f64,
+        nu12: f64,
+        g12: f64,
+        mat_angle_rad: f64,
+        e3: Option<f64>,
+        nu13: Option<f64>,
+        nu23: Option<f64>,
+        alpha1: Option<f64>,
+        alpha2: Option<f64>,
+        g13: Option<f64>,
+        g23: Option<f64>,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        let mut ortho = Orthotropic2D::new(e1, e2, nu12, g12);
+        match (e3, nu13, nu23) {
+            (Some(v_e3), Some(v_nu13), Some(v_nu23)) => {
+                ortho = ortho.with_out_of_plane(v_e3, v_nu13, v_nu23);
+            }
+            (None, None, None) => {}
+            _ => {
+                return Err(wasm_bindgen::JsError::new(
+                    "[INVALID_MODEL] setElementOrthotropic2D: 面外参数 e3 / nu13 / nu23 必须同时给出或同时省略",
+                ));
+            }
+        }
+        if alpha1.is_some() || alpha2.is_some() {
+            ortho = ortho.with_thermal(alpha1.unwrap_or(0.0), alpha2.unwrap_or(0.0));
+        }
+        let transverse_shear = match (g13, g23) {
+            (Some(v13), Some(v23)) => Some((v13, v23)),
+            (None, None) => None,
+            _ => {
+                return Err(wasm_bindgen::JsError::new(
+                    "[INVALID_MODEL] setElementOrthotropic2D: 横向剪切模量 g13 / g23 必须同时给出或同时省略",
+                ));
+            }
+        };
+        let el = self.find_element_mut("setElementOrthotropic2D", id)?;
+        el.set_orthotropic_2d(ortho, mat_angle_rad, transverse_shear)
+            .map_err(to_js_error)
+    }
+
+    /// 为三维实体单元（`addHex8` / `addTet4` / `addHex8TL`）设置**正交各向异性材料 `Orthotropic3D`**。
+    ///
+    /// * `localAngles` —— 可选 SAP2000 欧拉角 `[A, B, C]`（长度 3，弧度，绕 `Z → Y′ → X″`）；
+    /// * `matAxes` —— 可选显式右手单位正交材料基 `[e1x,e1y,e1z, e2x,e2y,e2z, e3x,e3y,e3z]`（长度 9）；
+    /// * 可选热膨胀 `(alpha1, alpha2, alpha3)`（1/K）。
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen(js_name = setElementOrthotropic3D)]
+    pub fn set_element_orthotropic_3d(
+        &mut self,
+        id: u32,
+        e1: f64,
+        e2: f64,
+        e3: f64,
+        nu12: f64,
+        nu23: f64,
+        nu13: f64,
+        g12: f64,
+        g23: f64,
+        g13: f64,
+        local_angles: Option<Vec<f64>>,
+        mat_axes: Option<Vec<f64>>,
+        alpha1: Option<f64>,
+        alpha2: Option<f64>,
+        alpha3: Option<f64>,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        let mut ortho = Orthotropic3D::new(e1, e2, e3, nu12, nu23, nu13, g12, g23, g13);
+        if alpha1.is_some() || alpha2.is_some() || alpha3.is_some() {
+            ortho = ortho.with_thermal(
+                alpha1.unwrap_or(0.0),
+                alpha2.unwrap_or(0.0),
+                alpha3.unwrap_or(0.0),
+            );
+        }
+        let parsed_angles = match local_angles {
+            Some(v) => {
+                if v.len() != 3 {
+                    return Err(wasm_bindgen::JsError::new(&format!(
+                        "[INVALID_MODEL] setElementOrthotropic3D: localAngles 长度必须为 3，实际 {}",
+                        v.len()
+                    )));
+                }
+                Some([v[0], v[1], v[2]])
+            }
+            None => None,
+        };
+        let parsed_axes = match mat_axes {
+            Some(v) => {
+                if v.len() != 9 {
+                    return Err(wasm_bindgen::JsError::new(&format!(
+                        "[INVALID_MODEL] setElementOrthotropic3D: matAxes 长度必须为 9，实际 {}",
+                        v.len()
+                    )));
+                }
+                Some([[v[0], v[1], v[2]], [v[3], v[4], v[5]], [v[6], v[7], v[8]]])
+            }
+            None => None,
+        };
+        let el = self.find_element_mut("setElementOrthotropic3D", id)?;
+        el.set_orthotropic_3d(ortho, parsed_angles, parsed_axes)
+            .map_err(to_js_error)
+    }
+
+    fn find_element_mut(
+        &mut self,
+        api: &str,
+        id: u32,
+    ) -> Result<&mut Box<dyn fem_core::element::Element>, wasm_bindgen::JsError> {
+        self.inner
+            .elements
+            .iter_mut()
+            .find(|e| e.id() == id)
+            .ok_or_else(|| {
+                wasm_bindgen::JsError::new(&format!("[UNKNOWN_ELEMENT] {api}: 未知单元 {id}"))
+            })
     }
 
     /// 总自由度数。

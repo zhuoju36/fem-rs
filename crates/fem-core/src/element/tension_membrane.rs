@@ -993,6 +993,29 @@ impl Element for TensionMembrane4 {
             area: ev.area,
         }))
     }
+
+    fn set_orthotropic_2d(
+        &mut self,
+        ortho: Orthotropic2D,
+        mat_angle_rad: f64,
+        transverse_shear: Option<(f64, f64)>,
+    ) -> Result<()> {
+        if transverse_shear.is_some() {
+            return Err(FemError::Invalid(format!(
+                "tension_membrane4 {} 没有横向剪切刚度，不支持设置横向剪切模量 (G13, G23)",
+                self.id
+            )));
+        }
+        if !mat_angle_rad.is_finite() {
+            return Err(FemError::Invalid(format!(
+                "tension_membrane4 {} 的材料方向角 mat_angle 必须是有限值，实际 {mat_angle_rad}",
+                self.id
+            )));
+        }
+        ortho.validate()?;
+        self.ortho = Some((ortho, mat_angle_rad));
+        Ok(())
+    }
 }
 
 // ==========================================================================

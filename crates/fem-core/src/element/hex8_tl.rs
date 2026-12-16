@@ -18,7 +18,9 @@
 //!
 //! 几何刚度项 `∫GᵀSG` 与屈曲分析里的 `K_g` 同源，此处用的是**当前应力 S**。
 
-use super::continuum::{hex_face_pressure, solid_d_mat, validate_solid_material, HEX_GAUSS8};
+use super::continuum::{
+    assign_solid_ortho, hex_face_pressure, solid_d_mat, validate_solid_material, HEX_GAUSS8,
+};
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
 use crate::material::{sigma_solid, Orthotropic3D};
@@ -598,5 +600,23 @@ impl Element for Hex8TL {
             }
         }
         Ok(m)
+    }
+
+    fn set_orthotropic_3d(
+        &mut self,
+        ortho: Orthotropic3D,
+        local_angles: Option<[f64; 3]>,
+        mat_axes: Option<[[f64; 3]; 3]>,
+    ) -> Result<()> {
+        assign_solid_ortho(
+            "hex8_tl",
+            self.id,
+            &mut self.local_angles,
+            &mut self.ortho,
+            &mut self.mat_axes,
+            ortho,
+            local_angles,
+            mat_axes,
+        )
     }
 }

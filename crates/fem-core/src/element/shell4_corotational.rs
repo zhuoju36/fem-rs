@@ -1154,6 +1154,36 @@ impl Element for Shell4Corotational {
         self.membrane = Some([q1, q2]);
         Ok(())
     }
+
+    fn set_orthotropic_2d(
+        &mut self,
+        ortho: Orthotropic2D,
+        mat_angle_rad: f64,
+        transverse_shear: Option<(f64, f64)>,
+    ) -> Result<()> {
+        if !self.behavior.has_bending() && transverse_shear.is_some() {
+            return Err(FemError::Invalid(format!(
+                "{}_corotational {} 没有横向剪切刚度，不支持设置横向剪切模量 (G13, G23)",
+                self.behavior.label(),
+                self.id
+            )));
+        }
+        if !mat_angle_rad.is_finite() {
+            return Err(FemError::Invalid(format!(
+                "{}_corotational {} 的材料方向角 mat_angle 必须是有限值，实际 {mat_angle_rad}",
+                self.behavior.label(),
+                self.id
+            )));
+        }
+        ortho.validate()?;
+        if let Some((g13, g23)) = transverse_shear {
+            super::validate_positive(self.behavior.label(), self.id, "G13", g13)?;
+            super::validate_positive(self.behavior.label(), self.id, "G23", g23)?;
+        }
+        self.ortho = Some((ortho, mat_angle_rad));
+        self.transverse_shear = transverse_shear;
+        Ok(())
+    }
 }
 
 /// 参考（未变形）构形导出的常量。

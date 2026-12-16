@@ -14,11 +14,13 @@ use fem_core::analysis::{
     Loads,
 };
 use fem_core::buckling::{solve_buckling, BucklingOptions};
+use fem_core::element::continuum::{Hex8, Quad4, Tet4, Tri3};
 use fem_core::element::frame2d::Frame2D;
-use fem_core::element::frame3d::Frame3D;
+use fem_core::element::frame3d::{Frame3D, SHEAR_FACTOR_RECT};
 use fem_core::element::link::Link;
 use fem_core::element::shell4::Shell4;
 use fem_core::element::truss::Truss;
+use fem_core::material::{Orthotropic2D, Orthotropic3D, PlaneKind};
 use fem_core::modal::{solve_modal, ModalOptions};
 use fem_core::model::Model;
 use fem_core::pdelta::{solve_p_delta, PDeltaOptions};
@@ -137,6 +139,94 @@ pub struct LoadSpec {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Ortho2dSpec {
+    pub e1: f64,
+    pub e2: f64,
+    pub nu12: f64,
+    pub g12: f64,
+    #[serde(default)]
+    pub mat_angle: f64,
+    #[serde(default)]
+    pub e3: Option<f64>,
+    #[serde(default)]
+    pub nu13: Option<f64>,
+    #[serde(default)]
+    pub nu23: Option<f64>,
+    #[serde(default)]
+    pub alpha1: Option<f64>,
+    #[serde(default)]
+    pub alpha2: Option<f64>,
+    #[serde(default)]
+    pub g13: Option<f64>,
+    #[serde(default)]
+    pub g23: Option<f64>,
+}
+
+type ParsedOrtho2D = (Orthotropic2D, f64, Option<(f64, f64)>);
+
+impl Ortho2dSpec {
+    fn to_material(&self) -> Result<ParsedOrtho2D, String> {
+        let mut o = Orthotropic2D::new(self.e1, self.e2, self.nu12, self.g12);
+        match (self.e3, self.nu13, self.nu23) {
+            (Some(e3), Some(nu13), Some(nu23)) => o = o.with_out_of_plane(e3, nu13, nu23),
+            (None, None, None) => {}
+            _ => return Err("ortho 2d e3/nu13/nu23 must all be set or omitted".to_string()),
+        }
+        if self.alpha1.is_some() || self.alpha2.is_some() {
+            o = o.with_thermal(self.alpha1.unwrap_or(0.0), self.alpha2.unwrap_or(0.0));
+        }
+        let ts = match (self.g13, self.g23) {
+            (Some(g13), Some(g23)) => Some((g13, g23)),
+            (None, None) => None,
+            _ => return Err("ortho 2d g13/g23 must both be set or omitted".to_string()),
+        };
+        Ok((o, self.mat_angle, ts))
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Ortho3dSpec {
+    pub e1: f64,
+    pub e2: f64,
+    pub e3: f64,
+    pub nu12: f64,
+    pub nu23: f64,
+    pub nu13: f64,
+    pub g12: f64,
+    pub g23: f64,
+    pub g13: f64,
+    #[serde(default)]
+    pub local_angles: Option<[f64; 3]>,
+    #[serde(default)]
+    pub mat_axes: Option<[[f64; 3]; 3]>,
+    #[serde(default)]
+    pub alpha1: Option<f64>,
+    #[serde(default)]
+    pub alpha2: Option<f64>,
+    #[serde(default)]
+    pub alpha3: Option<f64>,
+}
+
+impl Ortho3dSpec {
+    fn to_material(&self) -> Orthotropic3D {
+        let mut o = Orthotropic3D::new(
+            self.e1, self.e2, self.e3, self.nu12, self.nu23, self.nu13, self.g12, self.g23,
+            self.g13,
+        );
+        if self.alpha1.is_some() || self.alpha2.is_some() || self.alpha3.is_some() {
+            o = o.with_thermal(
+                self.alpha1.unwrap_or(0.0),
+                self.alpha2.unwrap_or(0.0),
+                self.alpha3.unwrap_or(0.0),
+            );
+        }
+        o
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum ElementSpec {
     Truss {
@@ -163,6 +253,38 @@ pub enum ElementSpec {
         iy: f64,
         iz: f64,
         j: f64,
+        #[serde(default, rename = "gY")]
+        g_y: Option<f64>,
+        #[serde(default, rename = "gZ")]
+        g_z: Option<f64>,
+        #[serde(default, rename = "gTorsion")]
+        g_torsion: Option<f64>,
+        #[serde(default, rename = "asY")]
+        as_y: Option<f64>,
+        #[serde(default, rename = "asZ")]
+        as_z: Option<f64>,
+    },
+    Quad4 {
+        id: u32,
+        nodes: [u32; 4],
+        e: f64,
+        nu: f64,
+        thickness: f64,
+        #[serde(default, rename = "planeStrain")]
+        plane_strain: bool,
+        #[serde(default)]
+        ortho: Option<Ortho2dSpec>,
+    },
+    Tri3 {
+        id: u32,
+        nodes: [u32; 3],
+        e: f64,
+        nu: f64,
+        thickness: f64,
+        #[serde(default, rename = "planeStrain")]
+        plane_strain: bool,
+        #[serde(default)]
+        ortho: Option<Ortho2dSpec>,
     },
     Shell4 {
         id: u32,
@@ -170,6 +292,26 @@ pub enum ElementSpec {
         e: f64,
         nu: f64,
         thickness: f64,
+        #[serde(default)]
+        pressure: Option<f64>,
+        #[serde(default)]
+        ortho: Option<Ortho2dSpec>,
+    },
+    Hex8 {
+        id: u32,
+        nodes: [u32; 8],
+        e: f64,
+        nu: f64,
+        #[serde(default)]
+        ortho: Option<Ortho3dSpec>,
+    },
+    Tet4 {
+        id: u32,
+        nodes: [u32; 4],
+        e: f64,
+        nu: f64,
+        #[serde(default)]
+        ortho: Option<Ortho3dSpec>,
     },
     Link {
         id: u32,
@@ -339,12 +481,92 @@ fn build_model(spec: &ModelSpec) -> Result<(Model, Vec<u32>), String> {
                 iy,
                 iz,
                 j,
+                g_y,
+                g_z,
+                g_torsion,
+                as_y,
+                as_z,
             } => {
+                let mut elem = Frame3D::new(*id, *nodes, *e, *nu, *a, *iy, *iz, *j);
+                if as_y.is_some() || as_z.is_some() {
+                    elem = elem.with_shear_areas(
+                        as_y.unwrap_or(SHEAR_FACTOR_RECT * *a),
+                        as_z.unwrap_or(SHEAR_FACTOR_RECT * *a),
+                    );
+                }
+                match (g_y, g_z, g_torsion) {
+                    (Some(gy), Some(gz), Some(gt)) => elem = elem.with_ortho_shear(*gy, *gz, *gt),
+                    (None, None, Some(gt)) => elem = elem.with_shear_modulus(*gt),
+                    (None, None, None) => {}
+                    _ => {
+                        return Err(format!(
+                            "add_element(frame3d {id}): specify all of (gY, gZ, gTorsion) or only gTorsion"
+                        ));
+                    }
+                }
                 model
-                    .add_element(Box::new(Frame3D::new(
-                        *id, *nodes, *e, *nu, *a, *iy, *iz, *j,
-                    )))
+                    .add_element(Box::new(elem))
                     .map_err(|err| format!("add_element(frame3d {id}): {err}"))?;
+            }
+            ElementSpec::Quad4 {
+                id,
+                nodes,
+                e,
+                nu,
+                thickness,
+                plane_strain,
+                ortho,
+            } => {
+                let plane = if *plane_strain {
+                    PlaneKind::Strain
+                } else {
+                    PlaneKind::Stress
+                };
+                let mut elem = Quad4::new(*id, *nodes, *e, *nu, *thickness, plane);
+                if let Some(o_spec) = ortho {
+                    let (o, ang, ts) = o_spec
+                        .to_material()
+                        .map_err(|err| format!("add_element(quad4 {id}): {err}"))?;
+                    if ts.is_some() {
+                        return Err(format!(
+                            "add_element(quad4 {id}): transverse shear not supported on quad4"
+                        ));
+                    }
+                    elem = elem.with_orthotropic(o, ang);
+                }
+                model
+                    .add_element(Box::new(elem))
+                    .map_err(|err| format!("add_element(quad4 {id}): {err}"))?;
+            }
+            ElementSpec::Tri3 {
+                id,
+                nodes,
+                e,
+                nu,
+                thickness,
+                plane_strain,
+                ortho,
+            } => {
+                let plane = if *plane_strain {
+                    PlaneKind::Strain
+                } else {
+                    PlaneKind::Stress
+                };
+                let mut elem = Tri3::new(*id, *nodes, *e, *nu, *thickness, plane);
+                if let Some(o_spec) = ortho {
+                    let (o, ang, ts) = o_spec
+                        .to_material()
+                        .map_err(|err| format!("add_element(tri3 {id}): {err}"))?;
+                    if ts.is_some() {
+                        return Err(format!(
+                            "add_element(tri3 {id}): transverse shear not supported on tri3"
+                        ));
+                    }
+                    elem = elem.with_orthotropic(o, ang);
+                }
+                model
+                    .add_element(Box::new(elem))
+                    .map_err(|err| format!("add_element(tri3 {id}): {err}"))?;
             }
             ElementSpec::Shell4 {
                 id,
@@ -352,10 +574,69 @@ fn build_model(spec: &ModelSpec) -> Result<(Model, Vec<u32>), String> {
                 e,
                 nu,
                 thickness,
+                pressure,
+                ortho,
             } => {
+                let mut elem = Shell4::new(*id, *nodes, *e, *nu, *thickness);
+                if let Some(q) = pressure {
+                    elem = elem.with_pressure(*q);
+                }
+                if let Some(o_spec) = ortho {
+                    let (o, ang, ts) = o_spec
+                        .to_material()
+                        .map_err(|err| format!("add_element(shell4 {id}): {err}"))?;
+                    elem = elem.with_orthotropic(o, ang);
+                    if let Some((g13, g23)) = ts {
+                        elem = elem.with_transverse_shear(g13, g23);
+                    }
+                }
                 model
-                    .add_element(Box::new(Shell4::new(*id, *nodes, *e, *nu, *thickness)))
+                    .add_element(Box::new(elem))
                     .map_err(|err| format!("add_element(shell4 {id}): {err}"))?;
+            }
+            ElementSpec::Hex8 {
+                id,
+                nodes,
+                e,
+                nu,
+                ortho,
+            } => {
+                let mut elem = Hex8::new(*id, *nodes, *e, *nu);
+                if let Some(o_spec) = ortho {
+                    if let Some([a, b, c]) = o_spec.local_angles {
+                        elem = elem.with_local_angles(a, b, c);
+                    }
+                    let o = o_spec.to_material();
+                    elem = match o_spec.mat_axes {
+                        Some(axes) => elem.with_orthotropic_axes(o, axes),
+                        None => elem.with_orthotropic(o),
+                    };
+                }
+                model
+                    .add_element(Box::new(elem))
+                    .map_err(|err| format!("add_element(hex8 {id}): {err}"))?;
+            }
+            ElementSpec::Tet4 {
+                id,
+                nodes,
+                e,
+                nu,
+                ortho,
+            } => {
+                let mut elem = Tet4::new(*id, *nodes, *e, *nu);
+                if let Some(o_spec) = ortho {
+                    if let Some([a, b, c]) = o_spec.local_angles {
+                        elem = elem.with_local_angles(a, b, c);
+                    }
+                    let o = o_spec.to_material();
+                    elem = match o_spec.mat_axes {
+                        Some(axes) => elem.with_orthotropic_axes(o, axes),
+                        None => elem.with_orthotropic(o),
+                    };
+                }
+                model
+                    .add_element(Box::new(elem))
+                    .map_err(|err| format!("add_element(tet4 {id}): {err}"))?;
             }
             ElementSpec::Link {
                 id,

@@ -228,6 +228,57 @@ pub(crate) fn validate_solid_material(
     Ok(())
 }
 
+fn assign_plane_ortho(
+    label: &str,
+    id: u32,
+    plane: PlaneKind,
+    target: &mut Option<(Orthotropic2D, f64)>,
+    ortho: Orthotropic2D,
+    mat_angle_rad: f64,
+    transverse_shear: Option<(f64, f64)>,
+) -> Result<()> {
+    if transverse_shear.is_some() {
+        return Err(FemError::Invalid(format!(
+            "{label} {id} 是二维平面单元，不支持横向剪切模量 (G13, G23)"
+        )));
+    }
+    if !mat_angle_rad.is_finite() {
+        return Err(FemError::Invalid(format!(
+            "{label} {id} 的材料方向角 mat_angle 必须是有限值，实际 {mat_angle_rad}"
+        )));
+    }
+    let _ = ortho.d_plane(plane)?;
+    *target = Some((ortho, mat_angle_rad));
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assign_solid_ortho(
+    label: &str,
+    id: u32,
+    dst_angles: &mut [f64; 3],
+    dst_ortho: &mut Option<Orthotropic3D>,
+    dst_axes: &mut Option<[[f64; 3]; 3]>,
+    ortho: Orthotropic3D,
+    local_angles: Option<[f64; 3]>,
+    mat_axes: Option<[[f64; 3]; 3]>,
+) -> Result<()> {
+    let eff_angles = local_angles.unwrap_or(*dst_angles);
+    let eff_axes = if mat_axes.is_some() {
+        mat_axes
+    } else if local_angles.is_some() {
+        None
+    } else {
+        *dst_axes
+    };
+    let axes = solid_effective_axes(label, id, eff_angles, eff_axes)?;
+    let _ = ortho.d_solid_rotated(&axes)?;
+    *dst_angles = eff_angles;
+    *dst_ortho = Some(ortho);
+    *dst_axes = eff_axes;
+    Ok(())
+}
+
 const GP2: f64 = 0.577_350_269_189_625_8; // 1/√3
 
 /// 2×2 Gauss 点（权重均为 1）。
@@ -686,6 +737,23 @@ impl Element for Quad4 {
         }
         Ok(m)
     }
+
+    fn set_orthotropic_2d(
+        &mut self,
+        ortho: Orthotropic2D,
+        mat_angle_rad: f64,
+        transverse_shear: Option<(f64, f64)>,
+    ) -> Result<()> {
+        assign_plane_ortho(
+            "quad4",
+            self.id,
+            self.plane,
+            &mut self.ortho,
+            ortho,
+            mat_angle_rad,
+            transverse_shear,
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -850,6 +918,23 @@ impl Element for Tri3 {
             m[2 * i + 1] += total / 3.0;
         }
         Ok(m)
+    }
+
+    fn set_orthotropic_2d(
+        &mut self,
+        ortho: Orthotropic2D,
+        mat_angle_rad: f64,
+        transverse_shear: Option<(f64, f64)>,
+    ) -> Result<()> {
+        assign_plane_ortho(
+            "tri3",
+            self.id,
+            self.plane,
+            &mut self.ortho,
+            ortho,
+            mat_angle_rad,
+            transverse_shear,
+        )
     }
 }
 
@@ -1312,6 +1397,24 @@ impl Element for Hex8 {
         }
         Ok(m)
     }
+
+    fn set_orthotropic_3d(
+        &mut self,
+        ortho: Orthotropic3D,
+        local_angles: Option<[f64; 3]>,
+        mat_axes: Option<[[f64; 3]; 3]>,
+    ) -> Result<()> {
+        assign_solid_ortho(
+            "hex8",
+            self.id,
+            &mut self.local_angles,
+            &mut self.ortho,
+            &mut self.mat_axes,
+            ortho,
+            local_angles,
+            mat_axes,
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1755,5 +1858,23 @@ impl Element for Tet4 {
             }
         }
         Ok(m)
+    }
+
+    fn set_orthotropic_3d(
+        &mut self,
+        ortho: Orthotropic3D,
+        local_angles: Option<[f64; 3]>,
+        mat_axes: Option<[[f64; 3]; 3]>,
+    ) -> Result<()> {
+        assign_solid_ortho(
+            "tet4",
+            self.id,
+            &mut self.local_angles,
+            &mut self.ortho,
+            &mut self.mat_axes,
+            ortho,
+            local_angles,
+            mat_axes,
+        )
     }
 }

@@ -153,6 +153,15 @@ impl Element for Plate4Corotational {
             self.inner.id
         )))
     }
+    fn set_orthotropic_2d(
+        &mut self,
+        ortho: Orthotropic2D,
+        mat_angle_rad: f64,
+        transverse_shear: Option<(f64, f64)>,
+    ) -> Result<()> {
+        self.inner
+            .set_orthotropic_2d(ortho, mat_angle_rad, transverse_shear)
+    }
 }
 
 /// **共旋纯膜（P4.2）**：4 节点，每节点 6 自由度；几何非线性下只有面内（膜）刚度
@@ -253,6 +262,15 @@ impl Element for Membrane4Corotational {
             self.inner.behavior.label(),
             self.inner.id
         )))
+    }
+    fn set_orthotropic_2d(
+        &mut self,
+        ortho: Orthotropic2D,
+        mat_angle_rad: f64,
+        transverse_shear: Option<(f64, f64)>,
+    ) -> Result<()> {
+        self.inner
+            .set_orthotropic_2d(ortho, mat_angle_rad, transverse_shear)
     }
 }
 
@@ -374,6 +392,15 @@ impl Element for Plate3Corotational {
             self.inner.id
         )))
     }
+    fn set_orthotropic_2d(
+        &mut self,
+        ortho: Orthotropic2D,
+        mat_angle_rad: f64,
+        transverse_shear: Option<(f64, f64)>,
+    ) -> Result<()> {
+        self.inner
+            .set_orthotropic_2d(ortho, mat_angle_rad, transverse_shear)
+    }
 }
 
 /// **共旋三角膜（P4.2b）**：3 节点，每节点 6 自由度；几何非线性下只有
@@ -473,5 +500,14 @@ impl Element for Membrane3Corotational {
             self.inner.behavior.label(),
             self.inner.id
         )))
+    }
+    fn set_orthotropic_2d(
+        &mut self,
+        ortho: Orthotropic2D,
+        mat_angle_rad: f64,
+        transverse_shear: Option<(f64, f64)>,
+    ) -> Result<()> {
+        self.inner
+            .set_orthotropic_2d(ortho, mat_angle_rad, transverse_shear)
     }
 }

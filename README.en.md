@@ -131,6 +131,12 @@ Current workspace automated test baseline: `cargo test --workspace` **737 passed
 | `Hex8J2` tension–unload–compression cycle (`5e-3 → 3e-3 → -5e-3`) | Elastic unload slope `E`, constant `εp`, reverse yield | Unloading **1e-15**; reverse `σ`/`εp` **1e-15 / 8e-16** | Plastic strain tensor update + bit-exact rollback |
 | `Hex8J2` cantilever solid plasticity (`2.0·P_lim`) | Clear plastic softening + monotonic mesh convergence | Fine mesh `w = 0.2623 m` vs elastic `0.1399 m` (**+87%**) | See [docs/solid-elements.md](./docs/solid-elements.md) |
 
+### 4b. Orthotropic Materials Across 1D / 2D / 3D Elements
+
+* **Constitutive Models**: `Orthotropic2D` (4 in-plane constants + explicit out-of-plane `e3/nu13/nu23` for plane strain + `[alpha1, alpha2]`, arbitrary angle rotation), `Orthotropic3D` (9 independent elastic constants + Sylvester positive-definiteness check + `[alpha1, alpha2, alpha3]`, arbitrary Euler / orthonormal basis `mat_axes` transformation), and `BimodularElastic1D` (asymmetric tension/compression 1D modulus).
+* **Element Support**: 1D (`Frame3D` decoupled `G_y / G_z / G_torsion`, `Frame3DCorotational`, `TrussPlastic` bimodular), 2D (`Quad4` / `Tri3` / `Shell4` MITC4 with decoupled `(G13, G23)` & full `D16/D26` bending-twist coupling / `Shell3` / `Plate*` / `Membrane*` / `TensionMembrane4` + corotational shells/plates/membranes), and 3D (`Hex8` / `Tet4` / `Hex8TL` + rotated local stress recovery).
+* **JS/TS & Sidecar Bindings**: `fem-wasm` exposes `addTrussBimodular`, `setFrame3DOrthoShear`, `setElementShearModulus`, `setElementOrthotropic2D`, `setElementOrthotropic3D`; `femrs --sidecar` NDJSON accepts `ortho`, `gY`/`gZ`/`gTorsion`, `quad4`/`tri3`/`hex8`/`tet4` specs.
+
 ### 5. Modal, Buckling & Transient Dynamics (Newmark-β)
 
 | Benchmark | Analytical / Reference Solution | Measured Result / Error | Notes |
