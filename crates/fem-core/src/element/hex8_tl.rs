@@ -18,10 +18,10 @@
 //!
 //! 几何刚度项 `∫GᵀSG` 与屈曲分析里的 `K_g` 同源，此处用的是**当前应力 S**。
 
-use super::continuum::{hex_face_pressure, HEX_GAUSS8};
+use super::continuum::{hex_face_pressure, solid_d_mat, validate_solid_material, HEX_GAUSS8};
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
-use crate::material::{d_solid, sigma_solid};
+use crate::material::{sigma_solid, Orthotropic3D};
 
 /// TL 六面体（8 节点，线性弹性有限变形）。
 ///
@@ -43,6 +43,12 @@ pub struct Hex8TL {
     pub density: f64,
     /// 6 个面的压力（初始构形上的死荷载；面编号同 `Hex8`）。
     pub face_pressure: [f64; 6],
+    /// SAP2000 实体局部坐标系欧拉角 `[A, B, C]`（弧度，绕 Z→Y′→X″；缺省 `[0,0,0]` = 全局 `(X,Y,Z)`）。
+    pub local_angles: [f64; 3],
+    /// 可选三维正交各向异性材料（圣维南–基尔希霍夫有限变形超弹性 `S = D:E`）。
+    pub ortho: Option<Orthotropic3D>,
+    /// 可选材料主轴单位正交基 `[e1, e2, e3]`（全局坐标行向量，右手系；缺省 `None` = 用 `local_angles` 导出）。
+    pub mat_axes: Option<[[f64; 3]; 3]>,
 }
 
 impl Hex8TL {
@@ -54,7 +60,41 @@ impl Hex8TL {
             nu,
             density: 0.0,
             face_pressure: [0.0; 6],
+            local_angles: [0.0; 3],
+            ortho: None,
+            mat_axes: None,
         }
+    }
+
+    /// 设置实体局部坐标系欧拉角 `(A, B, C)`（弧度，对齐 SAP2000 Solid Local Axes）。
+    pub fn with_local_angles(mut self, a: f64, b: f64, c: f64) -> Self {
+        self.local_angles = [a, b, c];
+        self
+    }
+
+    /// 设置三维正交各向异性材料（主轴 `(1,2,3)` 随 `local_angles` 定向，缺省为全局 `(X,Y,Z)`）。
+    pub fn with_orthotropic(mut self, ortho: Orthotropic3D) -> Self {
+        self.ortho = Some(ortho);
+        self
+    }
+
+    /// 设置三维正交各向异性材料与显式材料主轴右手单位正交基 `mat_axes = [e1, e2, e3]`。
+    pub fn with_orthotropic_axes(mut self, ortho: Orthotropic3D, mat_axes: [[f64; 3]; 3]) -> Self {
+        self.ortho = Some(ortho);
+        self.mat_axes = Some(mat_axes);
+        self
+    }
+
+    fn effective_d_solid(&self) -> Result<[f64; 36]> {
+        solid_d_mat(
+            "hex8_tl",
+            self.id,
+            self.e,
+            self.nu,
+            self.local_angles,
+            self.ortho,
+            self.mat_axes,
+        )
     }
 
     pub fn with_density(mut self, density: f64) -> Self {
@@ -78,7 +118,7 @@ impl Hex8TL {
     /// 这条关系（旧实现缺 `B_NL` 项，相对差 1.8e-1）。
     pub fn strain_energy(&self, ctx: &ElemCtx) -> Result<f64> {
         let u = ctx.local_u();
-        let d = d_solid(self.e, self.nu);
+        let d = self.effective_d_solid()?;
         let mut w = 0.0f64;
         for &(gx, gy, gz) in &HEX_GAUSS8 {
             let (dn, _b, det) = self.gauss_b(ctx, gx, gy, gz)?;
@@ -312,6 +352,17 @@ impl Element for Hex8TL {
 
     /// 与线性实体相同的 `ndf` 约束：只接受 3（纯实体）或 6（与框架/壳混合）。
     fn validate_model(&self, model: &crate::model::Model) -> Result<()> {
+        if self.ortho.is_some() || self.mat_axes.is_some() {
+            validate_solid_material(
+                "hex8_tl",
+                self.id,
+                self.e,
+                self.nu,
+                self.local_angles,
+                self.ortho,
+                self.mat_axes,
+            )?;
+        }
         if !matches!(model.ndf, 3 | 6) {
             return Err(FemError::Invalid(format!(
                 "hex8_tl {} 需要模型 ndf = 3（纯实体，每结点 u,v,w）或 6（实体与框架/壳\
@@ -361,7 +412,7 @@ impl Element for Hex8TL {
     /// 内力与能量梯度相对差：修正后 **< 1e-10**，旧实现 **1.8e-1**。
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
         let u = ctx.local_u();
-        let d = d_solid(self.e, self.nu);
+        let d = self.effective_d_solid()?;
         let mut k = vec![0.0f64; 24 * 24];
         let mut f = vec![0.0f64; 24];
         for &(gx, gy, gz) in &HEX_GAUSS8 {

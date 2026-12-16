@@ -60,7 +60,7 @@ use crate::element::continuum::{Hex8, Tet4, HEX_GAUSS8};
 use crate::element::local_axes::euler_zyx_axes;
 use crate::element::ElemCtx;
 use crate::error::{FemError, Result};
-use crate::material::{d_solid, sigma_solid};
+use crate::material::sigma_solid;
 use crate::model::Model;
 
 /// 实体单元类型标签（与 `Model::elements` 中的具体单元对应）。
@@ -181,7 +181,7 @@ fn rotate_stress_voigt(sigma: [f64; 6], angles: [f64; 3]) -> [f64; 6] {
 
 /// `Hex8` 的应力恢复：8 个 Gauss 点 + 参数原点代表点。
 pub(crate) fn hex8_stress(hex: &Hex8, ctx: &ElemCtx) -> Result<SolidElementStress> {
-    let d = d_solid(hex.e, hex.nu);
+    let d = hex.effective_d_solid()?;
     let ul = ctx.local_u();
     if ul.len() != 24 {
         return Err(FemError::Dimension(format!(
@@ -191,7 +191,7 @@ pub(crate) fn hex8_stress(hex: &Hex8, ctx: &ElemCtx) -> Result<SolidElementStres
         )));
     }
     // 均匀温度的自由应变（无温度时全零，逐位兼容）
-    let eps0 = hex.thermal_strain();
+    let eps0 = hex.effective_thermal_strain()?;
     let mut points = Vec::with_capacity(HEX_GAUSS8.len());
     for &(xi, eta, zeta) in &HEX_GAUSS8 {
         let (b, _det) = hex.b_matrix(ctx, xi, eta, zeta)?;
@@ -225,7 +225,7 @@ pub(crate) fn hex8_stress(hex: &Hex8, ctx: &ElemCtx) -> Result<SolidElementStres
 
 /// `Tet4` 的应力恢复：常应变 1 点（体积重心）+ 参数原点代表点。
 pub(crate) fn tet4_stress(tet: &Tet4, ctx: &ElemCtx) -> Result<SolidElementStress> {
-    let d = d_solid(tet.e, tet.nu);
+    let d = tet.effective_d_solid()?;
     let ul = ctx.local_u();
     if ul.len() != 12 {
         return Err(FemError::Dimension(format!(
@@ -235,7 +235,7 @@ pub(crate) fn tet4_stress(tet: &Tet4, ctx: &ElemCtx) -> Result<SolidElementStres
         )));
     }
     let (b, _vol) = tet.b_matrix(ctx)?;
-    let eps0 = tet.thermal_strain();
+    let eps0 = tet.effective_thermal_strain()?;
     let sigma = rotate_stress_voigt(stress_from_b(&d, &b, 12, &ul, &eps0), tet.local_angles);
     let vm = von_mises(&sigma);
     Ok(SolidElementStress {

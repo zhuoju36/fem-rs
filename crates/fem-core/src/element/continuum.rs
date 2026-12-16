@@ -75,9 +75,10 @@
 //!
 //! **刚接**需要刚性连接 / MPC，归 P5.2；用共结点近似刚接会少传弯矩。
 
+use super::local_axes::euler_zyx_axes;
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
-use crate::material::{d_plane, d_solid, sigma_solid, Orthotropic2D, PlaneKind};
+use crate::material::{d_plane, d_solid, sigma_solid, Orthotropic2D, Orthotropic3D, PlaneKind};
 
 fn plane_d_mat(
     label: &str,
@@ -124,6 +125,107 @@ fn validate_plane_element(
         }
     }
     super::validate_positive(label, id, "t", thickness)
+}
+
+pub(crate) fn solid_effective_axes(
+    label: &str,
+    id: u32,
+    local_angles: [f64; 3],
+    mat_axes: Option<[[f64; 3]; 3]>,
+) -> Result<[[f64; 3]; 3]> {
+    if let Some(axes) = mat_axes {
+        return Ok(axes);
+    }
+    if local_angles.iter().any(|v| !v.is_finite()) {
+        return Err(FemError::Invalid(format!(
+            "{label} {id} 的局部坐标系欧拉角 local_angles 必须是有限值，实际 {local_angles:?}"
+        )));
+    }
+    Ok(euler_zyx_axes(
+        local_angles[0],
+        local_angles[1],
+        local_angles[2],
+    ))
+}
+
+pub(crate) fn solid_d_mat(
+    label: &str,
+    id: u32,
+    e: f64,
+    nu: f64,
+    local_angles: [f64; 3],
+    ortho: Option<Orthotropic3D>,
+    mat_axes: Option<[[f64; 3]; 3]>,
+) -> Result<[f64; 36]> {
+    match ortho {
+        None => Ok(d_solid(e, nu)),
+        Some(o) => {
+            let axes = solid_effective_axes(label, id, local_angles, mat_axes)?;
+            o.d_solid_rotated(&axes)
+        }
+    }
+}
+
+pub(crate) fn solid_thermal_active(
+    alpha: f64,
+    dt_uniform: f64,
+    ortho: Option<Orthotropic3D>,
+) -> bool {
+    if dt_uniform == 0.0 {
+        return false;
+    }
+    match ortho {
+        Some(o) => o.alpha1 != 0.0 || o.alpha2 != 0.0 || o.alpha3 != 0.0 || alpha != 0.0,
+        None => alpha != 0.0,
+    }
+}
+
+pub(crate) fn solid_thermal_strain(
+    label: &str,
+    id: u32,
+    alpha: f64,
+    dt_uniform: f64,
+    local_angles: [f64; 3],
+    ortho: Option<Orthotropic3D>,
+    mat_axes: Option<[[f64; 3]; 3]>,
+) -> Result<[f64; 6]> {
+    match ortho {
+        None => Ok(thermal_strain(alpha, dt_uniform)),
+        Some(o) => {
+            let eff_o = if o.alpha1 != 0.0 || o.alpha2 != 0.0 || o.alpha3 != 0.0 {
+                o
+            } else {
+                o.with_thermal(alpha, alpha, alpha)
+            };
+            let axes = solid_effective_axes(label, id, local_angles, mat_axes)?;
+            eff_o.thermal_strain_3d(dt_uniform, &axes)
+        }
+    }
+}
+
+pub(crate) fn validate_solid_material(
+    label: &str,
+    id: u32,
+    e: f64,
+    nu: f64,
+    local_angles: [f64; 3],
+    ortho: Option<Orthotropic3D>,
+    mat_axes: Option<[[f64; 3]; 3]>,
+) -> Result<()> {
+    match ortho {
+        None => {
+            super::validate_positive(label, id, "E", e)?;
+            super::validate_poisson(label, id, nu)?;
+            if let Some(axes) = mat_axes {
+                let _ = Orthotropic3D::isotropic(1.0, 0.25).d_solid_rotated(&axes)?;
+            }
+        }
+        Some(o) => {
+            let axes = solid_effective_axes(label, id, local_angles, mat_axes)?;
+            let _ = o.d_solid_rotated(&axes)?;
+        }
+    }
+    Ok(())
 }
 
 const GP2: f64 = 0.577_350_269_189_625_8; // 1/√3
@@ -777,6 +879,10 @@ pub struct Hex8 {
     pub dt_uniform: f64,
     /// SAP2000 实体局部坐标系欧拉角 `[A, B, C]`（弧度，绕 Z→Y′→X″；缺省 `[0,0,0]` = 全局 `(X,Y,Z)`）。
     pub local_angles: [f64; 3],
+    /// 可选三维正交各向异性材料（主轴 `(1, 2, 3)` 缺省与 `local_angles` 对齐，或由 `mat_axes` 显式指定）。
+    pub ortho: Option<Orthotropic3D>,
+    /// 可选材料主轴单位正交基 `[e1, e2, e3]`（全局坐标行向量，右手系；缺省 `None` = 用 `local_angles` 导出）。
+    pub mat_axes: Option<[[f64; 3]; 3]>,
 }
 
 impl Hex8 {
@@ -791,7 +897,22 @@ impl Hex8 {
             alpha: 0.0,
             dt_uniform: 0.0,
             local_angles: [0.0; 3],
+            ortho: None,
+            mat_axes: None,
         }
+    }
+
+    /// 设置三维正交各向异性材料（主轴 `(1,2,3)` 随 `local_angles` 定向，缺省为全局 `(X,Y,Z)`）。
+    pub fn with_orthotropic(mut self, ortho: Orthotropic3D) -> Self {
+        self.ortho = Some(ortho);
+        self
+    }
+
+    /// 设置三维正交各向异性材料与显式材料主轴右手单位正交基 `mat_axes = [e1, e2, e3]`。
+    pub fn with_orthotropic_axes(mut self, ortho: Orthotropic3D, mat_axes: [[f64; 3]; 3]) -> Self {
+        self.ortho = Some(ortho);
+        self.mat_axes = Some(mat_axes);
+        self
     }
 
     /// 设置实体局部应力输出坐标系欧拉角 `(A, B, C)`（弧度，对齐 SAP2000 Solid Local Axes）。
@@ -822,12 +943,37 @@ impl Hex8 {
 
     /// 温度荷载是否**生效**（α 与 Δt 都非零）；`false` 时热分支完全跳过。
     pub fn thermal_active(&self) -> bool {
-        self.alpha != 0.0 && self.dt_uniform != 0.0
+        solid_thermal_active(self.alpha, self.dt_uniform, self.ortho)
     }
 
     /// 温度自由应变 `ε0 = α·Δt·[1,1,1,0,0,0]`（应力恢复要扣掉它）。
     pub fn thermal_strain(&self) -> [f64; 6] {
-        thermal_strain(self.alpha, self.dt_uniform)
+        self.effective_thermal_strain()
+            .unwrap_or_else(|_| thermal_strain(self.alpha, self.dt_uniform))
+    }
+
+    pub(crate) fn effective_d_solid(&self) -> Result<[f64; 36]> {
+        solid_d_mat(
+            "hex8",
+            self.id,
+            self.e,
+            self.nu,
+            self.local_angles,
+            self.ortho,
+            self.mat_axes,
+        )
+    }
+
+    pub(crate) fn effective_thermal_strain(&self) -> Result<[f64; 6]> {
+        solid_thermal_strain(
+            "hex8",
+            self.id,
+            self.alpha,
+            self.dt_uniform,
+            self.local_angles,
+            self.ortho,
+            self.mat_axes,
+        )
     }
 
     /// 校验温度参数（有限值）。
@@ -837,6 +983,14 @@ impl Hex8 {
                 "hex8 {} 的温度参数必须是有限值：alpha = {}, dt_uniform = {}",
                 self.id, self.alpha, self.dt_uniform
             )));
+        }
+        if let Some(o) = self.ortho {
+            if !o.alpha1.is_finite() || !o.alpha2.is_finite() || !o.alpha3.is_finite() {
+                return Err(FemError::Invalid(format!(
+                    "hex8 {} 的正交热膨胀系数必须是有限值：({},{},{})",
+                    self.id, o.alpha1, o.alpha2, o.alpha3
+                )));
+            }
         }
         Ok(())
     }
@@ -851,8 +1005,8 @@ impl Hex8 {
             return Ok(f);
         }
         self.check_thermal()?;
-        let e0 = self.thermal_strain();
-        let d = d_solid(self.e, self.nu);
+        let e0 = self.effective_thermal_strain()?;
+        let d = self.effective_d_solid()?;
         let sig0 = sigma_solid(&d, &e0);
         for &(gx, gy, gz) in &HEX_GAUSS8 {
             let (b, wgt) = self.b_matrix(ctx, gx, gy, gz)?;
@@ -1013,8 +1167,15 @@ impl Element for Hex8 {
     /// `ndf = 4/5` 无法表达实体（3 平动）或实体-框架混合（6 分量）的自由度
     /// 语义，`comps = [0,1,2]` 不会越界却会静默算错，因此在建模期显式拒绝。
     fn validate_model(&self, model: &crate::model::Model) -> Result<()> {
-        super::validate_positive("hex8", self.id, "E", self.e)?;
-        super::validate_poisson("hex8", self.id, self.nu)?;
+        validate_solid_material(
+            "hex8",
+            self.id,
+            self.e,
+            self.nu,
+            self.local_angles,
+            self.ortho,
+            self.mat_axes,
+        )?;
         if !matches!(model.ndf, 3 | 6) {
             return Err(FemError::Invalid(format!(
                 "hex8 {} 需要模型 ndf = 3（纯实体，每结点 u,v,w）或 6（实体与框架/壳\
@@ -1027,7 +1188,7 @@ impl Element for Hex8 {
     }
 
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
-        let d = d_solid(self.e, self.nu);
+        let d = self.effective_d_solid()?;
         let n = 24;
         let mut k = vec![0.0; n * n];
         for &(gx, gy, gz) in &HEX_GAUSS8 {
@@ -1175,6 +1336,10 @@ pub struct Tet4 {
     pub dt_uniform: f64,
     /// SAP2000 实体局部坐标系欧拉角 `[A, B, C]`（弧度，绕 Z→Y′→X″；缺省 `[0,0,0]` = 全局 `(X,Y,Z)`）。
     pub local_angles: [f64; 3],
+    /// 可选三维正交各向异性材料（主轴 `(1, 2, 3)` 缺省与 `local_angles` 对齐，或由 `mat_axes` 显式指定）。
+    pub ortho: Option<Orthotropic3D>,
+    /// 可选材料主轴单位正交基 `[e1, e2, e3]`（全局坐标行向量，右手系；缺省 `None` = 用 `local_angles` 导出）。
+    pub mat_axes: Option<[[f64; 3]; 3]>,
 }
 
 impl Tet4 {
@@ -1189,7 +1354,22 @@ impl Tet4 {
             alpha: 0.0,
             dt_uniform: 0.0,
             local_angles: [0.0; 3],
+            ortho: None,
+            mat_axes: None,
         }
+    }
+
+    /// 设置三维正交各向异性材料（主轴 `(1,2,3)` 随 `local_angles` 定向，缺省为全局 `(X,Y,Z)`）。
+    pub fn with_orthotropic(mut self, ortho: Orthotropic3D) -> Self {
+        self.ortho = Some(ortho);
+        self
+    }
+
+    /// 设置三维正交各向异性材料与显式材料主轴右手单位正交基 `mat_axes = [e1, e2, e3]`。
+    pub fn with_orthotropic_axes(mut self, ortho: Orthotropic3D, mat_axes: [[f64; 3]; 3]) -> Self {
+        self.ortho = Some(ortho);
+        self.mat_axes = Some(mat_axes);
+        self
     }
 
     /// 设置实体局部应力输出坐标系欧拉角 `(A, B, C)`（弧度，对齐 SAP2000 Solid Local Axes）。
@@ -1220,12 +1400,37 @@ impl Tet4 {
 
     /// 温度荷载是否**生效**（α 与 Δt 都非零）；`false` 时热分支完全跳过。
     pub fn thermal_active(&self) -> bool {
-        self.alpha != 0.0 && self.dt_uniform != 0.0
+        solid_thermal_active(self.alpha, self.dt_uniform, self.ortho)
     }
 
     /// 温度自由应变 `ε0 = α·Δt·[1,1,1,0,0,0]`（应力恢复要扣掉它）。
     pub fn thermal_strain(&self) -> [f64; 6] {
-        thermal_strain(self.alpha, self.dt_uniform)
+        self.effective_thermal_strain()
+            .unwrap_or_else(|_| thermal_strain(self.alpha, self.dt_uniform))
+    }
+
+    pub(crate) fn effective_d_solid(&self) -> Result<[f64; 36]> {
+        solid_d_mat(
+            "tet4",
+            self.id,
+            self.e,
+            self.nu,
+            self.local_angles,
+            self.ortho,
+            self.mat_axes,
+        )
+    }
+
+    pub(crate) fn effective_thermal_strain(&self) -> Result<[f64; 6]> {
+        solid_thermal_strain(
+            "tet4",
+            self.id,
+            self.alpha,
+            self.dt_uniform,
+            self.local_angles,
+            self.ortho,
+            self.mat_axes,
+        )
     }
 
     /// 校验温度参数（有限值）。
@@ -1235,6 +1440,14 @@ impl Tet4 {
                 "tet4 {} 的温度参数必须是有限值：alpha = {}, dt_uniform = {}",
                 self.id, self.alpha, self.dt_uniform
             )));
+        }
+        if let Some(o) = self.ortho {
+            if !o.alpha1.is_finite() || !o.alpha2.is_finite() || !o.alpha3.is_finite() {
+                return Err(FemError::Invalid(format!(
+                    "tet4 {} 的正交热膨胀系数必须是有限值：({},{},{})",
+                    self.id, o.alpha1, o.alpha2, o.alpha3
+                )));
+            }
         }
         Ok(())
     }
@@ -1250,8 +1463,8 @@ impl Tet4 {
         }
         self.check_thermal()?;
         let (b, vol) = self.b_matrix(ctx)?;
-        let d = d_solid(self.e, self.nu);
-        let sig0 = sigma_solid(&d, &self.thermal_strain());
+        let d = self.effective_d_solid()?;
+        let sig0 = sigma_solid(&d, &self.effective_thermal_strain()?);
         for a in 0..12 {
             let mut acc = 0.0;
             for r in 0..6 {
@@ -1381,8 +1594,15 @@ impl Element for Tet4 {
 
     /// 实体单元只接受 `ndf = 3` 或 `ndf = 6`，否则 `INVALID_MODEL` 点名单元与 ndf。
     fn validate_model(&self, model: &crate::model::Model) -> Result<()> {
-        super::validate_positive("tet4", self.id, "E", self.e)?;
-        super::validate_poisson("tet4", self.id, self.nu)?;
+        validate_solid_material(
+            "tet4",
+            self.id,
+            self.e,
+            self.nu,
+            self.local_angles,
+            self.ortho,
+            self.mat_axes,
+        )?;
         if !matches!(model.ndf, 3 | 6) {
             return Err(FemError::Invalid(format!(
                 "tet4 {} 需要模型 ndf = 3（纯实体，每结点 u,v,w）或 6（实体与框架/壳\
@@ -1396,7 +1616,7 @@ impl Element for Tet4 {
 
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
         let (b, vol) = self.b_matrix(ctx)?;
-        let d = d_solid(self.e, self.nu);
+        let d = self.effective_d_solid()?;
         let n = 12;
         let mut k = vec![0.0; n * n];
         for a in 0..n {
