@@ -11,13 +11,14 @@
 | WASM 绑定测试 | `crates/fem-wasm`：19 个原生 `#[test]` + 13 个 `wasm32` `#[wasm_bindgen_test]`（`wasm-bindgen-test-runner`） |
 | WASM 冒烟 | `scripts/smoke-*.mjs`（32 个 Node.js WASM 端到端冒烟脚本） |
 
-## CI 自动覆盖率（推荐）
+## CI 自动覆盖率与徽章更新
 
 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 中的 `coverage` job 会在每次推送到 `main`、PR 或手动 `workflow_dispatch` 时运行：
 
 1. 安装 `llvm-tools-preview` 与 `cargo-llvm-cov`；
 2. 执行 `cargo llvm-cov --workspace` 生成 `lcov.info`、`coverage.json`、`html/` 与 `summary.txt`；
-3. 将汇总表写入 GitHub Actions Job Summary，并上传 `femrs-coverage` 工件（保留 14 天）。
+3. 将汇总表写入 GitHub Actions Job Summary，并上传 `femrs-coverage` 工件（保留 14 天）；
+4. 当运行分支为 `main`（非 PR）时，通过 [`scripts/generate-badges.mjs`](../scripts/generate-badges.mjs) 生成 `coverage.json` 与 `tests.json` 并自动更新孤立分支 `badges`，供 `README.md` / `README.en.md` 顶部 Shields.io 徽章实时读取（不污染 `main` 提交历史）。
 
 ## 本地生成（可选）
 

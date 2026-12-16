@@ -10,7 +10,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   rust-test:
@@ -63,6 +63,8 @@ jobs:
   coverage:
     name: Rust test coverage (llvm-cov)
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -83,12 +85,19 @@ jobs:
           tool: cargo-llvm-cov
 
       - name: Run workspace coverage
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p coverage
-          cargo llvm-cov --workspace --lcov --output-path coverage/lcov.info
-          cargo llvm-cov report --json --output-path coverage/coverage.json
+          cargo llvm-cov --workspace --lcov --output-path coverage/lcov.info 2>&1 | tee coverage/test-output.txt
+          cargo llvm-cov report --json --summary-only --output-path coverage/coverage.json
           cargo llvm-cov report --html --output-dir coverage/html
           cargo llvm-cov report --summary-only | tee coverage/summary.txt
+          node scripts/generate-badges.mjs \
+            --cov-json coverage/coverage.json \
+            --summary coverage/summary.txt \
+            --test-log coverage/test-output.txt \
+            --out-dir coverage/badges
 
       - name: Publish coverage summary
         if: always()
@@ -101,6 +110,35 @@ jobs:
               cat coverage/summary.txt
               echo "\`\`\`"
             } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Update README badges (badges branch)
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin badges || true
+          BADGE_TMP="$(mktemp -d)"
+          trap 'git worktree remove --force "$BADGE_TMP" >/dev/null 2>&1 || rm -rf "$BADGE_TMP"' EXIT
+          if git rev-parse --verify origin/badges >/dev/null 2>&1; then
+            git worktree add "$BADGE_TMP" origin/badges
+          else
+            git worktree add --orphan -b badges "$BADGE_TMP"
+          fi
+          cp coverage/badges/coverage.json "$BADGE_TMP/coverage.json"
+          if [ -f coverage/badges/tests.json ]; then
+            cp coverage/badges/tests.json "$BADGE_TMP/tests.json"
+          fi
+          cd "$BADGE_TMP"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add coverage.json
+          if [ -f tests.json ]; then
+            git add tests.json
+          fi
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(badges): update coverage & tests for ${GITHUB_SHA::7}"
+            git push origin HEAD:refs/heads/badges --force
           fi
 
       - name: Upload coverage artifacts

@@ -1,8 +1,11 @@
 # fem-rs
 
+简体中文 | [English](README.en.md)
+
+[![CI](https://github.com/zhuoju36/fem-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/zhuoju36/fem-rs/actions/workflows/ci.yml)
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-[![coverage](https://img.shields.io/badge/coverage-pending-lightgrey)](docs/coverage.md)
-[![tests](https://img.shields.io/badge/tests-737%20passing-brightgreen)](#测试算例与基准验证结果)
+[![coverage](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zhuoju36/fem-rs/badges/coverage.json)](docs/coverage.md)
+[![tests](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zhuoju36/fem-rs/badges/tests.json)](#测试算例与基准验证结果)
 
 **Rust 结构有限元内核 → WASM → TypeScript**
 
