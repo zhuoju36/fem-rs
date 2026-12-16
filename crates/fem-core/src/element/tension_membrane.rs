@@ -75,6 +75,7 @@
 use super::local_axes::sap_area_axes_with_normal;
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
+use crate::material::{Orthotropic2D, PlaneKind};
 
 /// 2×2 Gauss 点坐标（±1/√3）。
 const GP: f64 = 0.577_350_269_189_625_8;
@@ -126,6 +127,8 @@ pub struct TensionMembrane4 {
     pub membrane_load: Option<[f64; 2]>,
     /// 松弛状态的正则刚度比（相对材料刚度尺度 `E·t`，缺省 `1e-6`）。
     residual_stiffness_ratio: f64,
+    /// 可选正交各向异性材料 `(Orthotropic2D, mat_angle_rad)`（主轴 1 相对局部 `e1` 逆时针转角，弧度）。
+    pub ortho: Option<(Orthotropic2D, f64)>,
 }
 
 /// 单个 Gauss 点的状态（内部复用）。
@@ -159,7 +162,14 @@ impl TensionMembrane4 {
             pressure: None,
             membrane_load: None,
             residual_stiffness_ratio: DEFAULT_RESIDUAL_RATIO,
+            ortho: None,
         }
+    }
+
+    /// 设置正交各向异性材料及主轴方向角 `mat_angle_rad`（主轴 1 相对单元局部 `e1` 逆时针转角，弧度）。
+    pub fn with_orthotropic(mut self, ortho: Orthotropic2D, mat_angle_rad: f64) -> Self {
+        self.ortho = Some((ortho, mat_angle_rad));
+        self
     }
 
     /// 设置材料密度（kg/m³），参与自重与集中质量。
@@ -206,17 +216,30 @@ impl TensionMembrane4 {
     ///
     /// 返回 [`FemError::Invalid`]（`INVALID_MODEL`），消息说明原因。
     pub fn validate(&self) -> Result<()> {
-        if !self.e.is_finite() || self.e <= 0.0 {
-            return Err(FemError::Invalid(format!(
-                "tension_membrane4 {} 的弹性模量 E 必须是正的有限值，实际 {}",
-                self.id, self.e
-            )));
-        }
-        if !self.nu.is_finite() || self.nu <= -1.0 || self.nu >= 0.5 {
-            return Err(FemError::Invalid(format!(
-                "tension_membrane4 {} 的泊松比必须在 (−1, 0.5) 内，实际 {}",
-                self.id, self.nu
-            )));
+        match self.ortho {
+            None => {
+                if !self.e.is_finite() || self.e <= 0.0 {
+                    return Err(FemError::Invalid(format!(
+                        "tension_membrane4 {} 的弹性模量 E 必须是正的有限值，实际 {}",
+                        self.id, self.e
+                    )));
+                }
+                if !self.nu.is_finite() || self.nu <= -1.0 || self.nu >= 0.5 {
+                    return Err(FemError::Invalid(format!(
+                        "tension_membrane4 {} 的泊松比必须在 (−1, 0.5) 内，实际 {}",
+                        self.id, self.nu
+                    )));
+                }
+            }
+            Some((o, angle)) => {
+                if !angle.is_finite() {
+                    return Err(FemError::Invalid(format!(
+                        "tension_membrane4 {} 的材料方向角 mat_angle 必须是有限值，实际 {angle}",
+                        self.id
+                    )));
+                }
+                o.validate()?;
+            }
         }
         if !self.thickness.is_finite() || self.thickness <= 0.0 {
             return Err(FemError::Invalid(format!(
@@ -274,10 +297,23 @@ impl TensionMembrane4 {
     }
 
     /// 2D 平面应力 D（3×3，行主序；第三分量是**工程剪应变**）。
-    fn d_plane(&self) -> [f64; 9] {
-        let c = self.e / (1.0 - self.nu * self.nu);
-        let g = (1.0 - self.nu) / 2.0;
-        [c, c * self.nu, 0.0, c * self.nu, c, 0.0, 0.0, 0.0, c * g]
+    fn d_plane(&self) -> Result<[f64; 9]> {
+        match self.ortho {
+            None => {
+                let c = self.e / (1.0 - self.nu * self.nu);
+                let g = (1.0 - self.nu) / 2.0;
+                Ok([c, c * self.nu, 0.0, c * self.nu, c, 0.0, 0.0, 0.0, c * g])
+            }
+            Some((o, angle)) => {
+                if !angle.is_finite() {
+                    return Err(FemError::Invalid(format!(
+                        "tension_membrane4 {} 的材料方向角 mat_angle 必须是有限值，实际 {angle}",
+                        self.id
+                    )));
+                }
+                o.d_plane_rotated(PlaneKind::Stress, angle)
+            }
+        }
     }
 
     /// 参考构形的局部基与面内坐标。
@@ -406,7 +442,7 @@ impl TensionMembrane4 {
         self.validate()?;
         let (frame, local) = self.geometry(ctx)?;
         let ul = self.local_displacements(ctx, &frame);
-        let d = self.d_plane();
+        let d = self.d_plane()?;
         let eps0 = self.prestrain;
         let mut area = 0.0f64;
         let mut gauss = Vec::with_capacity(4);
@@ -545,7 +581,7 @@ impl TensionMembrane4 {
         if !self.prestrain_active() {
             return Ok(f);
         }
-        let d = self.d_plane();
+        let d = self.d_plane()?;
         let (frame, local) = self.geometry(ctx)?;
         let mut s0 = [0.0f64; 3];
         for r in 0..3 {
@@ -723,7 +759,7 @@ impl Element for TensionMembrane4 {
         let mut f = vec![0.0f64; ndof];
         // 材料刚度与内力（张紧时才贡献；松弛时 f_int 恒为 0）。
         if ev.taut {
-            let d = self.d_plane();
+            let d = self.d_plane()?;
             for gp in &ev.gauss {
                 let w = gp.det_j.abs() * self.thickness;
                 // 材料刚度 K = Bᵀ·D·B
@@ -796,7 +832,7 @@ impl Element for TensionMembrane4 {
             // 松弛：刚度退化到 ratio·K_mat（在**当前**构形上取材料刚度作弹性
             // 预测器）+ 对角小正则，只用于避免整体方程奇异；f_int 恒为 0
             //（绝不产生压力，也不保留预张力）。
-            let d = self.d_plane();
+            let d = self.d_plane()?;
             let ratio = self.residual_stiffness_ratio;
             for gp in &ev.gauss {
                 let w = gp.det_j.abs() * self.thickness;
@@ -833,7 +869,8 @@ impl Element for TensionMembrane4 {
             // 对角正则：ratio·E·t（N/m）加在每个平动分量的对角上。
             // 目的只是让"只靠松弛膜连接的结点"不出现奇异矩阵；它不进入残差，
             // 因此不影响平衡解（与 Cable 的横向正则同一思路）。
-            let floor = ratio * self.e * self.thickness;
+            let e_eff = self.ortho.map_or(self.e, |(o, _)| o.e1.max(o.e2));
+            let floor = ratio * e_eff * self.thickness;
             for d0 in 0..ndof {
                 k[d0 * ndof + d0] += floor;
             }

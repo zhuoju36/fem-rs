@@ -49,6 +49,7 @@ use super::shell4_corotational::{
 };
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
+use crate::material::Orthotropic2D;
 
 /// 单元自由度数（3 节点 × 6）。
 const NF: usize = 18;
@@ -82,6 +83,8 @@ pub struct Shell3Corotational {
     pub drilling_factor: f64,
     /// **刚度构成**：`Shell`（缺省）/ `Plate` / `Membrane`。
     pub behavior: Shell3Behavior,
+    /// 可选正交各向异性材料 `(Orthotropic2D, mat_angle_rad)`（主轴 1 相对局部 `e1` 逆时针转角，弧度）。
+    pub ortho: Option<(Orthotropic2D, f64)>,
 }
 
 impl Shell3Corotational {
@@ -98,7 +101,29 @@ impl Shell3Corotational {
             membrane: None,
             drilling_factor: 1e-4,
             behavior: Shell3Behavior::Shell,
+            ortho: None,
         }
+    }
+
+    /// 设置正交各向异性材料及主轴方向角 `mat_angle_rad`（主轴 1 相对单元局部 `e1` 逆时针转角，弧度）。
+    pub fn with_orthotropic(mut self, ortho: Orthotropic2D, mat_angle_rad: f64) -> Self {
+        self.ortho = Some((ortho, mat_angle_rad));
+        self
+    }
+
+    fn validate_material(&self) -> Result<()> {
+        if let Some((o, angle)) = self.ortho {
+            if !angle.is_finite() {
+                return Err(FemError::Invalid(format!(
+                    "{}_corotational {} 的材料方向角 mat_angle 必须是有限值，实际 {angle}",
+                    self.behavior.label(),
+                    self.id
+                )));
+            }
+            o.validate()?;
+            super::validate_positive(self.behavior.label(), self.id, "t", self.thickness)?;
+        }
+        Ok(())
     }
 
     /// 设置**刚度构成**（完整共旋三角壳 / 共旋三角板 / 共旋三角膜）。
@@ -156,6 +181,7 @@ impl Shell3Corotational {
     /// **纯三角板/纯三角膜在加入模型时的早失败**（P4.2b）：`ndf = 6`、几何非退化、
     /// 荷载分量合法。完整共旋三角壳不做检查。
     pub fn check_pure_model(&self, model: &crate::model::Model) -> Result<()> {
+        self.validate_material()?;
         if !self.behavior.is_pure() {
             return Ok(());
         }
@@ -237,6 +263,9 @@ impl Shell3Corotational {
         let mut sh = Shell3::new(self.id, [1, 2, 3], self.e, self.nu, self.thickness)
             .with_drilling_factor(self.drilling_factor)
             .with_behavior(self.behavior);
+        if let Some((ortho, angle)) = self.ortho {
+            sh = sh.with_orthotropic(ortho, angle);
+        }
         if let Some(q) = self.pressure {
             sh = sh.with_pressure(q);
         }

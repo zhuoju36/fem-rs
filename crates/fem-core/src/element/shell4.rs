@@ -186,6 +186,7 @@
 use super::local_axes::sap_area_axes_with_normal;
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
+use crate::material::{rotate_strain_plane, Orthotropic2D, PlaneKind};
 
 const GP: f64 = 0.577_350_269_189_625_8;
 const SHEAR_FACTOR: f64 = 5.0 / 6.0;
@@ -372,6 +373,10 @@ pub struct Shell4 {
     /// 沿板厚（局部法向），`+n` 侧更热为正；产生自由曲率
     /// `κ0 = α·ΔT_g/t·[1,1,0]`（见模块文档"温度荷载"）。
     pub dt_gradient: f64,
+    /// 可选正交各向异性面内/弯曲材料 `(Orthotropic2D, mat_angle_rad)`（主轴 1 相对局部 `e1` 逆时针转角，弧度）。
+    pub ortho: Option<(Orthotropic2D, f64)>,
+    /// 可选正交各向异性横向剪切模量 `(G13, G23)`（Pa，材料主轴方向；`None` 时取 `ortho.g12` 或各向同性 `G`）。
+    pub transverse_shear: Option<(f64, f64)>,
 }
 
 impl Shell4 {
@@ -392,7 +397,21 @@ impl Shell4 {
             local_angle: 0.0,
             dt_uniform: 0.0,
             dt_gradient: 0.0,
+            ortho: None,
+            transverse_shear: None,
         }
+    }
+
+    /// 设置正交各向异性材料及主轴方向角 `mat_angle_rad`（主轴 1 相对单元局部 `e1` 逆时针转角，弧度）。
+    pub fn with_orthotropic(mut self, ortho: Orthotropic2D, mat_angle_rad: f64) -> Self {
+        self.ortho = Some((ortho, mat_angle_rad));
+        self
+    }
+
+    /// 设置正交各向异性横向剪切模量 `(G13, G23)`（Pa，沿材料主轴 1/2 方向）。
+    pub fn with_transverse_shear(mut self, g13: f64, g23: f64) -> Self {
+        self.transverse_shear = Some((g13, g23));
+        self
     }
 
     pub fn with_density(mut self, density: f64) -> Self {
@@ -515,38 +534,152 @@ impl Shell4 {
         self
     }
 
+    /// 有效热膨胀系数 `[alpha1, alpha2]`（正交各向异性优先用 `ortho.alpha1/2`，全 0 时回落到 `self.alpha`）。
+    fn effective_alphas(&self) -> [f64; 2] {
+        match self.ortho {
+            Some((o, _)) if o.alpha1 != 0.0 || o.alpha2 != 0.0 => [o.alpha1, o.alpha2],
+            _ => [self.alpha, self.alpha],
+        }
+    }
+
     /// 温度荷载是否**生效**（α 与温度都非零）；`false` 时热分支被完全跳过。
     pub fn thermal_active(&self) -> bool {
-        self.alpha != 0.0 && (self.dt_uniform != 0.0 || self.dt_gradient != 0.0)
+        let [a1, a2] = self.effective_alphas();
+        (a1 != 0.0 || a2 != 0.0) && (self.dt_uniform != 0.0 || self.dt_gradient != 0.0)
     }
 
     /// 校验温度参数（有限值）。
     fn check_thermal(&self) -> Result<()> {
-        if !self.alpha.is_finite() || !self.dt_uniform.is_finite() || !self.dt_gradient.is_finite()
+        let [a1, a2] = self.effective_alphas();
+        if !a1.is_finite()
+            || !a2.is_finite()
+            || !self.alpha.is_finite()
+            || !self.dt_uniform.is_finite()
+            || !self.dt_gradient.is_finite()
         {
             return Err(FemError::Invalid(format!(
-                "shell4 {} 的温度参数必须是有限值：alpha = {}, dt_uniform = {}, dt_gradient = {}",
-                self.id, self.alpha, self.dt_uniform, self.dt_gradient
+                "shell4 {} 的温度参数必须是有限值：alpha = {}, alpha1 = {}, alpha2 = {}, dt_uniform = {}, dt_gradient = {}",
+                self.id, self.alpha, a1, a2, self.dt_uniform, self.dt_gradient
             )));
         }
         Ok(())
     }
 
-    /// 板弯曲刚度 `Db = D_plane·t³/12`（3×3，行主序）。
-    fn d_bend(&self) -> [f64; 9] {
-        let dp = self.d_plane();
+    /// 校验材料与截面参数。
+    fn validate_material(&self) -> Result<()> {
+        match self.ortho {
+            None => {
+                super::validate_positive(self.behavior.label(), self.id, "E", self.e)?;
+                super::validate_poisson(self.behavior.label(), self.id, self.nu)?;
+            }
+            Some((o, angle)) => {
+                if !angle.is_finite() {
+                    return Err(FemError::Invalid(format!(
+                        "{} {} 的材料方向角 mat_angle 必须是有限值，实际 {angle}",
+                        self.behavior.label(),
+                        self.id
+                    )));
+                }
+                o.validate()?;
+            }
+        }
+        super::validate_positive(self.behavior.label(), self.id, "t", self.thickness)?;
+        if let Some((g13, g23)) = self.transverse_shear {
+            super::validate_positive(self.behavior.label(), self.id, "G13", g13)?;
+            super::validate_positive(self.behavior.label(), self.id, "G23", g23)?;
+        }
+        Ok(())
+    }
+
+    /// 板弯曲刚度 `Db = D_plane·t³/12`（3×3，行主序；正交各向异性保留全 `D16/D26` 耦合项）。
+    fn d_bend(&self) -> Result<[f64; 9]> {
+        let dp = self.d_plane()?;
         let f3 = self.thickness * self.thickness * self.thickness / 12.0;
-        [
-            dp[0] * f3,
-            dp[1] * f3,
-            0.0,
-            dp[3] * f3,
-            dp[4] * f3,
-            0.0,
-            0.0,
-            0.0,
-            dp[8] * f3,
-        ]
+        if self.ortho.is_some() {
+            Ok([
+                dp[0] * f3,
+                dp[1] * f3,
+                dp[2] * f3,
+                dp[3] * f3,
+                dp[4] * f3,
+                dp[5] * f3,
+                dp[6] * f3,
+                dp[7] * f3,
+                dp[8] * f3,
+            ])
+        } else {
+            Ok([
+                dp[0] * f3,
+                dp[1] * f3,
+                0.0,
+                dp[3] * f3,
+                dp[4] * f3,
+                0.0,
+                0.0,
+                0.0,
+                dp[8] * f3,
+            ])
+        }
+    }
+
+    /// 横向剪切刚度矩阵 `Ds`（2×2 行主序 `[d11, d12, d21, d22]`）。
+    fn d_shear(&self) -> Result<[f64; 4]> {
+        let t = self.thickness;
+        if self.ortho.is_none() && self.transverse_shear.is_none() {
+            let g_shear = self.e / (2.0 * (1.0 + self.nu));
+            let ds = SHEAR_FACTOR * g_shear * t;
+            return Ok([ds, 0.0, 0.0, ds]);
+        }
+        let angle = self.ortho.map_or(0.0, |(_, a)| a);
+        if !angle.is_finite() {
+            return Err(FemError::Invalid(format!(
+                "{} {} 的材料方向角 mat_angle 必须是有限值，实际 {angle}",
+                self.behavior.label(),
+                self.id
+            )));
+        }
+        let (g13, g23) = match self.transverse_shear {
+            Some((g13, g23)) => (g13, g23),
+            None => {
+                let (o, _) = self.ortho.expect("checked");
+                (o.g12, o.g12)
+            }
+        };
+        super::validate_positive(self.behavior.label(), self.id, "G13", g13)?;
+        super::validate_positive(self.behavior.label(), self.id, "G23", g23)?;
+        let (c, s) = (angle.cos(), angle.sin());
+        let k = SHEAR_FACTOR * t;
+        let d11 = k * (g13 * c * c + g23 * s * s);
+        let d22 = k * (g13 * s * s + g23 * c * c);
+        let d12 = k * (g13 - g23) * c * s;
+        Ok([d11, d12, d12, d22])
+    }
+
+    fn ortho_thermal_membrane_strain(&self) -> [f64; 3] {
+        let [a1, a2] = self.effective_alphas();
+        if (a1 == 0.0 && a2 == 0.0) || self.dt_uniform == 0.0 {
+            return [0.0; 3];
+        }
+        match self.ortho {
+            Some((_, angle)) => {
+                rotate_strain_plane(&[a1 * self.dt_uniform, a2 * self.dt_uniform, 0.0], angle)
+            }
+            None => [a1 * self.dt_uniform, a2 * self.dt_uniform, 0.0],
+        }
+    }
+
+    fn ortho_thermal_curvature(&self, t: f64) -> [f64; 3] {
+        let [a1, a2] = self.effective_alphas();
+        if (a1 == 0.0 && a2 == 0.0) || self.dt_gradient == 0.0 {
+            return [0.0; 3];
+        }
+        match self.ortho {
+            Some((_, angle)) => rotate_strain_plane(
+                &[a1 * self.dt_gradient / t, a2 * self.dt_gradient / t, 0.0],
+                angle,
+            ),
+            None => [a1 * self.dt_gradient / t, a2 * self.dt_gradient / t, 0.0],
+        }
     }
 
     /// **温度荷载的一致等效节点荷载**（全局分量，长度 24）。
@@ -564,17 +697,26 @@ impl Shell4 {
         self.check_thermal()?;
         let (lxy, r) = self.local_xy(ctx)?;
         let t = self.thickness;
-        let dp = self.d_plane();
-        let db = self.d_bend();
-        // 自由膜应变 ε0 = α·Δt（各向同性，[1,1,0]）与自由曲率 κ0 = α·ΔT_g/t
-        let e0 = self.alpha * self.dt_uniform;
-        let k0 = self.alpha * self.dt_gradient / t;
-        // σ0 = D_plane·[e0,e0,0]、M0 = Db·[k0,k0,0]
+        let dp = self.d_plane()?;
+        let db = self.d_bend()?;
         let mut sig0 = [0.0f64; 3];
         let mut m0 = [0.0f64; 3];
-        for rr in 0..3 {
-            sig0[rr] = dp[rr * 3] * e0 + dp[rr * 3 + 1] * e0;
-            m0[rr] = db[rr * 3] * k0 + db[rr * 3 + 1] * k0;
+        if self.ortho.is_some() {
+            let e0 = self.ortho_thermal_membrane_strain();
+            let k0 = self.ortho_thermal_curvature(t);
+            for rr in 0..3 {
+                sig0[rr] = dp[rr * 3] * e0[0] + dp[rr * 3 + 1] * e0[1] + dp[rr * 3 + 2] * e0[2];
+                m0[rr] = db[rr * 3] * k0[0] + db[rr * 3 + 1] * k0[1] + db[rr * 3 + 2] * k0[2];
+            }
+        } else {
+            // 自由膜应变 ε0 = α·Δt（各向同性，[1,1,0]）与自由曲率 κ0 = α·ΔT_g/t
+            let e0 = self.alpha * self.dt_uniform;
+            let k0 = self.alpha * self.dt_gradient / t;
+            // σ0 = D_plane·[e0,e0,0]、M0 = Db·[k0,k0,0]
+            for rr in 0..3 {
+                sig0[rr] = dp[rr * 3] * e0 + dp[rr * 3 + 1] * e0;
+                m0[rr] = db[rr * 3] * k0 + db[rr * 3 + 1] * k0;
+            }
         }
         let n = 24usize;
         for &gx in &[-GP, GP] {
@@ -642,7 +784,7 @@ impl Shell4 {
         self.check_initial_strain()?;
         let (lxy, r) = self.local_xy(ctx)?;
         let t = self.thickness;
-        let dp = self.d_plane();
+        let dp = self.d_plane()?;
         // σ0 = D_plane·ε0
         let mut sig0 = [0.0f64; 3];
         for rr in 0..3 {
@@ -813,12 +955,15 @@ impl Shell4 {
 
     pub fn membrane_stress(&self, ctx: &ElemCtx) -> Result<Vec<[f64; 3]>> {
         let (lxy, r) = self.local_xy(ctx)?;
-        let dp = self.d_plane();
+        let dp = self.d_plane()?;
         let u = Self::local_u_vector(&r, ctx);
-        let e0 = if self.alpha != 0.0 {
-            self.alpha * self.dt_uniform
+        let e0_vec = if self.ortho.is_some() {
+            self.ortho_thermal_membrane_strain()
+        } else if self.alpha != 0.0 {
+            let e = self.alpha * self.dt_uniform;
+            [e, e, 0.0]
         } else {
-            0.0
+            [0.0; 3]
         };
         let mut out = Vec::with_capacity(4);
         for &gx in &[-GP, GP] {
@@ -838,12 +983,12 @@ impl Shell4 {
                 };
                 let em = if eps0[0] != 0.0 || eps0[1] != 0.0 || eps0[2] != 0.0 {
                     [
-                        eps[0] - e0 - eps0[0],
-                        eps[1] - e0 - eps0[1],
-                        eps[2] - eps0[2],
+                        eps[0] - e0_vec[0] - eps0[0],
+                        eps[1] - e0_vec[1] - eps0[1],
+                        eps[2] - e0_vec[2] - eps0[2],
                     ]
-                } else if e0 != 0.0 {
-                    [eps[0] - e0, eps[1] - e0, eps[2]]
+                } else if e0_vec[0] != 0.0 || e0_vec[1] != 0.0 || e0_vec[2] != 0.0 {
+                    [eps[0] - e0_vec[0], eps[1] - e0_vec[1], eps[2] - e0_vec[2]]
                 } else {
                     eps
                 };
@@ -904,10 +1049,24 @@ impl Shell4 {
     }
 
     /// 2D 平面应力 D（3×3）。
-    fn d_plane(&self) -> [f64; 9] {
-        let c = self.e / (1.0 - self.nu * self.nu);
-        let g = (1.0 - self.nu) / 2.0;
-        [c, c * self.nu, 0.0, c * self.nu, c, 0.0, 0.0, 0.0, c * g]
+    fn d_plane(&self) -> Result<[f64; 9]> {
+        match self.ortho {
+            None => {
+                let c = self.e / (1.0 - self.nu * self.nu);
+                let g = (1.0 - self.nu) / 2.0;
+                Ok([c, c * self.nu, 0.0, c * self.nu, c, 0.0, 0.0, 0.0, c * g])
+            }
+            Some((o, angle)) => {
+                if !angle.is_finite() {
+                    return Err(FemError::Invalid(format!(
+                        "{} {} 的材料方向角 mat_angle 必须是有限值，实际 {angle}",
+                        self.behavior.label(),
+                        self.id
+                    )));
+                }
+                o.d_plane_rotated(PlaneKind::Stress, angle)
+            }
+        }
     }
 
     /// **P4.1/P4.2 纯板/纯膜的平面几何校验**：返回法向对应的**全局轴**。
@@ -1232,23 +1391,12 @@ impl Shell4 {
 
     /// 局部刚度（24×24）。
     fn local_stiffness(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        self.validate_material()?;
         let (lxy, _) = self.local_xy(ctx)?;
         let t = self.thickness;
-        let dp = self.d_plane();
-        let f3 = t * t * t / 12.0;
-        let db = [
-            dp[0] * f3,
-            dp[1] * f3,
-            0.0,
-            dp[3] * f3,
-            dp[4] * f3,
-            0.0,
-            0.0,
-            0.0,
-            dp[8] * f3,
-        ];
-        let g_shear = self.e / (2.0 * (1.0 + self.nu));
-        let ds = SHEAR_FACTOR * g_shear * t;
+        let dp = self.d_plane()?;
+        let db = self.d_bend()?;
+        let ds_mat = self.d_shear()?;
 
         // MITC4 采样：A(0,−1) 下边、C(0,+1) 上边（ξ 向）；
         //             D(−1,0) 左边、B(+1,0) 右边（η 向）
@@ -1350,7 +1498,7 @@ impl Shell4 {
                 }
                 if self.behavior.has_bending() {
                     add_term(&bb, &db, 3, n, wgt);
-                    add_term(&bs, &[ds, 0.0, 0.0, ds], 2, n, wgt);
+                    add_term(&bs, &ds_mat, 2, n, wgt);
                 }
                 for a in 0..n * n {
                     k[a] += kloc[a];
@@ -1415,9 +1563,7 @@ impl Element for Shell4 {
     ///
     /// 完整壳不做任何检查（既有行为逐位不变）。
     fn validate_model(&self, model: &crate::model::Model) -> Result<()> {
-        super::validate_positive(self.behavior.label(), self.id, "E", self.e)?;
-        super::validate_poisson(self.behavior.label(), self.id, self.nu)?;
-        super::validate_positive(self.behavior.label(), self.id, "t", self.thickness)?;
+        self.validate_material()?;
         if !self.behavior.is_pure() {
             return Ok(());
         }
@@ -1529,7 +1675,7 @@ impl Element for Shell4 {
         //
         // 膜内力由当前位移的**面内应变**经 D_plane 求得（σ·t）。
         let (lxy, r) = self.local_xy(ctx)?;
-        let dp = self.d_plane();
+        let dp = self.d_plane()?;
         let t = self.thickness;
         let u = Self::local_u_vector(&r, ctx);
         let n = 24usize;

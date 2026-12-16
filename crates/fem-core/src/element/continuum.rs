@@ -77,7 +77,54 @@
 
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
-use crate::material::{d_plane, d_solid, sigma_solid, PlaneKind};
+use crate::material::{d_plane, d_solid, sigma_solid, Orthotropic2D, PlaneKind};
+
+fn plane_d_mat(
+    label: &str,
+    id: u32,
+    e: f64,
+    nu: f64,
+    plane: PlaneKind,
+    ortho: Option<(Orthotropic2D, f64)>,
+) -> Result<[f64; 9]> {
+    match ortho {
+        None => Ok(d_plane(e, nu, plane)),
+        Some((o, angle)) => {
+            if !angle.is_finite() {
+                return Err(FemError::Invalid(format!(
+                    "{label} {id} 的材料方向角 mat_angle 必须是有限值，实际 {angle}"
+                )));
+            }
+            o.d_plane_rotated(plane, angle)
+        }
+    }
+}
+
+fn validate_plane_element(
+    label: &str,
+    id: u32,
+    e: f64,
+    nu: f64,
+    thickness: f64,
+    plane: PlaneKind,
+    ortho: Option<(Orthotropic2D, f64)>,
+) -> Result<()> {
+    match ortho {
+        None => {
+            super::validate_positive(label, id, "E", e)?;
+            super::validate_poisson(label, id, nu)?;
+        }
+        Some((o, angle)) => {
+            if !angle.is_finite() {
+                return Err(FemError::Invalid(format!(
+                    "{label} {id} 的材料方向角 mat_angle 必须是有限值，实际 {angle}"
+                )));
+            }
+            let _ = o.d_plane(plane)?;
+        }
+    }
+    super::validate_positive(label, id, "t", thickness)
+}
 
 const GP2: f64 = 0.577_350_269_189_625_8; // 1/√3
 
@@ -341,6 +388,8 @@ pub struct Quad4 {
     pub thickness: f64,
     pub plane: PlaneKind,
     pub density: f64,
+    /// 可选正交各向异性材料 `(Orthotropic2D, mat_angle_rad)`（主轴 1 相对全局 X 逆时针转角，弧度）。
+    pub ortho: Option<(Orthotropic2D, f64)>,
 }
 
 impl Quad4 {
@@ -360,11 +409,18 @@ impl Quad4 {
             thickness,
             plane,
             density: 0.0,
+            ortho: None,
         }
     }
 
     pub fn with_density(mut self, density: f64) -> Self {
         self.density = density;
+        self
+    }
+
+    /// 设置正交各向异性材料及主轴方向角 `mat_angle_rad`（主轴 1 相对全局 +X 逆时针转角，弧度）。
+    pub fn with_orthotropic(mut self, ortho: Orthotropic2D, mat_angle_rad: f64) -> Self {
+        self.ortho = Some((ortho, mat_angle_rad));
         self
     }
 
@@ -420,13 +476,19 @@ impl Element for Quad4 {
     }
 
     fn validate_model(&self, _model: &crate::model::Model) -> Result<()> {
-        super::validate_positive("quad4", self.id, "E", self.e)?;
-        super::validate_poisson("quad4", self.id, self.nu)?;
-        super::validate_positive("quad4", self.id, "t", self.thickness)
+        validate_plane_element(
+            "quad4",
+            self.id,
+            self.e,
+            self.nu,
+            self.thickness,
+            self.plane,
+            self.ortho,
+        )
     }
 
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
-        let d = d_plane(self.e, self.nu, self.plane);
+        let d = plane_d_mat("quad4", self.id, self.e, self.nu, self.plane, self.ortho)?;
         let n = 8;
         let mut k = vec![0.0; n * n];
         let ul = ctx.local_u();
@@ -538,6 +600,8 @@ pub struct Tri3 {
     pub thickness: f64,
     pub plane: PlaneKind,
     pub density: f64,
+    /// 可选正交各向异性材料 `(Orthotropic2D, mat_angle_rad)`（主轴 1 相对全局 X 逆时针转角，弧度）。
+    pub ortho: Option<(Orthotropic2D, f64)>,
 }
 
 impl Tri3 {
@@ -557,11 +621,18 @@ impl Tri3 {
             thickness,
             plane,
             density: 0.0,
+            ortho: None,
         }
     }
 
     pub fn with_density(mut self, density: f64) -> Self {
         self.density = density;
+        self
+    }
+
+    /// 设置正交各向异性材料及主轴方向角 `mat_angle_rad`（主轴 1 相对全局 +X 逆时针转角，弧度）。
+    pub fn with_orthotropic(mut self, ortho: Orthotropic2D, mat_angle_rad: f64) -> Self {
+        self.ortho = Some((ortho, mat_angle_rad));
         self
     }
 }
@@ -580,13 +651,19 @@ impl Element for Tri3 {
     }
 
     fn validate_model(&self, _model: &crate::model::Model) -> Result<()> {
-        super::validate_positive("tri3", self.id, "E", self.e)?;
-        super::validate_poisson("tri3", self.id, self.nu)?;
-        super::validate_positive("tri3", self.id, "t", self.thickness)
+        validate_plane_element(
+            "tri3",
+            self.id,
+            self.e,
+            self.nu,
+            self.thickness,
+            self.plane,
+            self.ortho,
+        )
     }
 
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
-        let d = d_plane(self.e, self.nu, self.plane);
+        let d = plane_d_mat("tri3", self.id, self.e, self.nu, self.plane, self.ortho)?;
         let p = ctx.coords;
         // Jacobian（常值）：[x2-x1, y2-y1; x3-x1, y3-y1]
         let j11 = p[1][0] - p[0][0];

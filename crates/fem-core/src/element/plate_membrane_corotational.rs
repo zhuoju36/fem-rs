@@ -40,6 +40,7 @@ use super::shell4::ShellBehavior;
 use super::shell4_corotational::Shell4Corotational;
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
+use crate::material::Orthotropic2D;
 
 /// **共旋纯板（P4.2）**：4 节点，每节点 6 自由度；几何非线性下只有弯曲 + 横向剪切
 /// （局部膜刚度为精确 0，由零刚度自动约束处理）。
@@ -72,6 +73,18 @@ impl Plate4Corotational {
     /// 钻孔人工刚度因子（纯板不保留钻孔刚度；保留接口与共旋壳一致）。
     pub fn with_drilling_factor(mut self, f: f64) -> Self {
         self.inner = self.inner.with_drilling_factor(f);
+        self
+    }
+
+    /// 设置正交各向异性材料及主轴方向角 `mat_angle_rad`（主轴 1 相对单元局部 `e1` 逆时针转角，弧度）。
+    pub fn with_orthotropic(mut self, ortho: Orthotropic2D, mat_angle_rad: f64) -> Self {
+        self.inner = self.inner.with_orthotropic(ortho, mat_angle_rad);
+        self
+    }
+
+    /// 设置正交各向异性横向剪切模量 `(G13, G23)`（Pa，沿材料主轴 1/2 方向）。
+    pub fn with_transverse_shear(mut self, g13: f64, g23: f64) -> Self {
+        self.inner = self.inner.with_transverse_shear(g13, g23);
         self
     }
 
@@ -167,6 +180,12 @@ impl Membrane4Corotational {
     /// 局部面内均布牵引 `(q1, q2)`（N/m²，沿初始局部 `e1/e2`；死荷载）。
     pub fn with_membrane_load(mut self, q1: f64, q2: f64) -> Self {
         self.inner = self.inner.with_membrane_load(q1, q2);
+        self
+    }
+
+    /// 设置正交各向异性材料及主轴方向角 `mat_angle_rad`（主轴 1 相对单元局部 `e1` 逆时针转角，弧度）。
+    pub fn with_orthotropic(mut self, ortho: Orthotropic2D, mat_angle_rad: f64) -> Self {
+        self.inner = self.inner.with_orthotropic(ortho, mat_angle_rad);
         self
     }
 
@@ -285,6 +304,12 @@ impl Plate3Corotational {
         self
     }
 
+    /// 设置正交各向异性材料及主轴方向角 `mat_angle_rad`（主轴 1 相对单元局部 `e1` 逆时针转角，弧度）。
+    pub fn with_orthotropic(mut self, ortho: Orthotropic2D, mat_angle_rad: f64) -> Self {
+        self.inner = self.inner.with_orthotropic(ortho, mat_angle_rad);
+        self
+    }
+
     /// 内层共旋实现（诊断/测试用；`behavior` 固定为 `Plate`）。
     pub fn shell(&self) -> &Shell3Corotational {
         &self.inner
@@ -376,6 +401,12 @@ impl Membrane3Corotational {
     /// 局部面内均布牵引 `(q1, q2)`（N/m²，沿初始局部 `e1/e2`；死荷载）。
     pub fn with_membrane_load(mut self, q1: f64, q2: f64) -> Self {
         self.inner = self.inner.with_membrane_load(q1, q2);
+        self
+    }
+
+    /// 设置正交各向异性材料及主轴方向角 `mat_angle_rad`（主轴 1 相对单元局部 `e1` 逆时针转角，弧度）。
+    pub fn with_orthotropic(mut self, ortho: Orthotropic2D, mat_angle_rad: f64) -> Self {
+        self.inner = self.inner.with_orthotropic(ortho, mat_angle_rad);
         self
     }
 

@@ -81,6 +81,7 @@ use super::local_axes::sap_area_axes_with_normal;
 use super::shell4::axis_aligned_normal;
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
+use crate::material::{rotate_strain_plane, Orthotropic2D, PlaneKind};
 
 /// 局部 2D 节点坐标与 3×3 旋转矩阵 `(local_xy, R)`。
 type LocalXyFrame = ([[f64; 2]; 3], [[f64; 3]; 3]);
@@ -361,6 +362,8 @@ pub struct Shell3 {
     pub dt_uniform: f64,
     /// **温度梯度** `ΔT_g = T(+t/2) − T(−t/2)`（K）；缺省 `0`。
     pub dt_gradient: f64,
+    /// 可选正交各向异性材料 `(Orthotropic2D, mat_angle_rad)`（主轴 1 相对局部 `e1` 逆时针转角，弧度）。
+    pub ortho: Option<(Orthotropic2D, f64)>,
 }
 
 impl Shell3 {
@@ -381,7 +384,14 @@ impl Shell3 {
             local_angle: 0.0,
             dt_uniform: 0.0,
             dt_gradient: 0.0,
+            ortho: None,
         }
+    }
+
+    /// 设置正交各向异性材料及主轴方向角 `mat_angle_rad`（主轴 1 相对单元局部 `e1` 逆时针转角，弧度）。
+    pub fn with_orthotropic(mut self, ortho: Orthotropic2D, mat_angle_rad: f64) -> Self {
+        self.ortho = Some((ortho, mat_angle_rad));
+        self
     }
 
     /// 设置面内绕法向 `+w` 右手旋转角（弧度，对齐 SAP2000 `AREA LOCAL AXES`）。
@@ -462,9 +472,65 @@ impl Shell3 {
         self
     }
 
+    /// 有效热膨胀系数 `[alpha1, alpha2]`（正交各向异性优先用 `ortho.alpha1/2`，全 0 时回落到 `self.alpha`）。
+    fn effective_alphas(&self) -> [f64; 2] {
+        match self.ortho {
+            Some((o, _)) if o.alpha1 != 0.0 || o.alpha2 != 0.0 => [o.alpha1, o.alpha2],
+            _ => [self.alpha, self.alpha],
+        }
+    }
+
     /// 温度荷载是否**生效**（α 与温度都非零）；`false` 时热分支完全跳过。
     pub fn thermal_active(&self) -> bool {
-        self.alpha != 0.0 && (self.dt_uniform != 0.0 || self.dt_gradient != 0.0)
+        let [a1, a2] = self.effective_alphas();
+        (a1 != 0.0 || a2 != 0.0) && (self.dt_uniform != 0.0 || self.dt_gradient != 0.0)
+    }
+
+    fn ortho_thermal_membrane_strain(&self) -> [f64; 3] {
+        let [a1, a2] = self.effective_alphas();
+        if (a1 == 0.0 && a2 == 0.0) || self.dt_uniform == 0.0 {
+            return [0.0; 3];
+        }
+        match self.ortho {
+            Some((_, angle)) => {
+                rotate_strain_plane(&[a1 * self.dt_uniform, a2 * self.dt_uniform, 0.0], angle)
+            }
+            None => [a1 * self.dt_uniform, a2 * self.dt_uniform, 0.0],
+        }
+    }
+
+    fn ortho_thermal_curvature(&self, t: f64) -> [f64; 3] {
+        let [a1, a2] = self.effective_alphas();
+        if (a1 == 0.0 && a2 == 0.0) || self.dt_gradient == 0.0 {
+            return [0.0; 3];
+        }
+        match self.ortho {
+            Some((_, angle)) => rotate_strain_plane(
+                &[a1 * self.dt_gradient / t, a2 * self.dt_gradient / t, 0.0],
+                angle,
+            ),
+            None => [a1 * self.dt_gradient / t, a2 * self.dt_gradient / t, 0.0],
+        }
+    }
+
+    fn validate_material(&self) -> Result<()> {
+        match self.ortho {
+            None => {
+                super::validate_positive(self.behavior.label(), self.id, "E", self.e)?;
+                super::validate_poisson(self.behavior.label(), self.id, self.nu)?;
+            }
+            Some((o, angle)) => {
+                if !angle.is_finite() {
+                    return Err(FemError::Invalid(format!(
+                        "{} {} 的材料方向角 mat_angle 必须是有限值，实际 {angle}",
+                        self.behavior.label(),
+                        self.id
+                    )));
+                }
+                o.validate()?;
+            }
+        }
+        super::validate_positive(self.behavior.label(), self.id, "t", self.thickness)
     }
 
     pub fn with_density(mut self, density: f64) -> Self {
@@ -520,10 +586,24 @@ impl Shell3 {
     }
 
     /// 平面应力 D（3×3）。
-    fn d_plane(&self) -> [f64; 9] {
-        let c = self.e / (1.0 - self.nu * self.nu);
-        let g = (1.0 - self.nu) / 2.0;
-        [c, c * self.nu, 0.0, c * self.nu, c, 0.0, 0.0, 0.0, c * g]
+    fn d_plane(&self) -> Result<[f64; 9]> {
+        match self.ortho {
+            None => {
+                let c = self.e / (1.0 - self.nu * self.nu);
+                let g = (1.0 - self.nu) / 2.0;
+                Ok([c, c * self.nu, 0.0, c * self.nu, c, 0.0, 0.0, 0.0, c * g])
+            }
+            Some((o, angle)) => {
+                if !angle.is_finite() {
+                    return Err(FemError::Invalid(format!(
+                        "{} {} 的材料方向角 mat_angle 必须是有限值，实际 {angle}",
+                        self.behavior.label(),
+                        self.id
+                    )));
+                }
+                o.d_plane_rotated(PlaneKind::Stress, angle)
+            }
+        }
     }
 
     /// 局部二维坐标（原点在节点 1）与旋转矩阵。
@@ -758,13 +838,20 @@ impl Shell3 {
 
     /// 校验温度参数（有限值）。
     fn check_thermal(&self) -> Result<()> {
-        if !self.alpha.is_finite() || !self.dt_uniform.is_finite() || !self.dt_gradient.is_finite()
+        let [a1, a2] = self.effective_alphas();
+        if !a1.is_finite()
+            || !a2.is_finite()
+            || !self.alpha.is_finite()
+            || !self.dt_uniform.is_finite()
+            || !self.dt_gradient.is_finite()
         {
             return Err(FemError::Invalid(format!(
-                "{} {} 的温度参数必须是有限值：alpha = {}, dt_uniform = {}, dt_gradient = {}",
+                "{} {} 的温度参数必须是有限值：alpha = {}, alpha1 = {}, alpha2 = {}, dt_uniform = {}, dt_gradient = {}",
                 self.behavior.label(),
                 self.id,
                 self.alpha,
+                a1,
+                a2,
                 self.dt_uniform,
                 self.dt_gradient
             )));
@@ -854,26 +941,40 @@ impl Shell3 {
         self.check_thermal()?;
         let (lxy, r) = self.local_xy(ctx)?;
         let t = self.thickness;
-        let dp = self.d_plane();
-        let db = self.d_bend();
+        let dp = self.d_plane()?;
+        let db = self.d_bend()?;
         let (x, y) = (
             [lxy[0][0], lxy[1][0], lxy[2][0]],
             [lxy[0][1], lxy[1][1], lxy[2][1]],
         );
         let area = 0.5 * ((x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]));
-        let e0 = self.alpha * self.dt_uniform;
-        let k0 = self.alpha * self.dt_gradient / t;
-        // σ0 = D_plane·[e0,e0,0]、M0 = Db·[k0,k0,0]
         let mut sig0 = [0.0f64; 3];
         let mut m0 = [0.0f64; 3];
-        for rr in 0..3 {
-            sig0[rr] = dp[rr * 3] * e0 + dp[rr * 3 + 1] * e0;
-            m0[rr] = db[rr * 3] * k0 + db[rr * 3 + 1] * k0;
-        }
+        let (has_e0, has_k0) = if self.ortho.is_some() {
+            let e0 = self.ortho_thermal_membrane_strain();
+            let k0 = self.ortho_thermal_curvature(t);
+            for rr in 0..3 {
+                sig0[rr] = dp[rr * 3] * e0[0] + dp[rr * 3 + 1] * e0[1] + dp[rr * 3 + 2] * e0[2];
+                m0[rr] = db[rr * 3] * k0[0] + db[rr * 3 + 1] * k0[1] + db[rr * 3 + 2] * k0[2];
+            }
+            (
+                e0[0] != 0.0 || e0[1] != 0.0 || e0[2] != 0.0,
+                k0[0] != 0.0 || k0[1] != 0.0 || k0[2] != 0.0,
+            )
+        } else {
+            let e0 = self.alpha * self.dt_uniform;
+            let k0 = self.alpha * self.dt_gradient / t;
+            // σ0 = D_plane·[e0,e0,0]、M0 = Db·[k0,k0,0]
+            for rr in 0..3 {
+                sig0[rr] = dp[rr * 3] * e0 + dp[rr * 3 + 1] * e0;
+                m0[rr] = db[rr * 3] * k0 + db[rr * 3 + 1] * k0;
+            }
+            (e0 != 0.0, k0 != 0.0)
+        };
         let n = 18usize;
         let mut fl = vec![0.0f64; n];
         // 膜（纯膜均匀升温）：CST 常应变 B
-        if self.behavior.has_membrane() && e0 != 0.0 {
+        if self.behavior.has_membrane() && has_e0 {
             let b = [y[1] - y[2], y[2] - y[0], y[0] - y[1]];
             let c = [-x[1] + x[2], -x[2] + x[0], -x[0] + x[1]];
             let inv2a = 1.0 / (2.0 * area);
@@ -895,7 +996,7 @@ impl Shell3 {
             }
         }
         // 弯曲（纯板温度梯度）：DKT 3 点积分
-        if self.behavior.has_bending() && k0 != 0.0 {
+        if self.behavior.has_bending() && has_k0 {
             for (qp, wgt) in QP.iter().zip(QW.iter()) {
                 let sh = batoz_shapes(&lxy, [qp[0], qp[1], qp[2]]);
                 let w = wgt * area;
@@ -946,7 +1047,7 @@ impl Shell3 {
         self.check_initial_strain()?;
         let (lxy, r) = self.local_xy(ctx)?;
         let t = self.thickness;
-        let dp = self.d_plane();
+        let dp = self.d_plane()?;
         let (x, y) = (
             [lxy[0][0], lxy[1][0], lxy[2][0]],
             [lxy[0][1], lxy[1][1], lxy[2][1]],
@@ -1050,29 +1151,44 @@ impl Shell3 {
             || self.initial_strain_active()
     }
 
-    /// 局部弯曲刚度 `Db = D_plane·t³/12`（3×3，行主序）。
-    fn d_bend(&self) -> [f64; 9] {
-        let dp = self.d_plane();
+    /// 局部弯曲刚度 `Db = D_plane·t³/12`（3×3，行主序；正交各向异性保留全 `D16/D26` 耦合项）。
+    fn d_bend(&self) -> Result<[f64; 9]> {
+        let dp = self.d_plane()?;
         let f3 = self.thickness * self.thickness * self.thickness / 12.0;
-        [
-            dp[0] * f3,
-            dp[1] * f3,
-            0.0,
-            dp[3] * f3,
-            dp[4] * f3,
-            0.0,
-            0.0,
-            0.0,
-            dp[8] * f3,
-        ]
+        if self.ortho.is_some() {
+            Ok([
+                dp[0] * f3,
+                dp[1] * f3,
+                dp[2] * f3,
+                dp[3] * f3,
+                dp[4] * f3,
+                dp[5] * f3,
+                dp[6] * f3,
+                dp[7] * f3,
+                dp[8] * f3,
+            ])
+        } else {
+            Ok([
+                dp[0] * f3,
+                dp[1] * f3,
+                0.0,
+                dp[3] * f3,
+                dp[4] * f3,
+                0.0,
+                0.0,
+                0.0,
+                dp[8] * f3,
+            ])
+        }
     }
 
     /// 局部刚度（18×18）。
     fn local_stiffness(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        self.validate_material()?;
         let (lxy, _) = self.local_xy(ctx)?;
         let t = self.thickness;
-        let dp = self.d_plane();
-        let db = self.d_bend();
+        let dp = self.d_plane()?;
+        let db = self.d_bend()?;
         let n = 18usize;
         let mut k = vec![0.0f64; n * n];
 
@@ -1173,7 +1289,7 @@ impl Shell3 {
     /// CST 是常应变单元，只有 1 个采样点。
     pub fn membrane_stress(&self, ctx: &ElemCtx) -> Result<Vec<[f64; 3]>> {
         let (lxy, _) = self.local_xy(ctx)?;
-        let dp = self.d_plane();
+        let dp = self.d_plane()?;
         let u = self.local_u_vector(ctx)?;
         let (x, y) = (
             [lxy[0][0], lxy[1][0], lxy[2][0]],
@@ -1192,12 +1308,15 @@ impl Shell3 {
             eps[2] += dny * u[6 * i] + dnx * u[6 * i + 1];
         }
         let mut sig = [0.0f64; 3];
-        // 纯膜均匀升温：机械应变 = 总应变 − 自由热应变 α·Δt − 面内初始应变
+        // 纯膜均匀升温：机械应变 = 总应变 − 自由热应变 − 面内初始应变
         // （梯度不影响中面膜应力）。`α == 0` 且无初应变时完全走原路径（逐位不变）。
-        let e0 = if self.alpha != 0.0 {
-            self.alpha * self.dt_uniform
+        let e0_vec = if self.ortho.is_some() {
+            self.ortho_thermal_membrane_strain()
+        } else if self.alpha != 0.0 {
+            let e = self.alpha * self.dt_uniform;
+            [e, e, 0.0]
         } else {
-            0.0
+            [0.0; 3]
         };
         let eps0 = match self.initial_strain {
             Some(e) if self.behavior.has_membrane() => e,
@@ -1205,12 +1324,12 @@ impl Shell3 {
         };
         let em = if eps0[0] != 0.0 || eps0[1] != 0.0 || eps0[2] != 0.0 {
             [
-                eps[0] - e0 - eps0[0],
-                eps[1] - e0 - eps0[1],
-                eps[2] - eps0[2],
+                eps[0] - e0_vec[0] - eps0[0],
+                eps[1] - e0_vec[1] - eps0[1],
+                eps[2] - e0_vec[2] - eps0[2],
             ]
-        } else if e0 != 0.0 {
-            [eps[0] - e0, eps[1] - e0, eps[2]]
+        } else if e0_vec[0] != 0.0 || e0_vec[1] != 0.0 || e0_vec[2] != 0.0 {
+            [eps[0] - e0_vec[0], eps[1] - e0_vec[1], eps[2] - e0_vec[2]]
         } else {
             eps
         };
@@ -1228,8 +1347,17 @@ impl Shell3 {
     /// `+Mxx` 对应 `+κx`（`−w,xx`）。
     pub fn bending_moment(&self, ctx: &ElemCtx) -> Result<Vec<[f64; 3]>> {
         let (lxy, _) = self.local_xy(ctx)?;
-        let db = self.d_bend();
+        let db = self.d_bend()?;
         let u = self.local_u_vector(ctx)?;
+        let k0_vec = if self.ortho.is_some() {
+            self.ortho_thermal_curvature(self.thickness)
+        } else if self.alpha != 0.0 {
+            let k0 = self.alpha * self.dt_gradient / self.thickness;
+            [k0, k0, 0.0]
+        } else {
+            [0.0; 3]
+        };
+        let has_k0 = k0_vec[0] != 0.0 || k0_vec[1] != 0.0 || k0_vec[2] != 0.0;
         let mut out = Vec::with_capacity(3);
         for qp in QP.iter() {
             let sh = batoz_shapes(&lxy, [qp[0], qp[1], qp[2]]);
@@ -1243,15 +1371,14 @@ impl Shell3 {
                     kappa[2] += (sh.hx_y[idx] + sh.hy_x[idx]) * du;
                 }
             }
-            // 纯板温度梯度：机械曲率 = 总曲率 − 自由热曲率 κ0 = α·ΔT_g/t
+            // 纯板温度梯度：机械曲率 = 总曲率 − 自由热曲率
             // （`α == 0` 时完全走原路径，逐位不变）。
-            let k0 = if self.alpha != 0.0 {
-                self.alpha * self.dt_gradient / self.thickness
-            } else {
-                0.0
-            };
-            let km = if k0 != 0.0 {
-                [kappa[0] - k0, kappa[1] - k0, kappa[2]]
+            let km = if has_k0 {
+                [
+                    kappa[0] - k0_vec[0],
+                    kappa[1] - k0_vec[1],
+                    kappa[2] - k0_vec[2],
+                ]
             } else {
                 kappa
             };
@@ -1299,9 +1426,7 @@ impl Element for Shell3 {
     /// 三角形恒为平面，因此没有四边形"翘曲面拒绝"的对应检查；退化几何
     /// （零面积）由 `local_frame` 显式拒绝。完整三角壳不做任何检查。
     fn validate_model(&self, model: &crate::model::Model) -> Result<()> {
-        super::validate_positive(self.behavior.label(), self.id, "E", self.e)?;
-        super::validate_poisson(self.behavior.label(), self.id, self.nu)?;
-        super::validate_positive(self.behavior.label(), self.id, "t", self.thickness)?;
+        self.validate_material()?;
         if !self.behavior.is_pure() {
             return Ok(());
         }

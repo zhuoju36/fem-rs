@@ -174,6 +174,7 @@ use super::local_axes::sap_area_axes_with_normal;
 use super::shell4::{axis_aligned_normal, Shell4, ShellBehavior};
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
+use crate::material::Orthotropic2D;
 use std::cmp::Ordering;
 
 /// 单元自由度数（4 节点 × 6）。
@@ -504,6 +505,10 @@ pub struct Shell4Corotational {
     /// `Plate` / `Membrane` 是 P4.2 的共旋纯板/纯膜，见
     /// [`crate::element::plate_membrane_corotational`]。
     pub behavior: ShellBehavior,
+    /// 可选正交各向异性材料 `(Orthotropic2D, mat_angle_rad)`（主轴 1 相对局部 `e1` 逆时针转角，弧度）。
+    pub ortho: Option<(Orthotropic2D, f64)>,
+    /// 可选正交各向异性横向剪切模量 `(G13, G23)`（Pa，材料主轴方向）。
+    pub transverse_shear: Option<(f64, f64)>,
 }
 
 impl Shell4Corotational {
@@ -520,7 +525,40 @@ impl Shell4Corotational {
             membrane: None,
             drilling_factor: 1e-4,
             behavior: ShellBehavior::Shell,
+            ortho: None,
+            transverse_shear: None,
         }
+    }
+
+    /// 设置正交各向异性材料及主轴方向角 `mat_angle_rad`（主轴 1 相对单元局部 `e1` 逆时针转角，弧度）。
+    pub fn with_orthotropic(mut self, ortho: Orthotropic2D, mat_angle_rad: f64) -> Self {
+        self.ortho = Some((ortho, mat_angle_rad));
+        self
+    }
+
+    /// 设置正交各向异性横向剪切模量 `(G13, G23)`（Pa，沿材料主轴 1/2 方向）。
+    pub fn with_transverse_shear(mut self, g13: f64, g23: f64) -> Self {
+        self.transverse_shear = Some((g13, g23));
+        self
+    }
+
+    fn validate_material(&self) -> Result<()> {
+        if let Some((o, angle)) = self.ortho {
+            if !angle.is_finite() {
+                return Err(FemError::Invalid(format!(
+                    "{}_corotational {} 的材料方向角 mat_angle 必须是有限值，实际 {angle}",
+                    self.behavior.label(),
+                    self.id
+                )));
+            }
+            o.validate()?;
+            super::validate_positive(self.behavior.label(), self.id, "t", self.thickness)?;
+        }
+        if let Some((g13, g23)) = self.transverse_shear {
+            super::validate_positive(self.behavior.label(), self.id, "G13", g13)?;
+            super::validate_positive(self.behavior.label(), self.id, "G23", g23)?;
+        }
+        Ok(())
     }
 
     /// 设置**刚度构成**（完整共旋壳 / 共旋纯板 / 共旋纯膜）。
@@ -580,6 +618,7 @@ impl Shell4Corotational {
     ///
     /// 完整共旋壳不做任何检查（既有行为逐位不变）。
     pub fn check_pure_model(&self, model: &crate::model::Model) -> Result<()> {
+        self.validate_material()?;
         if !self.behavior.is_pure() {
             return Ok(());
         }
@@ -698,6 +737,12 @@ impl Shell4Corotational {
         let mut sh = Shell4::new(self.id, [1, 2, 3, 4], self.e, self.nu, self.thickness)
             .with_drilling_factor(self.drilling_factor)
             .with_behavior(self.behavior);
+        if let Some((ortho, angle)) = self.ortho {
+            sh = sh.with_orthotropic(ortho, angle);
+        }
+        if let Some((g13, g23)) = self.transverse_shear {
+            sh = sh.with_transverse_shear(g13, g23);
+        }
         if let Some(q) = self.pressure {
             sh = sh.with_pressure(q);
         }
@@ -967,6 +1012,10 @@ impl Element for Shell4Corotational {
 
     fn suppressed_global_comps(&self, ctx: &ElemCtx, ndf: usize) -> Result<Vec<usize>> {
         self.suppressed_global_comps(ctx, ndf)
+    }
+
+    fn validate_model(&self, model: &crate::model::Model) -> Result<()> {
+        self.check_pure_model(model)
     }
 
     fn equivalent_nodal_loads(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {

@@ -37,6 +37,7 @@ use super::shell3::{Shell3, Shell3Behavior};
 use super::shell4::{Shell4, ShellBehavior};
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
+use crate::material::Orthotropic2D;
 
 /// **纯板单元（P4.1）**：4 节点，每节点 6 自由度；只有弯曲 + 横向剪切。
 ///
@@ -77,6 +78,18 @@ impl Plate4 {
     /// 显式报 `INVALID_MODEL`（裁决 5）。
     pub fn with_temperature(mut self, dt_uniform: f64, dt_gradient: f64) -> Self {
         self.inner = self.inner.with_temperature(dt_uniform, dt_gradient);
+        self
+    }
+
+    /// 设置正交各向异性材料及主轴方向角 `mat_angle_rad`（主轴 1 相对单元局部 `e1` 逆时针转角，弧度）。
+    pub fn with_orthotropic(mut self, ortho: Orthotropic2D, mat_angle_rad: f64) -> Self {
+        self.inner = self.inner.with_orthotropic(ortho, mat_angle_rad);
+        self
+    }
+
+    /// 设置正交各向异性横向剪切模量 `(G13, G23)`（Pa，沿材料主轴 1/2 方向）。
+    pub fn with_transverse_shear(mut self, g13: f64, g23: f64) -> Self {
+        self.inner = self.inner.with_transverse_shear(g13, g23);
         self
     }
 
@@ -209,6 +222,12 @@ impl Membrane4 {
         self
     }
 
+    /// 设置正交各向异性材料及主轴方向角 `mat_angle_rad`（主轴 1 相对单元局部 `e1` 逆时针转角，弧度）。
+    pub fn with_orthotropic(mut self, ortho: Orthotropic2D, mat_angle_rad: f64) -> Self {
+        self.inner = self.inner.with_orthotropic(ortho, mat_angle_rad);
+        self
+    }
+
     /// 内层完整壳实现（诊断/测试用；`behavior` 固定为 `Membrane`）。
     pub fn shell(&self) -> &Shell4 {
         &self.inner
@@ -327,6 +346,12 @@ impl Plate3 {
     /// 温度状态：纯板**只接受**梯度 `dt_gradient`；非零均匀升温显式 `INVALID_MODEL`。
     pub fn with_temperature(mut self, dt_uniform: f64, dt_gradient: f64) -> Self {
         self.inner = self.inner.with_temperature(dt_uniform, dt_gradient);
+        self
+    }
+
+    /// 设置正交各向异性材料及主轴方向角 `mat_angle_rad`（主轴 1 相对单元局部 `e1` 逆时针转角，弧度）。
+    pub fn with_orthotropic(mut self, ortho: Orthotropic2D, mat_angle_rad: f64) -> Self {
+        self.inner = self.inner.with_orthotropic(ortho, mat_angle_rad);
         self
     }
 
@@ -467,6 +492,12 @@ impl Membrane3 {
     /// 非有限值在装配/求解时显式报 `INVALID_MODEL`；与温度**独立累加**。
     pub fn with_initial_strain_2d(mut self, ex: f64, ey: f64, gxy: f64) -> Self {
         self.inner = self.inner.with_initial_strain_2d(ex, ey, gxy);
+        self
+    }
+
+    /// 设置正交各向异性材料及主轴方向角 `mat_angle_rad`（主轴 1 相对单元局部 `e1` 逆时针转角，弧度）。
+    pub fn with_orthotropic(mut self, ortho: Orthotropic2D, mat_angle_rad: f64) -> Self {
+        self.inner = self.inner.with_orthotropic(ortho, mat_angle_rad);
         self
     }
 
