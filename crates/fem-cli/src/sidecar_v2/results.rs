@@ -1,0 +1,1153 @@
+//! 协议 v2 的**求解入口与结果列**。
+//!
+//! 每个分析返回一份 `BuiltResult`：数组字段是**列**（f64 / u32），标量字段
+//! （迭代次数、布尔、告警、形状）放 `meta`。列名与 `Femrs*Result` 字段同名，
+//! 便于 Bio 侧重建同一对象；缺省 = 内核未导出（不补 0 / 空数组）。
+//!
+//! 当前覆盖 7 个内核分析入口 + 施工阶段：
+//! `linear` / `modal` / `buckling` / `pdelta` / `nonlinear` / `arc-length` /
+//! `transient`，以及 `staged`（`FemrsStagedModel` 的 `solve`）。
+//! 反应谱不在这里：它由 Bio 用 `modal` 的 `participation.*` 在 TS 里组合。
+
+use std::collections::HashMap;
+
+use fem_core::analysis::{
+    solve_linear_iterative, solve_linear_ldlt, solve_linear_with, IterativeOptions,
+};
+use fem_core::arclength::{solve_arc_length, ArcLengthOptions};
+use fem_core::buckling::{solve_buckling, BucklingOptions};
+use fem_core::modal::{solve_modal, ModalOptions};
+use fem_core::nonlinear::{solve_static_nonlinear, NonlinearOptions};
+use fem_core::pdelta::{solve_p_delta, PDeltaOptions};
+use fem_core::staged::{solve_staged_nonlinear, StagedNonlinearOptions, StagedNonlinearStage};
+use fem_core::transient::{solve_transient, TransientOptions};
+use fem_core::FemError;
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+
+use super::base64;
+use super::ops::{ElemRecord, ProgramState};
+
+/// 求解失败（带稳定错误码，供协议层直接回 `error` 帧）。
+#[derive(Debug, Clone)]
+pub struct SolveError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl SolveError {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+    fn options(message: impl Into<String>) -> Self {
+        Self::new("invalid_options", message)
+    }
+}
+
+fn kernel_error(e: FemError) -> SolveError {
+    let code = match &e {
+        FemError::NotImplemented(_) | FemError::NotImplementedOwned(_) => "unsupported_feature",
+        FemError::InvalidOptions(_) => "invalid_options",
+        _ => "solve_failed",
+    };
+    SolveError::new(code, format!("[{}] {e}", e.code()))
+}
+
+/// 一列结果。
+#[derive(Debug, Clone)]
+pub enum Column {
+    F64(Vec<f64>),
+    U32(Vec<u32>),
+}
+
+impl Column {
+    pub fn dtype(&self) -> &'static str {
+        match self {
+            Column::F64(_) => "f64",
+            Column::U32(_) => "u32",
+        }
+    }
+    pub fn encoding(&self) -> &'static str {
+        match self {
+            Column::F64(_) => "f64le-base64",
+            Column::U32(_) => "u32le-base64",
+        }
+    }
+    pub fn len(&self) -> usize {
+        match self {
+            Column::F64(v) => v.len(),
+            Column::U32(v) => v.len(),
+        }
+    }
+
+    /// 取 `[offset, offset+count)`（`count` 会被截到列尾），返回
+    /// `(base64, 实际元素个数)`；`offset > len` 返回 `None`。
+    pub fn read(&self, offset: usize, count: usize) -> Option<(String, usize)> {
+        let len = self.len();
+        if offset > len {
+            return None;
+        }
+        let end = offset.saturating_add(count).min(len);
+        let n = end - offset;
+        Some(match self {
+            Column::F64(v) => (base64::encode_f64(&v[offset..end]), n),
+            Column::U32(v) => (base64::encode_u32(&v[offset..end]), n),
+        })
+    }
+}
+
+/// 一次求解（或查询）的完整结果列 + 标量 meta。
+#[derive(Debug, Clone)]
+pub struct BuiltResult {
+    pub columns: Vec<(String, Column)>,
+    /// 二维列的行列形状（如模态振型 `[numModes, modeLength]`）；列元数据里以
+    /// 可选 `shape` 下发。未登记的列是一维扁平列。
+    pub shapes: Vec<(String, Vec<usize>)>,
+    pub meta: Value,
+    /// 分析名（写入 `result.open.analysis`）。
+    pub analysis: String,
+}
+
+impl BuiltResult {
+    fn new(analysis: &str) -> Self {
+        Self {
+            columns: Vec::new(),
+            shapes: Vec::new(),
+            meta: Map::new().into(),
+            analysis: analysis.to_string(),
+        }
+    }
+    fn shape(&mut self, name: &str, dims: Vec<usize>) -> &mut Self {
+        self.shapes.push((name.to_string(), dims));
+        self
+    }
+    pub fn shape_of(&self, name: &str) -> Option<&[usize]> {
+        self.shapes
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, d)| d.as_slice())
+    }
+    fn f64(&mut self, name: &str, values: Vec<f64>) -> &mut Self {
+        self.columns.push((name.to_string(), Column::F64(values)));
+        self
+    }
+    fn u32(&mut self, name: &str, values: Vec<u32>) -> &mut Self {
+        self.columns.push((name.to_string(), Column::U32(values)));
+        self
+    }
+    fn meta(&mut self, key: &str, value: Value) -> &mut Self {
+        if let Value::Object(map) = &mut self.meta {
+            map.insert(key.to_string(), value);
+        }
+        self
+    }
+    #[allow(dead_code)]
+    pub fn column(&self, name: &str) -> Option<&Column> {
+        self.columns.iter().find(|(n, _)| n == name).map(|(_, c)| c)
+    }
+}
+
+/// 端力 CSR：`values` / `offsets` / `elementIds`，附带逐单元 `types` / `bases`。
+fn element_force_columns(
+    res: &mut BuiltResult,
+    forces: &[fem_core::analysis::ElementForces],
+    records: &[ElemRecord],
+) {
+    let mut values = Vec::new();
+    let mut offsets = Vec::with_capacity(forces.len() + 1);
+    let mut ids = Vec::with_capacity(forces.len());
+    offsets.push(0u32);
+    for ef in forces {
+        values.extend_from_slice(&ef.local);
+        offsets.push(values.len() as u32);
+        ids.push(ef.element_id);
+    }
+    res.f64("elementForces", values);
+    res.u32("elementForceOffsets", offsets);
+    res.u32("elementIds", ids.clone());
+    let (types, bases) = element_meta(&ids, records);
+    res.meta("elementTypes", json!(types));
+    res.meta("elementBases", json!(bases));
+}
+
+fn element_meta(ids: &[u32], records: &[ElemRecord]) -> (Vec<String>, Vec<String>) {
+    let lookup: HashMap<u32, &ElemRecord> = records.iter().map(|r| (r.id, r)).collect();
+    let mut types = Vec::with_capacity(ids.len());
+    let mut bases = Vec::with_capacity(ids.len());
+    for id in ids {
+        match lookup.get(id) {
+            Some(r) => {
+                types.push(r.element_type.to_string());
+                bases.push(r.force_basis.to_string());
+            }
+            None => {
+                types.push("unknown".to_string());
+                bases.push("unknown".to_string());
+            }
+        }
+    }
+    (types, bases)
+}
+
+fn flat_modes(modes: &[Vec<f64>]) -> (Vec<f64>, usize) {
+    let cols = modes.first().map(|m| m.len()).unwrap_or(0);
+    let mut flat = Vec::with_capacity(modes.len() * cols);
+    for m in modes {
+        flat.extend_from_slice(m);
+    }
+    (flat, cols)
+}
+
+fn flat_history(rows: &[Vec<f64>]) -> (Vec<f64>, usize) {
+    let cols = rows.first().map(|m| m.len()).unwrap_or(0);
+    let mut flat = Vec::with_capacity(rows.len() * cols);
+    for m in rows {
+        flat.extend_from_slice(m);
+    }
+    (flat, cols)
+}
+
+fn cumulative_ratios(effective_mass: &[f64], total_mass: &[f64], num_modes: usize) -> Vec<f64> {
+    let mut table = vec![0.0f64; num_modes * 3];
+    for d in 0..3 {
+        let mut sum = 0.0;
+        for k in 0..num_modes {
+            sum += effective_mass.get(k * 3 + d).copied().unwrap_or(0.0);
+            table[k * 3 + d] = if total_mass.get(d).copied().unwrap_or(0.0) > 0.0 {
+                sum / total_mass[d]
+            } else {
+                0.0
+            };
+        }
+    }
+    table
+}
+
+// ===========================================================================
+// 选项（camelCase；未知字段失败；缺省值与 wasm 入口逐项对齐）
+// ===========================================================================
+
+fn parse_options<T: for<'de> Deserialize<'de> + Default>(
+    analysis: &str,
+    options: Option<&Value>,
+) -> Result<T, SolveError> {
+    match options {
+        None | Some(Value::Null) => Ok(T::default()),
+        Some(value) => serde_json::from_value(value.clone()).map_err(|e| {
+            SolveError::options(format!(
+                "invalid options for analysis '{analysis}': {e} (unknown or missing option fields are rejected)"
+            ))
+        }),
+    }
+}
+
+/// `tolerance` 与 Bio 的 `tol` 是同一参数的两种写法；只能给一个。
+fn resolve_tolerance(
+    analysis: &str,
+    tol: Option<f64>,
+    tolerance: Option<f64>,
+) -> Result<Option<f64>, SolveError> {
+    match (tol, tolerance) {
+        (Some(_), Some(_)) => Err(SolveError::options(format!(
+            "{analysis}: both 'tol' and 'tolerance' were provided; use exactly one"
+        ))),
+        (Some(v), None) | (None, Some(v)) => Ok(Some(v)),
+        (None, None) => Ok(None),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LinearOptions {
+    #[serde(default)]
+    gravity: Option<f64>,
+    #[serde(default)]
+    solver: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ModalOptionsDto {
+    #[serde(default)]
+    num_modes: Option<usize>,
+    #[serde(default)]
+    max_iter: Option<usize>,
+    #[serde(default)]
+    tol: Option<f64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BucklingOptionsDto {
+    #[serde(default)]
+    num_modes: Option<usize>,
+    #[serde(default)]
+    max_iter: Option<usize>,
+    #[serde(default)]
+    tol: Option<f64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PDeltaOptionsDto {
+    #[serde(default)]
+    max_iter: Option<usize>,
+    #[serde(default)]
+    tolerance: Option<f64>,
+    /// Bio 侧 `solve.options` 用 `tol`（`FemrsBackendNative.optionsOf`）；与
+    /// `tolerance` 二选一（同时给出视为歧义，显式失败）。
+    #[serde(default)]
+    tol: Option<f64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NonlinearOptionsDto {
+    #[serde(default)]
+    load_steps: Option<usize>,
+    #[serde(default)]
+    max_iter: Option<usize>,
+    #[serde(default)]
+    tolerance: Option<f64>,
+    #[serde(default)]
+    tol: Option<f64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ArcLengthOptionsDto {
+    #[serde(default)]
+    max_steps: Option<usize>,
+    #[serde(default)]
+    max_iter: Option<usize>,
+    #[serde(default)]
+    tolerance: Option<f64>,
+    #[serde(default)]
+    tol: Option<f64>,
+    #[serde(default)]
+    psi: Option<f64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TransientOptionsDto {
+    dt: f64,
+    steps: usize,
+    rayleigh_mass: f64,
+    rayleigh_stiffness: f64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StagedOptionsDto {
+    #[serde(default)]
+    max_iter: Option<usize>,
+    #[serde(default)]
+    tolerance: Option<f64>,
+    #[serde(default)]
+    tol: Option<f64>,
+    #[serde(default)]
+    substeps: Option<usize>,
+}
+
+// ===========================================================================
+// 求解入口
+// ===========================================================================
+
+/// 求解或报错。`analysis` 用**内核入口名**（`linear` / `modal` / `buckling` /
+/// `pdelta` / `nonlinear` / `arc-length` / `transient` / `staged`），另接受 Bio
+/// 的分析类型别名 `nonlinear-static` / `p-delta` / `time-history`；
+/// `response-spectrum` 显式拒绝并提示用 `modal` + `participation`。
+pub fn solve(
+    state: &ProgramState,
+    analysis: &str,
+    options: Option<&Value>,
+) -> Result<BuiltResult, SolveError> {
+    let normalized = match analysis {
+        "linear" => "linear",
+        "modal" => "modal",
+        "buckling" => "buckling",
+        "pdelta" | "p-delta" => "pdelta",
+        "nonlinear" | "nonlinear-static" => "nonlinear",
+        "arc-length" => "arc-length",
+        "transient" | "time-history" => "transient",
+        "staged" | "staged-nonlinear" => "staged",
+        "response-spectrum" => {
+            return Err(SolveError::new(
+                "unsupported_analysis",
+                "analysis 'response-spectrum' is not a kernel entry: the sidecar provides \
+                 modal participation factors (solve with analysis 'modal' and read \
+                 participation.*); response-spectrum combination stays in the Bio TS layer",
+            ))
+        }
+        other => {
+            return Err(SolveError::new(
+                "unsupported_analysis",
+                format!(
+                    "unsupported analysis '{other}'; expected \
+                     linear|modal|buckling|pdelta|nonlinear|arc-length|transient|staged-nonlinear"
+                ),
+            ))
+        }
+    };
+
+    match state {
+        ProgramState::Staged(staged) => {
+            if normalized != "staged" {
+                return Err(SolveError::new(
+                    "unsupported_analysis",
+                    format!(
+                        "analysis '{normalized}' is not available for a 'staged' program; \
+                         a staged program only supports analysis 'staged'"
+                    ),
+                ));
+            }
+            let opts: StagedOptionsDto = parse_options("staged", options)?;
+            solve_staged(staged, &opts)
+        }
+        ProgramState::Model(model) => {
+            if normalized == "staged" {
+                return Err(SolveError::new(
+                    "unsupported_analysis",
+                    "analysis 'staged' requires a model program of kind 'staged' \
+                     (model.begin with program \"staged\")",
+                ));
+            }
+            match normalized {
+                "linear" => {
+                    let opts: LinearOptions = parse_options("linear", options)?;
+                    solve_linear_entry(model, &opts)
+                }
+                "modal" => {
+                    let opts: ModalOptionsDto = parse_options("modal", options)?;
+                    solve_modal_entry(model, &opts)
+                }
+                "buckling" => {
+                    let opts: BucklingOptionsDto = parse_options("buckling", options)?;
+                    solve_buckling_entry(model, &opts)
+                }
+                "pdelta" => {
+                    let opts: PDeltaOptionsDto = parse_options("pdelta", options)?;
+                    solve_pdelta_entry(model, &opts)
+                }
+                "nonlinear" => {
+                    let opts: NonlinearOptionsDto = parse_options("nonlinear", options)?;
+                    solve_nonlinear_entry(model, &opts)
+                }
+                "arc-length" => {
+                    let opts: ArcLengthOptionsDto = parse_options("arc-length", options)?;
+                    solve_arclength_entry(model, &opts)
+                }
+                "transient" => {
+                    let opts: TransientOptionsDto = parse_options("transient", options)?;
+                    solve_transient_entry(model, &opts)
+                }
+                _ => unreachable!("analysis names are filtered above"),
+            }
+        }
+    }
+}
+
+fn solve_linear_entry(
+    state: &super::ops::ModelState,
+    opts: &LinearOptions,
+) -> Result<BuiltResult, SolveError> {
+    let gravity = opts.gravity.unwrap_or(0.0);
+    if !gravity.is_finite() {
+        return Err(SolveError::options(format!(
+            "linear.gravity must be finite, got {gravity}"
+        )));
+    }
+    let solver = opts.solver.as_deref().unwrap_or("direct");
+    let result = match solver {
+        "direct" | "lu" => solve_linear_with(&state.model, &state.loads, gravity),
+        "ldlt" => {
+            if gravity != 0.0 {
+                return Err(SolveError::options(
+                    "linear.solver 'ldlt' does not support gravity; use 'direct'",
+                ));
+            }
+            solve_linear_ldlt(&state.model, &state.loads)
+        }
+        "amg" | "amg-pcg" | "iterative" => {
+            if gravity != 0.0 {
+                return Err(SolveError::options(
+                    "linear.solver 'amg-pcg' does not support gravity; use 'direct'",
+                ));
+            }
+            solve_linear_iterative(&state.model, &state.loads, &IterativeOptions::default())
+        }
+        other => {
+            return Err(SolveError::options(format!(
+                "unknown linear solver '{other}'; expected direct|lu|ldlt|amg-pcg"
+            )))
+        }
+    }
+    .map_err(kernel_error)?;
+
+    let mut out = BuiltResult::new("linear");
+    let r = result;
+    out.f64("displacements", r.displacements)
+        .f64("reactions", r.reactions)
+        .f64("springForces", r.spring_forces)
+        .f64("mpcForces", r.mpc_forces)
+        .f64("mass", r.mass);
+    element_force_columns(&mut out, &r.element_forces, &state.records);
+    // 端部位移：CSR values + offsets（与端力共用 elementIds）
+    let mut ed_values = Vec::new();
+    let mut ed_offsets = Vec::with_capacity(r.element_end_displacements.len() + 1);
+    ed_offsets.push(0u32);
+    for ed in &r.element_end_displacements {
+        ed_values.extend_from_slice(&ed.local);
+        ed_offsets.push(ed_values.len() as u32);
+    }
+    out.f64("elementEndDisplacements", ed_values)
+        .u32("elementEndDisplacementOffsets", ed_offsets)
+        .u32(
+            "autoConstrained",
+            r.auto_constrained.iter().map(|&d| d as u32).collect(),
+        )
+        .u32(
+            "autoLocalAxisNodes",
+            r.auto_local_axes.iter().map(|a| a.node).collect(),
+        )
+        .f64("autoLocalAxes", auto_axes_flat(&r.auto_local_axes));
+    out.meta("ndf", json!(state.model.ndf))
+        .meta("nDofs", json!(r.n_dofs))
+        .meta("nSystemDofs", json!(r.n_system_dofs));
+    Ok(out)
+}
+
+fn auto_axes_flat(axes: &[fem_core::analysis::AutoLocalAxis]) -> Vec<f64> {
+    let mut out = Vec::with_capacity(axes.len() * 9);
+    for a in axes {
+        for row in &a.axes {
+            out.extend_from_slice(row);
+        }
+    }
+    out
+}
+
+fn solve_modal_entry(
+    state: &super::ops::ModelState,
+    opts: &ModalOptionsDto,
+) -> Result<BuiltResult, SolveError> {
+    let mut mo = ModalOptions::default();
+    if let Some(n) = opts.num_modes {
+        mo.num_modes = n;
+    }
+    if let Some(n) = opts.max_iter {
+        mo.max_iter = n;
+    }
+    if let Some(t) = opts.tol {
+        mo.tol = t;
+    }
+    let r = solve_modal(&state.model, &mo).map_err(kernel_error)?;
+    let (modes, mode_len) = flat_modes(&r.modes);
+    let num_modes = r.modes.len();
+    let mut out = BuiltResult::new("modal");
+    out.f64("frequencies", r.frequencies)
+        .f64("eigenvalues", r.eigenvalues)
+        .f64("modes", modes)
+        .u32(
+            "autoConstrained",
+            r.auto_constrained.iter().map(|&d| d as u32).collect(),
+        )
+        .u32(
+            "autoLocalAxisNodes",
+            r.auto_local_axes.iter().map(|a| a.node).collect(),
+        )
+        .f64("autoLocalAxes", auto_axes_flat(&r.auto_local_axes));
+    if let Some(p) = &r.participation {
+        let pm = p.factors.len() / 3;
+        out.f64("participation.factors", p.factors.clone())
+            .f64("participation.effectiveMass", p.effective_mass.clone())
+            .f64("participation.cumulativeRatio", p.cumulative_ratio.clone())
+            .f64(
+                "participation.cumulativeRatios",
+                cumulative_ratios(&p.effective_mass, &p.total_mass, pm),
+            )
+            .f64("participation.totalMass", p.total_mass.clone());
+        out.meta("participation", json!({"numModes": pm, "numDirs": 3}));
+    }
+    out.meta("iterations", json!(r.iterations))
+        .meta("converged", json!(r.converged))
+        .meta("modeLength", json!(mode_len))
+        .meta("numModes", json!(num_modes))
+        .meta("ndf", json!(state.model.ndf));
+    out.shape("modes", vec![num_modes, mode_len]);
+    if out.column("participation.factors").is_some() {
+        let pm = out
+            .column("participation.factors")
+            .map(Column::len)
+            .unwrap_or(0)
+            / 3;
+        out.shape("participation.factors", vec![pm, 3])
+            .shape("participation.effectiveMass", vec![pm, 3])
+            .shape("participation.cumulativeRatios", vec![pm, 3]);
+    }
+    Ok(out)
+}
+
+fn solve_buckling_entry(
+    state: &super::ops::ModelState,
+    opts: &BucklingOptionsDto,
+) -> Result<BuiltResult, SolveError> {
+    let mut bo = BucklingOptions::default();
+    if let Some(n) = opts.num_modes {
+        bo.num_modes = n;
+    }
+    if let Some(n) = opts.max_iter {
+        bo.max_iter = n;
+    }
+    if let Some(t) = opts.tol {
+        bo.tol = t;
+    }
+    let r = solve_buckling(&state.model, &state.loads, &bo).map_err(kernel_error)?;
+    let (modes, mode_len) = flat_modes(&r.modes);
+    let num_modes = r.modes.len();
+    let mut out = BuiltResult::new("buckling");
+    out.f64("factors", r.factors)
+        .f64("modes", modes)
+        .f64("referenceDisplacements", r.reference_displacements);
+    out.meta("iterations", json!(r.iterations))
+        .meta("converged", json!(r.converged))
+        .meta("modeLength", json!(mode_len))
+        .meta("numModes", json!(num_modes))
+        .meta("ndf", json!(state.model.ndf));
+    out.shape("modes", vec![num_modes, mode_len]);
+    Ok(out)
+}
+
+fn solve_pdelta_entry(
+    state: &super::ops::ModelState,
+    opts: &PDeltaOptionsDto,
+) -> Result<BuiltResult, SolveError> {
+    let max_iter = opts.max_iter.unwrap_or(20);
+    let tolerance = resolve_tolerance("pdelta", opts.tol, opts.tolerance)?.unwrap_or(1e-6);
+    let po = PDeltaOptions {
+        max_iter: if max_iter == 0 { 20 } else { max_iter },
+        tolerance: if tolerance > 0.0 { tolerance } else { 1e-6 },
+    };
+    let r = solve_p_delta(&state.model, &state.loads, &po).map_err(kernel_error)?;
+    let mut out = BuiltResult::new("pdelta");
+    out.f64("displacements", r.displacements)
+        .f64("reactions", r.reactions)
+        .f64("springForces", r.spring_forces);
+    element_force_columns(&mut out, &r.element_forces, &state.records);
+    out.meta("iterations", json!(r.iterations))
+        .meta("converged", json!(r.converged))
+        .meta("nearCritical", json!(r.near_critical))
+        .meta("amplification", json!(r.amplification))
+        .meta("negativePivots", json!(r.negative_pivots))
+        .meta("ndf", json!(state.model.ndf));
+    if let Some(v) = r.critical_factor_estimate {
+        out.meta("criticalFactorEstimate", json!(v));
+    }
+    if let Some(w) = &r.warning {
+        out.meta("warning", json!(w));
+    }
+    out.f64("iterationHistory", r.iteration_history);
+    Ok(out)
+}
+
+fn solve_nonlinear_entry(
+    state: &super::ops::ModelState,
+    opts: &NonlinearOptionsDto,
+) -> Result<BuiltResult, SolveError> {
+    let tolerance = resolve_tolerance("nonlinear", opts.tol, opts.tolerance)?.unwrap_or(1e-8);
+    let no = NonlinearOptions {
+        max_iter: match opts.max_iter {
+            Some(n) if n > 0 => n,
+            _ => 50,
+        },
+        tol: if tolerance > 0.0 { tolerance } else { 1e-8 },
+        // wasm 只暴露一个容差：关掉能量判据（与 `solveNonlinear` 一致）。
+        energy_tol: 0.0,
+        load_steps: match opts.load_steps {
+            Some(n) if n > 0 => n,
+            _ => 10,
+        },
+        max_cutbacks: 8,
+    };
+    let r = solve_static_nonlinear(&state.model, &state.loads, &no).map_err(kernel_error)?;
+    let mut out = BuiltResult::new("nonlinear");
+    out.f64("displacements", r.displacements)
+        .f64("reactions", r.reactions)
+        .f64("springForces", r.spring_forces);
+    element_force_columns(&mut out, &r.element_forces, &state.records);
+    let mut residual_flat = Vec::new();
+    let mut residual_offsets = Vec::with_capacity(r.residual_history.len() + 1);
+    residual_offsets.push(0u32);
+    for step in &r.residual_history {
+        residual_flat.extend_from_slice(step);
+        residual_offsets.push(residual_flat.len() as u32);
+    }
+    out.u32(
+        "stepIterations",
+        r.step_iterations.iter().map(|&n| n as u32).collect(),
+    )
+    .f64("residualHistory", residual_flat)
+    .u32("residualOffsets", residual_offsets)
+    .u32(
+        "negativePivots",
+        r.negative_pivots
+            .iter()
+            .map(|&n| u32::try_from(n).unwrap_or(u32::MAX))
+            .collect(),
+    );
+    out.meta("iterations", json!(r.total_iterations))
+        .meta("steps", json!(r.steps))
+        .meta("loadFactor", json!(r.load_factor))
+        .meta("converged", json!(r.converged))
+        .meta("instabilityDetected", json!(r.instability_detected))
+        .meta("snapThroughSuspected", json!(r.snap_through_suspected))
+        .meta("ndf", json!(state.model.ndf));
+    if let Some(w) = &r.warning {
+        out.meta("warning", json!(w));
+    }
+    Ok(out)
+}
+
+fn solve_arclength_entry(
+    state: &super::ops::ModelState,
+    opts: &ArcLengthOptionsDto,
+) -> Result<BuiltResult, SolveError> {
+    let tolerance = resolve_tolerance("arc-length", opts.tol, opts.tolerance)?.unwrap_or(1e-8);
+    let ao = ArcLengthOptions {
+        max_steps: match opts.max_steps {
+            Some(n) if n > 0 => n,
+            _ => 100,
+        },
+        max_iter: match opts.max_iter {
+            Some(n) if n > 0 => n,
+            _ => 50,
+        },
+        tol: if tolerance > 0.0 { tolerance } else { 1e-8 },
+        psi: match opts.psi {
+            Some(p) if p.is_finite() && p > 0.0 => p,
+            _ => 0.1,
+        },
+        adaptive: true,
+    };
+    let r = solve_arc_length(&state.model, &state.loads, &ao).map_err(kernel_error)?;
+    let ndof = state.model.n_dofs();
+    let mut flat = Vec::with_capacity(r.path.len() * ndof);
+    let mut lams = Vec::with_capacity(r.path.len());
+    let mut norms = Vec::with_capacity(r.path.len());
+    let mut point_iters = Vec::with_capacity(r.path.len());
+    let mut point_np = Vec::with_capacity(r.path.len());
+    for p in &r.path {
+        flat.extend_from_slice(&p.displacements);
+        lams.push(p.load_factor);
+        let n2: f64 = p.displacements.iter().map(|v| v * v).sum();
+        norms.push(n2.sqrt());
+        point_iters.push(p.iterations as u32);
+        point_np.push(u32::try_from(p.negative_pivots).unwrap_or(u32::MAX));
+    }
+    let last = r
+        .path
+        .last()
+        .expect("arc-length path has at least the initial point");
+    let mut out = BuiltResult::new("arc-length");
+    out.f64("loadFactors", lams)
+        .f64("displacements", flat)
+        .f64("displacementNorms", norms)
+        .u32("pointIterations", point_iters)
+        .u32("negativePivots", point_np)
+        .f64("arcLengths", r.arc_lengths.clone())
+        .u32(
+            "limitPoints",
+            r.limit_points
+                .iter()
+                .map(|&k| u32::try_from(k).unwrap_or(u32::MAX))
+                .collect(),
+        )
+        .f64("finalDisplacements", last.displacements.clone())
+        .f64("finalReactions", last.reactions.clone())
+        .f64("finalSpringForces", r.final_spring_forces.clone());
+    element_force_columns(&mut out, &last.element_forces, &state.records);
+    out.meta("pointCount", json!(r.path.len()))
+        .meta("dofsPerPoint", json!(ndof))
+        .meta("steps", json!(r.steps))
+        .meta("converged", json!(r.converged))
+        .meta("instabilityDetected", json!(r.instability_detected))
+        .meta("failedAttempts", json!(r.failed_attempts))
+        .meta("retriedSteps", json!(r.retried_steps))
+        .meta("iterations", json!(r.total_iterations))
+        .meta("arcScale", json!(r.arc_scale))
+        .meta("initialRadius", json!(r.initial_radius))
+        .meta("ndf", json!(state.model.ndf));
+    if let Some(f) = &r.failure {
+        out.meta("failure", json!(f));
+    }
+    out.shape("displacements", vec![r.path.len(), ndof]);
+    Ok(out)
+}
+
+fn solve_transient_entry(
+    state: &super::ops::ModelState,
+    opts: &TransientOptionsDto,
+) -> Result<BuiltResult, SolveError> {
+    if !opts.dt.is_finite() || opts.dt <= 0.0 {
+        return Err(SolveError::options(format!(
+            "transient.dt must be a positive finite number, got {}",
+            opts.dt
+        )));
+    }
+    if opts.steps == 0 {
+        return Err(SolveError::options(
+            "transient.steps must be >= 1".to_string(),
+        ));
+    }
+    if !opts.rayleigh_mass.is_finite() || !opts.rayleigh_stiffness.is_finite() {
+        return Err(SolveError::options(
+            "transient Rayleigh damping coefficients must be finite".to_string(),
+        ));
+    }
+    let to = TransientOptions {
+        dt: opts.dt,
+        steps: opts.steps,
+        rayleigh_mass: opts.rayleigh_mass,
+        rayleigh_stiffness: opts.rayleigh_stiffness,
+        ground_motion: state.ground_motion.clone(),
+        ..Default::default()
+    };
+    let r = solve_transient(&state.model, &state.patterns, &to).map_err(kernel_error)?;
+    let n = state.model.n_dofs();
+    let (disp, disp_len) = flat_history(&r.displacements);
+    let (vel, vel_len) = flat_history(&r.velocities);
+    let (acc, acc_len) = flat_history(&r.accelerations);
+    let (spring, spring_len) = flat_history(&r.spring_forces);
+    let rows = r.time.len();
+    let mut out = BuiltResult::new("transient");
+    out.f64("time", r.time)
+        .f64("displacements", disp)
+        .f64("velocities", vel)
+        .f64("accelerations", acc)
+        .f64("springForces", spring)
+        .f64("energy", r.energy);
+    out.shape("displacements", vec![rows, disp_len])
+        .shape("velocities", vec![rows, vel_len])
+        .shape("accelerations", vec![rows, acc_len])
+        .shape("springForces", vec![rows, spring_len]);
+    out.meta("ndf", json!(n))
+        .meta("stateLength", json!(disp_len))
+        .meta("velocityLength", json!(vel_len))
+        .meta("accelerationLength", json!(acc_len))
+        .meta("springForceLength", json!(spring_len))
+        .meta("totalMs", json!(r.total_ms));
+    Ok(out)
+}
+
+fn solve_staged(
+    state: &super::ops::StagedState,
+    opts: &StagedOptionsDto,
+) -> Result<BuiltResult, SolveError> {
+    if state.stage_count() == 0 {
+        return Err(SolveError::new(
+            "invalid_model",
+            "staged program has no construction stage: call beginStage(gravity) at least once",
+        ));
+    }
+    let models: Vec<(fem_core::model::Model, fem_core::analysis::Loads)> = (0..state.stage_count())
+        .map(|k| state.build_stage(k))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| SolveError::new("invalid_model", e.message))?;
+    let gravities = state.stage_gravities();
+    let stages: Vec<StagedNonlinearStage<'_>> = models
+        .iter()
+        .enumerate()
+        .map(|(k, (m, l))| StagedNonlinearStage {
+            model: m,
+            loads: l,
+            gravity: gravities[k],
+        })
+        .collect();
+    let tolerance =
+        resolve_tolerance("staged-nonlinear", opts.tol, opts.tolerance)?.unwrap_or(1e-8);
+    let so = StagedNonlinearOptions {
+        max_iter: match opts.max_iter {
+            Some(n) if n > 0 => n,
+            _ => 50,
+        },
+        tolerance: if tolerance > 0.0 { tolerance } else { 1e-8 },
+        substeps: match opts.substeps {
+            Some(n) if n > 0 => n,
+            _ => 4,
+        },
+    };
+    let r = solve_staged_nonlinear(&stages, &so).map_err(kernel_error)?;
+
+    let dofs = models.first().map(|(m, _)| m.n_dofs()).unwrap_or(0);
+    let mut displacements = Vec::new();
+    let mut reactions = Vec::new();
+    let mut iterations = Vec::with_capacity(r.stages.len());
+    let mut activated = Vec::new();
+    let mut activated_offsets = Vec::with_capacity(r.stages.len() + 1);
+    activated_offsets.push(0u32);
+    let mut forces: Vec<fem_core::analysis::ElementForces> = Vec::new();
+    let mut stage_offsets = Vec::with_capacity(r.stages.len() + 1);
+    stage_offsets.push(0u32);
+    for s in &r.stages {
+        displacements.extend_from_slice(&s.displacements);
+        reactions.extend_from_slice(&s.reactions);
+        iterations.push(s.iterations as u32);
+        activated.extend_from_slice(&s.activated);
+        activated_offsets.push(activated.len() as u32);
+        forces.extend(s.element_forces.iter().cloned());
+        stage_offsets.push(forces.len() as u32);
+    }
+    // 结果元数据里的 types/bases 需要按每段（阶段 × 活动单元）记录。
+    let records: Vec<ElemRecord> = state.element_records();
+    let mut out = BuiltResult::new("staged");
+    out.f64("displacements", displacements)
+        .f64("reactions", reactions)
+        .u32("iterations", iterations)
+        .u32("activated", activated)
+        .u32("activatedOffsets", activated_offsets);
+    element_force_columns(&mut out, &forces, &records);
+    // 阶段结果的 wasm 字段名是 `elementForceBases` / `elementForceTypes`；与统一的
+    // `elementTypes` / `elementBases` 同时给出（同一份数据，便于两类消费者）。
+    if let Value::Object(map) = &mut out.meta {
+        let types = map.get("elementTypes").cloned();
+        let bases = map.get("elementBases").cloned();
+        if let Some(t) = types {
+            map.insert("elementForceTypes".to_string(), t);
+        }
+        if let Some(b) = bases {
+            map.insert("elementForceBases".to_string(), b);
+        }
+    }
+    out.u32("elementForceStageOffsets", stage_offsets);
+    let final_disp = r
+        .stages
+        .last()
+        .map(|s| s.displacements.clone())
+        .unwrap_or_default();
+    let final_react = r
+        .stages
+        .last()
+        .map(|s| s.reactions.clone())
+        .unwrap_or_default();
+    out.f64("finalDisplacements", final_disp)
+        .f64("finalReactions", final_react);
+    out.meta("dofs", json!(dofs))
+        .meta("stageCount", json!(r.stages.len()))
+        .meta("converged", json!(r.converged));
+    out.shape("displacements", vec![r.stages.len(), dofs])
+        .shape("reactions", vec![r.stages.len(), dofs]);
+    Ok(out)
+}
+
+// ===========================================================================
+// 派生查询（固体应力 / 张拉膜结果）
+// ===========================================================================
+
+/// 从求解结果列中取位移向量（`arc-length` / `staged` 取末态）。
+pub fn displacement_vector(
+    columns: &[(String, Column)],
+    analysis: &str,
+) -> Result<Vec<f64>, SolveError> {
+    let preferred: &[&str] = match analysis {
+        "arc-length" | "staged" => &["finalDisplacements", "displacements"],
+        _ => &["displacements"],
+    };
+    for name in preferred {
+        if let Some((_, Column::F64(v))) = columns.iter().find(|(n, _)| n == name) {
+            return Ok(v.clone());
+        }
+    }
+    Err(SolveError::new(
+        "invalid_query",
+        format!(
+            "result of analysis '{analysis}' has no displacement column usable for a derived query"
+        ),
+    ))
+}
+
+/// 派生查询入口：`kind` = `solid-stresses` | `tension-membrane`。
+pub fn query(
+    state: &ProgramState,
+    kind: &str,
+    analysis: &str,
+    from_columns: &[(String, Column)],
+) -> Result<BuiltResult, SolveError> {
+    let model_state = match state {
+        ProgramState::Model(m) => m,
+        ProgramState::Staged(_) => {
+            return Err(SolveError::new(
+                "invalid_query",
+                "derived queries are not available on 'staged' programs",
+            ))
+        }
+    };
+    let disp = displacement_vector(from_columns, analysis)?;
+    match kind {
+        "solid-stresses" => {
+            let stresses = model_state
+                .model
+                .solid_stresses(&disp)
+                .map_err(kernel_error)?;
+            Ok(solid_stress_result(&stresses))
+        }
+        "tension-membrane" => {
+            let results = model_state
+                .model
+                .tension_membrane_results(&disp)
+                .map_err(kernel_error)?;
+            Ok(tension_membrane_result(&results))
+        }
+        other => Err(SolveError::new(
+            "invalid_query",
+            format!("unknown query kind '{other}'; expected solid-stresses|tension-membrane"),
+        )),
+    }
+}
+
+fn solid_stress_result(stresses: &[fem_core::solid_stress::SolidElementStress]) -> BuiltResult {
+    use fem_core::solid_stress::SolidStressPoint;
+    let mut out = BuiltResult::new("query.solid-stresses");
+    let mut ids = Vec::with_capacity(stresses.len());
+    let mut point_offsets = Vec::with_capacity(stresses.len() + 1);
+    point_offsets.push(0u32);
+    let mut xi = Vec::new();
+    let mut eta = Vec::new();
+    let mut zeta = Vec::new();
+    let mut sigmas = Vec::new();
+    let mut von_mises = Vec::new();
+    let mut eqp = Vec::new();
+    let mut plastic = Vec::new();
+    let mut kinds = Vec::new();
+    let mut centroid_sigmas = Vec::new();
+    let mut centroid_vm = Vec::new();
+    let mut centroid_eqp = Vec::new();
+    let mut centroid_plastic = Vec::new();
+    let mut centroid_xi = Vec::new();
+    let mut centroid_eta = Vec::new();
+    let mut centroid_zeta = Vec::new();
+    let mut any_plasticity = false;
+
+    let push_point = |p: &SolidStressPoint,
+                      xi: &mut Vec<f64>,
+                      eta: &mut Vec<f64>,
+                      zeta: &mut Vec<f64>,
+                      sigmas: &mut Vec<f64>,
+                      vm: &mut Vec<f64>,
+                      eqp: &mut Vec<f64>,
+                      plastic: &mut Vec<u32>| {
+        xi.push(p.xi);
+        eta.push(p.eta);
+        zeta.push(p.zeta);
+        sigmas.extend_from_slice(&p.sigma);
+        vm.push(p.von_mises);
+        eqp.push(p.equivalent_plastic_strain.unwrap_or(f64::NAN));
+        plastic.push(u32::from(
+            p.equivalent_plastic_strain.is_some_and(|e| e > 0.0),
+        ));
+    };
+
+    for s in stresses {
+        ids.push(s.element);
+        kinds.push(s.kind.as_str().to_string());
+        for p in &s.points {
+            if p.equivalent_plastic_strain.is_some() {
+                any_plasticity = true;
+            }
+            push_point(
+                p,
+                &mut xi,
+                &mut eta,
+                &mut zeta,
+                &mut sigmas,
+                &mut von_mises,
+                &mut eqp,
+                &mut plastic,
+            );
+        }
+        point_offsets.push(xi.len() as u32);
+        if s.centroid.equivalent_plastic_strain.is_some() {
+            any_plasticity = true;
+        }
+        centroid_xi.push(s.centroid.xi);
+        centroid_eta.push(s.centroid.eta);
+        centroid_zeta.push(s.centroid.zeta);
+        centroid_sigmas.extend_from_slice(&s.centroid.sigma);
+        centroid_vm.push(s.centroid.von_mises);
+        centroid_eqp.push(s.centroid.equivalent_plastic_strain.unwrap_or(f64::NAN));
+        centroid_plastic.push(u32::from(
+            s.centroid
+                .equivalent_plastic_strain
+                .is_some_and(|e| e > 0.0),
+        ));
+    }
+
+    let point_count = xi.len();
+    let element_count = ids.len();
+    out.u32("elementIds", ids)
+        .u32("pointOffsets", point_offsets)
+        .f64("xi", xi)
+        .f64("eta", eta)
+        .f64("zeta", zeta)
+        .f64("sigmas", sigmas)
+        .f64("vonMises", von_mises)
+        .f64("equivalentPlasticStrains", eqp)
+        .u32("plastic", plastic)
+        .f64("centroidXi", centroid_xi)
+        .f64("centroidEta", centroid_eta)
+        .f64("centroidZeta", centroid_zeta)
+        .f64("centroidSigmas", centroid_sigmas)
+        .f64("centroidVonMises", centroid_vm)
+        .f64("centroidEquivalentPlasticStrains", centroid_eqp)
+        .u32("centroidPlastic", centroid_plastic);
+    out.meta("kinds", json!(kinds))
+        .meta("hasPlasticity", json!(any_plasticity));
+    out.shape("sigmas", vec![point_count, 6]);
+    out.shape("centroidSigmas", vec![element_count, 6]);
+    out
+}
+
+fn tension_membrane_result(
+    results: &[fem_core::element::tension_membrane::TensionMembraneResult],
+) -> BuiltResult {
+    let mut out = BuiltResult::new("query.tension-membrane");
+    let mut ids = Vec::with_capacity(results.len());
+    let mut nx = Vec::with_capacity(results.len());
+    let mut ny = Vec::with_capacity(results.len());
+    let mut nxy = Vec::with_capacity(results.len());
+    let mut sigma_x = Vec::with_capacity(results.len());
+    let mut sigma_y = Vec::with_capacity(results.len());
+    let mut tau_xy = Vec::with_capacity(results.len());
+    let mut pmax = Vec::with_capacity(results.len());
+    let mut pmin = Vec::with_capacity(results.len());
+    let mut area = Vec::with_capacity(results.len());
+    let mut slack = Vec::with_capacity(results.len());
+    for r in results {
+        ids.push(r.element);
+        nx.push(r.nx);
+        ny.push(r.ny);
+        nxy.push(r.nxy);
+        sigma_x.push(r.sigma_x);
+        sigma_y.push(r.sigma_y);
+        tau_xy.push(r.tau_xy);
+        pmax.push(r.principal[0]);
+        pmin.push(r.principal[1]);
+        area.push(r.area);
+        slack.push(u32::from(r.slack));
+    }
+    out.u32("elementIds", ids)
+        .f64("nx", nx)
+        .f64("ny", ny)
+        .f64("nxy", nxy)
+        .f64("sigmaX", sigma_x)
+        .f64("sigmaY", sigma_y)
+        .f64("tauXY", tau_xy)
+        .f64("principalMax", pmax)
+        .f64("principalMin", pmin)
+        .f64("area", area)
+        .u32("slack", slack);
+    out
+}

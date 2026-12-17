@@ -6,6 +6,7 @@
 //! 3. 后续生成与 OpenSees 对拍所需的模型/结果文件。
 
 mod sidecar;
+mod sidecar_v2;
 
 use fem_core::analysis::{solve_linear, Loads};
 use fem_core::element::truss::Truss;
@@ -13,10 +14,67 @@ use fem_core::model::Model;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() >= 2 && (args[1] == "--sidecar" || args[1] == "sidecar") {
+    // 协议 v1（服务端先发 `ready`）与 v2（客户端先发 `hello`）并行：
+    //   --sidecar                  双协议入口：500ms 内收到 hello 走 v2，否则按 v1 发 ready
+    //   --sidecar-v2 / --sidecar --protocol 2   严格 v2（不先发 ready）
+    //   --sidecar-v1 / --sidecar --protocol 1   严格 v1
+    // `--sidecar` 默认双协议是必要的：Bio 的 v2 客户端默认用 `--sidecar` 启动，而旧
+    // v1 客户端也用它；见 `sidecar_v2::serve_auto` 的说明。
+    let protocol_flag = args
+        .iter()
+        .skip(2)
+        .find_map(|a| {
+            if a == "--protocol=2" || a == "--sidecar-v2" || a == "--v2" {
+                Some(2u8)
+            } else if a == "--protocol=1" || a == "--sidecar-v1" || a == "--v1" {
+                Some(1u8)
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            args.windows(2).find_map(|w| {
+                if w[0] == "--protocol" && w[1] == "2" {
+                    Some(2u8)
+                } else if w[0] == "--protocol" && w[1] == "1" {
+                    Some(1u8)
+                } else {
+                    None
+                }
+            })
+        });
+    let explicit_v2 = matches!(
+        args.get(1).map(String::as_str),
+        Some("--sidecar-v2") | Some("sidecar-v2")
+    );
+    let explicit_v1 = matches!(
+        args.get(1).map(String::as_str),
+        Some("--sidecar-v1") | Some("sidecar-v1")
+    );
+    let sidecar_entry = args.len() >= 2 && (args[1] == "--sidecar" || args[1] == "sidecar");
+    let mode = if explicit_v2 || (sidecar_entry && protocol_flag == Some(2)) {
+        Some(2u8)
+    } else if explicit_v1 || (sidecar_entry && protocol_flag == Some(1)) {
+        Some(1u8)
+    } else {
+        None // 自动识别
+    };
+    if explicit_v2 || explicit_v1 || (sidecar_entry && protocol_flag.is_some()) {
         let stdin = std::io::stdin();
         let stdout = std::io::stdout();
-        if let Err(err) = sidecar::serve_ndjson(stdin.lock(), stdout.lock()) {
+        let result = if mode == Some(2) {
+            sidecar_v2::serve_v2(stdin.lock(), stdout.lock())
+        } else {
+            sidecar::serve_ndjson(stdin.lock(), stdout.lock())
+        };
+        if let Err(err) = result {
+            eprintln!("femrs sidecar I/O error: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if sidecar_entry {
+        if let Err(err) = sidecar_v2::serve_auto() {
             eprintln!("femrs sidecar I/O error: {err}");
             std::process::exit(1);
         }

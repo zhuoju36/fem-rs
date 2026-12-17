@@ -959,13 +959,22 @@ pub fn handle_line(line: &str) -> (SidecarResponse, bool) {
 }
 
 /// 在给定 `BufRead` / `Write` 流上运行 NDJSON Sidecar 主循环（便于单测与真实 stdio 共用）。
-pub fn serve_ndjson<R: BufRead, W: Write>(reader: R, mut writer: W) -> std::io::Result<()> {
-    let ready = SidecarResponse::Ready {
+pub fn ready_response() -> SidecarResponse {
+    SidecarResponse::Ready {
         protocol_version: PROTOCOL_VERSION,
         kernel_version: fem_core::KERNEL_VERSION.to_string(),
         pid: std::process::id(),
         threads: available_threads(),
-    };
+    }
+}
+
+/// 写一条 v1 响应帧（供 `--sidecar` 的双协议入口复用）。
+pub fn write_response<W: Write>(writer: &mut W, value: &SidecarResponse) -> std::io::Result<()> {
+    write_json_line(writer, value)
+}
+
+pub fn serve_ndjson<R: BufRead, W: Write>(reader: R, mut writer: W) -> std::io::Result<()> {
+    let ready = ready_response();
     write_json_line(&mut writer, &ready)?;
 
     for line_res in reader.lines() {

@@ -1,0 +1,417 @@
+# 原生 `femrs` sidecar 协议 v2（实现说明）
+
+> 状态：**已实现**（`fem-rs` 本仓库 `crates/fem-cli/src/sidecar_v2/`）。
+> 设计依据：`bio/docs/plans/femrs-sidecar-protocol-v2.md` 与
+> `bio/docs/plans/femrs-sidecar-capability-matrix.md`（只读参考，未改动 bio 仓库）。
+> v1（`--sidecar`）保持原样并在同一二进制并行可用。
+
+## 1. 启动
+
+```bash
+femrs --sidecar              # 双协议入口（见下）：500ms 内收到 hello → v2；否则 v1
+femrs --sidecar-v2           # 严格 v2：客户端先发 hello，服务端才回 ready
+femrs --sidecar --protocol 2 # 等价于 --sidecar-v2
+femrs --sidecar-v1           # 严格 v1：服务端先发 ready（protocolVersion = 1）
+femrs --sidecar --protocol 1 # 等价于 --sidecar-v1
+```
+
+**为什么 `--sidecar` 是双协议入口**：Bio 的 v2 客户端
+（`sidecar-v2-client.ts`）默认仍以 `['--sidecar']` 启动（`plugin.ts` 的
+`FemrsNativeBackend({ binaryPath })` 不传 args），它要求“客户端先发 hello、
+服务端不能先发 ready”；而旧 v1 客户端也以 `--sidecar` 启动、只等 ready。
+两者只能靠首帧区分：v2 客户端会立刻写 `hello`，v1 客户端不会发任何东西。
+因此 `--sidecar` 在 `AUTO_DETECT_GRACE`（500ms）内等一个非空首帧：
+收到 `hello` 就按严格 v2 继续（**不先发 ready**）；否则按 v1 发 ready。
+需要确定性握手时显式用 `--sidecar-v2` / `--sidecar-v1`（或 `--protocol`）。
+
+> 对 Bio 侧的建议：把 `FemrsNativeBackend` 的启动参数显式设为
+> `['--sidecar-v2']`（或在插件配置里暴露 args），这样不依赖 500ms 探测窗口；
+> 在此之前默认的 `--sidecar` 已可直接与 `sidecar-v2-client.ts` 完成 e2e。
+
+v2 是**破坏性协议**：`hello.protocolVersion` 必须等于 `2`，否则回
+`unsupported_protocol_version` 并**退出**（不做尽力兼容）。v1 不需要
+`hello`；在 v1 会话里发 `hello` 会被当作未知请求（`invalid_json`）。
+
+## 2. 帧与生命周期
+
+- `stdin`/`stdout`：UTF-8 NDJSON，一行一个对象；`stderr` 只放诊断。
+- 服务端**串行**处理命令；v2 不提供同一进程内的并发求解。
+- 会话 = 进程。`sessionId` 在 `ready` 里给出；服务端重启后所有
+  `modelId` / `resultId` 失效（`unknown_model` / `unknown_result`）。
+- 除 `hello` 外，任何命令都可以带 `id`（字符串）；响应原样回带，缺省为
+  `null`。**`id` 不用于多路复用**。
+- **致命错误**（回一条 `error` 后退出）：`invalid_json`、`unknown_message`、
+  `unsupported_protocol_version`、`session_mismatch`、`hello_required`、
+  `hello` 帧自身畸形。其余错误都是**非致命**的：会话继续可用。
+- 读端 EOF 与服务端 `shutdown` 都会让进程正常退出。
+
+### 2.1 命令总览
+
+| 客户端 → 服务端 | 响应 | 说明 |
+|---|---|---|
+| `hello {protocolVersion, client?}` | `ready` | 必须最先发送；能力见下 |
+| `ping` | `pong {kernelVersion}` | 存活探测 |
+| `status` | `status {sessionId, kernelVersion, models, results}` | 诊断 |
+| `model.begin {ndf, dim?, program?}` | `model {modelId, program, ndf, dim}` | `program` 缺省 `"model"`；`"staged"` 为施工阶段/续算链程序 |
+| `model.extend {modelId, index, ops}` | `model.ack {modelId, index, applied}` | `index` 从 0 严格递增；每块 ≤ `maxOpsPerChunk` |
+| `model.commit {modelId}` | `model.committed {counts:{ops,nodes,elements,stages}}` | 成功后模型才可求解 |
+| `model.release {modelId}` | `model.released` | 同时释放该模型上的全部结果（含查询结果） |
+| `solve {modelId, analysis, options?}` | `result.open` | 见 §4 |
+| `result.read {resultId, column, offset, count}` | `result.data` | 见 §5 |
+| `result.release {resultId}` | `result.released` | |
+| `query {modelId, fromResultId, kind}` | `result.open` | `kind`: `solid-stresses` / `tension-membrane` |
+| `shutdown` | `bye` | 优雅退出 |
+| `cancel` | `error unsupported_feature` | v2 **不承诺**协作取消（见 §7） |
+| `batch_solve` / `bench` | `error unsupported_feature` | 仅 v1；v2 用逐次 `solve` + `result.read` |
+
+模型构建是**分块、顺序执行**的：`model.extend` 里 op 按数组顺序施加，
+服务端不重排（`setFrameLoad` 必须在对应 `addFrame3D` 之后）。
+任一 op 失败 → 该 `modelId` 作废（`failed=true`），错误帧带
+`opIndex`（本块内的 0 基下标）与 `op`（op 名）；只能 `model.release` 后重建。
+服务端不回滚已施加的 op。
+
+## 3. 握手与能力
+
+```json
+{"type":"hello","protocolVersion":2,"client":"bio/..."}
+```
+
+```json
+{"type":"ready","id":"...","protocolVersion":2,"kernelVersion":"0.1.1",
+ "pid":4321,"threads":8,"sessionId":"s-...",
+ "capabilities":{
+   "analysis":["linear","modal","buckling","pdelta","nonlinear","arc-length","transient","staged-nonlinear"],
+   "elements":[/* 22 个 Bio 元素类型 id，与 FEMRS_SUPPORTED_TYPES 同词表 */],
+   "features":["gravity","modal.participation","staged","result.element-forces",
+               "frame3d.releases","shell4.pressure","mpc","node-local-axes",
+               "springs","prescribed-displacement","query.solid-stresses", "..."],
+   "limits":{"ndfMax":6,"maxOpsPerChunk":10000,"maxResultValuesPerRead":1048576,
+             "maxModels":8,"maxResults":16},
+   "notes":{"response-spectrum":"...","bioAnalysisAliases":{...}}
+ }}
+```
+
+- `analysis` 是**内核求解入口名**。`response-spectrum` 不在其中：它由
+  `modal` 的参与系数在 TS 里组合（与设计一致）。`staged-nonlinear` 是设计
+  §3.5 之外的补充命令面（`program:"staged"` 的求解入口），能力位里已声明；它
+  与 Bio `FemrsSolveCall.analysis` 的 `'staged-nonlinear'`（经
+  `protocolAnalysisOf` 原样透传）一致。`staged` 也接受为别名。
+- `elements` 只列 Bio 的 22 类元素 id。内核还有 `truss` / `frame2d` 两个
+  op（兼容旧 `FemrsModel` 测试面），但不在 Bio 词表里，用
+  `features` 的 `kernel-element.truss` / `kernel-element.frame2d` 标注。
+- `features` 是跨分析/跨单元特性的**稳定字符串标签**（非位掩码）。未声明 = 不可用。
+  完整清单见 `crates/fem-cli/src/sidecar_v2/mod.rs` 的 `FEATURES`。
+- `limits` 为硬上限（超出显式失败）。
+- `notes` 是附加诊断信息（不是能力判断依据）：给出 Bio 分析类型别名
+  （`nonlinear-static`→`nonlinear`、`p-delta`→`pdelta`、`time-history`→`transient`）
+  与 `response-spectrum` 的说明。
+- `kernelVersion` **只用于溯源/日志**，不用于推断能力；能力只认 `capabilities`。
+- `threads`：进程可用并行度。**单次求解内核是单线程**；多线程只出现在 v1 的
+  `batch_solve`（v2 不提供）。不要据此承诺单解加速比。
+
+## 4. 求解与结果列
+
+`solve.analysis` 接受内核名与 Bio 别名：
+
+| 传入 `analysis` | 内核入口 | options（camelCase，未知字段失败） |
+|---|---|---|
+| `linear` | `solve_linear_with` / `_ldlt` / `_iterative` | `gravity?`, `solver?` (`direct`/`lu`/`ldlt`/`amg-pcg`/`amg`/`iterative`) |
+| `modal` | `solve_modal` | `numModes?`, `maxIter?`, `tol?` |
+| `buckling` | `solve_buckling` | `numModes?`, `maxIter?`, `tol?` |
+| `pdelta` / `p-delta` | `solve_p_delta` | `maxIter?`, `tol?` / `tolerance?` |
+| `nonlinear` / `nonlinear-static` | `solve_static_nonlinear` | `loadSteps?`, `maxIter?`, `tol?` / `tolerance?` |
+| `arc-length` | `solve_arc_length` | `maxSteps?`, `maxIter?`, `tol?` / `tolerance?`, `psi?` |
+| `transient` / `time-history` | `solve_transient` | `dt`, `steps`, `rayleighMass`, `rayleighStiffness`（均必填） |
+| `staged-nonlinear`（别名 `staged`） | `solve_staged_nonlinear` | `maxIter?`, `tol?`/`tolerance?`, `substeps?` |
+| `response-spectrum` | — | `unsupported_analysis`，文案提示用 `modal` + `participation.*` |
+
+- 缺省值逐项对齐 `fem-wasm` 构造函数：`pdelta` 0→20/1e-6；`nonlinear`
+  0→50/1e-8/10（且 `energy_tol = 0`、`max_cutbacks = 8`）；`arc-length`
+  0→100/50/1e-8/0.1；`staged-nonlinear` 0→50/1e-8/4。
+- **`tol` / `tolerance` 是同一参数的两种 wire 名**：Bio 的
+  `optionsOf` 发 `tol`（`p-delta` / `nonlinear-static` / `arc-length` /
+  `staged-nonlinear`），本实现同时接受 `tol` 与 `tolerance`；**同时给出两者**
+  按歧义显式 `invalid_options`。`tolerance` 是 `fem-wasm` 的参数名，`tol` 是
+  Bio v2 适配层的 wire 名（`backend-native.ts` 的 `optionsOf`）。
+- 未知选项字段、缺必填项、非法值一律 `invalid_options`；重力与 `ldlt` /
+  `amg-pcg` 组合**显式失败**（不静默忽略重力）。
+- 求解成功返回 `result.open`：`analysis`、`resultId`、`kernelVersion`、
+  `timingMs`、`columns:[{name,dtype,length,shape?}]`、`meta:{...}`。二维列
+  （振型、时程历程、弧长路径、阶段结果、应力点/重心）在列描述里另带可选
+  `shape:[rows,cols]`（`length = rows*cols`）；Bio 的协议解析器已接受该字段。
+- **数组字段是列**（f64 / u32）；**标量字段**（`iterations`、`converged`、
+  `loadFactor`、`warning`…）在 `meta`。缺省 = 内核未导出，不补 0/空数组。
+- 内核 `NOT_IMPLEMENTED` → `unsupported_feature`；`INVALID_OPTIONS` →
+  `invalid_options`；其余求解错误 → `solve_failed`。`message` 以
+  `[KERNEL_CODE] ` 开头并保留内核原文。**不静默降级**（例如模型含
+  `hex8-j2` 走线性静力 → `unsupported_feature`）。
+
+### 4.1 列名（与 `Femrs*Result` 字段同名）
+
+- `linear`：`displacements`、`reactions`、`springForces`、`mpcForces`、`mass`、
+  `elementForces`、`elementForceOffsets`、`elementIds`、
+  `elementEndDisplacements`、`elementEndDisplacementOffsets`、
+  `autoConstrained`、`autoLocalAxisNodes`、`autoLocalAxes`。
+  `meta`：`ndf`、`nDofs`、`nSystemDofs`、`elementTypes`、`elementBases`。
+- `modal`：`frequencies`、`eigenvalues`、`modes`（行主序扁平，行宽
+  `meta.modeLength`）、`participation.factors`、`participation.effectiveMass`、
+  `participation.cumulativeRatio`、`participation.cumulativeRatios`（逐阶表，
+  与 wasm 同算法）、`participation.totalMass`、`autoConstrained`、
+  `autoLocalAxisNodes`、`autoLocalAxes`。
+  `meta`：`iterations`、`converged`、`modeLength`、`numModes`、`ndf`、
+  `participation:{numModes,numDirs}`。
+- `buckling`：`factors`、`modes`、`referenceDisplacements`；`meta`：
+  `iterations`、`converged`、`modeLength`、`numModes`、`ndf`。
+- `pdelta`：`displacements`、`reactions`、`springForces`、
+  `elementForces`/`elementForceOffsets`/`elementIds`、`iterationHistory`；
+  `meta`：`iterations`、`converged`、`nearCritical`、`amplification`、
+  `negativePivots`、`ndf`，以及可选的 `criticalFactorEstimate`、`warning`
+  （内核导出时才有；比 wasm 多这两个诊断）。
+- `nonlinear`：`displacements`、`reactions`、`springForces`、端力三件套、
+  `stepIterations`、`residualHistory`、`residualOffsets`、`negativePivots`；
+  `meta`：`iterations`、`steps`（内核实际步数）、`loadFactor`、`converged`、
+  `instabilityDetected`、`snapThroughSuspected`、`ndf`，可选 `warning`。
+- `arc-length`：`loadFactors`、`displacements`（点行主序扁平，行宽
+  `meta.dofsPerPoint`）、`displacementNorms`、`pointIterations`、
+  `negativePivots`、`arcLengths`、`limitPoints`、`finalDisplacements`、
+  `finalReactions`、`finalSpringForces`、末态端力三件套；
+  `meta`：`pointCount`、`dofsPerPoint`、`steps`、`converged`、
+  `instabilityDetected`、`failedAttempts`、`retriedSteps`、`iterations`、
+  `arcScale`、`initialRadius`、`ndf`，可选 `failure`。
+- `transient`：`time`、`displacements`、`velocities`、`accelerations`、
+  `springForces`（均按时间步行主序扁平，行宽 `meta.stateLength` 等）、`energy`；
+  `meta`：`ndf`、`stateLength`、`velocityLength`、`accelerationLength`、
+  `springForceLength`、`totalMs`。
+- `staged`：`displacements`、`reactions`（阶段 × dofs 扁平）、`iterations`、
+  `activated`、`activatedOffsets`、`elementForces`、
+  `elementForceOffsets`（段偏移）、`elementIds`（**不去重**：同一单元在多个
+  阶段占多段）、`elementForceStageOffsets`（阶段 → 段）、`finalDisplacements`、
+  `finalReactions`；`meta`：`dofs`、`stageCount`、`converged`、
+  `elementTypes`/`elementBases`（同时以 `elementForceTypes`/`elementForceBases`
+  给出，对齐 `FemrsStagedResult` 字段名）。
+- **端力口径**：`elementTypes` / `elementBases` 与 `elementIds` 一一对应；
+  `frame3d` / `frame2d` / `frame3d-plastic` 是 `"local"`，其余（壳、板/膜、
+  共旋单元、桁架、索、实体、Link）是 `"global"`。Bio 侧可直接用这两列构建
+  `ElementLocalEndForces.bases/types`，无需再从 IR 反查。
+- 端部位移只对 `linear` 导出（`pdelta` / 非线性内核结果没有该字段）。
+
+### 4.2 模型 op
+
+op 名与参数名逐方法对应 `FemrsModel` / `FemrsStagedModel`（camelCase）。
+op 帧只允许 `{"op": "...", "args": {...}}` 两个键；`args` 的未知字段、缺必填项、
+类型错误一律失败。
+
+**普通程序（`program:"model"`）**
+
+- 几何/质量：`addNode{id,x,y,z}`、`addNodalMass{node,comp,mass}`。
+- 单元（21 个 op / 22 个 Bio 元素 id，另加内核 `truss`、`frame2d`）：
+  `addFrame3D`、`addFrame3DCorotational`、`addFrame3DPlastic`、
+  `addTrussCorotational`、`addCable`、`addShell3`、`addShell4`、
+  `addShell4Corotational`、`addPlate4`、`addMembrane4`、`addPlate3`、
+  `addMembrane3`、`addPlate4Corotational`、`addMembrane4Corotational`、
+  `addPlate3Corotational`、`addMembrane3Corotational`、`addTensionMembrane4`、
+  `addHex8`、`addHex8TL`、`addHex8J2`、`addTet4`、`addLink`，
+  以及内核额外的 `addTruss`、`addFrame2D`。
+  参数与 wasm 绑定逐位一致（`addFrame3D` 的 `hinge1/hinge2`、`udlY/udlZ`、
+  `density`、`nu`、`asY/asZ`、`iyz`、`oiX..ojZ`、`releaseI/releaseJ`；
+  `addShell4`/板/膜/实体的 `density`、`pressure`；`addTensionMembrane4` 的
+  `pressure`、`prestrainX` / `prestrainY` / `prestrainXY` 等）。共旋单元的
+  `hinge/udl/density/有限剪切面积/
+  iyz/偏移/非零释放` 与 wasm 一样**显式拒绝**（`unsupported_feature`）。
+- 单元后置：`setFrameLoad{id,comp:"y"|"z",q1,q2}`、
+  `setFrame3DReleases{id,releaseI,releaseJ}`、
+  `setElementTemperature{id,dtUniform,dtGradient,alpha}`（`setFrameTemperature` /
+  `setShellTemperature` 同义别名）、`setSolidTemperature{id,dtUniform,alpha}`、
+  `setFrameSectionDepth{id,depth}`、`setElementInitialStrain{id,eps0}`、
+  `setElementInitialStrain2D{id,ex,ey,gxy}`、
+  `setShellMembraneLoad{id,q1,q2}`、
+  `setHex8FacePressure{id,face,q}`、`setTet4FacePressure{id,face,q}`。
+- 约束/连接：`fixNode{node,comps}`、`setConstraint{node,comp,value}`
+  （别名 `prescribeNode{node,comp,value}`，与 `FemrsModel.prescribeNode` /
+  Bio `FEMRS_OP_ARG_NAMES` 一致）、
+  `addSpring{node,comp,k}`、
+  `addMPC{slave_node,slave_comp,master_nodes,master_comps,coefs,rhs}`
+  （**snake_case**，与 `module.ts` 的 `addMPC` 签名一致）、
+  `addRigidLink{master,slave}`、
+  `setNodeAxes{node,axes:[9]}`、`clearNodeAxes{node}`。
+- 荷载/时程：`addLoad{node,comp,value}`（累加）、`setLoad{...}`（覆盖）、
+  `addPattern{node,comp,kind,a?,b?,c?}`、`addPatternTable{node,comp,times,values}`、
+  `setGroundMotion{comp,kind,a?,b?,c?}`、`setGroundMotionTable{comp,times,values}`、
+  `clearGroundMotion`。
+- **不支持（本版）**：`addRigidDiaphragm`（会新建控制节点并返回节点号，Bio 当前
+  不使用；用 `addMPC` 可等价表达刚性楼板）、`addQuad4`/`addTri3`（不在 Bio
+  22 类词表与 `FemrsModel` 适配面里）、`solveNonlinearIncremental`（暖启动增量；
+  Bio 当前不使用，续算链走 `staged`）、影响线/移动荷载导出。
+
+**阶段程序（`program:"staged"`）**
+
+与 `FemrsStagedModel` 同一套 op，但 op 集合只有：
+`addNode`、`fixNode`、`beginStage{gravity}`、`addFrame3D`、`addFrame3DCorotational`、
+`addFrame3DPlastic`、`addTruss`、`addTrussCorotational`、`addCable{...,eps0}`、
+`setFrameLoad{id,comp:number,q1,q2}`（`comp` 是数字 1/2，与 `FemrsStagedModel`
+一致，区别于普通程序的 `"y"`/`"z"` 字符串）、`addLoad{node,comp,value}`。
+`beginStage` 之前加单元/荷载显式失败；同一 id 重复显式失败；不支持的 op
+（如 `addShell4`）返回 `invalid_op`。阶段单元可带可选 `density`（内核
+`StagedFemModel` 已支持，Bio 当前未传）；共旋/塑性铰带 `density>0` 且
+`gravity≠0` 时内核在求解时显式 `NOT_IMPLEMENTED`。
+
+## 5. 结果分块读取
+
+```json
+{"type":"result.read","resultId":"res-1","column":"displacements",
+ "offset":0,"count":100000}
+```
+
+响应：
+
+```json
+{"type":"result.data","id":"...","resultId":"res-1","column":"displacements",
+ "offset":0,"count":100000,"dtype":"f64","encoding":"f64le-base64",
+ "data":"AAAAAAAA8D8..."}
+```
+
+- `count` 不得超过 `limits.maxResultValuesPerRead`（超出 → `invalid_query`）；
+- `offset > 列长` → `invalid_query`；`offset + count` 越过列尾时**截断**并在响应
+  里回带实际 `count`（客户端按 `count` 组装即可）；`count = 0` 合法（空数据）。
+- f64 用**小端 IEEE-754 位模式** base64（`f64le-base64`），u32 用 `u32le-base64`；
+  不做 JSON 十进制，故 `NaN` / `±Infinity` / `-0` 与内核结果逐位一致。
+  查询结果里“该单元没有塑性内变量”用 `NaN` 表示（见 §6）。
+- 列名未知 → `unknown_column`；结果句柄未知 → `unknown_result`。
+
+## 6. 派生查询
+
+`query {modelId, fromResultId, kind}` 用服务端保存的模型与源结果位移计算：
+
+- `kind:"solid-stresses"`：列 `elementIds`、`pointOffsets`（积分点偏移，长度 =
+  单元数+1）、`xi`、`eta`、`zeta`、`sigmas`（每点 6 个，共 6×点数）、
+  `vonMises`、`equivalentPlasticStrains`（无塑性内变量写 `NaN`）、`plastic`
+  （u32 0/1）、`centroidXi/Eta/Zeta`、`centroidSigmas`、`centroidVonMises`、
+  `centroidEquivalentPlasticStrains`、`centroidPlastic`。
+  `meta`：`kinds`（`"hex8"`/`"tet4"`/`"hex8_j2"`）与 `hasPlasticity`。
+  这里的 `solidStresses` 只返回线性实体与 `hex8_j2`；`hex8-tl` 内核未接应力恢复。
+- `kind:"tension-membrane"`：列 `elementIds`、`nx`、`ny`、`nxy`、`sigmaX`、
+  `sigmaY`、`tauXY`、`principalMax`、`principalMin`、`area`、`slack`（u32 0/1）。
+
+源结果可以是 `linear` / `pdelta` / `nonlinear`（取 `displacements`）或
+`arc-length` / `staged`（取 `finalDisplacements`）；其它分析（无位移列）或
+`staged` 程序返回 `invalid_query`。`fromResultId` 必须属于同一个 `modelId`。
+查询结果与模型绑定：`model.release` 时一并失效；它本身**不能**作为另一个查询的
+位移源。
+
+## 7. 取消 / 关闭 / 版本与线程
+
+- **取消**：v2 不支持在途求解的协议内取消。内核同步单线程，服务端读不到后续命令。
+  取消 = 宿主结束子进程（或杀进程）；语义是**没有部分结果**。发送 `cancel` 得到
+  `unsupported_feature`（不会假装成功）。重启 = 新会话，旧句柄全部失效。
+- **关闭**：`shutdown` → `bye` 后退出；`stdin` EOF 也正常退出。客户端应先 `shutdown`，
+  超时再强制结束进程。
+- **版本规则**：`protocolVersion` 主版本必须相等；不等直接失败并退出。
+  能力按 `capabilities` 判断，不按 `kernelVersion` 推断。客户端（Bio 侧）
+  **当前不校验版本**的问题在 v2 的接线里需要补齐：v2 客户端应在握手时校验
+  `protocolVersion === 2`（并拒绝缺省/未知版本），把 `kernelVersion` 写入
+  provenance；服务端侧已按上表失败关闭并有测试。
+- **`threads`**：只与 v1 `batch_solve` 有关；单次求解单线程。v2 的句柄/结果
+  不跨会话，也不承诺并发。
+
+## 8. 与设计的偏离（需要 Bio 侧配合的点）
+
+1. **协议入口**：v2 用 `--sidecar-v2`（或 `--sidecar --protocol 2`）显式选择，
+   不复用 `--sidecar` 的 v1 握手。Bio 的 `FemrsSidecarClient`（v1）必须继续用
+   `--sidecar`；新的 v2 客户端用 `--sidecar-v2`。这样 v1 客户端不会因为服务端
+   等 `hello` 而握手超时。
+2. **`staged` 命令面**：设计 §3.5 未列 `staged`，本实现补充了
+   `program:"staged"` + `analysis:"staged"`，并在 `capabilities.analysis` /
+   `features` 声明。Bio 的 `solveStaged` 与**非线性** `solveChain` 都用
+   `StagedFemModel`，可直接映射到这一命令面（线性链仍由 TS 逐工况调用）。
+3. **capabilities 多两个说明性字段**：`notes`（Bio 分析别名与
+   `response-spectrum` 说明）。不是能力判断依据；若 Bio 严格按设计只读
+   `analysis/elements/features/limits`，忽略即可。
+4. **`elements` 只列 Bio 的 22 类**；内核额外 `truss`/`frame2d` op 用
+   `features.kernel-element.*` 标注，不进入路由词表。
+5. **`pdelta` 的 `meta` 比 wasm 多 `amplification` / `criticalFactorEstimate` /
+   `negativePivots` / `warning`**（内核已有、wasm 未导出）。只增不减。
+6. **`addPattern`/`addPatternTable` 提前校验节点与分量**（wasm 在施加时不校验、
+   到求解才失败）。这是更严格的早失败，不改变合法模型的结果。
+7. **查询结果中的“无塑性内变量”**用 `NaN` + `hasPlasticity=false` 表示，对应
+   wasm 的 `equivalentPlasticStrain: null` / `plastic: false`；Bio 重建时把
+   `NaN` 映射为 `null`。
+8. **元素类型/口径**额外以 `meta.elementTypes` / `meta.elementBases` 下发
+   （阶段结果另给 `elementForceTypes/Bases` 别名），便于直接构建
+   `ElementLocalEndForces`。
+9. v2 不实现 `batch_solve`/`bench`/`cancel`；`threads` 语义见 §7。
+10. 版本的**客户端侧**校验与服务端无关，仍需 Bio v2 客户端实现（见 §7）。
+
+## 8.1 与 Bio v2 客户端（S1）的对齐核对
+
+对照 `bio` 的 `backend-native.ts` / `sidecar-v2-protocol.ts` /
+`sidecar-v2-client.ts`（本地 main `00f811e4`）：
+
+- **握手**：`hello` → `ready`；`protocolVersion` 必须为 2，`kernelVersion`
+  非空，`capabilities.analysis/elements/features` 为字符串数组、`limits` 含
+  正整数。本服务端满足；`ready` 不会在 v2 会话的 `hello` 之前发出
+  （`--sidecar` 双协议入口在收到 hello 时不发 v1 ready）。
+- **帧**：`model.begin` → `{type:"model",modelId}`；`model.extend` →
+  `{type:"model.ack",modelId,index}`；`model.commit` →
+  `{type:"model.committed",modelId}`（本服务端另带 `counts`）；`solve`/`query` →
+  `result.open`；`result.read` → `result.data` 回显 `resultId/column/offset/count`；
+  `result.release`/`model.release` 回显 `resultId`/`modelId`；`shutdown` → `bye`。
+- **op 参数名**：逐项对照 `FEMRS_OP_ARG_NAMES`。对齐项包括 `addMPC` 的
+  snake_case、`addTensionMembrane4.prestrainXY`、`prescribeNode`；其余
+  camelCase 名一致。Bio 表里没有的 op（如 `setFrame3DReleases`、
+  `addRigidLink`、`clearNodeAxes`、`setLoad`、`clearGroundMotion`）是本服务端
+  的额外能力，不影响 S1。
+- **solve.options**：S1 `linear` 的 `{}` / `{gravity}` 已对齐；S2 的
+  `modal`/`buckling`（`{numModes}`）、`p-delta`（`{maxIter,tol}`）、
+  `nonlinear-static`（`{loadSteps,maxIter,tol}`）、`arc-length`
+  （`{maxSteps,maxIter,tol,psi}`）、`time-history`（`{dt,steps,rayleighMass,
+  rayleighStiffness}`）、`staged-nonlinear`（`{maxIter,tol,substeps}`）已对齐
+  （`tol` 与 `tolerance` 同时接受；见 §4）。
+- **分析名**：`protocolAnalysisOf` 发送 `pdelta` / `nonlinear` / `transient` /
+  `staged-nonlinear`；本服务端均接受，并另接受 Bio 的工况名
+  `p-delta` / `nonlinear-static` / `time-history`。
+- **结果列**：S1 重建 `FemrsStaticResult` 读取的列全部存在且 dtype 正确：
+  `displacements`、`reactions`（必需）、`mass`、`springForces`、
+  `elementForces`+`elementForceOffsets`+`elementIds`（三者同现）、
+  `elementEndDisplacements`+`elementEndDisplacementOffsets`（与 `elementIds`
+  配套）、`autoConstrained`、`autoLocalAxes`+`autoLocalAxisNodes`（同现）；
+  `meta.nDofs` / `meta.nSystemDofs` 为整数。Bio 的 `readColumn` 按
+  `maxResultValuesPerRead` 精确请求 `count`，本服务端回显相同 count（列尾截断只
+  用于客户端超额请求的情形，Bio 不会触发）。
+- **启动参数**：Bio v2 客户端默认 `['--sidecar']`，本服务端已用双协议入口兼容；
+  建议后续把启动参数显式设为 `['--sidecar-v2']`，去掉 500ms 探测窗口。
+- **已做真实 e2e**：用 bio 本地 main `00f811e4` 的 `FemrsNativeBackend`
+  （默认 `['--sidecar']`）对真实 `femrs` 二进制跑过 `frame3d` 悬臂（线性）、
+  `shell4` 压力板、`link` 和 `gravity` 四种 linear 请求：握手（协议 2）、
+  op 投影、`result.open`、`result.read`、`FemrsStaticResult` 重建均通过。
+
+## 9. 本轮未覆盖（与 BiO WASM 的共同缺口 / 后续）
+
+双方都没有或本轮不做的能力（清单，详见 Bio 能力矩阵 §7）：
+
+- `pushover`；
+- 阶段化的壳/板/膜/实体/Link、阶段化释放/弹簧/沉降/MPC/节点局部轴、阶段自重
+  （共旋/塑性单元不支持 density；本实现的 staged 程序只镜像内核支持面）；
+- 时程的纯板/纯膜/实体、时程能量三分量、`hex8-tl` 应力恢复；
+- 非线性/模态/屈曲/P-Δ 的节点局部轴与 MPC（内核只在静力线性支持，本实现照实映射为
+  `unsupported_feature`）；
+- 共旋/塑性单元的原生分布荷载（内核无入口，Bio 在 JS 折算）；
+- `solveNonlinearIncremental`（暖启动增量）与跨请求的求解状态——续算链当前用
+  `staged` 表达；
+- `addRigidDiaphragm`、`addQuad4`/`addTri3`、影响线/移动荷载（Bio 当前不使用）；
+- 大结果的**内存**治理（v2 只做传输分块；结果仍整体保存在 sidecar 进程内）；
+- 协议内取消 / 进度推送 / 协作式中断（需要内核检查点）；
+- 结果 provenance 的 `inputHash`、`timestamp` 等由 Bio TS 组装；sidecar 只提供
+  `kernelVersion`（握手与 `result.open`）与 `timingMs`。
+
+## 10. 测试
+
+- 协议/模型/结果单测：`crates/fem-cli/src/sidecar_v2/tests.rs`（42 项，含握手、
+  版本失败关闭、能力清单、分块构建与错误定位、7 类分析 + 阶段、22 类元素 op、
+  温度/初应变/面压/时程/地面运动、MPC/刚性连接/节点局部轴、派生查询、
+  结果分块边界、释放）。
+- 真实二进制冒烟：`crates/fem-cli/tests/sidecar_v2.rs`（v2 hello→solve→read→
+  shutdown、`--sidecar` 双协议对 Bio v2 客户端、v1 保持、`--sidecar-v1`、
+  `--protocol 2` 入口、版本不匹配退出、stdin EOF 退出）。
+- v1 回归：`crates/fem-cli/tests/sidecar.rs` 与 `src/sidecar.rs` 的原有单测不变。
+- 本地必须通过：`cargo fmt --all -- --check`、
+  `cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`。

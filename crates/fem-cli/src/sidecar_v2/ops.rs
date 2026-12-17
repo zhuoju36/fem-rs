@@ -1,0 +1,1976 @@
+//! 协议 v2 的**模型程序**：`model.extend` 里的 op → `fem-core` 操作。
+//!
+//! 设计口径（`bio/docs/plans/femrs-sidecar-protocol-v2.md` §3.6）：
+//!
+//! * op 名与参数名**逐方法对应** `FemrsModel` / `FemrsStagedModel`，sidecar 只做薄分发，
+//!   不实现 Bio 的工况 / 组合 / 荷载折算逻辑；
+//! * **顺序即语义**：按数组顺序施加，服务端不重排；
+//! * 未知 op、未知参数、缺必填参数一律失败并定位到 `op` / `opIndex`；
+//! * 内核不支持的参数（如共旋单元的 hinge/udl/density）由内核自身显式报错，
+//!   这里只转发，不静默丢弃。
+//!
+//! 反向兼容说明：内核里 `truss` / `frame2d` 不是 BiO 元素词表的一部分，但
+//! `FemrsModel` 有这两个入口；本模块同时支持它们（见 `capabilities.elements`
+//! 的说明——BiO 词表只声明 22 种）。
+
+use fem_core::analysis::Loads;
+use fem_core::element::cable::Cable;
+use fem_core::element::continuum::{Hex8, Tet4};
+use fem_core::element::frame2d::{Frame2D, Releases2D};
+use fem_core::element::frame3d::{Frame3D, Releases3D, SHEAR_FACTOR_RECT};
+use fem_core::element::frame3d_corotational::Frame3DCorotational;
+use fem_core::element::frame3d_plastic::Frame3DPlastic;
+use fem_core::element::hex8_j2::Hex8J2;
+use fem_core::element::hex8_tl::Hex8TL;
+use fem_core::element::link::Link;
+use fem_core::element::plate_membrane::{Membrane3, Membrane4, Plate3, Plate4};
+use fem_core::element::plate_membrane_corotational::{
+    Membrane3Corotational, Membrane4Corotational, Plate3Corotational, Plate4Corotational,
+};
+use fem_core::element::shell3::Shell3;
+use fem_core::element::shell4::Shell4;
+use fem_core::element::shell4_corotational::Shell4Corotational;
+use fem_core::element::tension_membrane::TensionMembrane4;
+use fem_core::element::truss::Truss;
+use fem_core::element::truss_corotational::TrussCorotational;
+use fem_core::element::Element;
+use fem_core::model::{DofRef, Model};
+use fem_core::transient::{GroundMotion, LoadPattern, TimeSeries};
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use serde_json::Value;
+
+/// 模型程序里的一个 op 失败。
+#[derive(Debug, Clone)]
+pub struct OpError {
+    /// 稳定错误码（`invalid_op` / `invalid_op_args` / `invalid_model` / `unsupported_feature`）。
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl OpError {
+    pub fn invalid_op(op: &str) -> Self {
+        Self {
+            code: "invalid_op",
+            message: format!("unknown model op '{op}'"),
+        }
+    }
+    pub fn invalid_args(args: impl Into<String>) -> Self {
+        Self {
+            code: "invalid_op_args",
+            message: format!("invalid op arguments: {}", args.into()),
+        }
+    }
+    pub fn invalid_model(message: impl Into<String>) -> Self {
+        Self {
+            code: "invalid_model",
+            message: message.into(),
+        }
+    }
+    pub fn unsupported(message: impl Into<String>) -> Self {
+        Self {
+            code: "unsupported_feature",
+            message: message.into(),
+        }
+    }
+}
+
+/// 逐单元类型 / 端力口径记录（结果里随 `elementIds` 一起下发 `elementTypes` / `elementBases`）。
+#[derive(Debug, Clone)]
+pub struct ElemRecord {
+    pub id: u32,
+    /// BiO 元素类型 id（与 `FEMRS_SUPPORTED_TYPES` 同词表）。
+    pub element_type: &'static str,
+    /// 端力参照系：`"local"`（局部坐标/局部自由度顺序）或 `"global"`（全局节点分量）。
+    pub force_basis: &'static str,
+}
+
+/// `FemModel` 侧的状态。字段直接对应 `fem-wasm` 的 `FemModel`。
+pub struct ModelState {
+    pub model: Model,
+    pub loads: Loads,
+    pub patterns: Vec<LoadPattern>,
+    pub ground_motion: Option<GroundMotion>,
+    pub records: Vec<ElemRecord>,
+    pub ops: usize,
+}
+
+impl ModelState {
+    pub fn new(ndf: usize, dim: Option<usize>) -> Result<Self, OpError> {
+        if ndf == 0 || ndf > 6 {
+            return Err(OpError::invalid_model(format!(
+                "invalid ndf {ndf}: expected 1..=6 (limits.ndfMax)"
+            )));
+        }
+        let model = match dim {
+            Some(d) => {
+                Model::new_with_dim(ndf, d).map_err(|e| OpError::invalid_model(e.to_string()))?
+            }
+            None => Model::new(ndf),
+        };
+        Ok(Self {
+            model,
+            loads: Loads::new(),
+            patterns: Vec::new(),
+            ground_motion: None,
+            records: Vec::new(),
+            ops: 0,
+        })
+    }
+
+    fn add_element(
+        &mut self,
+        element: Box<dyn Element>,
+        element_type: &'static str,
+        force_basis: &'static str,
+        api: &str,
+    ) -> Result<(), OpError> {
+        let id = element.id();
+        self.model
+            .add_element(element)
+            .map_err(|e| OpError::invalid_model(format!("{api}({id}): {e}")))?;
+        self.records.push(ElemRecord {
+            id,
+            element_type,
+            force_basis,
+        });
+        Ok(())
+    }
+
+    /// 提交时的模型自洽检查（与内核各求解入口的机构判定同一口径）。
+    pub fn commit_check(&self) -> Result<(), OpError> {
+        self.model
+            .check_release_mechanisms()
+            .map_err(|e| OpError::invalid_model(e.to_string()))
+    }
+
+    pub fn element_count(&self) -> usize {
+        self.model.elements.len()
+    }
+    pub fn node_count(&self) -> usize {
+        self.model.n_nodes()
+    }
+}
+
+/// op 参数反序列化（严格：未知字段 / 缺失必填都失败）。
+fn parse_args<T: DeserializeOwned>(op: &str, args: &Value) -> Result<T, OpError> {
+    serde_json::from_value(args.clone()).map_err(|e| OpError::invalid_args(format!("{op}: {e}")))
+}
+
+fn nodes<const N: usize>(api: &str, nodes: &[u32]) -> Result<[u32; N], OpError> {
+    nodes.try_into().map_err(|_| {
+        OpError::invalid_args(format!("{api}: expected {N} nodes, got {}", nodes.len()))
+    })
+}
+
+// ===========================================================================
+// 参数结构（camelCase，与 `FemrsModel` 方法签名逐位对应；deny_unknown_fields）
+// ===========================================================================
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AddNodeArgs {
+    id: u32,
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AddNodalMassArgs {
+    node: u32,
+    comp: u32,
+    mass: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AddLoadArgs {
+    node: u32,
+    comp: u32,
+    value: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AddTrussArgs {
+    id: u32,
+    n1: u32,
+    n2: u32,
+    e: f64,
+    a: f64,
+    #[serde(default)]
+    density: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AddFrame2DArgs {
+    id: u32,
+    n1: u32,
+    n2: u32,
+    e: f64,
+    a: f64,
+    i: f64,
+    #[serde(default)]
+    hinge1: bool,
+    #[serde(default)]
+    hinge2: bool,
+    #[serde(default)]
+    udl: Option<f64>,
+    #[serde(default)]
+    density: Option<f64>,
+}
+
+/// `addFrame3D` / `addFrame3DCorotational` 的公共尾参。
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AddFrame3DArgs {
+    id: u32,
+    n1: u32,
+    n2: u32,
+    e: f64,
+    a: f64,
+    iy: f64,
+    iz: f64,
+    j: f64,
+    #[serde(default)]
+    hinge1: bool,
+    #[serde(default)]
+    hinge2: bool,
+    #[serde(default)]
+    udl_y: Option<f64>,
+    #[serde(default)]
+    udl_z: Option<f64>,
+    #[serde(default)]
+    density: Option<f64>,
+    #[serde(default)]
+    nu: Option<f64>,
+    #[serde(default)]
+    as_y: Option<f64>,
+    #[serde(default)]
+    as_z: Option<f64>,
+    #[serde(default)]
+    iyz: Option<f64>,
+    #[serde(default)]
+    oi_x: Option<f64>,
+    #[serde(default)]
+    oi_y: Option<f64>,
+    #[serde(default)]
+    oi_z: Option<f64>,
+    #[serde(default)]
+    oj_x: Option<f64>,
+    #[serde(default)]
+    oj_y: Option<f64>,
+    #[serde(default)]
+    oj_z: Option<f64>,
+    /// 仅线性 `addFrame3D` 支持（每端 6 位释放掩码）。
+    #[serde(default)]
+    release_i: Option<u32>,
+    #[serde(default)]
+    release_j: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AddFrame3DPlasticArgs {
+    id: u32,
+    n1: u32,
+    n2: u32,
+    e: f64,
+    a: f64,
+    iy: f64,
+    iz: f64,
+    j: f64,
+    nu: f64,
+    my_i: f64,
+    mz_i: f64,
+    my_j: f64,
+    mz_j: f64,
+    alpha: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AddTrussCorotationalArgs {
+    id: u32,
+    n1: u32,
+    n2: u32,
+    e: f64,
+    a: f64,
+    #[serde(default)]
+    density: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AddCableArgs {
+    id: u32,
+    n1: u32,
+    n2: u32,
+    e: f64,
+    a: f64,
+    #[serde(default)]
+    eps0: Option<f64>,
+    #[serde(default)]
+    density: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AddShell3Args {
+    id: u32,
+    nodes: Vec<u32>,
+    e: f64,
+    nu: f64,
+    thickness: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AddSurfaceArgs {
+    id: u32,
+    nodes: Vec<u32>,
+    e: f64,
+    nu: f64,
+    thickness: f64,
+    density: f64,
+    #[serde(default)]
+    pressure: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AddSurfaceNoPressureArgs {
+    id: u32,
+    nodes: Vec<u32>,
+    e: f64,
+    nu: f64,
+    thickness: f64,
+    density: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AddTensionMembraneArgs {
+    id: u32,
+    nodes: Vec<u32>,
+    e: f64,
+    nu: f64,
+    thickness: f64,
+    density: f64,
+    #[serde(default)]
+    pressure: Option<f64>,
+    #[serde(default)]
+    prestrain_x: Option<f64>,
+    #[serde(default)]
+    prestrain_y: Option<f64>,
+    #[serde(default, rename = "prestrainXY")]
+    prestrain_xy: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AddSolidArgs {
+    id: u32,
+    nodes: Vec<u32>,
+    e: f64,
+    nu: f64,
+    density: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AddHex8J2Args {
+    id: u32,
+    nodes: Vec<u32>,
+    e: f64,
+    nu: f64,
+    fy: f64,
+    #[serde(default)]
+    h: Option<f64>,
+    #[serde(default)]
+    density: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AddLinkArgs {
+    id: u32,
+    n1: u32,
+    n2: u32,
+    k1: f64,
+    k2: f64,
+    k3: f64,
+    k4: f64,
+    k5: f64,
+    k6: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetFrameLoadArgs {
+    id: u32,
+    /// `"y"` 或 `"z"`（与 `FemrsModel.setFrameLoad` 的字符串一致；staged 版用数字 1/2）。
+    comp: String,
+    q1: f64,
+    q2: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetFrame3DReleasesArgs {
+    id: u32,
+    release_i: u32,
+    release_j: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetTemperatureArgs {
+    id: u32,
+    dt_uniform: f64,
+    dt_gradient: f64,
+    alpha: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetSolidTemperatureArgs {
+    id: u32,
+    dt_uniform: f64,
+    alpha: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetFrameSectionDepthArgs {
+    id: u32,
+    depth: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetInitialStrainArgs {
+    id: u32,
+    eps0: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetInitialStrain2DArgs {
+    id: u32,
+    ex: f64,
+    ey: f64,
+    gxy: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetShellMembraneLoadArgs {
+    id: u32,
+    q1: f64,
+    q2: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetFacePressureArgs {
+    id: u32,
+    face: u32,
+    q: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FixNodeArgs {
+    node: u32,
+    comps: Vec<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetConstraintArgs {
+    node: u32,
+    comp: u32,
+    value: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AddSpringArgs {
+    node: u32,
+    comp: u32,
+    k: f64,
+}
+
+/// MPI 参数名**不**转 camelCase：与 `module.ts` 的 `addMPC(slave_node, slave_comp,
+/// master_nodes, master_comps, coefs, rhs)` 以及 Bio `FEMRS_OP_ARG_NAMES` 一致。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AddMpcArgs {
+    slave_node: u32,
+    slave_comp: u32,
+    master_nodes: Vec<u32>,
+    master_comps: Vec<u32>,
+    coefs: Vec<f64>,
+    #[serde(default)]
+    rhs: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetNodeAxesArgs {
+    node: u32,
+    /// 9 个数、行优先（与 `FemrsModel.setNodeAxes` 一致）。
+    axes: Vec<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AddPatternArgs {
+    node: u32,
+    comp: u32,
+    kind: String,
+    #[serde(default)]
+    a: Option<f64>,
+    #[serde(default)]
+    b: Option<f64>,
+    #[serde(default)]
+    c: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AddPatternTableArgs {
+    node: u32,
+    comp: u32,
+    times: Vec<f64>,
+    values: Vec<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetGroundMotionArgs {
+    comp: u32,
+    kind: String,
+    #[serde(default)]
+    a: Option<f64>,
+    #[serde(default)]
+    b: Option<f64>,
+    #[serde(default)]
+    c: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetGroundMotionTableArgs {
+    comp: u32,
+    times: Vec<f64>,
+    values: Vec<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EmptyArgs {}
+
+// ===========================================================================
+// 闭式时间序列（与 wasm `addPattern` / `setGroundMotion` 同一口径）
+// ===========================================================================
+
+fn closed_form_series(kind: &str, a: f64, b: f64, c: f64) -> Result<TimeSeries, OpError> {
+    Ok(match kind {
+        "const" => TimeSeries::Constant(a),
+        "linear" => TimeSeries::Linear { f0: a, slope: b },
+        "trig" => TimeSeries::Trig {
+            amp: a,
+            period: b,
+            phase: c,
+        },
+        other => {
+            return Err(OpError::invalid_args(format!(
+                "unknown time series kind '{other}'; expected const|linear|trig \
+                 (use addPatternTable / setGroundMotionTable for tabulated waveforms)"
+            )))
+        }
+    })
+}
+
+// ===========================================================================
+// 模型 op 分发
+// ===========================================================================
+
+/// 施加一个 `FemModel` op。返回 `Err` 时调用方必须把该模型作废。
+pub fn apply_model_op(m: &mut ModelState, op: &str, args: &Value) -> Result<(), OpError> {
+    match op {
+        "addNode" => {
+            let a: AddNodeArgs = parse_args(op, args)?;
+            m.model
+                .add_node(a.id, [a.x, a.y, a.z])
+                .map_err(|e| OpError::invalid_model(format!("addNode({}): {e}", a.id)))?;
+        }
+        "addNodalMass" => {
+            let a: AddNodalMassArgs = parse_args(op, args)?;
+            if !a.mass.is_finite() {
+                return Err(OpError::invalid_model(format!(
+                    "addNodalMass: mass must be finite, got {}",
+                    a.mass
+                )));
+            }
+            m.model
+                .add_nodal_mass(a.node, a.comp as usize, a.mass)
+                .map_err(|e| OpError::invalid_model(format!("addNodalMass: {e}")))?;
+        }
+        "addTruss" => {
+            let a: AddTrussArgs = parse_args(op, args)?;
+            let ndim = m.model.ndf.min(m.model.dim());
+            let mut el = Truss::new(a.id, [a.n1, a.n2], a.e, a.a, ndim);
+            if let Some(rho) = a.density {
+                el = el.with_density(rho);
+            }
+            el.validate()
+                .map_err(|e| OpError::invalid_model(format!("addTruss({}): {e}", a.id)))?;
+            m.add_element(Box::new(el), "truss", "global", "addTruss")?;
+        }
+        "addFrame2D" => {
+            let a: AddFrame2DArgs = parse_args(op, args)?;
+            let mut el = Frame2D::new(a.id, [a.n1, a.n2], a.e, a.a, a.i).with_releases(
+                if a.hinge1 {
+                    Releases2D::hinge()
+                } else {
+                    Releases2D::fixed()
+                },
+                if a.hinge2 {
+                    Releases2D::hinge()
+                } else {
+                    Releases2D::fixed()
+                },
+            );
+            if let Some(w) = a.udl {
+                el = el.with_udl(w);
+            }
+            if let Some(rho) = a.density {
+                el = el.with_density(rho);
+            }
+            m.add_element(Box::new(el), "frame2d", "local", "addFrame2D")?;
+        }
+        "addFrame3D" => {
+            let a: AddFrame3DArgs = parse_args(op, args)?;
+            let nu = a.nu.unwrap_or(0.3);
+            let mut r1 = if a.hinge1 {
+                Releases3D::hinge()
+            } else {
+                Releases3D::fixed()
+            };
+            let mut r2 = if a.hinge2 {
+                Releases3D::hinge()
+            } else {
+                Releases3D::fixed()
+            };
+            if let Some(bits) = a.release_i {
+                r1 = r1.union(
+                    Releases3D::from_bits(bits)
+                        .map_err(|e| OpError::invalid_model(format!("addFrame3D: {e}")))?,
+                );
+            }
+            if let Some(bits) = a.release_j {
+                r2 = r2.union(
+                    Releases3D::from_bits(bits)
+                        .map_err(|e| OpError::invalid_model(format!("addFrame3D: {e}")))?,
+                );
+            }
+            let mut el = Frame3D::new(a.id, [a.n1, a.n2], a.e, nu, a.a, a.iy, a.iz, a.j)
+                .with_releases(r1, r2);
+            if a.as_y.is_some() || a.as_z.is_some() {
+                el = el.with_shear_areas(
+                    a.as_y.unwrap_or(SHEAR_FACTOR_RECT * a.a),
+                    a.as_z.unwrap_or(SHEAR_FACTOR_RECT * a.a),
+                );
+            }
+            if let Some(w) = a.udl_y {
+                el = el.with_udl(w, a.udl_z.unwrap_or(0.0));
+            } else if let Some(w) = a.udl_z {
+                el = el.with_udl(0.0, w);
+            }
+            if let Some(rho) = a.density {
+                el = el.with_density(rho);
+            }
+            if let Some(v) = a.iyz {
+                el = el.with_iyz(v);
+            }
+            if a.oi_x.is_some()
+                || a.oi_y.is_some()
+                || a.oi_z.is_some()
+                || a.oj_x.is_some()
+                || a.oj_y.is_some()
+                || a.oj_z.is_some()
+            {
+                el = el.with_offsets(
+                    [
+                        a.oi_x.unwrap_or(0.0),
+                        a.oi_y.unwrap_or(0.0),
+                        a.oi_z.unwrap_or(0.0),
+                    ],
+                    [
+                        a.oj_x.unwrap_or(0.0),
+                        a.oj_y.unwrap_or(0.0),
+                        a.oj_z.unwrap_or(0.0),
+                    ],
+                );
+            }
+            m.add_element(Box::new(el), "frame3d", "local", "addFrame3D")?;
+        }
+        "addFrame3DCorotational" => {
+            let a: AddFrame3DArgs = parse_args(op, args)?;
+            // 与 wasm `add_frame3d_corotational` 完全相同的显式能力边界。
+            if a.hinge1 || a.hinge2 {
+                return Err(OpError::unsupported(
+                    "addFrame3DCorotational: co-rotational element does not support end releases \
+                     (hinge1/hinge2); split the node or use linear addFrame3D for small displacements",
+                ));
+            }
+            if a.udl_y.is_some_and(|w| w != 0.0) || a.udl_z.is_some_and(|w| w != 0.0) {
+                return Err(OpError::unsupported(
+                    "addFrame3DCorotational: co-rotational element does not support udl \
+                     (apply equivalent nodal loads with addLoad)",
+                ));
+            }
+            if a.density.is_some_and(|r| r > 0.0) {
+                return Err(OpError::unsupported(
+                    "addFrame3DCorotational: co-rotational element does not support density \
+                     (nonlinear solve has no gravity term; apply equivalent nodal loads)",
+                ));
+            }
+            for (v, name) in [(a.as_y, "asY"), (a.as_z, "asZ")] {
+                if let Some(v) = v {
+                    if v.is_finite() {
+                        return Err(OpError::unsupported(format!(
+                            "addFrame3DCorotational: co-rotational stiffness is Euler-Bernoulli and \
+                             does not accept finite shear area {name}; omit it or pass Infinity"
+                        )));
+                    }
+                }
+            }
+            if a.iyz.is_some_and(|v| v != 0.0) {
+                return Err(OpError::unsupported(
+                    "addFrame3DCorotational: co-rotational element does not support Iyz",
+                ));
+            }
+            for (v, name) in [
+                (a.oi_x, "oiX"),
+                (a.oi_y, "oiY"),
+                (a.oi_z, "oiZ"),
+                (a.oj_x, "ojX"),
+                (a.oj_y, "ojY"),
+                (a.oj_z, "ojZ"),
+            ] {
+                if v.is_some_and(|e| e != 0.0) {
+                    return Err(OpError::unsupported(format!(
+                        "addFrame3DCorotational: co-rotational element does not support end offset {name}"
+                    )));
+                }
+            }
+            if a.release_i.unwrap_or(0) != 0 || a.release_j.unwrap_or(0) != 0 {
+                return Err(OpError::unsupported(
+                    "addFrame3DCorotational: co-rotational element does not support end releases                      (releaseI/releaseJ must be omitted or 0)",
+                ));
+            }
+            let nu = a.nu.unwrap_or(0.3);
+            let el = Frame3DCorotational::new(a.id, [a.n1, a.n2], a.e, nu, a.a, a.iy, a.iz, a.j);
+            m.add_element(
+                Box::new(el),
+                "frame3d-corotational",
+                "global",
+                "addFrame3DCorotational",
+            )?;
+        }
+        "addFrame3DPlastic" => {
+            let a: AddFrame3DPlasticArgs = parse_args(op, args)?;
+            let alpha = if a.alpha > 0.0 { a.alpha } else { 0.02 };
+            let el = Frame3DPlastic::new(a.id, [a.n1, a.n2], a.e, a.nu, a.a, a.iy, a.iz, a.j)
+                .with_hinges(a.my_i, a.mz_i, a.my_j, a.mz_j)
+                .with_hardening(alpha);
+            m.add_element(
+                Box::new(el),
+                "frame3d-plastic",
+                "local",
+                "addFrame3DPlastic",
+            )?;
+        }
+        "addTrussCorotational" => {
+            let a: AddTrussCorotationalArgs = parse_args(op, args)?;
+            if a.density.is_some_and(|r| r > 0.0) {
+                return Err(OpError::unsupported(
+                    "addTrussCorotational: does not support density (apply equivalent nodal loads)",
+                ));
+            }
+            let ndim = m.model.ndf.min(m.model.dim());
+            let el = TrussCorotational::new(a.id, [a.n1, a.n2], a.e, a.a, ndim);
+            el.validate().map_err(|e| {
+                OpError::invalid_model(format!("addTrussCorotational({}): {e}", a.id))
+            })?;
+            m.add_element(
+                Box::new(el),
+                "truss-corotational",
+                "global",
+                "addTrussCorotational",
+            )?;
+        }
+        "addCable" => {
+            let a: AddCableArgs = parse_args(op, args)?;
+            let ndim = m.model.ndf.min(m.model.dim());
+            let mut el = Cable::new(a.id, [a.n1, a.n2], a.e, a.a, ndim);
+            if let Some(eps0) = a.eps0 {
+                el = el.with_initial_strain(eps0);
+            }
+            if let Some(rho) = a.density {
+                el = el.with_density(rho);
+            }
+            el.validate()
+                .map_err(|e| OpError::invalid_model(format!("addCable({}): {e}", a.id)))?;
+            m.add_element(Box::new(el), "cable", "global", "addCable")?;
+        }
+        "addShell3" => {
+            let a: AddShell3Args = parse_args(op, args)?;
+            let n: [u32; 3] = nodes("addShell3", &a.nodes)?;
+            let el = Shell3::new(a.id, n, a.e, a.nu, a.thickness);
+            m.add_element(Box::new(el), "shell3", "global", "addShell3")?;
+        }
+        "addShell4" => {
+            let a: AddSurfaceArgs = parse_args(op, args)?;
+            let n: [u32; 4] = nodes("addShell4", &a.nodes)?;
+            let mut el = Shell4::new(a.id, n, a.e, a.nu, a.thickness).with_density(a.density);
+            if let Some(q) = a.pressure {
+                el = el.with_pressure(q);
+            }
+            m.add_element(Box::new(el), "shell4", "global", "addShell4")?;
+        }
+        "addShell4Corotational" => {
+            let a: AddSurfaceArgs = parse_args(op, args)?;
+            let n: [u32; 4] = nodes("addShell4Corotational", &a.nodes)?;
+            let mut el =
+                Shell4Corotational::new(a.id, n, a.e, a.nu, a.thickness).with_density(a.density);
+            if let Some(q) = a.pressure {
+                el = el.with_pressure(q);
+            }
+            m.add_element(
+                Box::new(el),
+                "shell4-corotational",
+                "global",
+                "addShell4Corotational",
+            )?;
+        }
+        "addPlate4" => {
+            let a: AddSurfaceArgs = parse_args(op, args)?;
+            let n: [u32; 4] = nodes("addPlate4", &a.nodes)?;
+            let mut el = Plate4::new(a.id, n, a.e, a.nu, a.thickness).with_density(a.density);
+            if let Some(q) = a.pressure {
+                el = el.with_pressure(q);
+            }
+            m.add_element(Box::new(el), "plate4", "global", "addPlate4")?;
+        }
+        "addMembrane4" => {
+            let a: AddSurfaceNoPressureArgs = parse_args(op, args)?;
+            let n: [u32; 4] = nodes("addMembrane4", &a.nodes)?;
+            let el = Membrane4::new(a.id, n, a.e, a.nu, a.thickness).with_density(a.density);
+            m.add_element(Box::new(el), "membrane4", "global", "addMembrane4")?;
+        }
+        "addPlate3" => {
+            let a: AddSurfaceArgs = parse_args(op, args)?;
+            let n: [u32; 3] = nodes("addPlate3", &a.nodes)?;
+            let mut el = Plate3::new(a.id, n, a.e, a.nu, a.thickness).with_density(a.density);
+            if let Some(q) = a.pressure {
+                el = el.with_pressure(q);
+            }
+            m.add_element(Box::new(el), "plate3", "global", "addPlate3")?;
+        }
+        "addMembrane3" => {
+            let a: AddSurfaceNoPressureArgs = parse_args(op, args)?;
+            let n: [u32; 3] = nodes("addMembrane3", &a.nodes)?;
+            let el = Membrane3::new(a.id, n, a.e, a.nu, a.thickness).with_density(a.density);
+            m.add_element(Box::new(el), "membrane3", "global", "addMembrane3")?;
+        }
+        "addPlate4Corotational" => {
+            let a: AddSurfaceArgs = parse_args(op, args)?;
+            let n: [u32; 4] = nodes("addPlate4Corotational", &a.nodes)?;
+            let mut el =
+                Plate4Corotational::new(a.id, n, a.e, a.nu, a.thickness).with_density(a.density);
+            if let Some(q) = a.pressure {
+                el = el.with_pressure(q);
+            }
+            m.add_element(
+                Box::new(el),
+                "plate4-corotational",
+                "global",
+                "addPlate4Corotational",
+            )?;
+        }
+        "addMembrane4Corotational" => {
+            let a: AddSurfaceNoPressureArgs = parse_args(op, args)?;
+            let n: [u32; 4] = nodes("addMembrane4Corotational", &a.nodes)?;
+            let el =
+                Membrane4Corotational::new(a.id, n, a.e, a.nu, a.thickness).with_density(a.density);
+            m.add_element(
+                Box::new(el),
+                "membrane4-corotational",
+                "global",
+                "addMembrane4Corotational",
+            )?;
+        }
+        "addPlate3Corotational" => {
+            let a: AddSurfaceArgs = parse_args(op, args)?;
+            let n: [u32; 3] = nodes("addPlate3Corotational", &a.nodes)?;
+            let mut el =
+                Plate3Corotational::new(a.id, n, a.e, a.nu, a.thickness).with_density(a.density);
+            if let Some(q) = a.pressure {
+                el = el.with_pressure(q);
+            }
+            m.add_element(
+                Box::new(el),
+                "plate3-corotational",
+                "global",
+                "addPlate3Corotational",
+            )?;
+        }
+        "addMembrane3Corotational" => {
+            let a: AddSurfaceNoPressureArgs = parse_args(op, args)?;
+            let n: [u32; 3] = nodes("addMembrane3Corotational", &a.nodes)?;
+            let el =
+                Membrane3Corotational::new(a.id, n, a.e, a.nu, a.thickness).with_density(a.density);
+            m.add_element(
+                Box::new(el),
+                "membrane3-corotational",
+                "global",
+                "addMembrane3Corotational",
+            )?;
+        }
+        "addTensionMembrane4" => {
+            let a: AddTensionMembraneArgs = parse_args(op, args)?;
+            let n: [u32; 4] = nodes("addTensionMembrane4", &a.nodes)?;
+            let mut el = TensionMembrane4::new(a.id, n, a.e, a.nu, a.thickness)
+                .with_density(a.density)
+                .with_prestrain(
+                    a.prestrain_x.unwrap_or(0.0),
+                    a.prestrain_y.unwrap_or(0.0),
+                    a.prestrain_xy.unwrap_or(0.0),
+                );
+            if let Some(q) = a.pressure {
+                el = el.with_pressure(q);
+            }
+            m.add_element(
+                Box::new(el),
+                "tension-membrane4",
+                "global",
+                "addTensionMembrane4",
+            )?;
+        }
+        "addHex8" => {
+            let a: AddSolidArgs = parse_args(op, args)?;
+            let n: [u32; 8] = nodes("addHex8", &a.nodes)?;
+            let el = Hex8::new(a.id, n, a.e, a.nu).with_density(a.density);
+            m.add_element(Box::new(el), "hex8", "global", "addHex8")?;
+        }
+        "addTet4" => {
+            let a: AddSolidArgs = parse_args(op, args)?;
+            let n: [u32; 4] = nodes("addTet4", &a.nodes)?;
+            let el = Tet4::new(a.id, n, a.e, a.nu).with_density(a.density);
+            m.add_element(Box::new(el), "tet4", "global", "addTet4")?;
+        }
+        "addHex8TL" => {
+            let a: AddSolidArgs = parse_args(op, args)?;
+            let n: [u32; 8] = nodes("addHex8TL", &a.nodes)?;
+            let el = Hex8TL::new(a.id, n, a.e, a.nu).with_density(a.density);
+            m.add_element(Box::new(el), "hex8-tl", "global", "addHex8TL")?;
+        }
+        "addHex8J2" => {
+            let a: AddHex8J2Args = parse_args(op, args)?;
+            let n: [u32; 8] = nodes("addHex8J2", &a.nodes)?;
+            let h = a.h.unwrap_or(0.0);
+            let density = a.density.unwrap_or(0.0);
+            Hex8J2::validate_params(a.e, a.nu, a.fy, h, density)
+                .map_err(|e| OpError::invalid_model(format!("addHex8J2({}): {e}", a.id)))?;
+            m.model
+                .add_hex8_j2_with_density(a.id, n, a.e, a.nu, a.fy, h, density)
+                .map_err(|e| OpError::invalid_model(format!("addHex8J2({}): {e}", a.id)))?;
+            m.records.push(ElemRecord {
+                id: a.id,
+                element_type: "hex8-j2",
+                force_basis: "global",
+            });
+        }
+        "addLink" => {
+            let a: AddLinkArgs = parse_args(op, args)?;
+            let el = Link::new(a.id, a.n1, a.n2, [a.k1, a.k2, a.k3, a.k4, a.k5, a.k6]);
+            el.validate()
+                .map_err(|e| OpError::invalid_model(format!("addLink({}): {e}", a.id)))?;
+            m.add_element(Box::new(el), "link", "global", "addLink")?;
+        }
+        "setFrameLoad" => {
+            let a: SetFrameLoadArgs = parse_args(op, args)?;
+            let comp = match a.comp.as_str() {
+                "y" => 1usize,
+                "z" => 2usize,
+                other => {
+                    return Err(OpError::invalid_model(format!(
+                        "setFrameLoad: comp must be \"y\" or \"z\", got \"{other}\""
+                    )))
+                }
+            };
+            m.model
+                .set_element_local_distributed_load(a.id, comp, a.q1, a.q2)
+                .map_err(|e| OpError::invalid_model(format!("setFrameLoad({}): {e}", a.id)))?;
+        }
+        "setFrame3DReleases" => {
+            let a: SetFrame3DReleasesArgs = parse_args(op, args)?;
+            let el = find_element_mut(m, a.id, "setFrame3DReleases")?;
+            el.set_release_bits(a.release_i, a.release_j).map_err(|e| {
+                OpError::invalid_model(format!("setFrame3DReleases({}): {e}", a.id))
+            })?;
+        }
+        "setElementTemperature" | "setFrameTemperature" | "setShellTemperature" => {
+            let a: SetTemperatureArgs = parse_args(op, args)?;
+            if !a.dt_uniform.is_finite() || !a.dt_gradient.is_finite() || !a.alpha.is_finite() {
+                return Err(OpError::invalid_model(format!(
+                    "{op}: dtUniform/dtGradient/alpha must be finite"
+                )));
+            }
+            m.model
+                .set_element_temperature(a.id, a.dt_uniform, a.dt_gradient, a.alpha)
+                .map_err(|e| OpError::invalid_model(format!("{op}({}): {e}", a.id)))?;
+        }
+        "setSolidTemperature" => {
+            let a: SetSolidTemperatureArgs = parse_args(op, args)?;
+            if !a.dt_uniform.is_finite() || !a.alpha.is_finite() {
+                return Err(OpError::invalid_model(
+                    "setSolidTemperature: dtUniform/alpha must be finite",
+                ));
+            }
+            if !m.model.elements.iter().any(|e| e.id() == a.id) {
+                return Err(OpError::invalid_model(format!(
+                    "setSolidTemperature: unknown element {}",
+                    a.id
+                )));
+            }
+            m.model
+                .set_element_temperature(a.id, a.dt_uniform, 0.0, a.alpha)
+                .map_err(|e| {
+                    OpError::invalid_model(format!("setSolidTemperature({}): {e}", a.id))
+                })?;
+        }
+        "setFrameSectionDepth" => {
+            let a: SetFrameSectionDepthArgs = parse_args(op, args)?;
+            if !a.depth.is_finite() || a.depth <= 0.0 {
+                return Err(OpError::invalid_model(format!(
+                    "setFrameSectionDepth: depth must be positive and finite (m), got {}",
+                    a.depth
+                )));
+            }
+            let el = find_element_mut(m, a.id, "setFrameSectionDepth")?;
+            el.set_section_depth(a.depth).map_err(|e| {
+                OpError::invalid_model(format!("setFrameSectionDepth({}): {e}", a.id))
+            })?;
+        }
+        "setElementInitialStrain" => {
+            let a: SetInitialStrainArgs = parse_args(op, args)?;
+            if !a.eps0.is_finite() {
+                return Err(OpError::invalid_model(format!(
+                    "setElementInitialStrain: eps0 must be finite, got {}",
+                    a.eps0
+                )));
+            }
+            let el = find_element_mut(m, a.id, "setElementInitialStrain")?;
+            el.set_initial_strain(a.eps0).map_err(|e| {
+                OpError::invalid_model(format!("setElementInitialStrain({}): {e}", a.id))
+            })?;
+        }
+        "setElementInitialStrain2D" => {
+            let a: SetInitialStrain2DArgs = parse_args(op, args)?;
+            if !a.ex.is_finite() || !a.ey.is_finite() || !a.gxy.is_finite() {
+                return Err(OpError::invalid_model(
+                    "setElementInitialStrain2D: ex/ey/gxy must be finite",
+                ));
+            }
+            if !m.model.elements.iter().any(|e| e.id() == a.id) {
+                return Err(OpError::invalid_model(format!(
+                    "setElementInitialStrain2D: unknown element {}",
+                    a.id
+                )));
+            }
+            m.model
+                .set_element_initial_strain_2d(a.id, a.ex, a.ey, a.gxy)
+                .map_err(|e| {
+                    OpError::invalid_model(format!("setElementInitialStrain2D({}): {e}", a.id))
+                })?;
+        }
+        "setShellMembraneLoad" => {
+            let a: SetShellMembraneLoadArgs = parse_args(op, args)?;
+            if !a.q1.is_finite() || !a.q2.is_finite() {
+                return Err(OpError::invalid_model(
+                    "setShellMembraneLoad: q1/q2 must be finite",
+                ));
+            }
+            let el = find_element_mut(m, a.id, "setShellMembraneLoad")?;
+            el.set_membrane_load(a.q1, a.q2).map_err(|e| {
+                OpError::invalid_model(format!("setShellMembraneLoad({}): {e}", a.id))
+            })?;
+        }
+        "setHex8FacePressure" | "setTet4FacePressure" => {
+            let a: SetFacePressureArgs = parse_args(op, args)?;
+            m.model
+                .set_element_face_pressure(a.id, a.face as usize, a.q)
+                .map_err(|e| OpError::invalid_model(format!("{op}({}): {e}", a.id)))?;
+        }
+        "fixNode" => {
+            let a: FixNodeArgs = parse_args(op, args)?;
+            let comps: Vec<usize> = a.comps.iter().map(|&c| c as usize).collect();
+            m.model
+                .fix(a.node, &comps)
+                .map_err(|e| OpError::invalid_model(format!("fixNode({}): {e}", a.node)))?;
+        }
+        "setConstraint" | "prescribeNode" => {
+            let a: SetConstraintArgs = parse_args(op, args)?;
+            m.model
+                .set_constraint(a.node, a.comp as usize, a.value)
+                .map_err(|e| OpError::invalid_model(format!("setConstraint({}): {e}", a.node)))?;
+        }
+        "addSpring" => {
+            let a: AddSpringArgs = parse_args(op, args)?;
+            m.model
+                .add_spring(a.node, a.comp as usize, a.k)
+                .map_err(|e| OpError::invalid_model(format!("addSpring({}): {e}", a.node)))?;
+        }
+        "addMPC" => {
+            let a: AddMpcArgs = parse_args(op, args)?;
+            if a.master_nodes.len() != a.master_comps.len() || a.master_nodes.len() != a.coefs.len()
+            {
+                return Err(OpError::invalid_args(format!(
+                    "addMPC: masterNodes({}) / masterComps({}) / coefs({}) must have the same length",
+                    a.master_nodes.len(),
+                    a.master_comps.len(),
+                    a.coefs.len()
+                )));
+            }
+            let masters: Vec<(DofRef, f64)> = a
+                .master_nodes
+                .iter()
+                .zip(a.master_comps.iter())
+                .zip(a.coefs.iter())
+                .map(|((&n, &c), &k)| (DofRef::new(n, c as usize), k))
+                .collect();
+            m.model
+                .add_mpc(
+                    DofRef::new(a.slave_node, a.slave_comp as usize),
+                    &masters,
+                    a.rhs,
+                )
+                .map_err(|e| OpError::invalid_model(format!("addMPC: {e}")))?;
+        }
+        "addRigidLink" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct Args {
+                master: u32,
+                slave: u32,
+            }
+            let a: Args = parse_args(op, args)?;
+            m.model
+                .add_rigid_link(a.master, a.slave)
+                .map_err(|e| OpError::invalid_model(format!("addRigidLink: {e}")))?;
+        }
+        "setNodeAxes" => {
+            let a: SetNodeAxesArgs = parse_args(op, args)?;
+            if a.axes.len() != 9 {
+                return Err(OpError::invalid_args(format!(
+                    "setNodeAxes: expected 9 row-major values (3x3), got {}",
+                    a.axes.len()
+                )));
+            }
+            let mat = [
+                [a.axes[0], a.axes[1], a.axes[2]],
+                [a.axes[3], a.axes[4], a.axes[5]],
+                [a.axes[6], a.axes[7], a.axes[8]],
+            ];
+            m.model
+                .set_node_axes(a.node, mat)
+                .map_err(|e| OpError::invalid_model(format!("setNodeAxes({}): {e}", a.node)))?;
+        }
+        "clearNodeAxes" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct Args {
+                node: u32,
+            }
+            let a: Args = parse_args(op, args)?;
+            m.model
+                .clear_node_axes(a.node)
+                .map_err(|e| OpError::invalid_model(format!("clearNodeAxes({}): {e}", a.node)))?;
+        }
+        "addLoad" => {
+            let a: AddLoadArgs = parse_args(op, args)?;
+            check_load_dof(m, a.node, a.comp, op)?;
+            if !a.value.is_finite() {
+                return Err(OpError::invalid_model(format!(
+                    "addLoad(node {}, comp {}): value must be finite, got {}",
+                    a.node, a.comp, a.value
+                )));
+            }
+            *m.loads.entry((a.node, a.comp as usize)).or_insert(0.0) += a.value;
+        }
+        "setLoad" => {
+            let a: AddLoadArgs = parse_args(op, args)?;
+            check_load_dof(m, a.node, a.comp, op)?;
+            if !a.value.is_finite() {
+                return Err(OpError::invalid_model(format!(
+                    "setLoad(node {}, comp {}): value must be finite, got {}",
+                    a.node, a.comp, a.value
+                )));
+            }
+            m.loads.insert((a.node, a.comp as usize), a.value);
+        }
+        "addPattern" => {
+            let a: AddPatternArgs = parse_args(op, args)?;
+            let series = closed_form_series(
+                &a.kind,
+                a.a.unwrap_or(0.0),
+                a.b.unwrap_or(0.0),
+                a.c.unwrap_or(0.0),
+            )?;
+            check_load_dof(m, a.node, a.comp, op)?;
+            m.patterns.push(LoadPattern {
+                node: a.node,
+                comp: a.comp as usize,
+                series,
+            });
+        }
+        "addPatternTable" => {
+            let a: AddPatternTableArgs = parse_args(op, args)?;
+            check_load_dof(m, a.node, a.comp, op)?;
+            let series = TimeSeries::table(a.times, a.values)
+                .map_err(|e| OpError::invalid_args(format!("addPatternTable: {e}")))?;
+            m.patterns.push(LoadPattern {
+                node: a.node,
+                comp: a.comp as usize,
+                series,
+            });
+        }
+        "setGroundMotion" => {
+            let a: SetGroundMotionArgs = parse_args(op, args)?;
+            let series = closed_form_series(
+                &a.kind,
+                a.a.unwrap_or(0.0),
+                a.b.unwrap_or(0.0),
+                a.c.unwrap_or(0.0),
+            )?;
+            m.ground_motion = Some(
+                GroundMotion::new(a.comp as usize, series)
+                    .map_err(|e| OpError::invalid_args(format!("setGroundMotion: {e}")))?,
+            );
+        }
+        "setGroundMotionTable" => {
+            let a: SetGroundMotionTableArgs = parse_args(op, args)?;
+            let series = TimeSeries::table(a.times, a.values)
+                .map_err(|e| OpError::invalid_args(format!("setGroundMotionTable: {e}")))?;
+            m.ground_motion = Some(
+                GroundMotion::new(a.comp as usize, series)
+                    .map_err(|e| OpError::invalid_args(format!("setGroundMotionTable: {e}")))?,
+            );
+        }
+        "clearGroundMotion" => {
+            let _: EmptyArgs = parse_args(op, args)?;
+            m.ground_motion = None;
+        }
+        other => return Err(OpError::invalid_op(other)),
+    }
+    m.ops += 1;
+    Ok(())
+}
+
+fn find_element_mut<'a>(
+    m: &'a mut ModelState,
+    id: u32,
+    api: &str,
+) -> Result<&'a mut Box<dyn Element>, OpError> {
+    m.model
+        .elements
+        .iter_mut()
+        .find(|e| e.id() == id)
+        .ok_or_else(|| OpError::invalid_model(format!("{api}: unknown element {id}")))
+}
+
+fn check_load_dof(m: &ModelState, node: u32, comp: u32, api: &str) -> Result<(), OpError> {
+    m.model
+        .dof_ref_index(DofRef::new(node, comp as usize))
+        .map(|_| ())
+        .map_err(|e| OpError::invalid_model(format!("{api}(node {node}, comp {comp}): {e}")))
+}
+
+// ===========================================================================
+// 施工阶段程序（`FemrsStagedModel`）：记录建模操作、求解时按阶段重放
+// ===========================================================================
+
+/// 施工阶段单元（与 wasm `StagedFemModel` 的 6 类杆系单元一致）。
+enum StagedElem {
+    Frame3D {
+        id: u32,
+        n: [u32; 2],
+        e: f64,
+        nu: f64,
+        a: f64,
+        iy: f64,
+        iz: f64,
+        j: f64,
+        density: f64,
+    },
+    Frame3DCorotational {
+        id: u32,
+        n: [u32; 2],
+        e: f64,
+        nu: f64,
+        a: f64,
+        iy: f64,
+        iz: f64,
+        j: f64,
+        density: f64,
+    },
+    Frame3DPlastic {
+        id: u32,
+        n: [u32; 2],
+        e: f64,
+        nu: f64,
+        a: f64,
+        iy: f64,
+        iz: f64,
+        j: f64,
+        my_i: f64,
+        mz_i: f64,
+        my_j: f64,
+        mz_j: f64,
+        alpha: f64,
+        density: f64,
+    },
+    Truss {
+        id: u32,
+        n: [u32; 2],
+        e: f64,
+        a: f64,
+        density: f64,
+    },
+    TrussCorotational {
+        id: u32,
+        n: [u32; 2],
+        e: f64,
+        a: f64,
+        density: f64,
+    },
+    Cable {
+        id: u32,
+        n: [u32; 2],
+        e: f64,
+        a: f64,
+        eps0: f64,
+        density: f64,
+    },
+}
+
+impl StagedElem {
+    fn id(&self) -> u32 {
+        match self {
+            StagedElem::Frame3D { id, .. }
+            | StagedElem::Frame3DCorotational { id, .. }
+            | StagedElem::Frame3DPlastic { id, .. }
+            | StagedElem::Truss { id, .. }
+            | StagedElem::TrussCorotational { id, .. }
+            | StagedElem::Cable { id, .. } => *id,
+        }
+    }
+
+    /// 端力参照系（与 wasm `StagedFemModel` 同一口径）。
+    fn force_basis(&self) -> &'static str {
+        match self {
+            StagedElem::Frame3D { .. } | StagedElem::Frame3DPlastic { .. } => "local",
+            StagedElem::Frame3DCorotational { .. }
+            | StagedElem::Truss { .. }
+            | StagedElem::TrussCorotational { .. }
+            | StagedElem::Cable { .. } => "global",
+        }
+    }
+
+    fn force_type(&self) -> &'static str {
+        match self {
+            StagedElem::Frame3D { .. } => "frame3d",
+            StagedElem::Frame3DCorotational { .. } => "frame3d-corotational",
+            StagedElem::Frame3DPlastic { .. } => "frame3d-plastic",
+            StagedElem::Truss { .. } => "truss",
+            StagedElem::TrussCorotational { .. } => "truss-corotational",
+            StagedElem::Cable { .. } => "cable",
+        }
+    }
+
+    fn build(&self, ndim: usize) -> Result<Box<dyn Element>, OpError> {
+        Ok(match self {
+            StagedElem::Frame3D {
+                id,
+                n,
+                e,
+                nu,
+                a,
+                iy,
+                iz,
+                j,
+                density,
+            } => Box::new(Frame3D::new(*id, *n, *e, *nu, *a, *iy, *iz, *j).with_density(*density)),
+            StagedElem::Frame3DCorotational {
+                id,
+                n,
+                e,
+                nu,
+                a,
+                iy,
+                iz,
+                j,
+                density,
+            } => Box::new(
+                Frame3DCorotational::new(*id, *n, *e, *nu, *a, *iy, *iz, *j).with_density(*density),
+            ),
+            StagedElem::Frame3DPlastic {
+                id,
+                n,
+                e,
+                nu,
+                a,
+                iy,
+                iz,
+                j,
+                my_i,
+                mz_i,
+                my_j,
+                mz_j,
+                alpha,
+                density,
+            } => {
+                let alpha = if *alpha > 0.0 { *alpha } else { 0.02 };
+                Box::new(
+                    Frame3DPlastic::new(*id, *n, *e, *nu, *a, *iy, *iz, *j)
+                        .with_hinges(*my_i, *mz_i, *my_j, *mz_j)
+                        .with_hardening(alpha)
+                        .with_density(*density),
+                )
+            }
+            StagedElem::Truss {
+                id,
+                n,
+                e,
+                a,
+                density,
+            } => Box::new(Truss::new(*id, *n, *e, *a, ndim).with_density(*density)),
+            StagedElem::TrussCorotational {
+                id,
+                n,
+                e,
+                a,
+                density,
+            } => Box::new(TrussCorotational::new(*id, *n, *e, *a, ndim).with_density(*density)),
+            StagedElem::Cable {
+                id,
+                n,
+                e,
+                a,
+                eps0,
+                density,
+            } => {
+                let mut el = Cable::new(*id, *n, *e, *a, ndim).with_density(*density);
+                if *eps0 != 0.0 {
+                    el = el.with_initial_strain(*eps0);
+                }
+                Box::new(el)
+            }
+        })
+    }
+}
+
+/// 施工阶段建模状态（与 wasm `StagedFemModel` 同构）。
+pub struct StagedState {
+    ndf: usize,
+    dim: Option<usize>,
+    nodes: Vec<(u32, [f64; 3])>,
+    constraints: Vec<(u32, usize)>,
+    /// 每个阶段的 `gravity`（新激活单元的自重加速度）。
+    stages: Vec<f64>,
+    /// `(出生阶段, 单元定义)`
+    elems: Vec<(usize, StagedElem)>,
+    /// `(阶段, 结点, 分量, 值)` 阶段增量荷载
+    loads: Vec<(usize, u32, usize, f64)>,
+    /// `(单元 id, 局部分量, q1, q2)` 单元自身分布荷载（每个阶段都重建）
+    udls: Vec<(u32, usize, f64, f64)>,
+    pub ops: usize,
+}
+
+impl StagedState {
+    pub fn new(ndf: usize, dim: Option<usize>) -> Result<Self, OpError> {
+        if ndf == 0 || ndf > 6 {
+            return Err(OpError::invalid_model(format!(
+                "invalid ndf {ndf}: expected 1..=6 (limits.ndfMax)"
+            )));
+        }
+        if let Some(d) = dim {
+            Model::new_with_dim(ndf, d).map_err(|e| OpError::invalid_model(e.to_string()))?;
+        }
+        Ok(Self {
+            ndf,
+            dim,
+            nodes: Vec::new(),
+            constraints: Vec::new(),
+            stages: Vec::new(),
+            elems: Vec::new(),
+            loads: Vec::new(),
+            udls: Vec::new(),
+            ops: 0,
+        })
+    }
+
+    fn current_stage(&self) -> Result<usize, OpError> {
+        if self.stages.is_empty() {
+            return Err(OpError::invalid_model(
+                "no construction stage yet: call beginStage(gravity) before adding elements/loads",
+            ));
+        }
+        Ok(self.stages.len() - 1)
+    }
+
+    fn check_new_element_id(&self, id: u32) -> Result<(), OpError> {
+        if self.elems.iter().any(|(_, e)| e.id() == id) {
+            return Err(OpError::invalid_model(format!(
+                "element id {id} duplicated: staged element ids must be globally unique"
+            )));
+        }
+        Ok(())
+    }
+
+    fn density(density: Option<f64>) -> Result<f64, OpError> {
+        match density {
+            None => Ok(0.0),
+            Some(rho) if rho.is_finite() && rho >= 0.0 => Ok(rho),
+            Some(rho) => Err(OpError::invalid_model(format!(
+                "density must be a non-negative finite value (kg/m^3), got {rho}"
+            ))),
+        }
+    }
+
+    /// 按阶段重放：阶段 `k` 的活动子模型 + 该阶段的增量荷载。
+    pub fn build_stage(&self, k: usize) -> Result<(Model, Loads), OpError> {
+        let mut m = match self.dim {
+            Some(d) => Model::new_with_dim(self.ndf, d)
+                .map_err(|e| OpError::invalid_model(e.to_string()))?,
+            None => Model::new(self.ndf),
+        };
+        for (id, xyz) in &self.nodes {
+            m.add_node(*id, *xyz)
+                .map_err(|e| OpError::invalid_model(format!("staged add_node({id}): {e}")))?;
+        }
+        for (node, comp) in &self.constraints {
+            m.fix(*node, &[*comp])
+                .map_err(|e| OpError::invalid_model(format!("staged fix({node}): {e}")))?;
+        }
+        let ndim = m.ndf.min(m.dim());
+        for (stage, def) in &self.elems {
+            if *stage > k {
+                continue;
+            }
+            let el = def.build(ndim)?;
+            let id = def.id();
+            m.add_element(el)
+                .map_err(|e| OpError::invalid_model(format!("staged add_element({id}): {e}")))?;
+            for (eid, comp, q1, q2) in &self.udls {
+                if *eid == id {
+                    m.set_element_local_distributed_load(*eid, *comp, *q1, *q2)
+                        .map_err(|e| {
+                            OpError::invalid_model(format!("staged setFrameLoad({eid}): {e}"))
+                        })?;
+                }
+            }
+        }
+        let mut loads = Loads::new();
+        for (stage, node, comp, value) in &self.loads {
+            if *stage == k {
+                *loads.entry((*node, *comp)).or_insert(0.0) += *value;
+            }
+        }
+        Ok((m, loads))
+    }
+
+    pub fn stage_gravities(&self) -> &[f64] {
+        &self.stages
+    }
+
+    /// 施工阶段结果元数据用的单元类型 / 端力参照系（去重，按出现顺序）。
+    pub fn element_records(&self) -> Vec<ElemRecord> {
+        let mut out = Vec::new();
+        for (_, def) in &self.elems {
+            if !out.iter().any(|r: &ElemRecord| r.id == def.id()) {
+                out.push(ElemRecord {
+                    id: def.id(),
+                    element_type: def.force_type(),
+                    force_basis: def.force_basis(),
+                });
+            }
+        }
+        out
+    }
+
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn element_count(&self) -> usize {
+        self.elems.len()
+    }
+
+    pub fn stage_count(&self) -> usize {
+        self.stages.len()
+    }
+}
+
+/// 施加一个 `FemrsStagedModel` op。
+pub fn apply_staged_op(s: &mut StagedState, op: &str, args: &Value) -> Result<(), OpError> {
+    match op {
+        "addNode" => {
+            let a: AddNodeArgs = parse_args(op, args)?;
+            if s.nodes.iter().any(|(n, _)| *n == a.id) {
+                return Err(OpError::invalid_model(format!(
+                    "duplicate node id {} in staged program",
+                    a.id
+                )));
+            }
+            s.nodes.push((a.id, [a.x, a.y, a.z]));
+        }
+        "fixNode" => {
+            let a: FixNodeArgs = parse_args(op, args)?;
+            if !s.nodes.iter().any(|(n, _)| *n == a.node) {
+                return Err(OpError::invalid_model(format!(
+                    "fixNode({}): node not added yet",
+                    a.node
+                )));
+            }
+            for &c in &a.comps {
+                if (c as usize) >= s.ndf {
+                    return Err(OpError::invalid_model(format!(
+                        "fixNode({}): component {c} exceeds ndf {}",
+                        a.node, s.ndf
+                    )));
+                }
+                s.constraints.push((a.node, c as usize));
+            }
+        }
+        "beginStage" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct Args {
+                gravity: f64,
+            }
+            let a: Args = parse_args(op, args)?;
+            if !a.gravity.is_finite() {
+                return Err(OpError::invalid_model(format!(
+                    "beginStage: gravity must be finite, got {}",
+                    a.gravity
+                )));
+            }
+            s.stages.push(a.gravity);
+        }
+        "addFrame3D" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct Args {
+                id: u32,
+                n1: u32,
+                n2: u32,
+                e: f64,
+                a: f64,
+                iy: f64,
+                iz: f64,
+                j: f64,
+                nu: f64,
+                #[serde(default)]
+                density: Option<f64>,
+            }
+            let a: Args = parse_args(op, args)?;
+            s.check_new_element_id(a.id)?;
+            let stage = s.current_stage()?;
+            let density = StagedState::density(a.density)?;
+            s.elems.push((
+                stage,
+                StagedElem::Frame3D {
+                    id: a.id,
+                    n: [a.n1, a.n2],
+                    e: a.e,
+                    nu: a.nu,
+                    a: a.a,
+                    iy: a.iy,
+                    iz: a.iz,
+                    j: a.j,
+                    density,
+                },
+            ));
+        }
+        "addFrame3DCorotational" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct Args {
+                id: u32,
+                n1: u32,
+                n2: u32,
+                e: f64,
+                a: f64,
+                iy: f64,
+                iz: f64,
+                j: f64,
+                nu: f64,
+                #[serde(default)]
+                density: Option<f64>,
+            }
+            let a: Args = parse_args(op, args)?;
+            s.check_new_element_id(a.id)?;
+            let stage = s.current_stage()?;
+            let density = StagedState::density(a.density)?;
+            s.elems.push((
+                stage,
+                StagedElem::Frame3DCorotational {
+                    id: a.id,
+                    n: [a.n1, a.n2],
+                    e: a.e,
+                    nu: a.nu,
+                    a: a.a,
+                    iy: a.iy,
+                    iz: a.iz,
+                    j: a.j,
+                    density,
+                },
+            ));
+        }
+        "addFrame3DPlastic" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct Args {
+                id: u32,
+                n1: u32,
+                n2: u32,
+                e: f64,
+                a: f64,
+                iy: f64,
+                iz: f64,
+                j: f64,
+                nu: f64,
+                my_i: f64,
+                mz_i: f64,
+                my_j: f64,
+                mz_j: f64,
+                alpha: f64,
+                #[serde(default)]
+                density: Option<f64>,
+            }
+            let a: Args = parse_args(op, args)?;
+            s.check_new_element_id(a.id)?;
+            let stage = s.current_stage()?;
+            let density = StagedState::density(a.density)?;
+            s.elems.push((
+                stage,
+                StagedElem::Frame3DPlastic {
+                    id: a.id,
+                    n: [a.n1, a.n2],
+                    e: a.e,
+                    nu: a.nu,
+                    a: a.a,
+                    iy: a.iy,
+                    iz: a.iz,
+                    j: a.j,
+                    my_i: a.my_i,
+                    mz_i: a.mz_i,
+                    my_j: a.my_j,
+                    mz_j: a.mz_j,
+                    alpha: a.alpha,
+                    density,
+                },
+            ));
+        }
+        "addTruss" => {
+            let a: AddTrussArgs = parse_args(op, args)?;
+            s.check_new_element_id(a.id)?;
+            let stage = s.current_stage()?;
+            let density = StagedState::density(a.density)?;
+            s.elems.push((
+                stage,
+                StagedElem::Truss {
+                    id: a.id,
+                    n: [a.n1, a.n2],
+                    e: a.e,
+                    a: a.a,
+                    density,
+                },
+            ));
+        }
+        "addTrussCorotational" => {
+            let a: AddTrussCorotationalArgs = parse_args(op, args)?;
+            s.check_new_element_id(a.id)?;
+            let stage = s.current_stage()?;
+            let density = StagedState::density(a.density)?;
+            s.elems.push((
+                stage,
+                StagedElem::TrussCorotational {
+                    id: a.id,
+                    n: [a.n1, a.n2],
+                    e: a.e,
+                    a: a.a,
+                    density,
+                },
+            ));
+        }
+        "addCable" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct Args {
+                id: u32,
+                n1: u32,
+                n2: u32,
+                e: f64,
+                a: f64,
+                eps0: f64,
+                #[serde(default)]
+                density: Option<f64>,
+            }
+            let a: Args = parse_args(op, args)?;
+            s.check_new_element_id(a.id)?;
+            let stage = s.current_stage()?;
+            let density = StagedState::density(a.density)?;
+            s.elems.push((
+                stage,
+                StagedElem::Cable {
+                    id: a.id,
+                    n: [a.n1, a.n2],
+                    e: a.e,
+                    a: a.a,
+                    eps0: a.eps0,
+                    density,
+                },
+            ));
+        }
+        "setFrameLoad" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct Args {
+                id: u32,
+                comp: u32,
+                q1: f64,
+                q2: f64,
+            }
+            let a: Args = parse_args(op, args)?;
+            if !s.elems.iter().any(|(_, e)| e.id() == a.id) {
+                return Err(OpError::invalid_model(format!(
+                    "setFrameLoad({}): element not added yet",
+                    a.id
+                )));
+            }
+            if !a.q1.is_finite() || !a.q2.is_finite() {
+                return Err(OpError::invalid_model("setFrameLoad: q1/q2 must be finite"));
+            }
+            s.udls
+                .retain(|(eid, c, _, _)| !(*eid == a.id && *c == a.comp as usize));
+            s.udls.push((a.id, a.comp as usize, a.q1, a.q2));
+        }
+        "addLoad" => {
+            let a: AddLoadArgs = parse_args(op, args)?;
+            let stage = s.current_stage()?;
+            if !s.nodes.iter().any(|(n, _)| *n == a.node) {
+                return Err(OpError::invalid_model(format!(
+                    "addLoad(node {}): node not added yet",
+                    a.node
+                )));
+            }
+            if (a.comp as usize) >= s.ndf {
+                return Err(OpError::invalid_model(format!(
+                    "addLoad(node {}): component {} exceeds ndf {}",
+                    a.node, a.comp, s.ndf
+                )));
+            }
+            if !a.value.is_finite() {
+                return Err(OpError::invalid_model(format!(
+                    "addLoad: value must be finite, got {}",
+                    a.value
+                )));
+            }
+            s.loads.push((stage, a.node, a.comp as usize, a.value));
+        }
+        other => return Err(OpError::invalid_op(other)),
+    }
+    s.ops += 1;
+    Ok(())
+}
+
+/// 程序的统一枚举。
+// 两个变体大小差异（ModelState 更大）可接受：会话里每个模型只存一个，
+// 且变体不需要频繁移动；用 Box 换来的间接访问收益不值得增加构造噪声。
+#[allow(clippy::large_enum_variant)]
+pub enum ProgramState {
+    Model(ModelState),
+    Staged(StagedState),
+}
+
+impl ProgramState {
+    pub fn new(ndf: usize, dim: Option<usize>, kind: &str) -> Result<Self, OpError> {
+        match kind {
+            "model" => Ok(ProgramState::Model(ModelState::new(ndf, dim)?)),
+            "staged" => Ok(ProgramState::Staged(StagedState::new(ndf, dim)?)),
+            other => Err(OpError::invalid_args(format!(
+                "unknown program kind '{other}'; expected \"model\" or \"staged\""
+            ))),
+        }
+    }
+
+    pub fn apply(&mut self, op: &str, args: &Value) -> Result<(), OpError> {
+        match self {
+            ProgramState::Model(m) => apply_model_op(m, op, args),
+            ProgramState::Staged(s) => apply_staged_op(s, op, args),
+        }
+    }
+
+    pub fn commit_check(&self) -> Result<(), OpError> {
+        match self {
+            ProgramState::Model(m) => m.commit_check(),
+            ProgramState::Staged(s) => {
+                if s.stage_count() == 0 {
+                    return Err(OpError::invalid_model(
+                        "staged program has no construction stage: call beginStage(gravity) at least once",
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn ops(&self) -> usize {
+        match self {
+            ProgramState::Model(m) => m.ops,
+            ProgramState::Staged(s) => s.ops,
+        }
+    }
+
+    pub fn node_count(&self) -> usize {
+        match self {
+            ProgramState::Model(m) => m.node_count(),
+            ProgramState::Staged(s) => s.node_count(),
+        }
+    }
+
+    pub fn element_count(&self) -> usize {
+        match self {
+            ProgramState::Model(m) => m.element_count(),
+            ProgramState::Staged(s) => s.element_count(),
+        }
+    }
+
+    pub fn kind(&self) -> &'static str {
+        match self {
+            ProgramState::Model(_) => "model",
+            ProgramState::Staged(_) => "staged",
+        }
+    }
+}
