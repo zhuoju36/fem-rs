@@ -96,11 +96,23 @@ v2 是**破坏性协议**：`hello.protocolVersion` 必须等于 `2`，否则回
   §3.5 之外的补充命令面（`program:"staged"` 的求解入口），能力位里已声明；它
   与 Bio `FemrsSolveCall.analysis` 的 `'staged-nonlinear'`（经
   `protocolAnalysisOf` 原样透传）一致。`staged` 也接受为别名。
-- `elements` 只列 Bio 的 22 类元素 id。内核还有 `truss` / `frame2d` 两个
-  op（兼容旧 `FemrsModel` 测试面），但不在 Bio 词表里，用
-  `features` 的 `kernel-element.truss` / `kernel-element.frame2d` 标注。
+- `elements` 只列 Bio 的 22 类元素 id。内核还有 `truss` / `frame2d` /
+  `truss-bimodular` 三个 op（兼容旧 `FemrsModel` 测试面与 Stage 2 双模量桁架），
+  但不在 Bio 词表里，用 `features` 的 `kernel-element.truss` /
+  `kernel-element.frame2d` / `kernel-element.truss-bimodular` 标注。
 - `features` 是跨分析/跨单元特性的**稳定字符串标签**（非位掩码）。未声明 = 不可用。
   完整清单见 `crates/fem-cli/src/sidecar_v2/mod.rs` 的 `FEATURES`。
+  **正交各向异性相关标签（Stage 1–5）**：
+  - `orthotropic-2d`：`add*` 的 `ortho` 字段 + `setElementOrthotropic2D`
+    （Shell3/Shell4/Plate/Membrane/TensionMembrane4 及其共旋版）；
+  - `orthotropic-3d`：`add*` 的 `ortho` 字段 + `setElementOrthotropic3D`
+    （`hex8` / `tet4` / `hex8-tl`）；
+  - `frame3d.ortho-shear`：`addFrame3D` 的 `gY/gZ/gTorsion` +
+    `setFrame3DOrthoShear`；
+  - `frame3d.shear-modulus`：`setElementShearModulus`
+    （`frame3d` / `frame3d-corotational`）；
+  - `kernel-element.truss-bimodular`：`addTrussBimodular`（内核额外元素，不在
+    Bio 22 类词表里）。
 - `limits` 为硬上限（超出显式失败）。
 - `notes` 是附加诊断信息（不是能力判断依据）：给出 Bio 分析类型别名
   （`nonlinear-static`→`nonlinear`、`p-delta`→`pdelta`、`time-history`→`transient`）
@@ -204,7 +216,7 @@ op 帧只允许 `{"op": "...", "args": {...}}` 两个键；`args` 的未知字�
 **普通程序（`program:"model"`）**
 
 - 几何/质量：`addNode{id,x,y,z}`、`addNodalMass{node,comp,mass}`。
-- 单元（21 个 op / 22 个 Bio 元素 id，另加内核 `truss`、`frame2d`）：
+- 单元（22 个 Bio 元素 op，另加内核 `truss`、`frame2d`、`truss-bimodular`）：
   `addFrame3D`、`addFrame3DCorotational`、`addFrame3DPlastic`、
   `addTrussCorotational`、`addCable`、`addShell3`、`addShell4`、
   `addShell4Corotational`、`addPlate4`、`addMembrane4`、`addPlate3`、
@@ -218,6 +230,30 @@ op 帧只允许 `{"op": "...", "args": {...}}` 两个键；`args` 的未知字�
   `pressure`、`prestrainX` / `prestrainY` / `prestrainXY` 等）。共旋单元的
   `hinge/udl/density/有限剪切面积/
   iyz/偏移/非零释放` 与 wasm 一样**显式拒绝**（`unsupported_feature`）。
+- **正交各向异性（创建期）**：与 v1 `ElementSpec.ortho` 同语义的 `ortho` 字段：
+  - 2D 元素（`addShell3`、`addShell4`、`addShell4Corotational`、`addPlate4`、
+    `addPlate3`、`addPlate3Corotational`、`addPlate4Corotational`、
+    `addMembrane4`、`addMembrane3`、`addMembrane4Corotational`、
+    `addMembrane3Corotational`、`addTensionMembrane4`）：
+    `ortho:{e1,e2,nu12,g12,matAngle?,e3?,nu13?,nu23?,alpha1?,alpha2?,g13?,g23?}`；
+    `matAngle` 缺省 0（弧度）；`e3/nu13/nu23` 三者同给或同略；`g13/g23` 成对；
+    `alpha1/alpha2` 可选（只给一个时另一个按 0）。`g13/g23`（横向剪切）只支持
+    `Shell4` / `Shell4Corotational` / `Plate4` / `Plate4Corotational`，其它
+    2D 元素收到会**显式失败**（不静默忽略）。
+  - 3D 实体（`addHex8`、`addTet4`、`addHex8TL`）：
+    `ortho:{e1,e2,e3,nu12,nu23,nu13,g12,g23,g13,localAngles?:[3],
+    matAxes?:[[3],[3],[3]],alpha1?,alpha2?,alpha3?}`；`localAngles` 是 3 个欧拉角，
+    `matAxes` 是**嵌套 3×3**（与 v1 相同）；两者同时给时 `matAxes` 优先（与
+    v1/内核一致）。
+  - `addFrame3D` 另接受 `gY/gZ/gTorsion`（v1 `ElementSpec` 语义）：三者同给
+    或只给 `gTorsion`（后者等价于 `setElementShearModulus`）；其它组合显式失败。
+    `addFrame3DCorotational` 创建期只接受 `gTorsion` 单独给出，`gY/gZ` 显式
+    `unsupported_feature`（用独立 setter）。
+  - `addTrussBimodular{id,n1,n2,eTension,eCompression,a}`（Stage 2 双模量桁架，
+    `TrussPlastic + BimodularElastic1D`；须用 `nonlinear` / `arc-length` 求解）。
+- `ortho` 对象内的未知字段、成组/长度不合法的参数严格失败：未知字段
+  `invalid_op_args`；成组/长度/不支持元素 `invalid_model`（`setter` 的语义
+  校验与 wasm 一致，例如 `localAngles` 长度必须为 3、`matAxes` 必须为 9）。
 - 单元后置：`setFrameLoad{id,comp:"y"|"z",q1,q2}`、
   `setFrame3DReleases{id,releaseI,releaseJ}`、
   `setElementTemperature{id,dtUniform,dtGradient,alpha}`（`setFrameTemperature` /
@@ -225,7 +261,18 @@ op 帧只允许 `{"op": "...", "args": {...}}` 两个键；`args` 的未知字�
   `setFrameSectionDepth{id,depth}`、`setElementInitialStrain{id,eps0}`、
   `setElementInitialStrain2D{id,ex,ey,gxy}`、
   `setShellMembraneLoad{id,q1,q2}`、
-  `setHex8FacePressure{id,face,q}`、`setTet4FacePressure{id,face,q}`。
+  `setHex8FacePressure{id,face,q}`、`setTet4FacePressure{id,face,q}`、
+  `setFrame3DOrthoShear{id,gY,gZ,gTorsion}`、
+  `setElementShearModulus{id,g}`、
+  `setElementOrthotropic2D{id,e1,e2,nu12,g12,matAngleRad,e3?,nu13?,nu23?,
+  alpha1?,alpha2?,g13?,g23?}`、
+  `setElementOrthotropic3D{id,e1,e2,e3,nu12,nu23,nu13,g12,g23,g13,
+  localAngles?:[3],matAxes?:[9],alpha1?,alpha2?,alpha3?}`。
+  > 注意两套 `matAxes` 形状不同：创建期 `ortho.matAxes` 是**嵌套 3×3**（v1
+  > `ElementSpec` 语义），`setElementOrthotropic3D.matAxes` 是**扁平 9 个数**
+  > （wasm 语义）。2D 的 `matAngle`（创建期）与 `matAngleRad`（setter）都是弧度。
+  > 3D setter 的 `localAngles` 与 `matAxes` 可同时给（`matAxes` 优先）；错误长度
+  > 在任何成组校验之前显式失败。
 - 约束/连接：`fixNode{node,comps}`、`setConstraint{node,comp,value}`
   （别名 `prescribeNode{node,comp,value}`，与 `FemrsModel.prescribeNode` /
   Bio `FEMRS_OP_ARG_NAMES` 一致）、
@@ -383,6 +430,12 @@ op 帧只允许 `{"op": "...", "args": {...}}` 两个键；`args` 的未知字�
   （默认 `['--sidecar']`）对真实 `femrs` 二进制跑过 `frame3d` 悬臂（线性）、
   `shell4` 压力板、`link` 和 `gravity` 四种 linear 请求：握手（协议 2）、
   op 投影、`result.open`、`result.read`、`FemrsStaticResult` 重建均通过。
+- **正交各向异性（v2 新增）**：v1 `ElementSpec` 的 `ortho` / `gY/gZ/gTorsion`
+  语义已搬进 v2 的创建参数；wasm 的四个 setter 与 `addTrussBimodular` 已补齐。
+  Bio 侧尚未为这些能力写需求标签（`deriveFemrsRequirements` 还没有 ortho 分支）；
+  Bio 需按 §3.2 的 5 个新标签补需求推导（模型有正交材料/独立剪切模量时），
+  否则 native 会在"能算"的情况下被 WASM 抢先路由（不会算错，只是没走 native）。
+  op 名/参数名见 §4.2；`addMPC` 之外没有新的 snake_case 例外。
 
 ## 9. 本轮未覆盖（与 BiO WASM 的共同缺口 / 后续）
 
@@ -405,13 +458,15 @@ op 帧只允许 `{"op": "...", "args": {...}}` 两个键；`args` 的未知字�
 
 ## 10. 测试
 
-- 协议/模型/结果单测：`crates/fem-cli/src/sidecar_v2/tests.rs`（42 项，含握手、
+- 协议/模型/结果单测：`crates/fem-cli/src/sidecar_v2/tests.rs`（48 项，含握手、
   版本失败关闭、能力清单、分块构建与错误定位、7 类分析 + 阶段、22 类元素 op、
   温度/初应变/面压/时程/地面运动、MPC/刚性连接/节点局部轴、派生查询、
   结果分块边界、释放）。
 - 真实二进制冒烟：`crates/fem-cli/tests/sidecar_v2.rs`（v2 hello→solve→read→
   shutdown、`--sidecar` 双协议对 Bio v2 客户端、v1 保持、`--sidecar-v1`、
-  `--protocol 2` 入口、版本不匹配退出、stdin EOF 退出）。
+  `--protocol 2` 入口、版本不匹配退出、stdin EOF 退出；另含真实 v2 的
+  frame3d `gY/gZ/gTorsion`、shell4 `setElementOrthotropic2D`、hex8
+  `setElementOrthotropic3D` 求解读取）。
 - v1 回归：`crates/fem-cli/tests/sidecar.rs` 与 `src/sidecar.rs` 的原有单测不变。
 - 本地必须通过：`cargo fmt --all -- --check`、
   `cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`。

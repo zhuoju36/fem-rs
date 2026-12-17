@@ -33,12 +33,206 @@ use fem_core::element::shell4_corotational::Shell4Corotational;
 use fem_core::element::tension_membrane::TensionMembrane4;
 use fem_core::element::truss::Truss;
 use fem_core::element::truss_corotational::TrussCorotational;
+use fem_core::element::truss_plastic::TrussPlastic;
 use fem_core::element::Element;
+use fem_core::material::{BimodularElastic1D, Orthotropic2D, Orthotropic3D};
 use fem_core::model::{DofRef, Model};
 use fem_core::transient::{GroundMotion, LoadPattern, TimeSeries};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::Value;
+
+// ===========================================================================
+// 正交各向异性 / 双模量（orthotropic，v2 parity with wasm / v1 ElementSpec）
+// ===========================================================================
+
+/// 与 v1 `Ortho2dSpec` 逐字段同义（camelCase）的**创建期**二维正交材料参数。
+///
+/// 用于 `add*` 的 `ortho` 字段（与 v1 `ElementSpec` 的 `ortho` 语义一致）；
+/// 独立的 `setElementOrthotropic2D` 使用 wasm 的扁平参数（`matAngleRad` 等）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Ortho2dSpec {
+    e1: f64,
+    e2: f64,
+    nu12: f64,
+    g12: f64,
+    #[serde(default)]
+    mat_angle: f64,
+    #[serde(default)]
+    e3: Option<f64>,
+    #[serde(default)]
+    nu13: Option<f64>,
+    #[serde(default)]
+    nu23: Option<f64>,
+    #[serde(default)]
+    alpha1: Option<f64>,
+    #[serde(default)]
+    alpha2: Option<f64>,
+    #[serde(default)]
+    g13: Option<f64>,
+    #[serde(default)]
+    g23: Option<f64>,
+}
+
+/// 与 v1 `Ortho3dSpec` 逐字段同义（camelCase）的**创建期**三维正交材料参数。
+///
+/// `localAngles` 是 3 个欧拉角；`matAxes` 是 3×3（嵌套数组，与 v1 相同）。
+/// `setElementOrthotropic3D` 的 `matAxes` 则是 wasm 的扁平 9 个数。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Ortho3dSpec {
+    e1: f64,
+    e2: f64,
+    e3: f64,
+    nu12: f64,
+    nu23: f64,
+    nu13: f64,
+    g12: f64,
+    g23: f64,
+    g13: f64,
+    #[serde(default)]
+    local_angles: Option<[f64; 3]>,
+    #[serde(default)]
+    mat_axes: Option<[[f64; 3]; 3]>,
+    #[serde(default)]
+    alpha1: Option<f64>,
+    #[serde(default)]
+    alpha2: Option<f64>,
+    #[serde(default)]
+    alpha3: Option<f64>,
+}
+
+impl Ortho3dSpec {
+    fn to_material(&self) -> Orthotropic3D {
+        let mut o = Orthotropic3D::new(
+            self.e1, self.e2, self.e3, self.nu12, self.nu23, self.nu13, self.g12, self.g23,
+            self.g13,
+        );
+        if self.alpha1.is_some() || self.alpha2.is_some() || self.alpha3.is_some() {
+            o = o.with_thermal(
+                self.alpha1.unwrap_or(0.0),
+                self.alpha2.unwrap_or(0.0),
+                self.alpha3.unwrap_or(0.0),
+            );
+        }
+        o
+    }
+}
+
+/// 二维正交材料 + 可选横向剪切。
+type Ortho2dMaterial = (Orthotropic2D, Option<(f64, f64)>);
+/// 创建期二维正交材料 + matAngle + 可选横向剪切。
+type ParsedOrtho2d = (Orthotropic2D, f64, Option<(f64, f64)>);
+
+/// 二维正交材料：校验 `e3/nu13/nu23` 与 `g13/g23` 的成组出现（与 v1 / wasm 相同），
+/// alpha 可选（只给一个时另一个按 0），返回 `(材料, 可选横向剪切)`。
+#[allow(clippy::too_many_arguments)]
+fn build_ortho2d(
+    api: &str,
+    id: u32,
+    e1: f64,
+    e2: f64,
+    nu12: f64,
+    g12: f64,
+    e3: Option<f64>,
+    nu13: Option<f64>,
+    nu23: Option<f64>,
+    alpha1: Option<f64>,
+    alpha2: Option<f64>,
+    g13: Option<f64>,
+    g23: Option<f64>,
+) -> Result<Ortho2dMaterial, OpError> {
+    let mut o = Orthotropic2D::new(e1, e2, nu12, g12);
+    match (e3, nu13, nu23) {
+        (Some(e3), Some(nu13), Some(nu23)) => o = o.with_out_of_plane(e3, nu13, nu23),
+        (None, None, None) => {}
+        _ => {
+            return Err(OpError::invalid_model(format!(
+                "{api}({id}): ortho 2d e3/nu13/nu23 must all be set or omitted"
+            )))
+        }
+    }
+    if alpha1.is_some() || alpha2.is_some() {
+        o = o.with_thermal(alpha1.unwrap_or(0.0), alpha2.unwrap_or(0.0));
+    }
+    let ts = match (g13, g23) {
+        (Some(g13), Some(g23)) => Some((g13, g23)),
+        (None, None) => None,
+        _ => {
+            return Err(OpError::invalid_model(format!(
+                "{api}({id}): ortho 2d g13/g23 must both be set or omitted"
+            )))
+        }
+    };
+    Ok((o, ts))
+}
+
+/// 创建期二维 `ortho`：返回 `(材料, matAngle, 横向剪切)`。
+fn parse_ortho2d(spec: &Ortho2dSpec, api: &str, id: u32) -> Result<ParsedOrtho2d, OpError> {
+    let (o, ts) = build_ortho2d(
+        api,
+        id,
+        spec.e1,
+        spec.e2,
+        spec.nu12,
+        spec.g12,
+        spec.e3,
+        spec.nu13,
+        spec.nu23,
+        spec.alpha1,
+        spec.alpha2,
+        spec.g13,
+        spec.g23,
+    )?;
+    Ok((o, spec.mat_angle, ts))
+}
+
+/// 创建期应用二维正交材料；元素支持横向剪切（Shell4 / Plate4 及共旋版）时一并设置。
+macro_rules! apply_ortho2d_with_shear {
+    ($el:expr, $ortho:expr, $api:expr, $id:expr) => {{
+        if let Some(spec) = ($ortho).as_ref() {
+            let (mat, angle, ts) = parse_ortho2d(spec, $api, $id)?;
+            $el = $el.with_orthotropic(mat, angle);
+            if let Some((g13, g23)) = ts {
+                $el = $el.with_transverse_shear(g13, g23);
+            }
+        }
+    }};
+}
+
+/// 创建期应用二维正交材料；不支持横向剪切的元素收到 `g13/g23` 时显式失败。
+macro_rules! apply_ortho2d_no_shear {
+    ($el:expr, $ortho:expr, $api:expr, $id:expr) => {{
+        if let Some(spec) = ($ortho).as_ref() {
+            let (mat, angle, ts) = parse_ortho2d(spec, $api, $id)?;
+            if ts.is_some() {
+                return Err(OpError::invalid_model(format!(
+                    "{}({}): transverse shear (g13/g23) is not supported on this element type",
+                    $api, $id
+                )));
+            }
+            $el = $el.with_orthotropic(mat, angle);
+        }
+    }};
+}
+
+/// 创建期应用三维正交材料（`localAngles` 先设，`matAxes` 存在时按 v1 优先级覆盖）。
+macro_rules! apply_ortho3d {
+    ($el:expr, $ortho:expr, $api:expr, $id:expr) => {{
+        if let Some(spec) = ($ortho).as_ref() {
+            let mat = spec.to_material();
+            if let Some([a, b, c]) = spec.local_angles {
+                $el = $el.with_local_angles(a, b, c);
+            }
+            $el = match spec.mat_axes {
+                Some(axes) => $el.with_orthotropic_axes(mat, axes),
+                None => $el.with_orthotropic(mat),
+            };
+            let _ = ($api, $id);
+        }
+    }};
+}
 
 /// 模型程序里的一个 op 失败。
 #[derive(Debug, Clone)]
@@ -206,6 +400,17 @@ struct AddTrussArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AddTrussBimodularArgs {
+    id: u32,
+    n1: u32,
+    n2: u32,
+    e_tension: f64,
+    e_compression: f64,
+    a: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct AddFrame2DArgs {
     id: u32,
     n1: u32,
@@ -251,6 +456,14 @@ struct AddFrame3DArgs {
     as_y: Option<f64>,
     #[serde(default)]
     as_z: Option<f64>,
+    /// 正交解耦剪切模量（v1 `ElementSpec` 的 `gY/gZ/gTorsion`）。三者同给，或只给
+    /// `gTorsion`（等价于 `setElementShearModulus`）。
+    #[serde(default)]
+    g_y: Option<f64>,
+    #[serde(default)]
+    g_z: Option<f64>,
+    #[serde(default)]
+    g_torsion: Option<f64>,
     #[serde(default)]
     iyz: Option<f64>,
     #[serde(default)]
@@ -325,6 +538,8 @@ struct AddShell3Args {
     e: f64,
     nu: f64,
     thickness: f64,
+    #[serde(default)]
+    ortho: Option<Ortho2dSpec>,
 }
 
 #[derive(Deserialize)]
@@ -338,6 +553,8 @@ struct AddSurfaceArgs {
     density: f64,
     #[serde(default)]
     pressure: Option<f64>,
+    #[serde(default)]
+    ortho: Option<Ortho2dSpec>,
 }
 
 #[derive(Deserialize)]
@@ -349,6 +566,8 @@ struct AddSurfaceNoPressureArgs {
     nu: f64,
     thickness: f64,
     density: f64,
+    #[serde(default)]
+    ortho: Option<Ortho2dSpec>,
 }
 
 #[derive(Deserialize)]
@@ -368,6 +587,8 @@ struct AddTensionMembraneArgs {
     prestrain_y: Option<f64>,
     #[serde(default, rename = "prestrainXY")]
     prestrain_xy: Option<f64>,
+    #[serde(default)]
+    ortho: Option<Ortho2dSpec>,
 }
 
 #[derive(Deserialize)]
@@ -378,6 +599,8 @@ struct AddSolidArgs {
     e: f64,
     nu: f64,
     density: f64,
+    #[serde(default)]
+    ortho: Option<Ortho3dSpec>,
 }
 
 #[derive(Deserialize)]
@@ -406,6 +629,72 @@ struct AddLinkArgs {
     k4: f64,
     k5: f64,
     k6: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetFrame3DOrthoShearArgs {
+    id: u32,
+    g_y: f64,
+    g_z: f64,
+    g_torsion: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetElementShearModulusArgs {
+    id: u32,
+    g: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetElementOrthotropic2DArgs {
+    id: u32,
+    e1: f64,
+    e2: f64,
+    nu12: f64,
+    g12: f64,
+    mat_angle_rad: f64,
+    #[serde(default)]
+    e3: Option<f64>,
+    #[serde(default)]
+    nu13: Option<f64>,
+    #[serde(default)]
+    nu23: Option<f64>,
+    #[serde(default)]
+    alpha1: Option<f64>,
+    #[serde(default)]
+    alpha2: Option<f64>,
+    #[serde(default)]
+    g13: Option<f64>,
+    #[serde(default)]
+    g23: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetElementOrthotropic3DArgs {
+    id: u32,
+    e1: f64,
+    e2: f64,
+    e3: f64,
+    nu12: f64,
+    nu23: f64,
+    nu13: f64,
+    g12: f64,
+    g23: f64,
+    g13: f64,
+    #[serde(default)]
+    local_angles: Option<Vec<f64>>,
+    #[serde(default)]
+    mat_axes: Option<Vec<f64>>,
+    #[serde(default)]
+    alpha1: Option<f64>,
+    #[serde(default)]
+    alpha2: Option<f64>,
+    #[serde(default)]
+    alpha3: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -633,6 +922,27 @@ pub fn apply_model_op(m: &mut ModelState, op: &str, args: &Value) -> Result<(), 
                 .map_err(|e| OpError::invalid_model(format!("addTruss({}): {e}", a.id)))?;
             m.add_element(Box::new(el), "truss", "global", "addTruss")?;
         }
+        "addTrussBimodular" => {
+            let a: AddTrussBimodularArgs = parse_args(op, args)?;
+            if !a.a.is_finite() || a.a <= 0.0 {
+                return Err(OpError::invalid_model(format!(
+                    "addTrussBimodular({}): area A must be positive and finite, got {}",
+                    a.id, a.a
+                )));
+            }
+            let mat = BimodularElastic1D::try_new(a.e_tension, a.e_compression)
+                .map_err(|e| OpError::invalid_model(format!("addTrussBimodular({}): {e}", a.id)))?;
+            let ndim = m.model.ndf.min(m.model.dim());
+            let el = TrussPlastic::new(a.id, [a.n1, a.n2], a.a, Box::new(mat), ndim);
+            el.validate()
+                .map_err(|e| OpError::invalid_model(format!("addTrussBimodular({}): {e}", a.id)))?;
+            m.add_element(
+                Box::new(el),
+                "truss-bimodular",
+                "global",
+                "addTrussBimodular",
+            )?;
+        }
         "addFrame2D" => {
             let a: AddFrame2DArgs = parse_args(op, args)?;
             let mut el = Frame2D::new(a.id, [a.n1, a.n2], a.e, a.a, a.i).with_releases(
@@ -695,6 +1005,19 @@ pub fn apply_model_op(m: &mut ModelState, op: &str, args: &Value) -> Result<(), 
             }
             if let Some(rho) = a.density {
                 el = el.with_density(rho);
+            }
+            // 与 v1 `ElementSpec` 的 frame3d gY/gZ/gTorsion 同一规则：
+            // 三者同给 → 正交解耦剪切；只给 gTorsion → 独立剪切模量覆盖。
+            match (a.g_y, a.g_z, a.g_torsion) {
+                (Some(gy), Some(gz), Some(gt)) => el = el.with_ortho_shear(gy, gz, gt),
+                (None, None, Some(gt)) => el = el.with_shear_modulus(gt),
+                (None, None, None) => {}
+                _ => {
+                    return Err(OpError::invalid_model(format!(
+                        "addFrame3D({}): specify gY, gZ and gTorsion together, or gTorsion alone",
+                        a.id
+                    )))
+                }
             }
             if let Some(v) = a.iyz {
                 el = el.with_iyz(v);
@@ -777,7 +1100,20 @@ pub fn apply_model_op(m: &mut ModelState, op: &str, args: &Value) -> Result<(), 
                 ));
             }
             let nu = a.nu.unwrap_or(0.3);
-            let el = Frame3DCorotational::new(a.id, [a.n1, a.n2], a.e, nu, a.a, a.iy, a.iz, a.j);
+            let mut el =
+                Frame3DCorotational::new(a.id, [a.n1, a.n2], a.e, nu, a.a, a.iy, a.iz, a.j);
+            // wasm 的 `addFrame3DCorotational` 没有 gY/gZ/gTorsion 参数；但独立的
+            // gTorsion 与 `setElementShearModulus` 同义、内核支持。其它组合显式拒绝。
+            match (a.g_y, a.g_z, a.g_torsion) {
+                (None, None, None) => {}
+                (None, None, Some(gt)) => el = el.with_shear_modulus(gt),
+                _ => {
+                    return Err(OpError::unsupported(
+                        "addFrame3DCorotational: only gTorsion alone is supported at creation \
+                         (use setElementShearModulus); ortho shear (gY/gZ) is Frame3D-only",
+                    ))
+                }
+            }
             m.add_element(
                 Box::new(el),
                 "frame3d-corotational",
@@ -834,7 +1170,8 @@ pub fn apply_model_op(m: &mut ModelState, op: &str, args: &Value) -> Result<(), 
         "addShell3" => {
             let a: AddShell3Args = parse_args(op, args)?;
             let n: [u32; 3] = nodes("addShell3", &a.nodes)?;
-            let el = Shell3::new(a.id, n, a.e, a.nu, a.thickness);
+            let mut el = Shell3::new(a.id, n, a.e, a.nu, a.thickness);
+            apply_ortho2d_no_shear!(el, a.ortho, "addShell3", a.id);
             m.add_element(Box::new(el), "shell3", "global", "addShell3")?;
         }
         "addShell4" => {
@@ -844,6 +1181,7 @@ pub fn apply_model_op(m: &mut ModelState, op: &str, args: &Value) -> Result<(), 
             if let Some(q) = a.pressure {
                 el = el.with_pressure(q);
             }
+            apply_ortho2d_with_shear!(el, a.ortho, "addShell4", a.id);
             m.add_element(Box::new(el), "shell4", "global", "addShell4")?;
         }
         "addShell4Corotational" => {
@@ -854,6 +1192,7 @@ pub fn apply_model_op(m: &mut ModelState, op: &str, args: &Value) -> Result<(), 
             if let Some(q) = a.pressure {
                 el = el.with_pressure(q);
             }
+            apply_ortho2d_with_shear!(el, a.ortho, "addShell4Corotational", a.id);
             m.add_element(
                 Box::new(el),
                 "shell4-corotational",
@@ -868,12 +1207,14 @@ pub fn apply_model_op(m: &mut ModelState, op: &str, args: &Value) -> Result<(), 
             if let Some(q) = a.pressure {
                 el = el.with_pressure(q);
             }
+            apply_ortho2d_with_shear!(el, a.ortho, "addPlate4", a.id);
             m.add_element(Box::new(el), "plate4", "global", "addPlate4")?;
         }
         "addMembrane4" => {
             let a: AddSurfaceNoPressureArgs = parse_args(op, args)?;
             let n: [u32; 4] = nodes("addMembrane4", &a.nodes)?;
-            let el = Membrane4::new(a.id, n, a.e, a.nu, a.thickness).with_density(a.density);
+            let mut el = Membrane4::new(a.id, n, a.e, a.nu, a.thickness).with_density(a.density);
+            apply_ortho2d_no_shear!(el, a.ortho, "addMembrane4", a.id);
             m.add_element(Box::new(el), "membrane4", "global", "addMembrane4")?;
         }
         "addPlate3" => {
@@ -883,12 +1224,14 @@ pub fn apply_model_op(m: &mut ModelState, op: &str, args: &Value) -> Result<(), 
             if let Some(q) = a.pressure {
                 el = el.with_pressure(q);
             }
+            apply_ortho2d_no_shear!(el, a.ortho, "addPlate3", a.id);
             m.add_element(Box::new(el), "plate3", "global", "addPlate3")?;
         }
         "addMembrane3" => {
             let a: AddSurfaceNoPressureArgs = parse_args(op, args)?;
             let n: [u32; 3] = nodes("addMembrane3", &a.nodes)?;
-            let el = Membrane3::new(a.id, n, a.e, a.nu, a.thickness).with_density(a.density);
+            let mut el = Membrane3::new(a.id, n, a.e, a.nu, a.thickness).with_density(a.density);
+            apply_ortho2d_no_shear!(el, a.ortho, "addMembrane3", a.id);
             m.add_element(Box::new(el), "membrane3", "global", "addMembrane3")?;
         }
         "addPlate4Corotational" => {
@@ -899,6 +1242,7 @@ pub fn apply_model_op(m: &mut ModelState, op: &str, args: &Value) -> Result<(), 
             if let Some(q) = a.pressure {
                 el = el.with_pressure(q);
             }
+            apply_ortho2d_with_shear!(el, a.ortho, "addPlate4Corotational", a.id);
             m.add_element(
                 Box::new(el),
                 "plate4-corotational",
@@ -909,8 +1253,9 @@ pub fn apply_model_op(m: &mut ModelState, op: &str, args: &Value) -> Result<(), 
         "addMembrane4Corotational" => {
             let a: AddSurfaceNoPressureArgs = parse_args(op, args)?;
             let n: [u32; 4] = nodes("addMembrane4Corotational", &a.nodes)?;
-            let el =
+            let mut el =
                 Membrane4Corotational::new(a.id, n, a.e, a.nu, a.thickness).with_density(a.density);
+            apply_ortho2d_no_shear!(el, a.ortho, "addMembrane4Corotational", a.id);
             m.add_element(
                 Box::new(el),
                 "membrane4-corotational",
@@ -926,6 +1271,7 @@ pub fn apply_model_op(m: &mut ModelState, op: &str, args: &Value) -> Result<(), 
             if let Some(q) = a.pressure {
                 el = el.with_pressure(q);
             }
+            apply_ortho2d_no_shear!(el, a.ortho, "addPlate3Corotational", a.id);
             m.add_element(
                 Box::new(el),
                 "plate3-corotational",
@@ -936,8 +1282,9 @@ pub fn apply_model_op(m: &mut ModelState, op: &str, args: &Value) -> Result<(), 
         "addMembrane3Corotational" => {
             let a: AddSurfaceNoPressureArgs = parse_args(op, args)?;
             let n: [u32; 3] = nodes("addMembrane3Corotational", &a.nodes)?;
-            let el =
+            let mut el =
                 Membrane3Corotational::new(a.id, n, a.e, a.nu, a.thickness).with_density(a.density);
+            apply_ortho2d_no_shear!(el, a.ortho, "addMembrane3Corotational", a.id);
             m.add_element(
                 Box::new(el),
                 "membrane3-corotational",
@@ -958,6 +1305,7 @@ pub fn apply_model_op(m: &mut ModelState, op: &str, args: &Value) -> Result<(), 
             if let Some(q) = a.pressure {
                 el = el.with_pressure(q);
             }
+            apply_ortho2d_no_shear!(el, a.ortho, "addTensionMembrane4", a.id);
             m.add_element(
                 Box::new(el),
                 "tension-membrane4",
@@ -968,19 +1316,22 @@ pub fn apply_model_op(m: &mut ModelState, op: &str, args: &Value) -> Result<(), 
         "addHex8" => {
             let a: AddSolidArgs = parse_args(op, args)?;
             let n: [u32; 8] = nodes("addHex8", &a.nodes)?;
-            let el = Hex8::new(a.id, n, a.e, a.nu).with_density(a.density);
+            let mut el = Hex8::new(a.id, n, a.e, a.nu).with_density(a.density);
+            apply_ortho3d!(el, a.ortho, "addHex8", a.id);
             m.add_element(Box::new(el), "hex8", "global", "addHex8")?;
         }
         "addTet4" => {
             let a: AddSolidArgs = parse_args(op, args)?;
             let n: [u32; 4] = nodes("addTet4", &a.nodes)?;
-            let el = Tet4::new(a.id, n, a.e, a.nu).with_density(a.density);
+            let mut el = Tet4::new(a.id, n, a.e, a.nu).with_density(a.density);
+            apply_ortho3d!(el, a.ortho, "addTet4", a.id);
             m.add_element(Box::new(el), "tet4", "global", "addTet4")?;
         }
         "addHex8TL" => {
             let a: AddSolidArgs = parse_args(op, args)?;
             let n: [u32; 8] = nodes("addHex8TL", &a.nodes)?;
-            let el = Hex8TL::new(a.id, n, a.e, a.nu).with_density(a.density);
+            let mut el = Hex8TL::new(a.id, n, a.e, a.nu).with_density(a.density);
+            apply_ortho3d!(el, a.ortho, "addHex8TL", a.id);
             m.add_element(Box::new(el), "hex8-tl", "global", "addHex8TL")?;
         }
         "addHex8J2" => {
@@ -1119,6 +1470,73 @@ pub fn apply_model_op(m: &mut ModelState, op: &str, args: &Value) -> Result<(), 
             let a: SetFacePressureArgs = parse_args(op, args)?;
             m.model
                 .set_element_face_pressure(a.id, a.face as usize, a.q)
+                .map_err(|e| OpError::invalid_model(format!("{op}({}): {e}", a.id)))?;
+        }
+        "setFrame3DOrthoShear" => {
+            let a: SetFrame3DOrthoShearArgs = parse_args(op, args)?;
+            let el = find_element_mut(m, a.id, op)?;
+            el.set_frame_ortho_shear(a.g_y, a.g_z, a.g_torsion)
+                .map_err(|e| OpError::invalid_model(format!("{op}({}): {e}", a.id)))?;
+        }
+        "setElementShearModulus" => {
+            let a: SetElementShearModulusArgs = parse_args(op, args)?;
+            let el = find_element_mut(m, a.id, op)?;
+            el.set_shear_modulus(a.g)
+                .map_err(|e| OpError::invalid_model(format!("{op}({}): {e}", a.id)))?;
+        }
+        "setElementOrthotropic2D" => {
+            let a: SetElementOrthotropic2DArgs = parse_args(op, args)?;
+            // 与 wasm `setElementOrthotropic2D` 相同：成组校验先于单元定位。
+            let (mat, ts) = build_ortho2d(
+                op, a.id, a.e1, a.e2, a.nu12, a.g12, a.e3, a.nu13, a.nu23, a.alpha1, a.alpha2,
+                a.g13, a.g23,
+            )?;
+            let el = find_element_mut(m, a.id, op)?;
+            el.set_orthotropic_2d(mat, a.mat_angle_rad, ts)
+                .map_err(|e| OpError::invalid_model(format!("{op}({}): {e}", a.id)))?;
+        }
+        "setElementOrthotropic3D" => {
+            let a: SetElementOrthotropic3DArgs = parse_args(op, args)?;
+            // 长度校验与 wasm 同序：先于单元定位；错误的 localAngles/matAxes 长度是
+            // 参数语义错误（INVALID_MODEL），不是未知字段。
+            let local_angles = match &a.local_angles {
+                Some(v) => {
+                    if v.len() != 3 {
+                        return Err(OpError::invalid_model(format!(
+                            "{op}({}): localAngles must have length 3, got {}",
+                            a.id,
+                            v.len()
+                        )));
+                    }
+                    Some([v[0], v[1], v[2]])
+                }
+                None => None,
+            };
+            let mat_axes = match &a.mat_axes {
+                Some(v) => {
+                    if v.len() != 9 {
+                        return Err(OpError::invalid_model(format!(
+                            "{op}({}): matAxes must have length 9, got {}",
+                            a.id,
+                            v.len()
+                        )));
+                    }
+                    Some([[v[0], v[1], v[2]], [v[3], v[4], v[5]], [v[6], v[7], v[8]]])
+                }
+                None => None,
+            };
+            let mut mat = Orthotropic3D::new(
+                a.e1, a.e2, a.e3, a.nu12, a.nu23, a.nu13, a.g12, a.g23, a.g13,
+            );
+            if a.alpha1.is_some() || a.alpha2.is_some() || a.alpha3.is_some() {
+                mat = mat.with_thermal(
+                    a.alpha1.unwrap_or(0.0),
+                    a.alpha2.unwrap_or(0.0),
+                    a.alpha3.unwrap_or(0.0),
+                );
+            }
+            let el = find_element_mut(m, a.id, op)?;
+            el.set_orthotropic_3d(mat, local_angles, mat_axes)
                 .map_err(|e| OpError::invalid_model(format!("{op}({}): {e}", a.id)))?;
         }
         "fixNode" => {

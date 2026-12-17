@@ -121,6 +121,11 @@ pub const FEATURES: &[&str] = &[
     "frame3d.iyz",
     "frame3d.shear-areas",
     "frame3d.density",
+    // 正交各向异性 / 解耦剪切（Stage 1–5）
+    "orthotropic-2d",
+    "orthotropic-3d",
+    "frame3d.ortho-shear",
+    "frame3d.shear-modulus",
     "shell4.pressure",
     "shell4.membrane-load",
     "shell4.density",
@@ -144,6 +149,7 @@ pub const FEATURES: &[&str] = &[
     // 内核额外单元（不在 Bio 的 22 类词表里；见 `capabilities.elements`）
     "kernel-element.truss",
     "kernel-element.frame2d",
+    "kernel-element.truss-bimodular",
     // 派生查询
     "query.solid-stresses",
     "query.tension-membrane",

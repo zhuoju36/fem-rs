@@ -73,6 +73,26 @@ fn solve(session: &mut Session, model_id: &str, analysis: &str, options: Option<
     resp
 }
 
+/// 新建模型并 extend 一批 op，断言 extend 失败且定位到 `expect_op`；返回错误帧。
+fn extend_error(ndf: usize, ops: Vec<Value>, expect_op: &str) -> Value {
+    let mut session = Session::new();
+    let (ready, _) = session.handle_line(&hello().to_string());
+    assert_eq!(ready["type"], "ready");
+    let (resp, _) =
+        session.handle_line(&json!({"type":"model.begin","ndf":ndf,"id":"b"}).to_string());
+    assert_eq!(resp["type"], "model", "{resp}");
+    let model_id = resp["modelId"].as_str().unwrap().to_string();
+    let (resp, _) = session.handle_line(
+        &json!({"type":"model.extend","modelId":model_id,"index":0,"ops":ops}).to_string(),
+    );
+    assert_eq!(
+        resp["type"], "error",
+        "expected failure at {expect_op}: {resp}"
+    );
+    assert_eq!(resp["op"], expect_op, "{resp}");
+    resp
+}
+
 fn column_length(open: &Value, name: &str) -> usize {
     open["columns"]
         .as_array()
@@ -1100,23 +1120,23 @@ fn all_22_bio_element_ops_and_kernel_extras_are_buildable() {
     ops.push(json!({"op":"addCable","args":{"id":105,"n1":1,"n2":2,"e":200e9,"a":0.01,"eps0":0.0,"density":0.0}}));
     ops.push(json!({"op":"addTruss","args":{"id":106,"n1":1,"n2":2,"e":200e9,"a":0.01}}));
     // 面单元
-    ops.push(json!({"op":"addShell3","args":{"id":201,"nodes":[1,2,3],"e":30e9,"nu":0.2,"thickness":0.2}}));
-    ops.push(json!({"op":"addShell4","args":{"id":202,"nodes":[1,2,3,4],"e":30e9,"nu":0.2,"thickness":0.2,"density":2500.0}}));
-    ops.push(json!({"op":"addShell4Corotational","args":{"id":203,"nodes":[1,2,3,4],"e":30e9,"nu":0.2,"thickness":0.2,"density":2500.0}}));
-    ops.push(json!({"op":"addPlate4","args":{"id":204,"nodes":[1,2,3,4],"e":30e9,"nu":0.2,"thickness":0.2,"density":2500.0}}));
-    ops.push(json!({"op":"addMembrane4","args":{"id":205,"nodes":[1,2,3,4],"e":30e9,"nu":0.2,"thickness":0.2,"density":2500.0}}));
-    ops.push(json!({"op":"addPlate3","args":{"id":206,"nodes":[1,2,3],"e":30e9,"nu":0.2,"thickness":0.2,"density":2500.0}}));
-    ops.push(json!({"op":"addMembrane3","args":{"id":207,"nodes":[1,2,3],"e":30e9,"nu":0.2,"thickness":0.2,"density":2500.0}}));
-    ops.push(json!({"op":"addPlate4Corotational","args":{"id":208,"nodes":[1,2,3,4],"e":30e9,"nu":0.2,"thickness":0.2,"density":2500.0}}));
-    ops.push(json!({"op":"addMembrane4Corotational","args":{"id":209,"nodes":[1,2,3,4],"e":30e9,"nu":0.2,"thickness":0.2,"density":2500.0}}));
-    ops.push(json!({"op":"addPlate3Corotational","args":{"id":210,"nodes":[1,2,3],"e":30e9,"nu":0.2,"thickness":0.2,"density":2500.0}}));
-    ops.push(json!({"op":"addMembrane3Corotational","args":{"id":211,"nodes":[1,2,3],"e":30e9,"nu":0.2,"thickness":0.2,"density":2500.0}}));
-    ops.push(json!({"op":"addTensionMembrane4","args":{"id":212,"nodes":[1,2,3,4],"e":30e9,"nu":0.2,"thickness":0.01,"density":0.0,"prestrainX":-0.001,"prestrainY":-0.001,"prestrainXY":0.0}}));
+    ops.push(json!({"op":"addShell3","args":{"id":201,"nodes":[1,2,3],"e":30e9,"nu":0.2,"thickness":0.2,"ortho":{"e1":30e9,"e2":30e9,"nu12":0.2,"g12":12.5e9}}}));
+    ops.push(json!({"op":"addShell4","args":{"id":202,"nodes":[1,2,3,4],"e":30e9,"nu":0.2,"thickness":0.2,"density":2500.0,"ortho":{"e1":30e9,"e2":30e9,"nu12":0.2,"g12":12.5e9}}}));
+    ops.push(json!({"op":"addShell4Corotational","args":{"id":203,"nodes":[1,2,3,4],"e":30e9,"nu":0.2,"thickness":0.2,"density":2500.0,"ortho":{"e1":30e9,"e2":30e9,"nu12":0.2,"g12":12.5e9}}}));
+    ops.push(json!({"op":"addPlate4","args":{"id":204,"nodes":[1,2,3,4],"e":30e9,"nu":0.2,"thickness":0.2,"density":2500.0,"ortho":{"e1":30e9,"e2":30e9,"nu12":0.2,"g12":12.5e9}}}));
+    ops.push(json!({"op":"addMembrane4","args":{"id":205,"nodes":[1,2,3,4],"e":30e9,"nu":0.2,"thickness":0.2,"density":2500.0,"ortho":{"e1":30e9,"e2":30e9,"nu12":0.2,"g12":12.5e9}}}));
+    ops.push(json!({"op":"addPlate3","args":{"id":206,"nodes":[1,2,3],"e":30e9,"nu":0.2,"thickness":0.2,"density":2500.0,"ortho":{"e1":30e9,"e2":30e9,"nu12":0.2,"g12":12.5e9}}}));
+    ops.push(json!({"op":"addMembrane3","args":{"id":207,"nodes":[1,2,3],"e":30e9,"nu":0.2,"thickness":0.2,"density":2500.0,"ortho":{"e1":30e9,"e2":30e9,"nu12":0.2,"g12":12.5e9}}}));
+    ops.push(json!({"op":"addPlate4Corotational","args":{"id":208,"nodes":[1,2,3,4],"e":30e9,"nu":0.2,"thickness":0.2,"density":2500.0,"ortho":{"e1":30e9,"e2":30e9,"nu12":0.2,"g12":12.5e9}}}));
+    ops.push(json!({"op":"addMembrane4Corotational","args":{"id":209,"nodes":[1,2,3,4],"e":30e9,"nu":0.2,"thickness":0.2,"density":2500.0,"ortho":{"e1":30e9,"e2":30e9,"nu12":0.2,"g12":12.5e9}}}));
+    ops.push(json!({"op":"addPlate3Corotational","args":{"id":210,"nodes":[1,2,3],"e":30e9,"nu":0.2,"thickness":0.2,"density":2500.0,"ortho":{"e1":30e9,"e2":30e9,"nu12":0.2,"g12":12.5e9}}}));
+    ops.push(json!({"op":"addMembrane3Corotational","args":{"id":211,"nodes":[1,2,3],"e":30e9,"nu":0.2,"thickness":0.2,"density":2500.0,"ortho":{"e1":30e9,"e2":30e9,"nu12":0.2,"g12":12.5e9}}}));
+    ops.push(json!({"op":"addTensionMembrane4","args":{"id":212,"nodes":[1,2,3,4],"e":30e9,"nu":0.2,"thickness":0.01,"density":0.0,"prestrainX":-0.001,"prestrainY":-0.001,"prestrainXY":0.0,"ortho":{"e1":30e9,"e2":30e9,"nu12":0.2,"g12":12.5e9}}}));
     // 实体
-    ops.push(json!({"op":"addHex8","args":{"id":301,"nodes":[1,2,3,4,5,6,7,8],"e":30e9,"nu":0.2,"density":2500.0}}));
-    ops.push(json!({"op":"addHex8TL","args":{"id":302,"nodes":[1,2,3,4,5,6,7,8],"e":30e9,"nu":0.2,"density":2500.0}}));
+    ops.push(json!({"op":"addHex8","args":{"id":301,"nodes":[1,2,3,4,5,6,7,8],"e":30e9,"nu":0.2,"density":2500.0,"ortho":{"e1":30e9,"e2":30e9,"e3":30e9,"nu12":0.2,"nu23":0.2,"nu13":0.2,"g12":12.5e9,"g23":12.5e9,"g13":12.5e9,"localAngles":[0.0,0.0,0.0]}}}));
+    ops.push(json!({"op":"addHex8TL","args":{"id":302,"nodes":[1,2,3,4,5,6,7,8],"e":30e9,"nu":0.2,"density":2500.0,"ortho":{"e1":30e9,"e2":30e9,"e3":30e9,"nu12":0.2,"nu23":0.2,"nu13":0.2,"g12":12.5e9,"g23":12.5e9,"g13":12.5e9,"matAxes":[[1.0,0.0,0.0],[0.0,1.0,0.0],[0.0,0.0,1.0]]}}}));
     ops.push(json!({"op":"addHex8J2","args":{"id":303,"nodes":[1,2,3,4,5,6,7,8],"e":30e9,"nu":0.2,"fy":100e6,"h":1e9,"density":0.0}}));
-    ops.push(json!({"op":"addTet4","args":{"id":304,"nodes":[1,2,3,5],"e":30e9,"nu":0.2,"density":2500.0}}));
+    ops.push(json!({"op":"addTet4","args":{"id":304,"nodes":[1,2,3,5],"e":30e9,"nu":0.2,"density":2500.0,"ortho":{"e1":30e9,"e2":30e9,"e3":30e9,"nu12":0.2,"nu23":0.2,"nu13":0.2,"g12":12.5e9,"g23":12.5e9,"g13":12.5e9}}}));
     ops.push(json!({"op":"addLink","args":{"id":305,"n1":1,"n2":8,"k1":1e6,"k2":1e6,"k3":1e6,"k4":1e6,"k5":1e6,"k6":1e6}}));
 
     // 全部 23 个内核单元 op（22 类 BiO 元素 + 内核额外的 truss）可构建、commit。
@@ -1890,6 +1910,11 @@ fn capabilities_cover_bio_analysis_and_result_features() {
         "query.solid-stresses",
         "query.tension-membrane",
         "staged",
+        "orthotropic-2d",
+        "orthotropic-3d",
+        "frame3d.ortho-shear",
+        "frame3d.shear-modulus",
+        "kernel-element.truss-bimodular",
     ] {
         assert!(features.iter().any(|f| f == tag), "missing feature {tag}");
     }
@@ -1953,4 +1978,475 @@ fn hex8_j2_nonlinear_stress_query_exposes_plasticity() {
     assert!(plastic.contains(&1), "{plastic:?}");
     let centroid_plastic = read_u32(&mut session, &q, "centroidPlastic");
     assert_eq!(centroid_plastic, vec![1]);
+}
+
+// ===========================================================================
+// 正交各向异性 / 双模量（Stage 1–5）
+// ===========================================================================
+
+/// 悬臂梁 op 集：`frame_op` 是 `addFrame3D`/`addFrame3DCorotational`，`extra` 是
+/// 紧随其后的 setter 等；最后固定节点 1、节点 2 加 y 向 -1000 N。
+fn cantilever_with(frame_op: Value, extra: Vec<Value>) -> Vec<Value> {
+    let mut ops = vec![
+        json!({"op":"addNode","args":{"id":1,"x":0.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":2,"x":3.0,"y":0.0,"z":0.0}}),
+        frame_op,
+    ];
+    ops.extend(extra);
+    ops.extend([
+        json!({"op":"fixNode","args":{"node":1,"comps":[0,1,2,3,4,5]}}),
+        json!({"op":"addLoad","args":{"node":2,"comp":1,"value":-1000.0}}),
+    ]);
+    ops
+}
+
+fn frame3d_basic() -> Value {
+    json!({"op":"addFrame3D","args":{"id":1,"n1":1,"n2":2,"e":210e9,"a":0.01,"iy":1e-4,"iz":2e-4,"j":1e-4,"nu":0.3}})
+}
+
+fn frame3d_corotational() -> Value {
+    json!({"op":"addFrame3DCorotational","args":{"id":1,"n1":1,"n2":2,"e":210e9,"a":0.01,"iy":1e-4,"iz":2e-4,"j":1e-4,"nu":0.3}})
+}
+
+fn cantilever_tip_y(frame_op: Value, extra: Vec<Value>) -> f64 {
+    let (mut session, model_id, _) =
+        build_model(6, None, "model", cantilever_with(frame_op, extra));
+    let open = solve(&mut session, &model_id, "linear", None);
+    assert_eq!(open["type"], "result.open", "{open}");
+    let disp = read_f64(&mut session, &open, "displacements");
+    disp[7]
+}
+
+#[test]
+fn frame3d_ortho_shear_creation_setter_and_shear_modulus_match() {
+    let g = 1.0e8;
+    let base = cantilever_tip_y(frame3d_basic(), vec![]);
+    // 创建期 gY/gZ/gTorsion（v1 ElementSpec 语义）。
+    let created = cantilever_tip_y(
+        json!({"op":"addFrame3D","args":{"id":1,"n1":1,"n2":2,"e":210e9,"a":0.01,"iy":1e-4,"iz":2e-4,"j":1e-4,"nu":0.3,"gY":g,"gZ":g,"gTorsion":g}}),
+        vec![],
+    );
+    // 独立 setter：与创建期逐个参数同义。
+    let setter = cantilever_tip_y(
+        frame3d_basic(),
+        vec![json!({"op":"setFrame3DOrthoShear","args":{"id":1,"gY":g,"gZ":g,"gTorsion":g}})],
+    );
+    assert!(close(created, setter, 1e-12), "{created} vs {setter}");
+    // 剪切模量降低（1e8 远小于默认 G≈80.8e9）→ 剪切变形显著增大。
+    assert!(
+        created.abs() > 2.0 * base.abs(),
+        "ortho shear should increase tip deflection: base={base}, ortho={created}"
+    );
+
+    // 只给 gTorsion 等价于 setElementShearModulus（v1 同一规则）。
+    let torsion_only = cantilever_tip_y(
+        json!({"op":"addFrame3D","args":{"id":1,"n1":1,"n2":2,"e":210e9,"a":0.01,"iy":1e-4,"iz":2e-4,"j":1e-4,"nu":0.3,"gTorsion":g}}),
+        vec![],
+    );
+    let shear_setter = cantilever_tip_y(
+        frame3d_basic(),
+        vec![json!({"op":"setElementShearModulus","args":{"id":1,"g":g}})],
+    );
+    assert!(
+        close(torsion_only, shear_setter, 1e-12),
+        "{torsion_only} vs {shear_setter}"
+    );
+
+    // 共旋梁：创建期只接受 gTorsion（等价于 setElementShearModulus）。
+    let co_torsion = cantilever_tip_y(
+        json!({"op":"addFrame3DCorotational","args":{"id":1,"n1":1,"n2":2,"e":210e9,"a":0.01,"iy":1e-4,"iz":2e-4,"j":1e-4,"nu":0.3,"gTorsion":g}}),
+        vec![],
+    );
+    let co_setter = cantilever_tip_y(
+        frame3d_corotational(),
+        vec![json!({"op":"setElementShearModulus","args":{"id":1,"g":g}})],
+    );
+    assert!(
+        close(co_torsion, co_setter, 1e-12),
+        "{co_torsion} vs {co_setter}"
+    );
+}
+
+#[test]
+fn frame3d_ortho_shear_invalid_groups_are_explicit() {
+    let base = vec![
+        json!({"op":"addNode","args":{"id":1,"x":0.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":2,"x":3.0,"y":0.0,"z":0.0}}),
+    ];
+    let mut ops = base.clone();
+    ops.push(json!({"op":"addFrame3D","args":{"id":1,"n1":1,"n2":2,"e":210e9,"a":0.01,"iy":1e-4,"iz":2e-4,"j":1e-4,"nu":0.3,"gY":1e8}}));
+    let err = extend_error(6, ops, "addFrame3D");
+    assert_eq!(err["code"], "invalid_model", "{err}");
+
+    let mut ops = base.clone();
+    ops.push(json!({"op":"addFrame3D","args":{"id":1,"n1":1,"n2":2,"e":210e9,"a":0.01,"iy":1e-4,"iz":2e-4,"j":1e-4,"nu":0.3,"gY":1e8,"gZ":1e8}}));
+    let err = extend_error(6, ops, "addFrame3D");
+    assert_eq!(err["code"], "invalid_model", "{err}");
+
+    // 共旋单元创建期不支持 gY/gZ（只有 gTorsion；否则用 setElementShearModulus）。
+    let mut ops = base;
+    ops.push(json!({"op":"addFrame3DCorotational","args":{"id":1,"n1":1,"n2":2,"e":210e9,"a":0.01,"iy":1e-4,"iz":2e-4,"j":1e-4,"nu":0.3,"gY":1e8,"gZ":1e8,"gTorsion":1e8}}));
+    let err = extend_error(6, ops, "addFrame3DCorotational");
+    assert_eq!(err["code"], "unsupported_feature", "{err}");
+}
+
+fn shell4_nodes() -> Vec<Value> {
+    vec![
+        json!({"op":"addNode","args":{"id":1,"x":0.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":2,"x":2.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":3,"x":2.0,"y":2.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":4,"x":0.0,"y":2.0,"z":0.0}}),
+    ]
+}
+
+fn shell4_pressure_ops(ortho: Option<Value>, extra: Vec<Value>) -> Vec<Value> {
+    let mut ops = shell4_nodes();
+    let mut add = json!({"op":"addShell4","args":{"id":1,"nodes":[1,2,3,4],"e":30e9,"nu":0.2,"thickness":0.2,"density":2500.0,"pressure":-1000.0}});
+    if let Some(o) = ortho {
+        add["args"]["ortho"] = o;
+    }
+    ops.push(add);
+    ops.extend(extra);
+    ops.extend([
+        json!({"op":"fixNode","args":{"node":1,"comps":[0,1,2,3,4,5]}}),
+        json!({"op":"fixNode","args":{"node":4,"comps":[0,1,2,3,4,5]}}),
+    ]);
+    ops
+}
+
+fn shell4_tip_w(ortho: Option<Value>, extra: Vec<Value>) -> Vec<f64> {
+    let (mut session, model_id, _) =
+        build_model(6, None, "model", shell4_pressure_ops(ortho, extra));
+    let open = solve(&mut session, &model_id, "linear", None);
+    assert_eq!(open["type"], "result.open", "{open}");
+    read_f64(&mut session, &open, "displacements")
+}
+
+#[test]
+fn shell4_orthotropic_2d_creation_and_setter_match_isotropic() {
+    let e = 30e9;
+    let nu = 0.2;
+    let g = e / (2.0 * (1.0 + nu));
+    let base = shell4_tip_w(None, vec![]);
+    let ortho = json!({
+        "e1": e, "e2": e, "nu12": nu, "g12": g,
+        "e3": e, "nu13": nu, "nu23": nu,
+        "alpha1": 1.2e-5, "g13": g, "g23": g,
+    });
+    // 创建期 `ortho`（v1 ElementSpec 语义；matAngle 缺省 0）。
+    let created = shell4_tip_w(Some(ortho), vec![]);
+    // 独立 setter：wasm 扁平参数（含面外、横向剪切、alpha 只给一个）。
+    let setter = shell4_tip_w(
+        None,
+        vec![json!({"op":"setElementOrthotropic2D","args":{
+            "id":1,"e1":e,"e2":e,"nu12":nu,"g12":g,"matAngleRad":0.0,
+            "e3":e,"nu13":nu,"nu23":nu,"alpha1":1.2e-5,"g13":g,"g23":g
+        }})],
+    );
+    for (a, b) in base.iter().zip(created.iter()) {
+        assert!(close(*a, *b, 1e-9), "creation vs isotropic: {a} vs {b}");
+    }
+    for (a, b) in base.iter().zip(setter.iter()) {
+        assert!(close(*a, *b, 1e-9), "setter vs isotropic: {a} vs {b}");
+    }
+    // 横向剪切模量（壳的唯一独立参数）降低 → 挠度增大。
+    let soft = json!({
+        "e1": e, "e2": e, "nu12": nu, "g12": g,
+        "g13": 1.0e8, "g23": 1.0e8,
+    });
+    let soft_created = shell4_tip_w(Some(soft), vec![]);
+    let soft_setter = shell4_tip_w(
+        None,
+        vec![json!({"op":"setElementOrthotropic2D","args":{
+            "id":1,"e1":e,"e2":e,"nu12":nu,"g12":g,"matAngleRad":0.0,"g13":1.0e8,"g23":1.0e8
+        }})],
+    );
+    let base_w = base[8];
+    assert!(
+        soft_created[8].abs() > 1.5 * base_w.abs(),
+        "soft transverse shear should increase deflection: base={base_w}, soft={}",
+        soft_created[8]
+    );
+    for (a, b) in soft_created.iter().zip(soft_setter.iter()) {
+        assert!(close(*a, *b, 1e-9), "{a} vs {b}");
+    }
+}
+
+fn fixed_cube_ops(hex_op: Value, extra: Vec<Value>) -> Vec<Value> {
+    let mut ops = cube_nodes();
+    ops.push(hex_op);
+    ops.extend(extra);
+    ops.extend([
+        json!({"op":"fixNode","args":{"node":1,"comps":[0,1,2]}}),
+        json!({"op":"fixNode","args":{"node":2,"comps":[0,1,2]}}),
+        json!({"op":"fixNode","args":{"node":3,"comps":[0,1,2]}}),
+        json!({"op":"fixNode","args":{"node":4,"comps":[0,1,2]}}),
+        json!({"op":"setHex8FacePressure","args":{"id":1,"face":2,"q":1e6}}),
+    ]);
+    ops
+}
+
+fn fixed_cube_disp(hex_op: Value, extra: Vec<Value>) -> Vec<f64> {
+    let (mut session, model_id, _) = build_model(6, None, "model", fixed_cube_ops(hex_op, extra));
+    let open = solve(&mut session, &model_id, "linear", None);
+    assert_eq!(open["type"], "result.open", "{open}");
+    read_f64(&mut session, &open, "displacements")
+}
+
+fn hex8_basic() -> Value {
+    json!({"op":"addHex8","args":{"id":1,"nodes":[1,2,3,4,5,6,7,8],"e":30e9,"nu":0.2,"density":0.0}})
+}
+
+#[test]
+fn hex8_orthotropic_3d_creation_and_setter_match_isotropic() {
+    let e = 30e9;
+    let nu = 0.2;
+    let g = e / (2.0 * (1.0 + nu));
+    let base = fixed_cube_disp(hex8_basic(), vec![]);
+    let base_ortho = json!({
+        "e1": e, "e2": e, "e3": e,
+        "nu12": nu, "nu23": nu, "nu13": nu,
+        "g12": g, "g23": g, "g13": g,
+    });
+    // 创建期 ortho（localAngles [0,0,0]）。
+    let mut created_ortho = base_ortho.clone();
+    created_ortho["localAngles"] = json!([0.0, 0.0, 0.0]);
+    let created = fixed_cube_disp(
+        json!({"op":"addHex8","args":{"id":1,"nodes":[1,2,3,4,5,6,7,8],"e":30e9,"nu":0.2,"density":0.0,"ortho":created_ortho}}),
+        vec![],
+    );
+    // 创建期 ortho（matAxes 嵌套 3×3 单位阵；localAngles 同时给也接受，matAxes 优先）。
+    let mut axes_ortho = base_ortho.clone();
+    axes_ortho["matAxes"] = json!([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+    axes_ortho["localAngles"] = json!([0.0, 0.0, 0.0]);
+    let axes = fixed_cube_disp(
+        json!({"op":"addHex8","args":{"id":1,"nodes":[1,2,3,4,5,6,7,8],"e":30e9,"nu":0.2,"density":0.0,"ortho":axes_ortho}}),
+        vec![],
+    );
+    // 独立 setter：localAngles 长度 3、alpha 可选（只给 alpha1）。
+    let setter = fixed_cube_disp(
+        hex8_basic(),
+        vec![json!({"op":"setElementOrthotropic3D","args":{
+            "id":1,"e1":e,"e2":e,"e3":e,"nu12":nu,"nu23":nu,"nu13":nu,
+            "g12":g,"g23":g,"g13":g,"localAngles":[0.0,0.0,0.0],"alpha1":1.2e-5
+        }})],
+    );
+    // 独立 setter：matAxes 扁平 9 个数。
+    let setter_axes = fixed_cube_disp(
+        hex8_basic(),
+        vec![json!({"op":"setElementOrthotropic3D","args":{
+            "id":1,"e1":e,"e2":e,"e3":e,"nu12":nu,"nu23":nu,"nu13":nu,
+            "g12":g,"g23":g,"g13":g,"matAxes":[1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0]
+        }})],
+    );
+    for (label, disp) in [
+        ("creation localAngles", &created),
+        ("creation matAxes", &axes),
+        ("setter localAngles", &setter),
+        ("setter matAxes", &setter_axes),
+    ] {
+        for (a, b) in base.iter().zip(disp.iter()) {
+            assert!(close(*a, *b, 1e-9), "{label}: {a} vs {b}");
+        }
+    }
+}
+
+#[test]
+fn orthotropic_argument_errors_are_explicit() {
+    let shell = shell4_nodes();
+    let hex = cube_nodes();
+    let frame = vec![
+        json!({"op":"addNode","args":{"id":1,"x":0.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":2,"x":3.0,"y":0.0,"z":0.0}}),
+    ];
+    let e = 30e9;
+    let nu = 0.2;
+    let g = e / (2.0 * (1.0 + nu));
+    let ortho_basic = json!({"e1": e, "e2": e, "nu12": nu, "g12": g});
+    let ortho3d_basic = json!({
+        "e1": e, "e2": e, "e3": e, "nu12": nu, "nu23": nu, "nu13": nu,
+        "g12": g, "g23": g, "g13": g
+    });
+
+    // 2D 创建期：e3/nu13/nu23 必须成组；g13/g23 必须成对。
+    let mut ops = shell.clone();
+    let mut o = ortho_basic.clone();
+    o["e3"] = json!(e);
+    ops.push(json!({"op":"addShell4","args":{"id":1,"nodes":[1,2,3,4],"e":e,"nu":nu,"thickness":0.2,"density":0.0,"ortho":o}}));
+    let err = extend_error(6, ops, "addShell4");
+    assert_eq!(err["code"], "invalid_model", "{err}");
+
+    let mut ops = shell.clone();
+    let mut o = ortho_basic.clone();
+    o["g13"] = json!(g);
+    ops.push(json!({"op":"addShell4","args":{"id":1,"nodes":[1,2,3,4],"e":e,"nu":nu,"thickness":0.2,"density":0.0,"ortho":o}}));
+    let err = extend_error(6, ops, "addShell4");
+    assert_eq!(err["code"], "invalid_model", "{err}");
+
+    // 不支持横向剪切的类型收到 g13/g23 → 显式失败（不是静默忽略）。
+    let mut ops = shell.clone();
+    let mut o = ortho_basic.clone();
+    o["g13"] = json!(g);
+    o["g23"] = json!(g);
+    ops.push(json!({"op":"addMembrane4","args":{"id":1,"nodes":[1,2,3,4],"e":e,"nu":nu,"thickness":0.2,"density":0.0,"ortho":o}}));
+    let err = extend_error(6, ops, "addMembrane4");
+    assert_eq!(err["code"], "invalid_model", "{err}");
+
+    // ortho 对象内未知字段（严格拒绝）。
+    let mut ops = shell.clone();
+    let mut o = ortho_basic.clone();
+    o["foo"] = json!(1);
+    ops.push(json!({"op":"addShell4","args":{"id":1,"nodes":[1,2,3,4],"e":e,"nu":nu,"thickness":0.2,"density":0.0,"ortho":o}}));
+    let err = extend_error(6, ops, "addShell4");
+    assert_eq!(err["code"], "invalid_op_args", "{err}");
+
+    // 2D setter：成组校验（e3 只给一个 / g13 只给一个）与未知字段。
+    let base_shell = || {
+        let mut ops = shell.clone();
+        ops.push(json!({"op":"addShell4","args":{"id":1,"nodes":[1,2,3,4],"e":e,"nu":nu,"thickness":0.2,"density":0.0}}));
+        ops
+    };
+    for (extra, expected_code) in [
+        (
+            json!({"id":1,"e1":e,"e2":e,"nu12":nu,"g12":g,"matAngleRad":0.0,"e3":e}),
+            "invalid_model",
+        ),
+        (
+            json!({"id":1,"e1":e,"e2":e,"nu12":nu,"g12":g,"matAngleRad":0.0,"g13":g}),
+            "invalid_model",
+        ),
+        (
+            json!({"id":1,"e1":e,"e2":e,"nu12":nu,"g12":g,"matAngleRad":0.0,"bogus":1}),
+            "invalid_op_args",
+        ),
+    ] {
+        let mut ops = base_shell();
+        ops.push(json!({"op":"setElementOrthotropic2D","args":extra}));
+        let err = extend_error(6, ops, "setElementOrthotropic2D");
+        assert_eq!(err["code"], expected_code, "{err}");
+    }
+    // 2D setter 用在三维实体上 → 显式 NOT_IMPLEMENTED（映射为 invalid_model）。
+    let mut ops = hex.clone();
+    ops.push(hex8_basic());
+    ops.push(json!({"op":"setElementOrthotropic2D","args":{"id":1,"e1":e,"e2":e,"nu12":nu,"g12":g,"matAngleRad":0.0}}));
+    let err = extend_error(6, ops, "setElementOrthotropic2D");
+    assert_eq!(err["code"], "invalid_model", "{err}");
+    assert!(
+        err["message"].as_str().unwrap().contains("not implemented"),
+        "{err}"
+    );
+
+    // 3D setter：localAngles 长度 3、matAxes 长度 9。
+    let base_hex = || {
+        let mut ops = hex.clone();
+        ops.push(hex8_basic());
+        ops
+    };
+    for (extra, expected_code) in [
+        (
+            json!({"id":1,"e1":e,"e2":e,"e3":e,"nu12":nu,"nu23":nu,"nu13":nu,"g12":g,"g23":g,"g13":g,"localAngles":[0.0,0.0]}),
+            "invalid_model",
+        ),
+        (
+            json!({"id":1,"e1":e,"e2":e,"e3":e,"nu12":nu,"nu23":nu,"nu13":nu,"g12":g,"g23":g,"g13":g,"matAxes":[1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0]}),
+            "invalid_model",
+        ),
+        (
+            json!({"id":1,"e1":e,"e2":e,"e3":e,"nu12":nu,"nu23":nu,"nu13":nu,"g12":g,"g23":g,"g13":g,"bogus":1}),
+            "invalid_op_args",
+        ),
+    ] {
+        let mut ops = base_hex();
+        ops.push(json!({"op":"setElementOrthotropic3D","args":extra}));
+        let err = extend_error(6, ops, "setElementOrthotropic3D");
+        assert_eq!(err["code"], expected_code, "{err}");
+    }
+    // 3D setter 用在壳上 → invalid_model。
+    let mut ops = base_shell();
+    ops.push(json!({"op":"setElementOrthotropic3D","args":{"id":1,"e1":e,"e2":e,"e3":e,"nu12":nu,"nu23":nu,"nu13":nu,"g12":g,"g23":g,"g13":g}}));
+    let err = extend_error(6, ops, "setElementOrthotropic3D");
+    assert_eq!(err["code"], "invalid_model", "{err}");
+
+    // frame3d 专用 setter 用在壳上 → invalid_model。
+    let mut ops = base_shell();
+    ops.push(json!({"op":"setFrame3DOrthoShear","args":{"id":1,"gY":g,"gZ":g,"gTorsion":g}}));
+    let err = extend_error(6, ops, "setFrame3DOrthoShear");
+    assert_eq!(err["code"], "invalid_model", "{err}");
+
+    let mut ops = base_shell();
+    ops.push(json!({"op":"setElementShearModulus","args":{"id":1,"g":g}}));
+    let err = extend_error(6, ops, "setElementShearModulus");
+    assert_eq!(err["code"], "invalid_model", "{err}");
+
+    // setter 未知字段。
+    let base_frame = || {
+        let mut ops = frame.clone();
+        ops.push(frame3d_basic());
+        ops
+    };
+    let mut ops = base_frame();
+    ops.push(
+        json!({"op":"setFrame3DOrthoShear","args":{"id":1,"gY":g,"gZ":g,"gTorsion":g,"bogus":1}}),
+    );
+    let err = extend_error(6, ops, "setFrame3DOrthoShear");
+    assert_eq!(err["code"], "invalid_op_args", "{err}");
+
+    // addTrussBimodular 校验：模量/面积非法显式失败。
+    let truss_nodes = || {
+        vec![
+            json!({"op":"addNode","args":{"id":1,"x":0.0,"y":0.0,"z":0.0}}),
+            json!({"op":"addNode","args":{"id":2,"x":5.0,"y":0.0,"z":0.0}}),
+        ]
+    };
+    for args in [
+        json!({"id":1,"n1":1,"n2":2,"eTension":0.0,"eCompression":200e9,"a":0.01}),
+        json!({"id":1,"n1":1,"n2":2,"eTension":200e9,"eCompression":-1.0,"a":0.01}),
+        json!({"id":1,"n1":1,"n2":2,"eTension":200e9,"eCompression":100e9,"a":0.0}),
+    ] {
+        let mut ops = truss_nodes();
+        ops.push(json!({"op":"addTrussBimodular","args":args}));
+        let err = extend_error(1, ops, "addTrussBimodular");
+        assert_eq!(err["code"], "invalid_model", "{err}");
+    }
+    // hex8-j2 不支持 ortho 字段（未知字段显式拒绝）。
+    let mut ops = hex;
+    ops.push(json!({"op":"addHex8J2","args":{"id":1,"nodes":[1,2,3,4,5,6,7,8],"e":30e9,"nu":0.2,"fy":1e8,"ortho":ortho3d_basic}}));
+    let err = extend_error(6, ops, "addHex8J2");
+    assert_eq!(err["code"], "invalid_op_args", "{err}");
+}
+
+#[test]
+fn truss_bimodular_uses_tension_and_compression_moduli() {
+    let ops_with_load = |load: f64| {
+        vec![
+            json!({"op":"addNode","args":{"id":1,"x":0.0,"y":0.0,"z":0.0}}),
+            json!({"op":"addNode","args":{"id":2,"x":5.0,"y":0.0,"z":0.0}}),
+            json!({"op":"addTrussBimodular","args":{"id":1,"n1":1,"n2":2,"eTension":200e9,"eCompression":100e9,"a":0.01}}),
+            json!({"op":"fixNode","args":{"node":1,"comps":[0]}}),
+            json!({"op":"addLoad","args":{"node":2,"comp":0,"value":load}}),
+        ]
+    };
+    let run = |load: f64| -> Vec<f64> {
+        let (mut session, model_id, _) = build_model(1, None, "model", ops_with_load(load));
+        let open = solve(
+            &mut session,
+            &model_id,
+            "nonlinear",
+            Some(json!({"loadSteps": 2, "maxIter": 30, "tol": 1e-8})),
+        );
+        assert_eq!(open["type"], "result.open", "{open}");
+        assert_eq!(open["meta"]["elementTypes"], json!(["truss-bimodular"]));
+        read_f64(&mut session, &open, "displacements")
+    };
+    // 受拉（ε>0）用 eTension=200e9：u = FL/(EA) = 2.5e-6。
+    let tension = run(1000.0);
+    let expected_tension = 1000.0 * 5.0 / (200e9 * 0.01);
+    assert!(close(tension[1], expected_tension, 1e-9), "{tension:?}");
+    // 受压（ε<0）用 eCompression=100e9：u = -5e-6。
+    let compression = run(-1000.0);
+    let expected_compression = -1000.0 * 5.0 / (100e9 * 0.01);
+    assert!(
+        close(compression[1], expected_compression, 1e-9),
+        "{compression:?}"
+    );
 }
