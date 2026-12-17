@@ -91,6 +91,15 @@ jobs:
           echo "$OUT" | grep -q '"type":"pong"'
           echo "$OUT" | grep -q '"type":"result"'
           echo "$OUT" | grep -q '"type":"bye"'
+          # v2 是客户端先发 hello；单独冒烟，避免回归只在 v1 路径上被验证。
+          V2=$(printf '%s\n' \
+            '{"type":"hello","protocolVersion":2,"client":"release-smoke"}' \
+            '{"type":"shutdown","id":"v2-shutdown"}' \
+            | "$BIN" --sidecar-v2)
+          echo "$V2"
+          echo "$V2" | grep -q '"type":"ready"'
+          echo "$V2" | grep -q '"protocolVersion":2'
+          echo "$V2" | grep -q '"type":"bye"'
 
       - name: Package archive & SHA-256 checksum
         shell: bash
@@ -99,6 +108,8 @@ jobs:
           ARCHIVE="femrs-native-${{ matrix.asset_label }}.${{ matrix.archive_ext }}"
           mkdir -p "$STAGE" dist
 
+          BIN="target/${{ matrix.target }}/release/femrs${{ matrix.bin_ext }}"
+          KERNEL_VERSION="$("$BIN" --version | awk '{print $2}')"
           cp "target/${{ matrix.target }}/release/femrs${{ matrix.bin_ext }}" "$STAGE/"
           cp LICENSE "$STAGE/"
           cat > "$STAGE/VERSION.json" <<EOF
@@ -110,6 +121,8 @@ jobs:
             "target": "${{ matrix.target }}",
             "platform": "${{ matrix.platform }}",
             "arch": "${{ matrix.arch }}",
+            "kernelVersion": "$KERNEL_VERSION",
+            "protocolVersions": [1, 2],
             "builtAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           }
           EOF
