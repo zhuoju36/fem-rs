@@ -150,9 +150,11 @@ pub const FEATURES: &[&str] = &[
     "kernel-element.truss",
     "kernel-element.frame2d",
     "kernel-element.truss-bimodular",
+    "kernel-element.catenary-cable",
     // 派生查询
     "query.solid-stresses",
     "query.tension-membrane",
+    "query.catenary",
 ];
 
 /// 能力握手负载。

@@ -2450,3 +2450,49 @@ fn truss_bimodular_uses_tension_and_compression_moduli() {
         "{compression:?}"
     );
 }
+
+#[test]
+fn catenary_cable_solves_and_queries_via_sidecar_v2() {
+    let e: f64 = 2.0e11;
+    let a: f64 = 1.0e-3;
+    let q_load: f64 = 1_000.0;
+    let l_s_total: f64 = 102.0;
+    let h_true: f64 = 120_000.0;
+    let v_true: f64 = 0.5 * q_load * l_s_total;
+    let l_span = (2.0 * h_true / q_load) * (v_true / h_true).asinh() + h_true * l_s_total / (e * a);
+    let sag_true = (h_true / q_load) * ((v_true / h_true).hypot(1.0) - 1.0)
+        + q_load * l_s_total * l_s_total / (8.0 * e * a);
+
+    let ops = vec![
+        json!({"op":"addNode","args":{"id":1,"x":0.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":2,"x":0.5 * l_span,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":3,"x":l_span,"y":0.0,"z":0.0}}),
+        json!({"op":"fixNode","args":{"node":1,"comps":[0,1]}}),
+        json!({"op":"fixNode","args":{"node":3,"comps":[0,1]}}),
+        json!({"op":"addCatenaryCable","args":{"id":1,"n1":1,"n2":2,"e":e,"a":a,"unstressedLength":0.5 * l_s_total,"density":7850.0,"wx":0.0,"wy":-q_load,"wz":0.0}}),
+        json!({"op":"addCatenaryCableFromStrain","args":{"id":2,"n1":2,"n2":3,"e":e,"a":a,"eps0":l_s_total / l_span - 1.0}}),
+        json!({"op":"setCatenaryDistributedLoad","args":{"id":2,"wx":0.0,"wy":-q_load,"wz":0.0,"proportional":true}}),
+    ];
+    let (mut session, model_id, _) = build_model(2, Some(2), "model", ops);
+    let open = solve(
+        &mut session,
+        &model_id,
+        "nonlinear",
+        Some(json!({"loadSteps": 10, "maxIter": 60, "tol": 1e-11})),
+    );
+    assert_eq!(open["type"], "result.open", "{open}");
+    let disp = read_f64(&mut session, &open, "displacements");
+    assert!(close(-disp[3], sag_true, 1e-9), "disp={disp:?}");
+
+    let result_id = open["resultId"].as_str().unwrap();
+    let (q, _) = session.handle_line(
+        &json!({"type":"query","id":"q-cat","modelId":model_id,"fromResultId":result_id,"kind":"catenary"}).to_string(),
+    );
+    assert_eq!(q["type"], "result.open", "{q}");
+    assert_eq!(q["analysis"], "query.catenary");
+    let ids = read_u32(&mut session, &q, "elementIds");
+    assert_eq!(ids, vec![1, 2]);
+    let min_tension = read_f64(&mut session, &q, "minTension");
+    assert!(close(min_tension[0], h_true, 1e-9));
+    assert!(close(min_tension[1], h_true, 1e-9));
+}

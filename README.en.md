@@ -137,6 +137,12 @@ Current workspace automated test baseline: `cargo test --workspace` **737 passed
 * **Element Support**: 1D (`Frame3D` decoupled `G_y / G_z / G_torsion`, `Frame3DCorotational`, `TrussPlastic` bimodular), 2D (`Quad4` / `Tri3` / `Shell4` MITC4 with decoupled `(G13, G23)` & full `D16/D26` bending-twist coupling / `Shell3` / `Plate*` / `Membrane*` / `TensionMembrane4` + corotational shells/plates/membranes), and 3D (`Hex8` / `Tet4` / `Hex8TL` + rotated local stress recovery).
 * **JS/TS & Sidecar Bindings**: `fem-wasm` exposes `addTrussBimodular`, `setFrame3DOrthoShear`, `setElementShearModulus`, `setElementOrthotropic2D`, `setElementOrthotropic3D`; `femrs --sidecar` NDJSON accepts `ortho`, `gY`/`gZ`/`gTorsion`, `quad4`/`tri3`/`hex8`/`tet4` specs.
 
+### 4c. Elastic Catenary Cable Element (`CatenaryCable`, ADR-0001)
+
+* **Element Formulation**: 2D/3D exact elastic catenary cable element ([`docs/adr/0001-catenary-cable-element.md`](./docs/adr/0001-catenary-cable-element.md)) supporting global proportional distributed loads (`distributed_load`) and constant dead loads (`dead_load`) along unstressed arc length `L_s`, local damped-Newton compatibility solving, analytical flexibility inversion consistent tangent `K_t = J⁻¹`, zero-load straight taut/slack degeneration, and curve sampling (`sample_points`).
+* **Verification**: Matches Irvine closed-form elastic catenary horizontal tension & midspan sag (`< 1e-10`), 3D central-difference tangent check (`< 1e-7`), monotonic convergence of 4/16/64 straight `Cable` segments toward a single `CatenaryCable` (`< 1e-3`), and global equilibrium `ΣR + ΣF + ΣW = 0`.
+* **JS/TS & Sidecar Bindings**: `fem-wasm` exposes `addCatenaryCable`, `addCatenaryCableFromStrain`, `setCatenaryDistributedLoad`, `catenaryResults`, and `sampleCatenaryPoints`; `femrs --sidecar` protocol v2 exposes matching ops and `query(kind="catenary")`.
+
 ### 5. Modal, Buckling & Transient Dynamics (Newmark-β)
 
 | Benchmark | Analytical / Reference Solution | Measured Result / Error | Notes |

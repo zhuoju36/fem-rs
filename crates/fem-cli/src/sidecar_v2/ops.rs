@@ -15,6 +15,7 @@
 
 use fem_core::analysis::Loads;
 use fem_core::element::cable::Cable;
+use fem_core::element::catenary::CatenaryCable;
 use fem_core::element::continuum::{Hex8, Tet4};
 use fem_core::element::frame2d::{Frame2D, Releases2D};
 use fem_core::element::frame3d::{Frame3D, Releases3D, SHEAR_FACTOR_RECT};
@@ -528,6 +529,55 @@ struct AddCableArgs {
     eps0: Option<f64>,
     #[serde(default)]
     density: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AddCatenaryCableArgs {
+    id: u32,
+    n1: u32,
+    n2: u32,
+    e: f64,
+    a: f64,
+    unstressed_length: f64,
+    #[serde(default)]
+    density: Option<f64>,
+    #[serde(default)]
+    wx: Option<f64>,
+    #[serde(default)]
+    wy: Option<f64>,
+    #[serde(default)]
+    wz: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AddCatenaryCableFromStrainArgs {
+    id: u32,
+    n1: u32,
+    n2: u32,
+    e: f64,
+    a: f64,
+    eps0: f64,
+    #[serde(default)]
+    density: Option<f64>,
+    #[serde(default)]
+    wx: Option<f64>,
+    #[serde(default)]
+    wy: Option<f64>,
+    #[serde(default)]
+    wz: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetCatenaryDistributedLoadArgs {
+    id: u32,
+    wx: f64,
+    wy: f64,
+    wz: f64,
+    #[serde(default)]
+    proportional: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -1167,6 +1217,63 @@ pub fn apply_model_op(m: &mut ModelState, op: &str, args: &Value) -> Result<(), 
                 .map_err(|e| OpError::invalid_model(format!("addCable({}): {e}", a.id)))?;
             m.add_element(Box::new(el), "cable", "global", "addCable")?;
         }
+        "addCatenaryCable" => {
+            let a: AddCatenaryCableArgs = parse_args(op, args)?;
+            let ndim = m.model.ndf.min(m.model.dim());
+            let mut el =
+                CatenaryCable::new(a.id, [a.n1, a.n2], a.e, a.a, a.unstressed_length, ndim)
+                    .with_distributed_load([
+                        a.wx.unwrap_or(0.0),
+                        a.wy.unwrap_or(0.0),
+                        a.wz.unwrap_or(0.0),
+                    ]);
+            if let Some(rho) = a.density {
+                el = el.with_density(rho);
+            }
+            el.validate()
+                .map_err(|e| OpError::invalid_model(format!("addCatenaryCable({}): {e}", a.id)))?;
+            m.add_element(Box::new(el), "catenary-cable", "global", "addCatenaryCable")?;
+        }
+        "addCatenaryCableFromStrain" => {
+            let a: AddCatenaryCableFromStrainArgs = parse_args(op, args)?;
+            let ndim = m.model.ndf.min(m.model.dim());
+            let p1 = m.model.node_pos(a.n1).map_err(|e| {
+                OpError::invalid_model(format!("addCatenaryCableFromStrain({}): {e}", a.id))
+            })?;
+            let p2 = m.model.node_pos(a.n2).map_err(|e| {
+                OpError::invalid_model(format!("addCatenaryCableFromStrain({}): {e}", a.id))
+            })?;
+            let coords = [m.model.node(p1).xyz, m.model.node(p2).xyz];
+            let mut el = CatenaryCable::from_initial_strain(
+                a.id,
+                [a.n1, a.n2],
+                a.e,
+                a.a,
+                a.eps0,
+                ndim,
+                coords,
+            )
+            .map_err(|e| {
+                OpError::invalid_model(format!("addCatenaryCableFromStrain({}): {e}", a.id))
+            })?
+            .with_distributed_load([
+                a.wx.unwrap_or(0.0),
+                a.wy.unwrap_or(0.0),
+                a.wz.unwrap_or(0.0),
+            ]);
+            if let Some(rho) = a.density {
+                el = el.with_density(rho);
+            }
+            el.validate().map_err(|e| {
+                OpError::invalid_model(format!("addCatenaryCableFromStrain({}): {e}", a.id))
+            })?;
+            m.add_element(
+                Box::new(el),
+                "catenary-cable",
+                "global",
+                "addCatenaryCableFromStrain",
+            )?;
+        }
         "addShell3" => {
             let a: AddShell3Args = parse_args(op, args)?;
             let n: [u32; 3] = nodes("addShell3", &a.nodes)?;
@@ -1434,6 +1541,18 @@ pub fn apply_model_op(m: &mut ModelState, op: &str, args: &Value) -> Result<(), 
             el.set_initial_strain(a.eps0).map_err(|e| {
                 OpError::invalid_model(format!("setElementInitialStrain({}): {e}", a.id))
             })?;
+        }
+        "setCatenaryDistributedLoad" => {
+            let a: SetCatenaryDistributedLoadArgs = parse_args(op, args)?;
+            m.model
+                .set_catenary_distributed_load(
+                    a.id,
+                    [a.wx, a.wy, a.wz],
+                    a.proportional.unwrap_or(true),
+                )
+                .map_err(|e| {
+                    OpError::invalid_model(format!("setCatenaryDistributedLoad({}): {e}", a.id))
+                })?;
         }
         "setElementInitialStrain2D" => {
             let a: SetInitialStrain2DArgs = parse_args(op, args)?;

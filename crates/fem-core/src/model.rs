@@ -592,6 +592,21 @@ impl Model {
         Ok(())
     }
 
+    /// **ADR-0001 入口门禁**：弹性悬链线索（`CatenaryCable`）v1 只接入**非线性静力**。
+    pub(crate) fn ensure_no_catenary_cable(&self, analysis: &str) -> Result<()> {
+        for el in &self.elements {
+            if el.is_catenary_cable() {
+                return Err(crate::error::FemError::NotImplementedOwned(format!(
+                    "{analysis} 暂不支持弹性悬链线索单元 CatenaryCable（单元 {}）：\
+                     悬链线的均布荷载–垂度几何非线性协调只在非线性静力（solve_static_nonlinear* / \
+                     wasm solveNonlinear）上追踪。请改用非线性静力，或改用直线 Cable 单元",
+                    el.id()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// **P4-B 入口门禁**：张拉膜（`tension_membrane4`）只接入**非线性静力**。
     ///
     /// 只拉判据 / 预张力释放都是**状态相关**的：线性静力把它按 `u = 0` 线性化、

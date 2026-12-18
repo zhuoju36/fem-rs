@@ -1001,9 +1001,18 @@ pub fn query(
                 .map_err(kernel_error)?;
             Ok(tension_membrane_result(&results))
         }
+        "catenary" => {
+            let results = model_state
+                .model
+                .catenary_results(&disp)
+                .map_err(kernel_error)?;
+            Ok(catenary_result(&results))
+        }
         other => Err(SolveError::new(
             "invalid_query",
-            format!("unknown query kind '{other}'; expected solid-stresses|tension-membrane"),
+            format!(
+                "unknown query kind '{other}'; expected solid-stresses|tension-membrane|catenary"
+            ),
         )),
     }
 }
@@ -1149,5 +1158,38 @@ fn tension_membrane_result(
         .f64("principalMin", pmin)
         .f64("area", area)
         .u32("slack", slack);
+    out
+}
+
+fn catenary_result(results: &[fem_core::element::catenary::CatenaryElementResult]) -> BuiltResult {
+    use fem_core::element::catenary::CatenaryState;
+    let mut out = BuiltResult::new("query.catenary");
+    let mut ids = Vec::with_capacity(results.len());
+    let mut end_force_1 = Vec::with_capacity(results.len() * 3);
+    let mut end_force_2 = Vec::with_capacity(results.len() * 3);
+    let mut tension_1 = Vec::with_capacity(results.len());
+    let mut tension_2 = Vec::with_capacity(results.len());
+    let mut min_tension = Vec::with_capacity(results.len());
+    let mut slack = Vec::with_capacity(results.len());
+    for item in results {
+        let r = &item.response;
+        ids.push(item.element);
+        end_force_1.extend_from_slice(&r.end_force_1);
+        end_force_2.extend_from_slice(&r.end_force_2);
+        tension_1.push(r.tension_1);
+        tension_2.push(r.tension_2);
+        min_tension.push(r.min_tension);
+        slack.push(u32::from(r.state == CatenaryState::Slack));
+    }
+    let count = results.len();
+    out.u32("elementIds", ids)
+        .f64("endForce1", end_force_1)
+        .f64("endForce2", end_force_2)
+        .f64("tension1", tension_1)
+        .f64("tension2", tension_2)
+        .f64("minTension", min_tension)
+        .u32("slack", slack);
+    out.shape("endForce1", vec![count, 3]);
+    out.shape("endForce2", vec![count, 3]);
     out
 }

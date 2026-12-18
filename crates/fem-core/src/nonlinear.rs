@@ -716,6 +716,9 @@ fn solve_static_nonlinear_impl(
         for &(d, v) in &prescribed {
             u[d] = v;
         }
+        for el in &model.elements {
+            el.set_load_factor(1.0);
+        }
         let _ = assemble_trial(model, &u, &free, &free_of, &rotation)?;
         for el in &model.elements {
             el.commit();
@@ -801,10 +804,14 @@ fn solve_static_nonlinear_impl(
     // λ = 0 初始构型的负主元数作为"是否增加"的基线（正常结构为 0）。
     // 注意：这里只做一次额外的装配+分解，且随即 revert，不影响后续加载路径。
     let initial_negative_pivots = {
+        for el in &model.elements {
+            el.set_load_factor(0.0);
+        }
         let sys = assemble_trial(model, &u, &free, &free_of, &rotation)?;
         let c = tangent_negative_pivots(&sys.k, nf).unwrap_or(0);
         for el in &model.elements {
             el.revert();
+            el.set_load_factor(1.0);
         }
         c
     };
@@ -820,6 +827,9 @@ fn solve_static_nonlinear_impl(
 
     while applied < 1.0 - 1e-12 {
         let target = (applied + dlam).min(1.0);
+        for el in &model.elements {
+            el.set_load_factor(target);
+        }
         let u_saved = u.clone();
         // 指定位移按同一条 λ 路径加载：
         // * 旧入口（u_start = None）：`u[d] = λ·v`（λ=0 未变形，路径连续）；
@@ -1018,11 +1028,17 @@ fn solve_static_nonlinear_impl(
             };
             // 死循环保护：dlam 下溢后 target 不再前进，会无限空转
             if dlam < 1e-14 {
+                for el in &model.elements {
+                    el.set_load_factor(1.0);
+                }
                 return Err(FemError::Invalid(format!(
                     "非线性分析不收敛：载荷因子 {applied:.6} 处增量步长已下溢（{dlam:.2e}）。{hint}"
                 )));
             }
             if cutbacks > opts.max_cutbacks {
+                for el in &model.elements {
+                    el.set_load_factor(1.0);
+                }
                 return Err(FemError::Invalid(format!(
                     "非线性分析不收敛：载荷因子 {applied:.4} 处连续折半 {} 次仍未收敛。{hint}",
                     opts.max_cutbacks

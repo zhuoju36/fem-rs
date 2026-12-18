@@ -1583,6 +1583,8 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
     model.ensure_no_material_solid("线性静力")?;
     // P4-B：张拉膜只接入非线性静力（只拉状态与预张力释放没有线性语义）。
     model.ensure_no_tension_membrane("线性静力")?;
+    // ADR-0001：弹性悬链线索 v1 只接入非线性静力。
+    model.ensure_no_catenary_cable("线性静力")?;
     // 端部释放的**机构限制**：两端同名平动/扭转释放已在单元建模期拒绝；
     // 这里再查全局机构（某节点自由度被全部相邻单元释放且无支座/弹簧 ⇒ 该方向
     // 无任何刚度来源）。混合释放（Conflict）是正常铰接节点，**不**报错。

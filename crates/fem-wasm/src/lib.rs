@@ -797,6 +797,56 @@ impl FemModel {
         Ok(out)
     }
 
+    /// 恢复模型中所有**弹性悬链线索单元**（`CatenaryCable`）的端力、张力与松弛状态。
+    ///
+    /// 返回对象数组（按单元添加顺序）：
+    /// `{ element, endForce1, endForce2, tension1, tension2, minTension, slack }`
+    #[wasm_bindgen(js_name = catenaryResults)]
+    pub fn catenary_results(&self, disp: &[f64]) -> Result<js_sys::Array, wasm_bindgen::JsError> {
+        use fem_core::element::catenary::CatenaryState;
+        let results = self.inner.catenary_results(disp).map_err(to_js_error)?;
+        let out = js_sys::Array::new();
+        for item in &results {
+            let r = &item.response;
+            let obj = js_sys::Object::new();
+            let f1 = Float64Array::from(&r.end_force_1[..]);
+            let f2 = Float64Array::from(&r.end_force_2[..]);
+            js_set(&obj, "element", &JsValue::from_f64(item.element as f64))?;
+            js_set(&obj, "endForce1", &f1.into())?;
+            js_set(&obj, "endForce2", &f2.into())?;
+            js_set(&obj, "tension1", &JsValue::from_f64(r.tension_1))?;
+            js_set(&obj, "tension2", &JsValue::from_f64(r.tension_2))?;
+            js_set(&obj, "minTension", &JsValue::from_f64(r.min_tension))?;
+            js_set(
+                &obj,
+                "slack",
+                &JsValue::from_bool(r.state == CatenaryState::Slack),
+            )?;
+            out.push(&obj);
+        }
+        Ok(out)
+    }
+
+    /// 沿指定 `CatenaryCable` 单元的无应力弧长等距采样 `nPoints` 个空间坐标点
+    /// （返回扁平 `Float64Array` `[x0, y0, z0, x1, y1, z1, ...]`，用于绘制真实悬链线垂度）。
+    #[wasm_bindgen(js_name = sampleCatenaryPoints)]
+    pub fn sample_catenary_points(
+        &self,
+        id: u32,
+        disp: &[f64],
+        n_points: usize,
+    ) -> Result<Float64Array, wasm_bindgen::JsError> {
+        let pts = self
+            .inner
+            .sample_catenary_points(id, disp, n_points)
+            .map_err(to_js_error)?;
+        let mut flat = Vec::with_capacity(pts.len() * 3);
+        for p in pts {
+            flat.extend_from_slice(&p);
+        }
+        Ok(Float64Array::from(&flat[..]))
+    }
+
     /// 添加**共旋 MITC4 壳单元**（几何非线性：大位移、大转动、小应变）。
     ///
     /// 参数与 [`Self::add_shell4`] **同口径**：`id, nodes, e, nu, thickness,
@@ -1700,6 +1750,87 @@ impl FemModel {
         // 早失败：非法 ndim / 非正 E、A / 非有限 eps0 在添加时就报错
         el.validate().map_err(to_js_error)?;
         self.inner.add_element(Box::new(el)).map_err(to_js_error)
+    }
+
+    /// 添加**带分布荷载的二维/三维弹性悬链线索单元**（`CatenaryCable`，ADR-0001）。
+    ///
+    /// * `unstressedLength` —— 索的无应力原长 `L_s > 0`（m）；
+    /// * `density` —— 材料密度 kg/m³（可选，默认 0）；
+    /// * `wx, wy, wz` —— 沿无应力弧长的比例均布荷载分量（N/m，可选，默认 0）。
+    ///
+    /// 只接入非线性静力（`solveNonlinear` / `solveNonlinearFrom`）；其余分析入口显式报 `NOT_IMPLEMENTED`。
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen(js_name = addCatenaryCable)]
+    pub fn add_catenary_cable(
+        &mut self,
+        id: u32,
+        n1: u32,
+        n2: u32,
+        e: f64,
+        a: f64,
+        unstressed_length: f64,
+        density: Option<f64>,
+        wx: Option<f64>,
+        wy: Option<f64>,
+        wz: Option<f64>,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        use fem_core::element::catenary::CatenaryCable;
+        let ndim = self.inner.ndf.min(self.inner.dim());
+        let mut el = CatenaryCable::new(id, [n1, n2], e, a, unstressed_length, ndim)
+            .with_distributed_load([wx.unwrap_or(0.0), wy.unwrap_or(0.0), wz.unwrap_or(0.0)]);
+        if let Some(rho) = density {
+            el = el.with_density(rho);
+        }
+        el.validate().map_err(to_js_error)?;
+        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+    }
+
+    /// 由参考坐标几何弦长与均匀初应变 `eps0` 构造弹性悬链线索单元（`L_s = L₀·(1 + eps0)`）。
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen(js_name = addCatenaryCableFromStrain)]
+    pub fn add_catenary_cable_from_strain(
+        &mut self,
+        id: u32,
+        n1: u32,
+        n2: u32,
+        e: f64,
+        a: f64,
+        eps0: f64,
+        density: Option<f64>,
+        wx: Option<f64>,
+        wy: Option<f64>,
+        wz: Option<f64>,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        use fem_core::element::catenary::CatenaryCable;
+        let ndim = self.inner.ndf.min(self.inner.dim());
+        let p1 = self.inner.node_pos(n1).map_err(to_js_error)?;
+        let p2 = self.inner.node_pos(n2).map_err(to_js_error)?;
+        let coords = [self.inner.node(p1).xyz, self.inner.node(p2).xyz];
+        let mut el = CatenaryCable::from_initial_strain(id, [n1, n2], e, a, eps0, ndim, coords)
+            .map_err(to_js_error)?
+            .with_distributed_load([wx.unwrap_or(0.0), wy.unwrap_or(0.0), wz.unwrap_or(0.0)]);
+        if let Some(rho) = density {
+            el = el.with_density(rho);
+        }
+        el.validate().map_err(to_js_error)?;
+        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+    }
+
+    /// 设置或覆盖 `CatenaryCable` 单元的全局均布荷载 `[wx, wy, wz]`（N/m）。
+    ///
+    /// `proportional = true`（缺省）为随 `λ` 缩放的比例荷载；`false` 为恒定死荷载（如自重）。
+    #[wasm_bindgen(js_name = setCatenaryDistributedLoad)]
+    pub fn set_catenary_distributed_load(
+        &mut self,
+        id: u32,
+        wx: f64,
+        wy: f64,
+        wz: f64,
+        proportional: Option<bool>,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        self.inner
+            .set_catenary_distributed_load(id, [wx, wy, wz], proportional.unwrap_or(true))
+            .map_err(to_js_error)
     }
 
     /// **几何非线性静力分析**（Newton–Raphson + 载荷增量 + 自动折半）。

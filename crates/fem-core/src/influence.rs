@@ -349,6 +349,7 @@ pub fn solve_influence_lines_with_stats(
     // P5.2b：材料非线性实体（hex8_j2）需要 Newton + 塑性状态机；影响线是**线性**
     // 静力（叠加原理），屈服后叠加不再成立 —— 显式拒绝，不静默按线弹性算。
     model.ensure_no_material_solid("影响线（线性静力）")?;
+    model.ensure_no_catenary_cable("影响线（线性静力）")?;
     validate_path(model, &request.path, request.comp)?;
     check_finite(request.sign, &[])?;
     let resolved = resolve_responses(model, &request.responses)?;
@@ -403,6 +404,7 @@ pub fn solve_moving_envelope_with_stats(
     crate::analysis::ensure_no_node_axes(model)?;
     // P5.2b：同影响线 —— 材料非线性实体不在线性叠加路径上。
     model.ensure_no_material_solid("移动荷载包络（线性静力）")?;
+    model.ensure_no_catenary_cable("移动荷载包络（线性静力）")?;
     validate_path(model, &request.path, request.comp)?;
     if request.convoy.is_empty() {
         return Err(FemError::Invalid(

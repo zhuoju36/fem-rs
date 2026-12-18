@@ -778,4 +778,74 @@ mod wasm_coverage_tests {
             .unwrap_err();
         assert!(format!("{err_eg:?}").contains("INVALID_MODEL"));
     }
+
+    #[test]
+    fn catenary_cable_wasm_api_solves_and_samples() {
+        use fem_core::nonlinear::{solve_static_nonlinear, NonlinearOptions};
+
+        let e: f64 = 2.0e11;
+        let a: f64 = 1.0e-3;
+        let q: f64 = 1_000.0;
+        let l_s_total: f64 = 102.0;
+        let h_true: f64 = 120_000.0;
+        let v: f64 = 0.5 * q * l_s_total;
+        let l_span = (2.0 * h_true / q) * (v / h_true).asinh() + h_true * l_s_total / (e * a);
+        let sag_true = (h_true / q) * ((v / h_true).hypot(1.0) - 1.0)
+            + q * l_s_total * l_s_total / (8.0 * e * a);
+
+        let mut m = FemModel::new(2);
+        m.add_node(1, 0.0, 0.0, 0.0).unwrap();
+        m.add_node(2, 0.5 * l_span, 0.0, 0.0).unwrap();
+        m.add_node(3, l_span, 0.0, 0.0).unwrap();
+        m.fix_node(1, &[0, 1]).unwrap();
+        m.fix_node(3, &[0, 1]).unwrap();
+        m.add_catenary_cable(
+            1,
+            1,
+            2,
+            e,
+            a,
+            0.5 * l_s_total,
+            Some(7850.0),
+            Some(0.0),
+            Some(-q),
+            None,
+        )
+        .unwrap();
+        m.add_catenary_cable_from_strain(
+            2,
+            2,
+            3,
+            e,
+            a,
+            l_s_total / l_span - 1.0,
+            Some(7850.0),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        m.set_catenary_distributed_load(2, 0.0, -q, 0.0, Some(true))
+            .unwrap();
+
+        let opts = NonlinearOptions {
+            load_steps: 10,
+            max_iter: 50,
+            tol: 1e-11,
+            energy_tol: 1e-12,
+            max_cutbacks: 8,
+        };
+        let res = solve_static_nonlinear(&m.inner, &m.loads, &opts).unwrap();
+        assert!(res.converged);
+        let mid_uy = res.displacements[3];
+        assert!((-mid_uy - sag_true).abs() / sag_true < 1e-9);
+        let cats = m.inner.catenary_results(&res.displacements).unwrap();
+        assert_eq!(cats.len(), 2);
+        let pts = m
+            .inner
+            .sample_catenary_points(1, &res.displacements, 5)
+            .unwrap();
+        assert_eq!(pts.len(), 5);
+        assert!((pts[4][1] - mid_uy).abs() < 1e-12);
+    }
 }

@@ -4,6 +4,7 @@
 //! 热路径装配阶段可进一步按类型分桶做静态分发（见 ROADMAP §5.1）。
 
 pub mod cable;
+pub mod catenary;
 pub mod condense;
 pub mod continuum;
 pub mod frame2d;
@@ -100,6 +101,19 @@ pub trait Element: std::fmt::Debug {
     fn is_plate_or_membrane(&self) -> bool {
         false
     }
+
+    /// 是否为 **弹性悬链线索单元**（`CatenaryCable`，ADR-0001）。
+    ///
+    /// v1 仅接入非线性静力（`solve_static_nonlinear*`）；线性静力 / 模态 / 屈曲 /
+    /// P-Δ / 时程 / 弧长法 / 施工阶段 / 影响线在入口显式 `NOT_IMPLEMENTED`。
+    fn is_catenary_cable(&self) -> bool {
+        false
+    }
+
+    /// 更新当前载荷步的载荷因子 `λ`（供内部整合分布荷载的非线性单元如 `CatenaryCable` 使用）。
+    ///
+    /// 默认为空操作；采用 `&self` + 内部可变性。
+    fn set_load_factor(&self, _lambda: f64) {}
 
     /// 是否为 **P4-B 的张拉膜**（`tension_membrane4`：只拉 + 预张力 + 几何非线性）。
     ///
@@ -493,6 +507,31 @@ pub trait Element: std::fmt::Debug {
         Err(FemError::NotImplemented(
             "该单元不支持三维正交各向异性材料设定（仅 Hex8 / Tet4 / Hex8TL 支持）",
         ))
+    }
+
+    /// 设置弹性悬链线索单元的全局均布荷载 `[wx, wy, wz]`（N/m，沿无应力弧长；
+    /// `proportional = true` 随 `λ` 缩放，`false` 为恒定死荷载）。
+    fn set_catenary_distributed_load(&mut self, _w: [f64; 3], _proportional: bool) -> Result<()> {
+        Err(FemError::NotImplemented(
+            "该单元不支持悬链线全局分布荷载（仅 CatenaryCable 支持）",
+        ))
+    }
+
+    /// 悬链线索结果恢复（默认 `None` = 非悬链线单元）。
+    fn catenary_response(
+        &self,
+        _ctx: &ElemCtx,
+    ) -> Result<Option<crate::element::catenary::CatenaryResponse>> {
+        Ok(None)
+    }
+
+    /// 悬链线索沿弧长坐标点采样（默认 `None` = 非悬链线单元）。
+    fn catenary_sample_points(
+        &self,
+        _ctx: &ElemCtx,
+        _n_points: usize,
+    ) -> Result<Option<Vec<[f64; 3]>>> {
+        Ok(None)
     }
 
     /// 本单元是否支持**施工阶段（单元出生 / 安装构形 `u_act`）**语义。
