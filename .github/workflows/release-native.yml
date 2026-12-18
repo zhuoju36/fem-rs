@@ -159,6 +159,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      # gh release 需要在 git 仓库内运行；publish job 只下载 artifacts，默认没有 .git。
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Download all native artifacts
         uses: actions/download-artifact@v4
         with:
