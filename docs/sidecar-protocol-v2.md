@@ -77,7 +77,7 @@ v2 是**破坏性协议**：`hello.protocolVersion` 必须等于 `2`，否则回
 ```
 
 ```json
-{"type":"ready","id":"...","protocolVersion":2,"kernelVersion":"0.2.0",
+{"type":"ready","id":"...","protocolVersion":2,"kernelVersion":"0.3.0",
  "pid":4321,"threads":8,"sessionId":"s-...",
  "capabilities":{
    "analysis":["linear","modal","buckling","pdelta","nonlinear","arc-length","transient","staged-nonlinear"],
