@@ -150,6 +150,7 @@ wasm-pack build crates/fem-wasm --target web --release     # 产出 .wasm（当�
 * **单元能力**：2D / 3D 弹性悬链线索单元（[`docs/adr/0001-catenary-cable-element.md`](./docs/adr/0001-catenary-cable-element.md)），支持沿无应力弧长的全局比例均布荷载 `distributed_load` 与恒定自重/死荷载 `dead_load`、单元内部局部牛顿协调求解与精确解析柔度求逆一致切线刚度 `K_t = J⁻¹`、无荷载直线退化与弧长垂度采样（`sample_points`）。
 * **基准验证**：Irvine 水平与不等高弹性悬链线解析解对拍（水平张力 `H` 与跨中垂度 `< 1e-10`）、3D 斜悬链线中心差分切线验证（`< 1e-7`）、4/16/64 段直线 `Cable` 向单根 `CatenaryCable` 收敛对照（`< 1e-3`）及整体平衡 `ΣR + ΣF + ΣW = 0`。
 * **跨界接口**：`fem-wasm` 提供 `addCatenaryCable` / `addCatenaryCableFromStrain` / `setCatenaryDistributedLoad` / `catenaryResults` / `sampleCatenaryPoints`；`femrs --sidecar` 协议 v2 已暴露同口径 op 与 `query(kind="catenary")`。
+* **施工阶段**：`CatenaryCable` 可在非线性施工阶段按阶段激活；出生时按实际安装弦长重算无应力原长，并把本阶段自重写成沿无应力弧长的恒定分布死荷载（`StagedFemModel.addCatenaryCable*` / `setCatenaryDistributedLoad`）。施工阶段端力随内核阶段结果导出；原生侧车的 staged 程序暂未接 catenary。
 
 ### 5. 模态、屈曲与瞬态动力（Newmark-β）
 

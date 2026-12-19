@@ -71,13 +71,17 @@ pub fn solve_staged_nonlinear(
 ### 3.2 实现方式（为什么不在单元里加字段）
 
 实现是**求解器侧**的：装配时把传给单元的**位移参数**换成 `u − u_act`
-（`assemble_staged` 里的 `u_work`）。四个受支持单元族的 `tangent()` /
+（`assemble_staged` 里的 `u_work`）。直线 / 共旋类单元族的 `tangent()` /
 `set_trial()` 本来就只依赖位移参数，于是
 
 * `Frame3D` / `Frame3DPlastic` / `Truss`：`f = K·(u − u_act) − f_equiv`
   （装配层再把 `f_equiv` 加回，残差里 `f_equiv` 净系数为 λ）；
 * `Frame3DCorotational` / `TrussCorotational` / `Cable`：按各自共旋/索公式在
   "相对安装构形的位移"上计算。
+
+`CatenaryCable` 是**例外**：它返回 `staged_uses_u_act() = false`，直接看实际
+全局位移（不扣 `u_act`）；安装无应力状态由出生时按实际安装弦长重算无应力原长
+表达，详见 §5.2。否则悬链线内部垂度会被平移的端点位移带错。
 
 因此**出生无应力是结构性的**：激活瞬间 `u == u_act`（逐位相同），单元看到的是
 零位移，内力**恰好 0**（不是近似 0）。不需要"释放初应力"的后处理。
@@ -119,6 +123,8 @@ pub fn solve_staged_nonlinear(
   `NOT_IMPLEMENTED`）；
 * `Frame3DPlastic`：4 个铰 × `(θp, β, Wp, max|M|)` = 16 个 f64，
   `import` 后 committed 与 trial 都置为该状态；
+* `CatenaryCable`：出生时重算后的有效无应力原长 + 恒定分布荷载（含自重）；
+  之后每阶段导入，避免重建后原长回到名义值或重复计自重；
 * 导入发生在阶段内第一次 `set_trial` 之前，所以阶段交界处不会产生虚假的
   反向塑性流动；`θp` 从上一阶段**继续累积**。
 
@@ -130,6 +136,7 @@ pub fn solve_staged_nonlinear(
 * `Frame3DCorotational`（几何非线性）
 * `Frame3DPlastic`（材料非线性 + 状态跨阶段）
 * `Truss` / `TrussCorotational` / `Cable`
+* `CatenaryCable`（弹性悬链线索；自重 / 全局线荷载 / 安装原长重算，见 §5.2）
 
 显式拒绝（错误码 `NOT_IMPLEMENTED`，绝不静默降级）：
 
@@ -177,6 +184,7 @@ pub fn solve_staged_nonlinear(
 | `addFrame3D`（线性 Timoshenko） | ✅ | 一致节点荷载 `ρ·A·L·g`（全局 −z；2D 模型 −y） |
 | `addTruss`（线性桁架） | ✅ | 两端各 `ρ·A·L·g/2` |
 | `addCable`（索） | ✅ | 两端各 `ρ·A·L·g/2`（同 `Truss` 口径） |
+| `addCatenaryCable*`（悬链线索） | ✅ | 出生钩子按实际弦长重算原长后，把 `−ρ·A·g` 写成沿无应力弧长的**恒定分布死荷载**（不是节点力；不丢垂度） |
 | `addFrame3DCorotational` | ❌（显式拒绝） | `NOT_IMPLEMENTED`：「共旋 3D 梁柱单元不支持自重…请改用线性 `addFrame3D` 承担重力，或把自重折算成结点力用 `addLoad` 施加」 |
 | `addTrussCorotational` | ❌（显式拒绝） | `NOT_IMPLEMENTED`：「共旋桁架单元不支持自重…」 |
 | `addFrame3DPlastic`（集中塑性铰） | ❌（显式拒绝） | `NOT_IMPLEMENTED`：「集中塑性铰单元不支持自重…请另建线性 `addFrame3D` 承担重力」 |
@@ -197,6 +205,29 @@ pub fn solve_staged_nonlinear(
 单元的自重已在它出生的阶段计入（`f_applied` 累计），**不会重复计数**。所以
 "逐阶段加两根等长柱、每阶段 `beginStage(g)`"的最终反力是 `2·ρ·A·L·g`，不是
 `4·ρ·A·L·g`。
+
+### 5.2 悬链线索（`CatenaryCable`）的施工阶段专门语义
+
+悬链线索不是"端点位移平移即可卸载"的杆系：它的内部分布荷载和垂度由
+`L_s`、端点几何与荷载共同决定。二期做了四处专门处理：
+
+1. **不使用 `u_act`**：`staged_uses_u_act() = false`；阶段内用实际全局位移。
+2. **出生重算无应力原长**：`staged_prepare_birth` 在 `u_act` 已确定、阶段 Newton
+   前对本阶段新激活索执行：
+   `L_s' = L_s_nominal · L_installed / L_reference`。`L_installed` 是安装时刻
+   `coords + u` 的弦长；于是初始应变 `ε0 = L_s/L_ref − 1` 保持相对**安装构形**
+   而不是设计构形。重算结果写入单元内部并在 §4 的阶段状态里跨阶段保留。
+3. **阶段自重是索内 dead load**：同一个出生钩子按本阶段 `gravity` 把
+   `−ρ·A·g` 加到恒定分布荷载（2D 沿 −y，3D 沿 −z）；`self_weight` 保持零，
+   避免节点自重丢掉索的自重垂度或重复计载。显式线荷载走
+   `setCatenaryDistributedLoad`（比例荷载，按阶段因子 ramp）。
+4. **比例荷载按阶段 ramps**：新激活单元 `set_load_factor(λ)`；旧单元保持 `1.0`；
+   求解结束 / 恢复前统一恢复 `1.0`。
+
+`fem-wasm` 的 `StagedFemModel` 暴露 `addCatenaryCable` /
+`addCatenaryCableFromStrain` / `setCatenaryDistributedLoad`；阶段端力表里该单元的
+`elementForceTypes` 是 `catenary-cable`、`bases` 是 `global`。`fem-cli --sidecar`
+的 staged 程序暂未接入。
 
 ## 6. 验收（实测数字）
 
@@ -337,6 +368,19 @@ u_C = [-1.029605e-4, -3.610206e-4, 3.877491e-5] m
 （**462 项既有** + 本分支新增 **13** 项：`tests/staged_density.rs` 9 项、
 `tests/staged_element_forces.rs` 4 项）。既有 wasm 冒烟脚本行为不变（本改动对
 无阶段调用的路径完全无副作用：只是新增 trait 方法与可选末位参数）。
+
+### 6.10 已知边界：安装初始转动下的阶段端力
+
+新单元出生时，如果两端结点已经带有上一阶段的转角，安装构形就包含一个刚体转动。
+当前 staged 用位移偏移 `u_act` 表示安装构形；单元端点位移扣掉 `u_act` 后，单元
+实际看到的是设计几何加增量变形，而不是安装后的转动几何。由此：
+
+- **位移 / 反力**仍由阶段增量路径给出，单阶段与一次性逐位一致；
+- **阶段端力**（`element_forces`）在上述"带初始转动的出生"情形下，可能与按安装后
+  几何作自由体取矩的结果有偏差（两层柱复核约 2%）；单阶段（`u_act = 0`）以及不使用
+  `u_act` 的 `CatenaryCable` 不受此影响；
+- 修复方向：让单元以安装几何作为参考（参考坐标 / 参考转动），而不是只做位移偏移；
+  修复前消费方应按此边界使用阶段端力（例如只对单阶段或全悬链线索模型启用）。
 
 ## 7. wasm 侧设计：为什么是"记录 + 重放"的建模器
 

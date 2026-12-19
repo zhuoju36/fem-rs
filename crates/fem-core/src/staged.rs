@@ -294,7 +294,6 @@ pub fn solve_staged_nonlinear(
         // P4.1：纯板/纯膜不支持施工阶段（阶段化要求 2 结点/安装构形语义）。
         stage.model.ensure_no_plate_or_membrane("施工阶段分析")?;
         stage.model.ensure_no_tension_membrane("施工阶段分析")?;
-        stage.model.ensure_no_catenary_cable("施工阶段分析")?;
         // P5.1：实体单元只交付线性静力 + 模态（阶段化要求 2 结点/安装构形，P5.2）。
         stage.model.ensure_no_any_solid("施工阶段分析")?;
     }
@@ -371,11 +370,22 @@ pub fn solve_staged_nonlinear(
             let el = find_element(model, *id).ok_or(FemError::UnknownElement(*id))?;
             let dofs = model.element_dof_indices(el)?;
             let a: Vec<f64> = dofs.iter().map(|&d| u[d]).collect();
-            // 全零时不需要平移（阶段 0 / 在未变形构形上出生），保留快速路径。
-            if a.iter().any(|v| *v != 0.0) {
+            // 直线 / 共旋类单元用 u−u_act 制造无应力出生；悬链线索直接看实际
+            // 安装构形（原长重算由下面的 staged_prepare_birth 完成）。
+            if el.staged_uses_u_act() && a.iter().any(|v| *v != 0.0) {
                 act.insert(*id, a);
             }
             birth_gravity.insert(*id, stage.gravity);
+            // 悬链线索在出生阶段按实际弦长重算无应力原长，并把阶段自重写入
+            // 恒定分布荷载；其它单元默认空实现。
+            let coords = model.element_coords(el)?;
+            let dof_index = model.element_dof_indices(el)?;
+            let ctx = ElemCtx {
+                coords: &coords,
+                u: &u,
+                dof_index: &dof_index,
+            };
+            el.staged_prepare_birth(&ctx, stage.gravity)?;
         }
 
         // ---- 4. 跨阶段内变量导入（同 id 单元）----
@@ -462,6 +472,7 @@ pub fn solve_staged_nonlinear(
         let df_all: Vec<f64> = (0..n).map(|d| df_applied[d] + df_equiv[d]).collect();
 
         // ---- 6. 阶段内 Newton（子步 + 自动折半）----
+        let new_id_set: HashSet<u32> = new_ids.iter().copied().collect();
         let outcome = solve_stage(
             model,
             u,
@@ -471,6 +482,7 @@ pub fn solve_staged_nonlinear(
             &states,
             mpc.as_ref(),
             &act,
+            &new_id_set,
             options,
         )?;
         u_prev = outcome.u;
@@ -490,6 +502,10 @@ pub fn solve_staged_nonlinear(
         }
 
         // ---- 9. 反力 + 逐单元端力（口径与 solve_static_nonlinear / mpc 一致）----
+        // 结果恢复必须看到 λ = 1 的分布荷载（阶段末状态），与一次性分析口径一致。
+        for el in &model.elements {
+            el.set_load_factor(1.0);
+        }
         let (f_int_all, element_forces) = recover_staged(model, &u_prev, &act, &birth_gravity)?;
         let mut reactions = vec![0.0f64; n];
         for pos in 0..model.n_nodes() {
@@ -993,6 +1009,24 @@ struct StageOutcome {
     converged: bool,
 }
 
+/// 阶段内的单元载荷因子。
+///
+/// - 本阶段**新激活**单元：比例分布荷载随阶段内载荷步 `λ: 0 → 1` 逐步施加；
+/// - 前序阶段已经激活的单元：其比例荷载在上一阶段已经加满，本阶段保持 `1`。
+///
+/// 悬链线索的 `dead_load`（永久自重/死荷载）不受 `λ` 影响；内部自重的专门
+/// 处理见 [`Element::staged_prepare_birth`]。对没有比例内荷载的单元
+/// `set_load_factor` 是空操作。
+fn set_staged_load_factors(model: &Model, new_ids: &HashSet<u32>, target: f64) {
+    for el in &model.elements {
+        el.set_load_factor(if new_ids.contains(&el.id()) {
+            target
+        } else {
+            1.0
+        });
+    }
+}
+
 /// 阶段内 Newton–Raphson：`R = F_prev + λ·ΔF − Σ f_e(u)`，λ: 0 → 1。
 ///
 /// `first_stage` 且无 MPC/弹簧时，`F_prev` 精确为零向量，走与
@@ -1008,6 +1042,7 @@ fn solve_stage(
     states: &[Vec<DofState>],
     mpc: Option<&MpcReduction>,
     act: &HashMap<u32, Vec<f64>>,
+    new_ids: &HashSet<u32>,
     opts: &StagedNonlinearOptions,
 ) -> Result<StageOutcome> {
     let n = model.n_dofs();
@@ -1042,6 +1077,9 @@ fn solve_stage(
         }
     }
     if nf == 0 {
+        for el in &model.elements {
+            el.set_load_factor(1.0);
+        }
         if df_all.iter().any(|v| *v != 0.0) {
             return Err(FemError::Invalid(
                 "施工阶段：该阶段没有任何可动自由度（全部被约束），但存在外荷载——\
@@ -1085,6 +1123,7 @@ fn solve_stage(
         let mut step_iters = 0usize;
 
         for _iter in 0..opts.max_iter {
+            set_staged_load_factors(model, new_ids, target);
             let sys = assemble_staged(model, &u, act, mpc, &free_of, nf)?;
             let mut r = vec![0.0f64; nf];
             for i in 0..nf {
@@ -1150,6 +1189,7 @@ fn solve_stage(
         if converged {
             // 重算试探状态，保证 commit 的内变量与最终 u 一致
             // （能量判据在施加 Δu 之后触发，最后一次装配需要跟上 u）。
+            set_staged_load_factors(model, new_ids, target);
             let _ = assemble_staged(model, &u, act, mpc, &free_of, nf)?;
             for el in &model.elements {
                 el.commit();

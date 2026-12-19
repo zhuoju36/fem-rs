@@ -149,6 +149,18 @@ pub struct CatenaryCable {
     committed_a: RefCell<Option<[f64; 3]>>,
     /// 当前试探的端张力矢量 `a = T(0)`。
     trial_a: RefCell<Option<[f64; 3]>>,
+    /// 施工阶段出生时按实际安装弦长重算的无应力原长。
+    ///
+    /// `None` = 使用公开的 `unstressed_length`（一次性分析与普通索单元路径）。
+    staged_l_s: Cell<Option<f64>>,
+    /// 施工阶段使用的恒定分布荷载覆盖（含出生阶段自重）。
+    ///
+    /// `None` = 使用公开的 `dead_load`。比例荷载 `distributed_load` 始终来自
+    /// 单元自身定义，不在这里覆盖。
+    staged_dead_load: Cell<Option<[f64; 3]>>,
+    /// 本单元是否已经完成过施工阶段出生准备（保证 [`Element::staged_prepare_birth`]
+    /// 幂等）。
+    staged_born: Cell<bool>,
 }
 
 impl CatenaryCable {
@@ -180,6 +192,9 @@ impl CatenaryCable {
             load_factor: Cell::new(1.0),
             committed_a: RefCell::new(None),
             trial_a: RefCell::new(None),
+            staged_l_s: Cell::new(None),
+            staged_dead_load: Cell::new(None),
+            staged_born: Cell::new(false),
         }
     }
 
@@ -280,6 +295,24 @@ impl CatenaryCable {
         self.comps.len()
     }
 
+    /// 当前生效的无应力原长：施工阶段出生后可能已被重算，否则为公开的
+    /// `unstressed_length`。
+    fn effective_unstressed_length(&self) -> f64 {
+        self.staged_l_s.get().unwrap_or(self.unstressed_length)
+    }
+
+    /// 当前生效的恒定分布荷载（施工阶段含自重覆盖，否则为公开的 `dead_load`）。
+    fn effective_dead_load(&self) -> [f64; 3] {
+        self.staged_dead_load.get().unwrap_or(self.dead_load)
+    }
+
+    /// 清除施工阶段的安装原长 / 自重覆盖，回到独立的一次性分析状态。
+    fn clear_staged_installation(&self) {
+        self.staged_l_s.set(None);
+        self.staged_dead_load.set(None);
+        self.staged_born.set(false);
+    }
+
     /// 校验全部几何、材料与荷载参数。
     pub fn validate(&self) -> Result<()> {
         let ndim = self.comps.len();
@@ -315,6 +348,13 @@ impl CatenaryCable {
                 self.id, self.unstressed_length
             )));
         }
+        let staged_l_s = self.effective_unstressed_length();
+        if !staged_l_s.is_finite() || staged_l_s <= 0.0 {
+            return Err(FemError::Invalid(format!(
+                "catenary_cable {} 的施工阶段无应力原长必须为正有限值，实际 {staged_l_s}",
+                self.id
+            )));
+        }
         if !self.density.is_finite() || self.density < 0.0 {
             return Err(FemError::Invalid(format!(
                 "catenary_cable {} 的密度必须是非负有限值，实际 {}",
@@ -343,6 +383,13 @@ impl CatenaryCable {
                 }
             }
         }
+        let staged_dead = self.effective_dead_load();
+        if staged_dead.iter().any(|v| !v.is_finite()) {
+            return Err(FemError::Invalid(format!(
+                "catenary_cable {} 的施工阶段恒定分布荷载存在非有限分量 {:?}",
+                self.id, staged_dead
+            )));
+        }
         let lam = self.load_factor.get();
         if !lam.is_finite() {
             return Err(FemError::Invalid(format!(
@@ -358,8 +405,9 @@ impl CatenaryCable {
         let lam = self.load_factor.get();
         let nc = self.comps.len();
         let mut w = [0.0; 3];
+        let dead = self.effective_dead_load();
         for i in 0..nc {
-            w[i] = self.dead_load[i] + lam * self.distributed_load[i];
+            w[i] = dead[i] + lam * self.distributed_load[i];
         }
         w
     }
@@ -399,7 +447,7 @@ impl CatenaryCable {
         w_total: [f64; 3],
     ) -> ([f64; 3], [[f64; 3]; 3]) {
         let ea = self.e * self.a;
-        let l_s = self.unstressed_length;
+        let l_s = self.effective_unstressed_length();
         let w_mag = norm3(w_total);
         let b = sub3(a, w_total);
         let t0 = norm3(a);
@@ -512,7 +560,7 @@ impl CatenaryCable {
     /// 返回 `(F₁, F₂, J_or_K11_inv, K11, state, a_sol)`。
     fn solve_internal(&self, dx: [f64; 3], w_eff: [f64; 3]) -> Result<SolvedCatenary> {
         let ea = self.e * self.a;
-        let l_s = self.unstressed_length;
+        let l_s = self.effective_unstressed_length();
         let l_chord = norm3(dx);
         let w_total = scale3(w_eff, l_s);
         let w_mag = norm3(w_total);
@@ -699,7 +747,7 @@ impl CatenaryCable {
         l_perp: f64,
     ) -> [f64; 3] {
         let ea = self.e * self.a;
-        let l_s = self.unstressed_length;
+        let l_s = self.effective_unstressed_length();
         if l_chord >= l_s {
             let t_avg = (ea * (l_chord - l_s) / l_s).max(0.5 * w_mag);
             let n = scale3(dx, 1.0 / l_chord.max(1e-300));
@@ -776,7 +824,7 @@ impl CatenaryCable {
         };
 
         let mut pts = Vec::with_capacity(n_points);
-        let l_s = self.unstressed_length;
+        let l_s = self.effective_unstressed_length();
         for k in 0..n_points {
             let f = k as f64 / (n_points - 1) as f64;
             if k == 0 {
@@ -857,6 +905,127 @@ impl Element for CatenaryCable {
         self.set_distributed_load(w, proportional)
     }
 
+    fn staged_supported(&self) -> bool {
+        true
+    }
+
+    /// 悬链线索使用实际全局位移，不用 `u − u_act`：安装无应力状态由
+    /// 出生时按实际弦长重算的无应力原长表达（见 [`Self::staged_prepare_birth`]）。
+    fn staged_uses_u_act(&self) -> bool {
+        false
+    }
+
+    fn staged_prepare_birth(&self, ctx: &ElemCtx, gravity: f64) -> Result<()> {
+        if self.staged_born.get() {
+            return Ok(());
+        }
+        self.validate()?;
+        if !gravity.is_finite() {
+            return Err(FemError::Invalid(format!(
+                "catenary_cable {} 出生阶段的自重加速度非有限值：{gravity}",
+                self.id
+            )));
+        }
+        let nc = self.comps.len();
+        if ctx.coords.len() != 2 || ctx.dof_index.len() != 2 * nc {
+            return Err(FemError::Dimension(format!(
+                "catenary_cable {} 出生构形期望 2 节点、{} 个自由度，实际 {} 节点、{} 自由度",
+                self.id,
+                2 * nc,
+                ctx.coords.len(),
+                ctx.dof_index.len()
+            )));
+        }
+        let u = ctx.local_u();
+        let mut l_ref_sq = 0.0;
+        let mut l_actual_sq = 0.0;
+        for i in 0..nc {
+            let d_ref = ctx.coords[1][i] - ctx.coords[0][i];
+            let d_actual = d_ref + u[nc + i] - u[i];
+            if !d_ref.is_finite() || !d_actual.is_finite() {
+                return Err(FemError::Invalid(format!(
+                    "catenary_cable {} 的出生弦长存在非有限坐标",
+                    self.id
+                )));
+            }
+            l_ref_sq += d_ref * d_ref;
+            l_actual_sq += d_actual * d_actual;
+        }
+        let l_ref = l_ref_sq.sqrt();
+        let l_actual = l_actual_sq.sqrt();
+        if !(l_ref > 0.0) || !l_ref.is_finite() {
+            return Err(FemError::DegenerateElement(format!(
+                "catenary_cable {} 的参考弦长为零或非有限值",
+                self.id
+            )));
+        }
+        if !(l_actual > 0.0) || !l_actual.is_finite() {
+            return Err(FemError::DegenerateElement(format!(
+                "catenary_cable {} 在安装构形下两端重合（实际弦长 {l_actual}）",
+                self.id
+            )));
+        }
+
+        // 初始应变 eps0 的符号约定保持不变：L_s / L_0 = 1 + eps0。出生时把
+        // 无应力原长按实际安装弦长重算，等价于让 eps0 相对安装构形而不是
+        // 设计构形；同一 id 在后续阶段的模型里由 export/import stage state 保留。
+        let l_s = self.effective_unstressed_length() * (l_actual / l_ref);
+        if !l_s.is_finite() || l_s <= 0.0 {
+            return Err(FemError::Invalid(format!(
+                "catenary_cable {} 的安装无应力原长非法：{l_s}",
+                self.id
+            )));
+        }
+        self.staged_l_s.set(Some(l_s));
+
+        // 阶段自重是沿无应力弧长的恒定死荷载。与 with_gravity_self_weight 同口径：
+        // 2D 沿 -y、3D 沿 -z。它不是 `self_weight` 节点力（那样会丢掉索的垂度）。
+        let mut dead = self.effective_dead_load();
+        if gravity != 0.0 {
+            let axis = if nc == 2 { 1 } else { 2 };
+            dead[axis] -= self.density * self.a * gravity;
+        }
+        self.staged_dead_load.set(Some(dead));
+        self.staged_born.set(true);
+        Ok(())
+    }
+
+    fn export_stage_state(&self) -> Option<Vec<f64>> {
+        let l_s = self.effective_unstressed_length();
+        let dead = self.effective_dead_load();
+        Some(vec![l_s, dead[0], dead[1], dead[2]])
+    }
+
+    fn import_stage_state(&self, state: &[f64]) -> Result<()> {
+        if state.len() != 4 {
+            return Err(FemError::Dimension(format!(
+                "catenary_cable {} 的施工阶段状态长度应为 4（L_s + 3 个恒定荷载分量），实际 {}",
+                self.id,
+                state.len()
+            )));
+        }
+        for &value in state {
+            if !value.is_finite() {
+                return Err(FemError::Invalid(format!(
+                    "catenary_cable {} 的施工阶段状态存在非有限值：{state:?}",
+                    self.id
+                )));
+            }
+        }
+        let l_s = state[0];
+        if l_s <= 0.0 {
+            return Err(FemError::Invalid(format!(
+                "catenary_cable {} 的施工阶段无应力原长必须为正，实际 {l_s}",
+                self.id
+            )));
+        }
+        self.staged_l_s.set(Some(l_s));
+        self.staged_dead_load
+            .set(Some([state[1], state[2], state[3]]));
+        self.staged_born.set(true);
+        Ok(())
+    }
+
     fn catenary_response(&self, ctx: &ElemCtx) -> Result<Option<CatenaryResponse>> {
         self.response(ctx).map(Some)
     }
@@ -892,6 +1061,7 @@ impl Element for CatenaryCable {
         self.load_factor.set(1.0);
         *self.committed_a.borrow_mut() = None;
         *self.trial_a.borrow_mut() = None;
+        self.clear_staged_installation();
     }
 
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
@@ -933,7 +1103,7 @@ impl Element for CatenaryCable {
         if self.density <= 0.0 {
             return Ok(m);
         }
-        let half = 0.5 * self.density * self.a * self.unstressed_length;
+        let half = 0.5 * self.density * self.a * self.effective_unstressed_length();
         for i in 0..nc {
             m[i] += half;
             m[nc + i] += half;

@@ -297,6 +297,122 @@ mod wasm_coverage_tests {
         assert!((r.stages[1].displacements[3] - expect).abs() / expect < 1e-10);
     }
 
+    /// 施工阶段建模器把 CatenaryCable 的密度/初应变/线荷载接到内核；两阶段
+    /// 自重合计严格等于两根索的重量，且旧索的状态在新阶段不会重复计重。
+    #[test]
+    fn staged_catenary_binding_self_weight_and_stage_state() {
+        use fem_core::staged::{
+            solve_staged_nonlinear, StagedNonlinearOptions, StagedNonlinearStage,
+        };
+
+        let e = 2.0e11;
+        let area = 0.01;
+        let rho = 7_850.0;
+        let grav = 9.81;
+        let l_s = 10.0;
+        let mut st = StagedFemModel::new_with_dim(2, 2).unwrap();
+        for (id, x, y) in [
+            (1u32, 0.0, 0.0),
+            (2, 10.0, 0.0),
+            (3, 0.0, 20.0),
+            (4, 10.0, 20.0),
+        ] {
+            st.add_node(id, x, y, 0.0).unwrap();
+        }
+        for node in 1..=4 {
+            st.fix_node(node, &[0, 1]).unwrap();
+        }
+        st.begin_stage(grav).unwrap();
+        st.add_catenary_cable_from_strain(1, 1, 2, e, area, 0.0, Some(rho))
+            .unwrap();
+        st.begin_stage(grav).unwrap();
+        st.add_catenary_cable_from_strain(2, 3, 4, e, area, 0.0, Some(rho))
+            .unwrap();
+
+        let models = [st.build_stage(0).unwrap(), st.build_stage(1).unwrap()];
+        let stages = [
+            StagedNonlinearStage {
+                model: &models[0].0,
+                loads: &models[0].1,
+                gravity: grav,
+            },
+            StagedNonlinearStage {
+                model: &models[1].0,
+                loads: &models[1].1,
+                gravity: grav,
+            },
+        ];
+        let r = solve_staged_nonlinear(
+            &stages,
+            &StagedNonlinearOptions {
+                max_iter: 50,
+                tolerance: 1e-10,
+                substeps: 4,
+            },
+        )
+        .unwrap();
+        assert!(r.converged);
+        assert_eq!(r.stages.len(), 2);
+        let sum_y = |reactions: &[f64]| -> f64 { (0..4).map(|i| reactions[i * 2 + 1]).sum() };
+        let weight = rho * area * l_s * grav;
+        assert!((sum_y(&r.stages[0].reactions) - weight).abs() / weight < 1e-9);
+        assert!((sum_y(&r.stages[1].reactions) - 2.0 * weight).abs() / (2.0 * weight) < 1e-9);
+        // 阶段 1 有 1 段端力、阶段 2 有 2 段端力（旧索 + 新索）。
+        let ids0: Vec<u32> = r.stages[0]
+            .element_forces
+            .iter()
+            .map(|ef| ef.element_id)
+            .collect();
+        let ids1: Vec<u32> = r.stages[1]
+            .element_forces
+            .iter()
+            .map(|ef| ef.element_id)
+            .collect();
+        assert_eq!(ids0, vec![1]);
+        assert_eq!(ids1, vec![1, 2]);
+    }
+
+    /// `setCatenaryDistributedLoad` 必须把全局线荷载写入每个阶段重放的悬链线索；
+    /// 两端固定的单跨索，总竖向反力 = 线荷载 × 无应力原长。
+    #[test]
+    fn staged_catenary_binding_applies_global_distributed_load() {
+        use fem_core::staged::{
+            solve_staged_nonlinear, StagedNonlinearOptions, StagedNonlinearStage,
+        };
+
+        let e = 2.0e11;
+        let area = 1.0e-3;
+        let l_s = 10.0;
+        let q = 1_000.0;
+        let mut st = StagedFemModel::new_with_dim(2, 2).unwrap();
+        st.add_node(1, 0.0, 0.0, 0.0).unwrap();
+        st.add_node(2, 10.0, 0.0, 0.0).unwrap();
+        st.fix_node(1, &[0, 1]).unwrap();
+        st.fix_node(2, &[0, 1]).unwrap();
+        st.begin_stage(0.0).unwrap();
+        st.add_catenary_cable(1, 1, 2, e, area, l_s, None).unwrap();
+        st.set_catenary_distributed_load(1, 0.0, -q, 0.0, None)
+            .unwrap();
+        let model = st.build_stage(0).unwrap();
+        let r = solve_staged_nonlinear(
+            &[StagedNonlinearStage {
+                model: &model.0,
+                loads: &model.1,
+                gravity: 0.0,
+            }],
+            &StagedNonlinearOptions {
+                max_iter: 50,
+                tolerance: 1e-10,
+                substeps: 4,
+            },
+        )
+        .unwrap();
+        assert!(r.converged);
+        let reactions = &r.stages[0].reactions;
+        let sum_y = reactions[1] + reactions[3];
+        assert!((sum_y - q * l_s).abs() / (q * l_s) < 1e-9);
+    }
+
     #[cfg(target_arch = "wasm32")]
     #[wasm_bindgen_test]
     fn version_and_tri3_and_cable_in_wasm() {

@@ -543,12 +543,45 @@ pub trait Element: std::fmt::Debug {
     ///    `u − u_act` 后，`tangent()` 返回的内力就是 `f = K·(u − u_act)`
     ///    （共旋 / 索按各自公式）。
     ///
-    /// 满足这两条的本仓库单元只有：`Frame3D`、`Frame3DCorotational`、
-    /// `Frame3DPlastic`、`Truss`、`TrussCorotational`、`Cable`。
+    /// 满足这两条的本仓库单元有：`Frame3D`、`Frame3DCorotational`、
+    /// `Frame3DPlastic`、`Truss`、`TrussCorotational`、`Cable` 与
+    /// `CatenaryCable`（后者的安装构形与荷载见 [`Element::staged_uses_u_act`]
+    /// 与 [`Element::staged_prepare_birth`]）。
     /// 默认 `false`（**显式拒绝**，不做静默降级）：壳（`u_act` 涉及翘曲法向）、
     /// 实体、`Link`、MPC / 弹簧等一律不支持阶段化。
     fn staged_supported(&self) -> bool {
         false
+    }
+
+    /// 施工阶段是否通过 `u_work = u − u_act` 把安装位移从单元位移里扣掉。
+    ///
+    /// 默认 `true`：线性、共旋和直线索单元的内力只取决于"相对安装构形的
+    /// 位移"，于是 `u_act` 是它们出生无应力的结构性保证。
+    ///
+    /// `CatenaryCable` 返回 `false`：悬链线是有内部分布荷载/垂度的几何非线性
+    /// 单元，不能用端点位移平移来假装它的安装构形。它的无应力原长在出生时
+    /// 按实际安装弦长重算（[`Element::staged_prepare_birth`]），之后直接用
+    /// 全局位移求解。
+    fn staged_uses_u_act(&self) -> bool {
+        true
+    }
+
+    /// 施工阶段新激活单元**出生前**的一次性准备钩子。
+    ///
+    /// 在内核已经确定本阶段起点位移 `u`（含新结点刚体延伸）、但尚未进入
+    /// 本阶段 Newton 之前，仅对本阶段**新激活**的单元调用一次。`ctx.u` 是
+    /// **全局**位移（不是 `u − u_act`）。
+    ///
+    /// `CatenaryCable` 用它：
+    ///
+    /// 1. 按实际安装弦长（`coords + u`）重算无应力原长，保持原有初始应变
+    ///    `ε0` 相对**安装构形**不变；
+    /// 2. 把本阶段自重加速度换算成沿无应力弧长的恒定均布死荷载
+    ///    `−ρ·A·g`（2D 沿 −y、3D 沿 −z），作为索内部分布荷载参与求解。
+    ///
+    /// 默认空实现。实现必须幂等（同一单元重复调用不得重复重算/重复加自重）。
+    fn staged_prepare_birth(&self, _ctx: &ElemCtx, _gravity: f64) -> Result<()> {
+        Ok(())
     }
 
     /// **跨阶段内变量状态**导出（只读；`None` = 该单元没有内变量）。

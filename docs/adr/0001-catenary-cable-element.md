@@ -1,6 +1,6 @@
 # ADR-0001：带分布荷载的二维/三维弹性悬链线索单元（`CatenaryCable`）
 
-- **状态**：已接受（2026-12-18）
+- **状态**：已接受（2026-12-18）；施工阶段二期支持于 2026-12-19 完成
 - **影响范围**：`fem-core`（`element::catenary`、`Element` trait、`nonlinear`、`model`）、`fem-wasm`、`fem-cli`（sidecar）
 - **关联现状**：`crates/fem-core/src/element/cable.rs`（现有直线只受拉索 `Cable`）
 
@@ -103,7 +103,18 @@
      - `solve_linear` / `influence`（含显著分布荷载或松弛余长的悬链线无固定初始线弹性刚度意义）；
      - `solve_modal` / `solve_buckling` / `solve_p_delta` / `solve_transient`（依赖零构形线性切线/屈曲/时程积分尚未接入）；
      - `solve_arc_length`（`R = λ·F_ref − f_int(u)` 未纳入 `∂f_int/∂λ` 项）；
-     - `solve_staged_nonlinear`（阶段出生构形 `u_act` 与阶段自重 `df_applied` 需与悬链线原长重算专门对齐，留待二期扩展）。
+     - ~~`solve_staged_nonlinear`~~：二期已支持，见 §2.4；`CatenaryCable` 以安装构形重算无应力原长并直接使用实际位移（不套 `u_act`）。
+
+### 2.4 施工阶段（二期，2026-12-19）
+
+施工阶段的坑不在"活动集"本身，而在悬链线索的参考构形和自重不是节点力：
+
+- **不用 `u_act` 位移平移**：`CatenaryCable` 返回 `staged_uses_u_act() = false`。直线 / 共旋单元把 `u − u_act` 作为安装无应力状态；悬链线索的内部垂度由端点几何和无应力原长决定，平移端点位移会让索形、方向与初始张力都错。索直接看全局位移。
+- **出生时重算无应力原长**：新激活索的端点位置可能已偏离设计构形。`staged_prepare_birth` 按实际安装弦长 `L_inst` 重算 `L_s' = L_s_nominal · L_inst / L_ref`，保持初始应变 `ε0` 相对安装构形不变（`L_s/L_ref = 1 + ε0`）。重算后写入 `staged_l_s`，跨阶段由 `export_stage_state` / `import_stage_state` 保留。
+- **阶段自重是索内 dead load**：同一出生钩子按本阶段 `gravity` 把 `−ρ·A·g` 加到 `staged_dead_load`（2D 沿 −y、3D 沿 −z）。不是节点自重：节点自重会丢掉索的自重垂度；`nonlinear_equivalent_nodal_loads` 仍返回 0，恒载直接进入 `tangent()` 的 `f_int`。
+- **比例荷载按阶段 ramp**：`solve_staged_nonlinear` 对本阶段新激活单元设置 `set_load_factor(λ)`，前序阶段已激活单元保持 `1.0`；求解结束 / 恢复前统一恢复 `1.0`。`dead_load` 不随 λ 变化。
+- **结果**：阶段结果沿用内核的逐阶段端力导出，并新增 `elementForceTypes` 的 `catenary-cable`；`fem-wasm` 增加 `StagedFemModel.addCatenaryCable` / `addCatenaryCableFromStrain` / `setCatenaryDistributedLoad`。
+- **范围边界**：`fem-cli --sidecar` 的 staged 程序尚未实现 catenary 入口；Bio 的 cable 模型因 `query.catenary-shape` 能力要求固定走 WASM。
 
 ---
 
@@ -136,3 +147,9 @@
 - 在 `fem-wasm` 暴露 `addCatenaryCable` / `setCatenaryDistributedLoad` 及可选悬链线几何点采样（`sampleCatenaryPoints`）；
 - 增加 `crates/fem-wasm` wasm32 单测与 `scripts/smoke-catenary.mjs` Node 端到端冒烟脚本；
 - 更新 `README.md` / `README.en.md` 单元与基准验证列表。
+
+### Stage 2b：施工阶段（二期，已实施）
+
+- `fem-core`：`staged_supported` / `staged_uses_u_act` / `staged_prepare_birth` 与悬链线索阶段状态导出；阶段端力继续由 `solve_staged_nonlinear` 导出；验收见 `crates/fem-core/tests/staged_catenary.rs`。
+- `fem-wasm`：`StagedFemModel` 的 `addCatenaryCable` / `addCatenaryCableFromStrain` / `setCatenaryDistributedLoad`，以及 wasm 覆盖测试。
+- Bio 适配层与文档派生同步接线（悬链线索可在 `staged-construction` 中按阶段激活）；侧车（native）阶段程序的 catenary 入口留作后续。

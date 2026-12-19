@@ -83,6 +83,16 @@ enum StagedElem {
         /// 材料密度（kg/m³）；`0` = 无质量。用于 `beginStage(g)` 的阶段自重。
         density: f64,
     },
+    CatenaryCable {
+        id: u32,
+        n: [u32; 2],
+        e: f64,
+        a: f64,
+        /// 设计构形下的无应力原长（出生阶段会按实际安装弦长重算）。
+        unstressed_length: f64,
+        /// 材料密度（kg/m³）；`0` = 无质量。用于出生阶段自重与质量。
+        density: f64,
+    },
 }
 
 impl StagedElem {
@@ -93,7 +103,8 @@ impl StagedElem {
             | StagedElem::Frame3DPlastic { id, .. }
             | StagedElem::Truss { id, .. }
             | StagedElem::TrussCorotational { id, .. }
-            | StagedElem::Cable { id, .. } => *id,
+            | StagedElem::Cable { id, .. }
+            | StagedElem::CatenaryCable { id, .. } => *id,
         }
     }
 
@@ -108,7 +119,8 @@ impl StagedElem {
             StagedElem::Frame3DCorotational { .. }
             | StagedElem::Truss { .. }
             | StagedElem::TrussCorotational { .. }
-            | StagedElem::Cable { .. } => "global",
+            | StagedElem::Cable { .. }
+            | StagedElem::CatenaryCable { .. } => "global",
         }
     }
 
@@ -124,11 +136,13 @@ impl StagedElem {
             StagedElem::Truss { .. } => "truss",
             StagedElem::TrussCorotational { .. } => "truss-corotational",
             StagedElem::Cable { .. } => "cable",
+            StagedElem::CatenaryCable { .. } => "catenary-cable",
         }
     }
 
     fn build(&self, ndim: usize) -> Result<Box<dyn fem_core::element::Element>, JsError> {
         use fem_core::element::cable::Cable;
+        use fem_core::element::catenary::CatenaryCable;
         use fem_core::element::frame3d_corotational::Frame3DCorotational;
         use fem_core::element::truss_corotational::TrussCorotational;
         let el: Box<dyn fem_core::element::Element> = match self {
@@ -208,6 +222,17 @@ impl StagedElem {
                 }
                 Box::new(el)
             }
+            StagedElem::CatenaryCable {
+                id,
+                n,
+                e,
+                a,
+                unstressed_length,
+                density,
+            } => Box::new(
+                CatenaryCable::new(*id, *n, *e, *a, *unstressed_length, ndim)
+                    .with_density(*density),
+            ),
         };
         Ok(el)
     }
@@ -297,6 +322,9 @@ pub struct StagedFemModel {
     loads: Vec<(usize, u32, usize, f64)>,
     /// `(单元 id, 局部方向, q1, q2)`：单元自身分布荷载（每个阶段都重建）
     udls: Vec<(u32, usize, f64, f64)>,
+    /// `(单元 id, 全局均布荷载 [wx,wy,wz], 是否比例)`：悬链线索自身的
+    /// 沿无应力弧长分布荷载（每个阶段模型都重建）。
+    catenary_loads: Vec<(u32, [f64; 3], bool)>,
 }
 
 impl StagedFemModel {
@@ -316,6 +344,19 @@ impl StagedFemModel {
             )));
         }
         Ok(())
+    }
+
+    /// 与 `Model::new(ndf)` / `new_with_dim(ndf, dim)` 相同的几何维数推导。
+    fn staged_ndim(&self) -> usize {
+        let dim = self.dim.unwrap_or(self.ndf.min(3));
+        self.ndf.min(dim)
+    }
+
+    fn node_xyz(&self, id: u32) -> Option<[f64; 3]> {
+        self.nodes
+            .iter()
+            .find(|(node, _)| *node == id)
+            .map(|(_, xyz)| *xyz)
     }
 
     /// 按阶段重放：阶段 `k` 的活动子模型 + 该阶段的增量荷载。
@@ -344,6 +385,12 @@ impl StagedFemModel {
                         .map_err(to_js_error)?;
                 }
             }
+            for (id, w, proportional) in &self.catenary_loads {
+                if *id == def.id() {
+                    m.set_catenary_distributed_load(*id, *w, *proportional)
+                        .map_err(to_js_error)?;
+                }
+            }
         }
         let mut loads = Loads::new();
         for (stage, node, comp, value) in &self.loads {
@@ -369,6 +416,7 @@ impl StagedFemModel {
             elems: Vec::new(),
             loads: Vec::new(),
             udls: Vec::new(),
+            catenary_loads: Vec::new(),
         }
     }
 
@@ -386,6 +434,7 @@ impl StagedFemModel {
             elems: Vec::new(),
             loads: Vec::new(),
             udls: Vec::new(),
+            catenary_loads: Vec::new(),
         })
     }
 
@@ -673,6 +722,144 @@ impl StagedFemModel {
                 density,
             },
         ));
+        Ok(())
+    }
+
+    /// 添加**施工阶段弹性悬链线索单元**（`CatenaryCable`，ADR-0001 二期）。
+    ///
+    /// * `unstressedLength` —— 设计构形下的无应力原长 `L_s > 0`；
+    /// * `density` —— 可选末位参数（kg/m³，省略 = 无质量）；`> 0` 时在出生
+    ///   阶段按 `beginStage(gravity)` 把自重写成沿无应力弧长的恒定死荷载；
+    /// * 悬链线索**不使用** `u_act` 位移平移：出生时内核按实际安装弦长重算
+    ///   无应力原长，初始应变 `L_s/L_0` 保持相对安装构形不变。
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen(js_name = addCatenaryCable)]
+    pub fn add_catenary_cable(
+        &mut self,
+        id: u32,
+        n1: u32,
+        n2: u32,
+        e: f64,
+        a: f64,
+        unstressed_length: f64,
+        density: Option<f64>,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        use fem_core::element::catenary::CatenaryCable;
+        self.check_new_element_id(id)?;
+        let stage = self.current_stage()?;
+        let density = staged_density(density)?;
+        if self.node_xyz(n1).is_none() || self.node_xyz(n2).is_none() {
+            return Err(wasm_bindgen::JsError::new(
+                "[UNKNOWN_NODE] addCatenaryCable 的端点结点必须先 addNode",
+            ));
+        }
+        CatenaryCable::new(id, [n1, n2], e, a, unstressed_length, self.staged_ndim())
+            .validate()
+            .map_err(to_js_error)?;
+        self.elems.push((
+            stage,
+            StagedElem::CatenaryCable {
+                id,
+                n: [n1, n2],
+                e,
+                a,
+                unstressed_length,
+                density,
+            },
+        ));
+        Ok(())
+    }
+
+    /// 由参考坐标几何弦长与均匀初应变 `eps0` 添加施工阶段悬链线索单元
+    /// （`L_s = L₀·(1 + eps0)`）。
+    ///
+    /// 出生时无应力原长会按实际安装弦长重算；`eps0` 的符号与相对值保持不变
+    /// （负 = 预张）。`density` 语义同 [`Self::add_catenary_cable`]。
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen(js_name = addCatenaryCableFromStrain)]
+    pub fn add_catenary_cable_from_strain(
+        &mut self,
+        id: u32,
+        n1: u32,
+        n2: u32,
+        e: f64,
+        a: f64,
+        eps0: f64,
+        density: Option<f64>,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        use fem_core::element::catenary::CatenaryCable;
+        self.check_new_element_id(id)?;
+        let stage = self.current_stage()?;
+        let density = staged_density(density)?;
+        let p1 = self.node_xyz(n1).ok_or_else(|| {
+            wasm_bindgen::JsError::new(
+                "[UNKNOWN_NODE] addCatenaryCableFromStrain 的端点结点尚未 addNode",
+            )
+        })?;
+        let p2 = self.node_xyz(n2).ok_or_else(|| {
+            wasm_bindgen::JsError::new(
+                "[UNKNOWN_NODE] addCatenaryCableFromStrain 的端点结点尚未 addNode",
+            )
+        })?;
+        let reference = CatenaryCable::from_initial_strain(
+            id,
+            [n1, n2],
+            e,
+            a,
+            eps0,
+            self.staged_ndim(),
+            [p1, p2],
+        )
+        .map_err(to_js_error)?;
+        reference.validate().map_err(to_js_error)?;
+        self.elems.push((
+            stage,
+            StagedElem::CatenaryCable {
+                id,
+                n: [n1, n2],
+                e,
+                a,
+                unstressed_length: reference.unstressed_length,
+                density,
+            },
+        ));
+        Ok(())
+    }
+
+    /// 设置或覆盖施工阶段悬链线索的**全局均布荷载** `[wx, wy, wz]`（N/m，
+    /// 沿无应力弧长；`proportional = true` 随阶段内载荷因子缩放，`false` 为
+    /// 恒定死荷载）。
+    ///
+    /// 该荷载是单元自身属性，随单元在它出生后的每个阶段模型里重建；出生阶段
+    /// 由内核的 `staged_prepare_birth` 另加自重死荷载（与 `beginStage(gravity)`
+    /// 配合，不会重复）。
+    #[wasm_bindgen(js_name = setCatenaryDistributedLoad)]
+    pub fn set_catenary_distributed_load(
+        &mut self,
+        id: u32,
+        wx: f64,
+        wy: f64,
+        wz: f64,
+        proportional: Option<bool>,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        if !self
+            .elems
+            .iter()
+            .any(|(_, el)| el.id() == id && matches!(el, StagedElem::CatenaryCable { .. }))
+        {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[UNKNOWN_ELEMENT] 单元 {id} 不是已添加的 CatenaryCable"
+            )));
+        }
+        let w = [wx, wy, wz];
+        if w.iter().any(|v| !v.is_finite()) {
+            return Err(wasm_bindgen::JsError::new(
+                "[INVALID_MODEL] 悬链线索分布荷载分量必须为有限值",
+            ));
+        }
+        self.catenary_loads.retain(|(eid, _, _)| *eid != id);
+        self.catenary_loads
+            .push((id, w, proportional.unwrap_or(true)));
         Ok(())
     }
 

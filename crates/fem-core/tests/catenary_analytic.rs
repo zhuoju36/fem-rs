@@ -12,7 +12,6 @@ use fem_core::modal::{solve_modal, ModalOptions};
 use fem_core::model::Model;
 use fem_core::nonlinear::{solve_static_nonlinear, solve_static_nonlinear_from, NonlinearOptions};
 use fem_core::pdelta::{solve_p_delta, PDeltaOptions};
-use fem_core::staged::{solve_staged_nonlinear, StagedNonlinearOptions, StagedNonlinearStage};
 use fem_core::transient::{solve_transient, TransientOptions};
 
 fn opts(steps: usize) -> NonlinearOptions {
@@ -355,17 +354,6 @@ fn unsupported_analysis_paths_reject_catenary_cable_explicitly() {
     ));
     assert!(matches!(
         solve_arc_length(&m, &Loads::new(), &ArcLengthOptions::default()),
-        Err(FemError::NotImplementedOwned(_))
-    ));
-    assert!(matches!(
-        solve_staged_nonlinear(
-            &[StagedNonlinearStage {
-                model: &m,
-                loads: &Loads::new(),
-                gravity: 9.81
-            }],
-            &StagedNonlinearOptions::default()
-        ),
         Err(FemError::NotImplementedOwned(_))
     ));
     assert!(matches!(
