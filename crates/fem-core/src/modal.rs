@@ -257,7 +257,6 @@ pub fn solve_modal(model: &Model, opts: &ModalOptions) -> Result<ModalResult> {
     // hex8/tet4 的模态（P5.1）不受影响。
     model.ensure_no_geometric_solid("模态分析")?;
     model.ensure_no_tension_membrane("模态分析")?;
-    model.ensure_no_catenary_cable("模态分析")?;
     // P5.2b：材料非线性实体（hex8_j2）不接入模态 —— 它需要 Newton 迭代与
     // 每步 commit/rollback 的塑性状态机，模态没有"当前切线/塑性状态"语义。
     model.ensure_no_material_solid("模态分析")?;
@@ -265,7 +264,10 @@ pub fn solve_modal(model: &Model, opts: &ModalOptions) -> Result<ModalResult> {
     // 几何非线性（非线性静力 / 弧长），模态从未实现（没有预应力/切线刚度语义）。
     // 线性 plate4/membrane4 的模态不受影响。
     model.ensure_no_corotational_plate_or_membrane("模态分析")?;
-    let asm = crate::analysis::assemble_for_modal(model)?;
+    // 悬链线：先求预加载参考平衡，再在参考构形的切线刚度上做模态
+    // （参考平衡只含悬链线单元自身荷载；比例 / 恒定 / 温度 / 初应变均已计入）。
+    let catenary_ref = crate::analysis::catenary_reference(model)?;
+    let asm = crate::analysis::assemble_for_modal_with_reference(model, catenary_ref.as_deref())?;
     let nf = asm.n_free;
     if nf == 0 {
         return Err(FemError::Invalid("模态分析：没有自由自由度".into()));

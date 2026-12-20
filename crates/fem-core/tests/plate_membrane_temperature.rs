@@ -8,7 +8,7 @@
 //! 4. **面内非均匀温度**（结点温度场）→ `NOT_IMPLEMENTED`（纯板/纯膜/shell4 全部显式拒绝）；
 //! 5. 共旋板/膜：温度一律 `NOT_IMPLEMENTED`（客观热应变未实现）；
 //! 6. shell4 不受影响：均匀升温 + 梯度都接受，梯度产生热曲率等效荷载；
-//! 7. shell3 的温度能力不变（无温度入口 → `NOT_IMPLEMENTED`）。
+//! 7. shell3（完整三角壳）与 shell4 同口径：均匀升温与梯度都接受并产生荷载。
 
 use fem_core::analysis::{solve_linear, Loads};
 use fem_core::element::plate_membrane::{Membrane4, Plate4};
@@ -175,10 +175,9 @@ fn corotational_plate_membrane_temperature_is_rejected() {
     println!("membrane4_corotational Δt -> {}", err.code());
 }
 
-/// **6/7** shell4 不受影响（均匀 + 梯度都接受，梯度产生热曲率荷载）；
-/// shell3 的温度能力保持"无入口"（默认 `NOT_IMPLEMENTED`）。
+/// **6/7** shell4 / shell3（完整三角壳）均接受均匀 + 梯度温度，并产生非零热荷载。
 #[test]
-fn shell4_temperature_unaffected_and_shell3_unchanged() {
+fn shell4_and_shell3_temperature_accept_uniform_and_gradient() {
     let coords = [
         [0.0, 0.0, 0.0],
         [2.0, 0.0, 0.0],
@@ -211,9 +210,47 @@ fn shell4_temperature_unaffected_and_shell3_unchanged() {
     // 面内荷载应落在平动 u/v（局部 0/1），弯曲荷载应落在 w/θ
     println!("shell4 thermal eq loads: Δt max = {maxu:.3e}, ΔT_g max = {maxg:.3e}");
 
-    // shell3：默认没有温度入口（保持 P4.1 之前的能力）
+    // shell3（完整三角壳）：均匀升温与梯度都与 shell4 同口径。
+    let coords3 = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let dofs3: Vec<usize> = (0..18).collect();
+    let u3 = [0.0f64; 18];
+    let ctx3 = fem_core::element::ElemCtx {
+        coords: &coords3,
+        u: &u3,
+        dof_index: &dofs3,
+    };
     let mut s3 = Shell3::new(1, [1, 2, 3], 200e9, 0.3, 0.1);
-    let err = Element::set_temperature(&mut s3, 10.0, 0.0).unwrap_err();
-    assert_eq!(err.code(), "NOT_IMPLEMENTED", "{err}");
-    println!("shell3 temperature -> {}", err.code());
+    let f0 = s3.equivalent_nodal_loads(&ctx3).unwrap();
+    assert!(
+        f0.iter().all(|v| *v == 0.0),
+        "无温度时 shell3 等效荷载应为 0"
+    );
+    Element::set_thermal_expansion(&mut s3, 1.2e-5).unwrap();
+    Element::set_temperature(&mut s3, 30.0, 0.0).unwrap();
+    let fu = s3.equivalent_nodal_loads(&ctx3).unwrap();
+    assert!(
+        fu.iter().any(|v| *v != 0.0),
+        "shell3 均匀升温应产生面内等效荷载"
+    );
+    let stress = s3.membrane_stress(&ctx3).unwrap();
+    assert!(
+        stress[0].iter().any(|v| *v != 0.0),
+        "shell3 全约束均匀升温应产生热应力"
+    );
+    Element::set_temperature(&mut s3, 0.0, 40.0).unwrap();
+    let fg = s3.equivalent_nodal_loads(&ctx3).unwrap();
+    assert!(
+        fg.iter().any(|v| *v != 0.0),
+        "shell3 温度梯度应产生弯曲等效荷载"
+    );
+    let moment = s3.bending_moment(&ctx3).unwrap();
+    assert!(
+        moment.iter().flatten().any(|v| *v != 0.0),
+        "shell3 全约束温度梯度应产生热弯矩"
+    );
+    println!(
+        "shell3 thermal eq loads: Δt max = {:.3e}, ΔT_g max = {:.3e}",
+        fu.iter().fold(0.0f64, |a, v| a.max(v.abs())),
+        fg.iter().fold(0.0f64, |a, v| a.max(v.abs()))
+    );
 }

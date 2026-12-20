@@ -1,7 +1,7 @@
 // 弹性悬链线索单元 wasm 冒烟测试（node）：
 //   1. Irvine 水平弹性悬链线闭式解析对拍（中点垂度、支座水平张力与竖向反力）；
 //   2. setCatenaryDistributedLoad + catenaryResults + sampleCatenaryPoints；
-//   3. 线性静力 / 模态等非支持路径显式报 NOT_IMPLEMENTED。
+//   3. 线性静力在悬链线预加载参考构形上求解（不再报 NOT_IMPLEMENTED）。
 
 import { FemModel } from "../crates/fem-wasm/pkg/femrs.js";
 
@@ -69,13 +69,11 @@ ok(
   pts.length === 15 && Math.abs(pts[13] - midUy) < 1e-10
 );
 
-let linearRejected = false;
-try {
-  m.solveStatic();
-} catch (e) {
-  linearRejected = String(e).includes("NOT_IMPLEMENTED");
-}
-ok("solveStatic 对悬链线索显式报 NOT_IMPLEMENTED", linearRejected);
+const linear = m.solveStatic();
+ok(
+  "solveStatic 在悬链线预加载参考上线性求解",
+  linear.displacements.length === 6 && linear.displacements.every((v) => Number.isFinite(v))
+);
 
 if (failures > 0) {
   process.exit(1);

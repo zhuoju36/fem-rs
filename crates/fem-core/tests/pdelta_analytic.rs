@@ -21,6 +21,7 @@ use fem_core::element::continuum::Quad4;
 use fem_core::element::frame2d::Frame2D;
 use fem_core::element::frame2d_corotational::Frame2DCorotational;
 use fem_core::element::frame3d::Frame3D;
+use fem_core::element::shell3::Shell3;
 use fem_core::element::shell4::Shell4;
 use fem_core::element::truss::Truss;
 use fem_core::element::truss_corotational::TrussCorotational;
@@ -721,6 +722,67 @@ fn shell4_pdelta_includes_membrane_geometric_stiffness() {
         2.0,
         0.01,
         "shell4：λ_cr 估计",
+    );
+    assert!(pd.converged && !pd.near_critical);
+}
+
+/// `shell3`（DKT 完整三角壳）的 `K_g` 同样由膜内力折减横向刚度：与 Shell4
+/// 同一块竖直板条（用两个三角形划分每个四边形），0.5·λ_cr 处 P-Δ 放大 ≈ 2。
+#[test]
+fn shell3_pdelta_includes_membrane_geometric_stiffness() {
+    let (b, l, t, nu, n_len) = (0.2, L, 0.02, 0.3, 4usize);
+    let mut m = Model::new(6);
+    for i in 0..=n_len {
+        for j in 0..=1 {
+            let id = (i * 2 + j + 1) as u32;
+            m.add_node(id, [b * j as f64, l * i as f64 / n_len as f64, 0.0])
+                .unwrap();
+        }
+    }
+    let nid = |i: usize, j: usize| (i * 2 + j + 1) as u32;
+    let mut eid = 0u32;
+    for i in 0..n_len {
+        // 每个四边形按对角线 0–2 分成两个同向三角形。
+        for nodes in [
+            [nid(i, 0), nid(i, 1), nid(i + 1, 1)],
+            [nid(i, 0), nid(i + 1, 1), nid(i + 1, 0)],
+        ] {
+            eid += 1;
+            m.add_element(Box::new(Shell3::new(eid, nodes, E, nu, t)))
+                .unwrap();
+        }
+    }
+    for j in 0..=1 {
+        m.fix(nid(0, j), &[0, 1, 2, 3, 4, 5]).unwrap();
+    }
+
+    let p_ref = 1000.0;
+    let mut reference = Loads::new();
+    for j in 0..=1 {
+        reference.insert((nid(n_len, j), 1), -p_ref / 2.0); // 轴压
+        reference.insert((nid(n_len, j), 2), 0.5); // 面外扰动
+    }
+    let bb = solve_buckling(&m, &reference, &BucklingOptions::default()).unwrap();
+    let scale = 0.5 * bb.factors[0];
+    let mut loads = Loads::new();
+    for (&k, &v) in reference.iter() {
+        loads.insert(k, v * scale);
+    }
+
+    let lin = solve_linear(&m, &loads).unwrap();
+    let pd = solve_p_delta(&m, &loads, &PDeltaOptions::default()).unwrap();
+    let d = m.dof_index(m.node_pos(nid(n_len, 0)).unwrap(), 2);
+    assert_rel(
+        pd.displacements[d] / lin.displacements[d],
+        2.0,
+        0.02,
+        "shell3：0.5·λ_cr 的面外放大系数",
+    );
+    assert_rel(
+        pd.critical_factor_estimate.unwrap(),
+        2.0,
+        0.01,
+        "shell3：λ_cr 估计",
     );
     assert!(pd.converged && !pd.near_critical);
 }

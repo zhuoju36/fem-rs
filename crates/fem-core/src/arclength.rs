@@ -365,6 +365,9 @@ struct Assembled {
     fint_all: Option<Vec<f64>>,
     /// 逐单元局部端力（`want_forces = true` 时给出）
     forces: Option<Vec<ElementForces>>,
+    /// `∂f_int/∂λ`（自由自由度上）：悬链线比例单元荷载随 λ 变化产生的内力导数，
+    /// 作为弧长切线载荷方向 `F_ref − ∂f_int/∂λ` 的修正项。
+    dfint_dlam: Vec<f64>,
 }
 
 /// 一次试探装配：`set_trial(ctx(u))` → `tangent()`。
@@ -375,6 +378,7 @@ struct Assembled {
 fn assemble(
     model: &Model,
     u: &[f64],
+    lam: f64,
     free: &[usize],
     free_of: &[usize],
     want_forces: bool,
@@ -383,6 +387,7 @@ fn assemble(
     let nf = free.len();
     let mut k = CooAssembler::new(nf);
     let mut fint = vec![0.0f64; nf];
+    let mut dfint_dlam = vec![0.0f64; nf];
     let mut fint_all = if want_forces {
         Some(vec![0.0f64; model.n_dofs()])
     } else {
@@ -410,8 +415,12 @@ fn assemble(
             u: u_global,
             dof_index: &dof_index,
         };
+        // 弧长法的 λ 是未知量：悬链线比例单元荷载必须随 λ 更新，且切线载荷
+        // 方向需要 ∂f_int/∂λ（见 Ctx::assemble 的用法）。
+        el.set_load_factor(lam);
         el.set_trial(&ctx)?;
         let (kl_global, fl_global) = el.tangent(&ctx)?;
+        let df_lam_global = el.load_factor_derivative(&ctx)?;
         let kl_rot = if rotation.has_any {
             crate::analysis::rotate_element_stiffness(
                 model,
@@ -497,6 +506,9 @@ fn assemble(
                 // 反力口径：保持 `K·u − f_equiv`（**不**加回 f_equiv）。
                 all[dof_index[a]] += fl[a];
             }
+            if fa != usize::MAX {
+                dfint_dlam[fa] += df_lam_global[a];
+            }
             for b in 0..m {
                 let fb = free_of[dof_index[b]];
                 if fa != usize::MAX && fb != usize::MAX {
@@ -519,6 +531,7 @@ fn assemble(
         noise: 64.0 * f64::EPSILON * noise_scale,
         fint_all,
         forces,
+        dfint_dlam,
     })
 }
 
@@ -633,10 +646,11 @@ struct Ctx<'a> {
 }
 
 impl<'a> Ctx<'a> {
-    fn assemble(&self, u: &[f64], want_forces: bool) -> Result<Assembled> {
+    fn assemble(&self, u: &[f64], lam: f64, want_forces: bool) -> Result<Assembled> {
         assemble(
             self.model,
             u,
+            lam,
             self.free,
             self.free_of,
             want_forces,
@@ -701,14 +715,15 @@ fn attempt_step(
     // ---------- 预测步 ----------
     // 切向 (u_t, 1)：解 K_t·u_t = F_ref。用上一步增量方向判定"继续向前"
     // （越过极限点后 u_t 在零空间模态上的分量反号，λ 分量随之反号）。
-    let start = cx.assemble(u_start, false)?;
+    let start = cx.assemble(u_start, lam_start, false)?;
     let (du_pred, dlam_pred) = {
         let mut du_pred: Option<Vec<f64>> = None;
         let mut dlam_pred = 0.0f64;
         let (cp, ri, vals) = start.k.to_csc();
         if nf > 0 {
             if let Ok(factors) = fem_linalg::ldlt::Ldlt::factorize(nf, &cp, &ri, &vals, None) {
-                let mut ut = cx.f_ref.to_vec();
+                // 切线载荷方向 = F_ref − ∂f_int/∂λ（悬链线比例单元荷载随 λ 变化）。
+                let mut ut: Vec<f64> = (0..nf).map(|i| cx.f_ref[i] - start.dfint_dlam[i]).collect();
                 if factors.solve(&mut ut).is_ok() && ut.iter().all(|v| v.is_finite()) {
                     let ut2 = dot(&ut, &ut);
                     // 与上一步增量（尺度内积）同向；首步取 λ 增大方向。
@@ -767,7 +782,7 @@ fn attempt_step(
     let mut r_best = f64::INFINITY;
     let mut converged = false;
     for it in 0..opts.max_iter {
-        let sys = cx.assemble(&u, false)?;
+        let sys = cx.assemble(&u, lam, false)?;
         // 残差 R = λ·F_ref − f_int_assembled（`F_ref = f_applied + f_equiv`；
         // `sys.fint` 是装配内力 **K·u**，`assemble` 已把单元 tangent 扣掉的
         // `f_equiv` 加回，故 `f_equiv` 净系数为 λ 而不是 λ+1）。
@@ -817,7 +832,8 @@ fn attempt_step(
                 iters,
             }));
         }
-        let mut du_f = cx.f_ref.to_vec();
+        // K_t·δu_F = F_ref − ∂f_int/∂λ（λ 是未知量；悬链线比例荷载随 λ 变）。
+        let mut du_f: Vec<f64> = (0..nf).map(|i| cx.f_ref[i] - sys.dfint_dlam[i]).collect();
         if factors.solve(&mut du_f).is_err() {
             return Ok(Err(FailedStep {
                 reason: StepFailure::SingularTangent,
@@ -889,7 +905,7 @@ fn attempt_step(
     }
 
     // ---------- 收敛：全量内力/端力、负主元、达成半径 ----------
-    let full = cx.assemble(&u, true)?;
+    let full = cx.assemble(&u, lam, true)?;
     let np = tangent_negative_pivots(&full.k, nf);
     let fint_all = full.fint_all.expect("want_forces 应给出全量内力");
     // P4.2：弹簧力在结点局部系 → 全局（无自动基时原样返回）。
@@ -985,7 +1001,6 @@ pub fn solve_arc_length(
     // P4.1：纯板/纯膜只支持线性静力 + 模态（弧长法需要共旋板/膜，P4.2）。
     model.ensure_no_linear_plate_or_membrane("弧长法")?;
     model.ensure_no_tension_membrane("弧长法")?;
-    model.ensure_no_catenary_cable("弧长法")?;
     // P5.1：实体单元只交付线性静力 + 模态（弧长法需要几何非线性实体，P5.2）。
     model.ensure_no_solid("弧长法")?;
     // P5.2b：几何非线性（hex8_tl）与材料非线性（hex8_j2）不能混用。
@@ -1082,14 +1097,20 @@ pub fn solve_arc_length(
     };
     let f_ref: Vec<f64> = free.iter().map(|&g| f_ext_all_sys[g]).collect();
     let f_ref_norm = norm(&f_ref);
-    if !(f_ref_norm.is_finite() && f_ref_norm > 0.0) {
-        return Err(FemError::Invalid(
-            "弧长法：参考荷载在自由自由度上恒为 0，无法确定载荷方向与弧长尺度 ψ".into(),
-        ));
-    }
     let u0 = vec![0.0f64; n];
     let psi = {
-        let sys0 = assemble(model, &u0, &free, &free_of, false, &rotation)?;
+        let sys0 = assemble(model, &u0, 0.0, &free, &free_of, false, &rotation)?;
+        // 载荷方向包含悬链线比例单元荷载对 λ 的导数（若存在）：λ 在弧长法里
+        // 是未知量，比例线荷载 / 集中荷载直接进入悬链线内力，必须进入切线。
+        let f_dir: Vec<f64> = (0..nf).map(|i| f_ref[i] - sys0.dfint_dlam[i]).collect();
+        let f_dir_norm = norm(&f_dir);
+        if !(f_dir_norm.is_finite() && f_dir_norm > 0.0) {
+            return Err(FemError::Invalid(
+                "弧长法：参考荷载（含悬链线比例单元荷载对 λ 的导数）在自由自由度上\n\
+                 恒为 0，无法确定载荷方向与弧长尺度 ψ"
+                    .into(),
+            ));
+        }
         let (cp, ri, vals) = sys0.k.to_csc();
         let factors =
             fem_linalg::ldlt::Ldlt::factorize(nf, &cp, &ri, &vals, None).map_err(|e| {
@@ -1098,7 +1119,7 @@ pub fn solve_arc_length(
                  请检查约束是否充分（是否存在机构自由度）、荷载是否施加在自由自由度上"
                 ))
             })?;
-        let mut ut = f_ref.clone();
+        let mut ut = f_dir;
         factors.solve(&mut ut)?;
         for el in &model.elements {
             el.revert();
@@ -1130,7 +1151,7 @@ pub fn solve_arc_length(
 
     // ---------- 起点 path[0]（λ = 0，u = 0） ----------
     let initial_np = {
-        let sys = cx.assemble(&u0, true)?;
+        let sys = cx.assemble(&u0, 0.0, true)?;
         let np = tangent_negative_pivots(&sys.k, nf).unwrap_or(0);
         let fint_all = sys.fint_all.expect("want_forces");
         let spring_forces_v =
@@ -1315,6 +1336,13 @@ pub fn solve_arc_length(
         if b > a && b >= c {
             limit_points.push(k);
         }
+    }
+
+    // 弧长法把 λ 留在末态路径点（未必是 1）；分析结束后把单元的载荷因子恢复
+    // 到 1.0，避免污染同一模型上后续的线性 / 非线性分析（悬链线比例荷载按 λ
+    // 缩放，若残留 λ≠1 会让后续分析少/多算荷载）。
+    for el in &model.elements {
+        el.set_load_factor(1.0);
     }
 
     Ok(ArcLengthResult {

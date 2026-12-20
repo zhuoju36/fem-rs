@@ -132,7 +132,7 @@ function buildRotated2D({ kind, angle = 0, ex = 0, ey = 0, gxy = 0, clamped = fa
   const nodes = isQuad ? [1, 2, 3, 4] : [1, 2, 3];
   if (kind === "shell4") m.addShell4(1, nodes, E, nu, t, 0.0, null);
   else if (kind === "membrane4") m.addMembrane4(1, nodes, E, nu, t, 0.0);
-  else if (kind === "shell3") m.addShell3(1, nodes, E, nu, t);
+  else if (kind === "shell3") m.addShell3(1, nodes, E, nu, t, 0.0, null);
   else if (kind === "membrane3") m.addMembrane3(1, nodes, E, nu, t, 0.0);
   m.setElementInitialStrain2D(1, ex, ey, gxy);
 

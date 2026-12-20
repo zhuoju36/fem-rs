@@ -115,6 +115,16 @@ pub trait Element: std::fmt::Debug {
     /// 默认为空操作；采用 `&self` + 内部可变性。
     fn set_load_factor(&self, _lambda: f64) {}
 
+    /// **载荷因子导数** `∂f_int/∂λ`（全局分量，长度 = 单元自由度）。
+    ///
+    /// 仅对内力随载荷因子显式变化的单元（如悬链线：比例线荷载 / 集中荷载直接
+    /// 进入悬链线平衡）非零。弧长法需要它作为增广切线的载荷方向
+    /// `F_ref − ∂f_int/∂λ`；线性 / Newton 路径不需要（在 λ 固定处求切线即可）。
+    /// 默认为零（内力与 λ 无关）。
+    fn load_factor_derivative(&self, _ctx: &ElemCtx) -> Result<Vec<f64>> {
+        Ok(vec![0.0; _ctx.dof_index.len()])
+    }
+
     /// 是否为 **P4-B 的张拉膜**（`tension_membrane4`：只拉 + 预张力 + 几何非线性）。
     ///
     /// 与纯板/纯膜（[`Element::is_plate_or_membrane`]）分开，因为语义与允许的
@@ -514,6 +524,74 @@ pub trait Element: std::fmt::Debug {
     fn set_catenary_distributed_load(&mut self, _w: [f64; 3], _proportional: bool) -> Result<()> {
         Err(FemError::NotImplemented(
             "该单元不支持悬链线全局分布荷载（仅 CatenaryCable 支持）",
+        ))
+    }
+
+    /// 设置悬链线索的梯形 / 三角形线荷载（全局或参考弦线局部系，沿无应力弧长）。
+    fn set_catenary_line_loads(
+        &mut self,
+        _loads: Vec<crate::element::catenary::CatenaryLineLoad>,
+    ) -> Result<()> {
+        Err(FemError::NotImplemented(
+            "该单元不支持悬链线梯形 / 局部线荷载（仅 CatenaryCable 支持）",
+        ))
+    }
+
+    /// 追加一条悬链线梯形 / 局部线荷载。
+    fn add_catenary_line_load(
+        &mut self,
+        _load: crate::element::catenary::CatenaryLineLoad,
+    ) -> Result<()> {
+        Err(FemError::NotImplemented(
+            "该单元不支持悬链线梯形 / 局部线荷载（仅 CatenaryCable 支持）",
+        ))
+    }
+
+    /// 清空悬链线梯形 / 局部线荷载。
+    fn clear_catenary_line_loads(&mut self) -> Result<()> {
+        Err(FemError::NotImplemented(
+            "该单元不支持悬链线梯形 / 局部线荷载（仅 CatenaryCable 支持）",
+        ))
+    }
+
+    /// 设置悬链线索沿弧长内部位置的集中荷载。
+    fn set_catenary_point_loads(
+        &mut self,
+        _loads: Vec<crate::element::catenary::CatenaryPointLoad>,
+    ) -> Result<()> {
+        Err(FemError::NotImplemented(
+            "该单元不支持悬链线索内集中荷载（仅 CatenaryCable 支持）",
+        ))
+    }
+
+    /// 追加一条悬链线索内集中荷载。
+    fn add_catenary_point_load(
+        &mut self,
+        _load: crate::element::catenary::CatenaryPointLoad,
+    ) -> Result<()> {
+        Err(FemError::NotImplemented(
+            "该单元不支持悬链线索内集中荷载（仅 CatenaryCable 支持）",
+        ))
+    }
+
+    /// 清空悬链线索内集中荷载。
+    fn clear_catenary_point_loads(&mut self) -> Result<()> {
+        Err(FemError::NotImplemented(
+            "该单元不支持悬链线索内集中荷载（仅 CatenaryCable 支持）",
+        ))
+    }
+
+    /// 设置悬链线索的均匀温度荷载（`ΔT`、`α`）。
+    fn set_catenary_temperature(&mut self, _delta_t: f64, _alpha: f64) -> Result<()> {
+        Err(FemError::NotImplemented(
+            "该单元不支持悬链线温度荷载（仅 CatenaryCable 支持）",
+        ))
+    }
+
+    /// 设置悬链线索的独立均匀初始应变荷载（区别于构造 `prestrain`）。
+    fn set_catenary_initial_strain_load(&mut self, _eps: f64) -> Result<()> {
+        Err(FemError::NotImplemented(
+            "该单元不支持悬链线初始应变荷载（仅 CatenaryCable 支持）",
         ))
     }
 

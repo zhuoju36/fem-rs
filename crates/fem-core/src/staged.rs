@@ -132,7 +132,7 @@
 //!
 //! | 项 | 处理 |
 //! |---|---|
-//! | 线性壳（`Shell4`）、`Link`、节点弹簧支座、线性 MPC / 刚性楼板 | ✅ **已支持**（`Shell4` / `Link` 按 `u_act` 出生无应力；MPC 做 `TᵀKT` 凝聚与支座反力传递；`k > 0` 阶段暂不支持 `rhs ≠ 0`） |
+//! | 线性壳（`Shell4` / `Shell3`）、`Link`、节点弹簧支座、线性 MPC / 刚性楼板 | ✅ **已支持**（`Shell4` / `Shell3` / `Link` 按 `u_act` 出生无应力；MPC 做 `TᵀKT` 凝聚与支座反力传递；`k > 0` 阶段暂不支持 `rhs ≠ 0`） |
 //! | 共旋壳（`Shell4Corotational`）、纯板/纯膜、实体（`Hex8` / `Tet4`） | `NOT_IMPLEMENTED` |
 //! | 拆除 / 钝化（活动集收缩） | `INVALID_MODEL`（只允许新增单元） |
 //! | 支座移动 / 体系转换（非零指定位移） | `NOT_IMPLEMENTED` |
@@ -649,14 +649,14 @@ fn check_staged_spring_conflicts(model: &Model) -> Result<()> {
     Ok(())
 }
 
-/// 阶段化能力校验：支持 2 结点杆系 / Link / 线性 Shell4 / 节点弹簧 / MPC（刚性楼板）；
+/// 阶段化能力校验：支持杆系 / Link / 线性 Shell4 / Shell3 / 节点弹簧 / MPC（刚性楼板）；
 /// 仍对未支持单元（实体 / 共旋壳 / 纯板膜等）与非零指定位移显式拒绝。
 fn check_stage_capabilities(m: &Model, k: usize) -> Result<()> {
     for el in &m.elements {
         if !el.staged_supported() {
             return Err(FemError::NotImplemented(
                 "施工阶段当前支持杆系（Frame3D / Frame3DCorotational / Frame3DPlastic / \
-                 Truss / TrussCorotational / Cable）、Link 与线性壳（Shell4）；\
+                 Truss / TrussCorotational / Cable）、Link 与线性壳（Shell4 / Shell3）；\
                  共旋壳、实体（Hex8 / Tet4）、纯板/纯膜等暂不支持阶段化",
             ));
         }

@@ -309,11 +309,13 @@ pub fn solve_transient(
     // P4.1：纯板/纯膜只交付线性静力 + 模态；时程未做动力基准，显式拒绝。
     model.ensure_no_plate_or_membrane("时程分析")?;
     model.ensure_no_tension_membrane("时程分析")?;
-    model.ensure_no_catenary_cable("时程分析")?;
     // P5.1：实体单元只交付线性静力 + 模态（时程未做实体动力基准）。
     model.ensure_no_any_solid("时程分析")?;
     let t0 = Instant::now();
-    let asm = crate::analysis::assemble_for_modal(model)?;
+    // 悬链线：参考线性化动力分析 —— K、M 取自预加载平衡构形，几何 / 材料
+    // 非线性只在预平衡里求解，时程积分本身是线性的（见 CatenaryCable 文档）。
+    let catenary_ref = crate::analysis::catenary_reference(model)?;
+    let asm = crate::analysis::assemble_for_modal_with_reference(model, catenary_ref.as_deref())?;
     let nf = asm.n_free;
     let (beta, gamma) = (opts.beta, opts.gamma);
     if beta <= 0.0 {

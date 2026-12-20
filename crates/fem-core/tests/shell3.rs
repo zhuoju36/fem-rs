@@ -16,11 +16,15 @@
 //! | 10 | Shell3/Shell4 混用（64 三角 + 32 四边形） | w 与纯三角同量级；`ΣRz = q·A` |
 //! | 11 | 局部系白盒 | e1 沿 1→2、e3 法向、e2=e3×e1、右手正交 |
 
-use fem_core::analysis::{solve_linear, Loads};
+use fem_core::analysis::{solve_linear, solve_linear_with, Loads};
 use fem_core::element::shell3::Shell3;
+use fem_core::element::shell3::Shell3Behavior;
+use fem_core::element::shell3_corotational::Shell3Corotational;
 use fem_core::element::shell4::Shell4;
 use fem_core::element::{ElemCtx, Element};
+use fem_core::modal::{solve_modal, ModalOptions};
 use fem_core::model::Model;
+use fem_core::transient::{solve_transient, LoadPattern, TimeSeries, TransientOptions};
 
 const E: f64 = 200e9;
 const NU: f64 = 0.3;
@@ -900,5 +904,305 @@ fn local_frame_is_right_handed_and_matches_definition() {
     println!(
         "[Shell3] 局部系白盒：e1·e2 = {:.3e}, det = {det:.15}",
         dot(e1, e2)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 13. 面荷载（压力 / 膜牵引）与自重进入线性静力装配
+// ---------------------------------------------------------------------------
+
+#[test]
+fn shell3_pressure_membrane_and_self_weight_are_assembled() {
+    let (t, rho, g) = (0.1, 7850.0, 9.81);
+    let (q3, q1, q2) = (-1000.0, 200.0, -300.0);
+    let coords = vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 1.5, 0.0]];
+    let area = 1.5;
+    let dof: Vec<usize> = (0..18).collect();
+    let u = vec![0.0f64; 18];
+
+    // 等效节点力：每结点局部 3 个平动分量各 A/3 倍集度（e1=x, e2=y, e3=z）。
+    let el = Shell3::new(1, [1, 2, 3], E, NU, t)
+        .with_pressure(q3)
+        .with_membrane_load(q1, q2)
+        .with_density(rho);
+    let f = el.equivalent_nodal_loads(&ctx(&coords, &u, &dof)).unwrap();
+    for i in 0..3 {
+        assert_rel(f[6 * i], q1 * area / 3.0, 1e-14, "面内 q1 等效节点力");
+        assert_rel(f[6 * i + 1], q2 * area / 3.0, 1e-14, "面内 q2 等效节点力");
+        assert_rel(f[6 * i + 2], q3 * area / 3.0, 1e-14, "法向压力等效节点力");
+    }
+    // 逐位确认没有静默丢荷载。
+    assert!(f.iter().any(|v| *v != 0.0), "面荷载与自重不得静默为零");
+
+    // 全固定：反力之和 = −（外荷载 + 自重），检验荷载真的进入装配。
+    let mut m = Model::new(6);
+    for (k, p) in coords.iter().enumerate() {
+        m.add_node(k as u32 + 1, *p).unwrap();
+    }
+    m.add_element(Box::new(el)).unwrap();
+    for n in 1..=3u32 {
+        m.fix(n, &[0, 1, 2, 3, 4, 5]).unwrap();
+    }
+    let r = solve_linear_with(&m, &Loads::new(), g).unwrap();
+    let mut rx = 0.0f64;
+    let mut ry = 0.0f64;
+    let mut rz = 0.0f64;
+    for n in 0..3 {
+        rx += r.reactions[6 * n];
+        ry += r.reactions[6 * n + 1];
+        rz += r.reactions[6 * n + 2];
+    }
+    let weight = rho * t * area * g;
+    assert_rel(rx, -q1 * area, 1e-10, "反力 x 平衡（膜荷载 q1）");
+    assert_rel(ry, -q2 * area, 1e-10, "反力 y 平衡（膜荷载 q2）");
+    assert_rel(
+        rz,
+        -(q3 * area - weight),
+        1e-10,
+        "反力 z 平衡（压力 + 自重）",
+    );
+    println!("[Shell3] 面荷载/自重装配：ΣR = ({rx:.6e}, {ry:.6e}, {rz:.6e})");
+}
+
+#[test]
+fn shell3_set_membrane_load_accepts_full_shell_and_rejects_plate() {
+    let mut shell = Shell3::new(1, [1, 2, 3], E, NU, 0.1);
+    Element::set_membrane_load(&mut shell, 100.0, -50.0).unwrap();
+    assert!(shell.membrane_active(), "完整三角壳必须接受膜荷载");
+
+    let mut plate = Shell3::new(2, [1, 2, 3], E, NU, 0.1).with_behavior(Shell3Behavior::Plate);
+    let err = Element::set_membrane_load(&mut plate, 100.0, 0.0).unwrap_err();
+    assert_eq!(err.code(), "INVALID_MODEL", "{err}");
+}
+
+// ---------------------------------------------------------------------------
+// 14. 温度与面内初始应变（完整三角壳与 shell4 同口径）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn shell3_temperature_and_initial_strain_are_supported() {
+    let (alpha, dt, dg, t) = (1.2e-5, 30.0, 40.0, 0.1);
+    let coords = vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let dof: Vec<usize> = (0..18).collect();
+    let u0 = vec![0.0f64; 18];
+    let c = ctx(&coords, &u0, &dof);
+
+    let mut el = Shell3::new(1, [1, 2, 3], E, NU, t);
+    Element::set_thermal_expansion(&mut el, alpha).unwrap();
+    Element::set_temperature(&mut el, dt, 0.0).unwrap();
+    let fu = el.equivalent_nodal_loads(&c).unwrap();
+    assert!(
+        fu.iter().any(|v| *v != 0.0),
+        "完整三角壳均匀升温必须产生等效荷载"
+    );
+    let sig = el.membrane_stress(&c).unwrap()[0];
+    let expect = -E * alpha * dt / (1.0 - NU);
+    assert_rel(sig[0], expect, 1e-12, "壳3 均匀升温 σxx");
+    assert_rel(sig[1], expect, 1e-12, "壳3 均匀升温 σyy");
+    assert!(sig[2].abs() < 1e-6, "均匀升温不应产生剪应力：{}", sig[2]);
+
+    Element::set_temperature(&mut el, 0.0, dg).unwrap();
+    let fg = el.equivalent_nodal_loads(&c).unwrap();
+    assert!(
+        fg.iter().any(|v| *v != 0.0),
+        "完整三角壳温度梯度必须产生等效荷载"
+    );
+    let expect_m = -E * alpha * dg * t * t / (12.0 * (1.0 - NU));
+    for m in el.bending_moment(&c).unwrap() {
+        assert_rel(m[0], expect_m, 1e-12, "壳3 温度梯度 Mxx");
+        assert_rel(m[1], expect_m, 1e-12, "壳3 温度梯度 Myy");
+        assert!(m[2].abs() < 1e-6, "梯度不应产生热扭矩：{}", m[2]);
+    }
+
+    // 面内初始应变：机械应变 = −ε0（u=0 时），应力 = D·(−ε0)。
+    let (ex, ey, gxy) = (1.0e-3, -2.0e-3, 3.0e-4);
+    let mut el2 = Shell3::new(2, [1, 2, 3], E, NU, t);
+    Element::set_initial_strain_2d(&mut el2, ex, ey, gxy).unwrap();
+    let f2 = el2.equivalent_nodal_loads(&c).unwrap();
+    assert!(
+        f2.iter().any(|v| *v != 0.0),
+        "完整三角壳面内初始应变必须产生等效荷载"
+    );
+    let s2 = el2.membrane_stress(&c).unwrap()[0];
+    let c0 = E / (1.0 - NU * NU);
+    let g = E / (2.0 * (1.0 + NU));
+    assert_rel(s2[0], -(c0 * ex + c0 * NU * ey), 1e-12, "ε0 产生的 σxx");
+    assert_rel(s2[1], -(c0 * NU * ex + c0 * ey), 1e-12, "ε0 产生的 σyy");
+    assert_rel(s2[2], -g * gxy, 1e-12, "ε0 产生的 σxy");
+}
+
+// ---------------------------------------------------------------------------
+// 15. 几何刚度 K_g：对称、零应力为零、拉正压负
+// ---------------------------------------------------------------------------
+
+#[test]
+fn shell3_geometric_stiffness_is_symmetric_and_sign_follows_membrane_stress() {
+    let coords = vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]];
+    let dof: Vec<usize> = (0..18).collect();
+    let n = 18usize;
+    let el = Shell3::new(1, [1, 2, 3], E, NU, 0.1);
+    let zero = vec![0.0f64; 18];
+    let kg0 = el.geometric_stiffness(&ctx(&coords, &zero, &dof)).unwrap();
+    assert!(
+        kg0.iter().all(|v| *v == 0.0),
+        "无膜内力时几何刚度应精确为零"
+    );
+
+    // 单轴面内应变：u_x = εx·x（节点 1、3 为 0；节点 2 = 2εx）。
+    let stretched = |epsx: f64| {
+        let mut u = vec![0.0f64; 18];
+        u[6] = 2.0 * epsx;
+        u
+    };
+    let kg_t = el
+        .geometric_stiffness(&ctx(&coords, &stretched(1.0e-4), &dof))
+        .unwrap();
+    let kg_c = el
+        .geometric_stiffness(&ctx(&coords, &stretched(-1.0e-4), &dof))
+        .unwrap();
+    let kmax = max_abs(&kg_t);
+    assert!(kmax > 0.0, "受拉膜内力应产生非零几何刚度");
+    let mut asym = 0.0f64;
+    for a in 0..n {
+        for b in 0..n {
+            asym = asym.max((kg_t[a * n + b] - kg_t[b * n + a]).abs());
+        }
+    }
+    assert!(
+        asym <= 1e-12 * kmax,
+        "几何刚度应保持对称：max|K−Kᵀ| = {asym:.3e}，量级 {kmax:.3e}"
+    );
+    let mut v = vec![0.0f64; 18];
+    v[6 * 2 + 2] = 1.0;
+    let quad = |kg: &[f64]| {
+        let mut s = 0.0f64;
+        for a in 0..n {
+            for b in 0..n {
+                s += v[a] * kg[a * n + b] * v[b];
+            }
+        }
+        s
+    };
+    let qt = quad(&kg_t);
+    let qc = quad(&kg_c);
+    assert!(qt > 0.0, "受拉几何刚度二次型应为正：{qt:.3e}");
+    assert!(qc < 0.0, "受压几何刚度二次型应为负：{qc:.3e}");
+    assert_rel(qc, -qt, 1e-12, "拉压几何刚度等值反号");
+
+    // 纯板 / 纯膜没有完整几何刚度，显式拒绝。
+    for behavior in [Shell3Behavior::Plate, Shell3Behavior::Membrane] {
+        let pure = Shell3::new(2, [1, 2, 3], E, NU, 0.1).with_behavior(behavior);
+        let err = pure
+            .geometric_stiffness(&ctx(&coords, &stretched(1.0e-4), &dof))
+            .unwrap_err();
+        assert_eq!(err.code(), "NOT_IMPLEMENTED", "{err}");
+    }
+}
+
+#[test]
+fn shell3_staged_supported_only_for_full_shell() {
+    assert!(
+        Shell3::new(1, [1, 2, 3], E, NU, 0.1).staged_supported(),
+        "完整三角壳应支持施工阶段（与 Shell4 同口径）"
+    );
+    for behavior in [Shell3Behavior::Plate, Shell3Behavior::Membrane] {
+        assert!(
+            !Shell3::new(2, [1, 2, 3], E, NU, 0.1)
+                .with_behavior(behavior)
+                .staged_supported(),
+            "纯板 / 纯膜不支持施工阶段"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 16. 共旋三角壳：Shell 接受压力与膜荷载，温度仍不支持
+// ---------------------------------------------------------------------------
+
+#[test]
+fn shell3_corotational_accepts_shell_loads_and_rejects_temperature() {
+    let coords = vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let dof: Vec<usize> = (0..18).collect();
+    let u0 = vec![0.0f64; 18];
+    let c = ctx(&coords, &u0, &dof);
+
+    let lin = Shell3::new(1, [1, 2, 3], E, NU, 0.1)
+        .with_pressure(-1000.0)
+        .with_membrane_load(200.0, -100.0);
+    let fl = lin.equivalent_nodal_loads(&c).unwrap();
+    let mut cor = Shell3Corotational::new(1, [1, 2, 3], E, NU, 0.1).with_pressure(-1000.0);
+    Element::set_membrane_load(&mut cor, 200.0, -100.0).unwrap();
+    let fc = cor.equivalent_nodal_loads(&c).unwrap();
+    for i in 0..18 {
+        assert_rel(fc[i], fl[i], 1e-12, "共旋三角壳等效荷载应与线性一致");
+    }
+
+    let mut plate =
+        Shell3Corotational::new(2, [1, 2, 3], E, NU, 0.1).with_behavior(Shell3Behavior::Plate);
+    let err = Element::set_membrane_load(&mut plate, 1.0, 0.0).unwrap_err();
+    assert_eq!(err.code(), "INVALID_MODEL", "{err}");
+    let err = Element::set_temperature(&mut cor, 10.0, 0.0).unwrap_err();
+    assert_eq!(err.code(), "NOT_IMPLEMENTED", "{err}");
+}
+
+// ---------------------------------------------------------------------------
+// 17. 密度 → 模态质量与时程质量
+// ---------------------------------------------------------------------------
+
+#[test]
+fn shell3_density_gives_modal_and_transient_mass() {
+    let (t, rho) = (0.1, 7850.0);
+    let coords = vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 1.5, 0.0]];
+    let build = || {
+        let mut m = Model::new(6);
+        for (k, p) in coords.iter().enumerate() {
+            m.add_node(k as u32 + 1, *p).unwrap();
+        }
+        m.add_element(Box::new(
+            Shell3::new(1, [1, 2, 3], E, NU, t).with_density(rho),
+        ))
+        .unwrap();
+        m.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+        m.fix(2, &[0, 1, 2, 3, 4, 5]).unwrap();
+        m
+    };
+
+    let modal = solve_modal(
+        &build(),
+        &ModalOptions {
+            num_modes: 3,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(modal.converged, "Shell3 模态子空间迭代未收敛");
+    assert!(
+        modal.frequencies.iter().all(|f| f.is_finite() && *f > 0.0),
+        "Shell3 有密度时频率应为正有限值：{:?}",
+        modal.frequencies
+    );
+
+    let m = build();
+    let patterns = [LoadPattern {
+        node: 3,
+        comp: 2,
+        series: TimeSeries::Constant(-1000.0),
+    }];
+    let tr = solve_transient(
+        &m,
+        &patterns,
+        &TransientOptions {
+            dt: 1.0e-5,
+            steps: 20,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        tr.displacements
+            .iter()
+            .flat_map(|u| u.iter())
+            .any(|v| v.is_finite() && v.abs() > 0.0),
+        "Shell3 时程应产生非零位移"
     );
 }

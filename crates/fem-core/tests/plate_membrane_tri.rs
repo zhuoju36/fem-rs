@@ -1057,29 +1057,25 @@ fn tri_capability_gates() {
     let e = fem_core::solve_staged_nonlinear(&[stage], &sopts).unwrap_err();
     assert_eq!(e.code(), "NOT_IMPLEMENTED");
 
-    // shell3：默认行为不变（无温度/荷载入口、不参与自动基与自动约束）
+    // shell3：完整壳与 shell4 同口径（温度 / 膜荷载都接受），
+    // 纯板 / 纯膜的自动基与自动约束不变。
     let mut s3 = Shell3::new(1, [1, 2, 3], E, NU, 0.2);
-    assert_eq!(
-        Element::set_temperature(&mut s3, 10.0, 0.0)
-            .unwrap_err()
-            .code(),
-        "NOT_IMPLEMENTED"
-    );
-    assert_eq!(
-        Element::set_membrane_load(&mut s3, 1.0, 0.0)
-            .unwrap_err()
-            .code(),
-        "NOT_IMPLEMENTED"
-    );
+    Element::set_thermal_expansion(&mut s3, 1.0e-5).unwrap();
+    Element::set_temperature(&mut s3, 10.0, 0.0).unwrap();
+    assert!(s3.thermal_active(), "完整三角壳应接受温度荷载");
+    Element::set_membrane_load(&mut s3, 1.0, 0.0).unwrap();
+    assert!(s3.membrane_active(), "完整三角壳必须接受膜荷载");
     assert!(!s3.is_plate_or_membrane());
     let c3 = ctx_at(&coords, &u, &dof);
     assert!(s3.face_frame(&c3).unwrap().is_none());
     assert!(s3.suppressed_global_comps(&c3, 6).unwrap().is_empty());
-    assert!(s3
-        .equivalent_nodal_loads(&c3)
-        .unwrap()
-        .iter()
-        .all(|v| *v == 0.0));
+    assert!(
+        s3.equivalent_nodal_loads(&c3)
+            .unwrap()
+            .iter()
+            .any(|v| *v != 0.0),
+        "膜荷载不能静默为零"
+    );
 
     // shell3 默认 = 显式 Shell 行为（逐位一致）
     let (k0, f0) = tangent18(&Shell3::new(1, [1, 2, 3], E, NU, 0.2), &tri_tilted(), &u);

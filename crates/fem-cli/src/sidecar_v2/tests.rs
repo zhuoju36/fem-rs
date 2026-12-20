@@ -183,6 +183,7 @@ fn handshake_reports_version_capabilities_and_session() {
     assert!(features.iter().any(|f| f == "modal.participation"));
     assert!(features.iter().any(|f| f == "result.element-forces"));
     assert!(features.iter().any(|f| f == "query.solid-stresses"));
+    assert!(features.iter().any(|f| f == "query.catenary-shape"));
     // Bio 的 22 类元素全部声明；内核额外的 truss/frame2d 不在 elements 里。
     assert_eq!(BIO_ELEMENTS.len(), 22);
     assert!(!BIO_ELEMENTS.contains(&"truss"));
@@ -1121,6 +1122,7 @@ fn all_22_bio_element_ops_and_kernel_extras_are_buildable() {
     ops.push(json!({"op":"addTruss","args":{"id":106,"n1":1,"n2":2,"e":200e9,"a":0.01}}));
     // 面单元
     ops.push(json!({"op":"addShell3","args":{"id":201,"nodes":[1,2,3],"e":30e9,"nu":0.2,"thickness":0.2,"ortho":{"e1":30e9,"e2":30e9,"nu12":0.2,"g12":12.5e9}}}));
+    ops.push(json!({"op":"addShell3Corotational","args":{"id":213,"nodes":[1,2,3],"e":30e9,"nu":0.2,"thickness":0.2,"density":2500.0,"ortho":{"e1":30e9,"e2":30e9,"nu12":0.2,"g12":12.5e9}}}));
     ops.push(json!({"op":"addShell4","args":{"id":202,"nodes":[1,2,3,4],"e":30e9,"nu":0.2,"thickness":0.2,"density":2500.0,"ortho":{"e1":30e9,"e2":30e9,"nu12":0.2,"g12":12.5e9}}}));
     ops.push(json!({"op":"addShell4Corotational","args":{"id":203,"nodes":[1,2,3,4],"e":30e9,"nu":0.2,"thickness":0.2,"density":2500.0,"ortho":{"e1":30e9,"e2":30e9,"nu12":0.2,"g12":12.5e9}}}));
     ops.push(json!({"op":"addPlate4","args":{"id":204,"nodes":[1,2,3,4],"e":30e9,"nu":0.2,"thickness":0.2,"density":2500.0,"ortho":{"e1":30e9,"e2":30e9,"nu12":0.2,"g12":12.5e9}}}));
@@ -1139,14 +1141,14 @@ fn all_22_bio_element_ops_and_kernel_extras_are_buildable() {
     ops.push(json!({"op":"addTet4","args":{"id":304,"nodes":[1,2,3,5],"e":30e9,"nu":0.2,"density":2500.0,"ortho":{"e1":30e9,"e2":30e9,"e3":30e9,"nu12":0.2,"nu23":0.2,"nu13":0.2,"g12":12.5e9,"g23":12.5e9,"g13":12.5e9}}}));
     ops.push(json!({"op":"addLink","args":{"id":305,"n1":1,"n2":8,"k1":1e6,"k2":1e6,"k3":1e6,"k4":1e6,"k5":1e6,"k6":1e6}}));
 
-    // 全部 23 个内核单元 op（22 类 BiO 元素 + 内核额外的 truss）可构建、commit。
+    // 全部 24 个内核单元 op（23 类 BiO 元素 + 内核额外的 truss）可构建、commit。
     let (mut session, _model_id, commit) = build_model(6, None, "model", ops.clone());
-    assert_eq!(commit["counts"]["elements"], 23);
+    assert_eq!(commit["counts"]["elements"], 24);
     let (status, _) = session.handle_line(&json!({"type":"status"}).to_string());
-    assert_eq!(status["models"][0]["elements"], 23);
+    assert_eq!(status["models"][0]["elements"], 24);
 
     // 线性静力对 tension-membrane4 / hex8-j2 显式拒绝（内核能力边界），
-    // 因此求值覆盖用去掉这两个单元的构建（其余 21 个单元都在同一模型里）。
+    // 因此求值覆盖用去掉这两个单元的构建（其余 22 个单元都在同一模型里）。
     let linear_ops: Vec<Value> = ops
         .iter()
         .filter(|op| op["op"] != "addTensionMembrane4" && op["op"] != "addHex8J2")
@@ -1156,9 +1158,9 @@ fn all_22_bio_element_ops_and_kernel_extras_are_buildable() {
     let open = solve(&mut session, &model_id, "linear", None);
     assert_eq!(open["type"], "result.open", "{open}");
     let ids = read_u32(&mut session, &open, "elementIds");
-    assert_eq!(ids.len(), 21);
+    assert_eq!(ids.len(), 22);
     let types = open["meta"]["elementTypes"].as_array().unwrap();
-    assert_eq!(types.len(), 21);
+    assert_eq!(types.len(), 22);
     for t in [
         "frame3d",
         "frame3d-corotational",
@@ -1166,6 +1168,7 @@ fn all_22_bio_element_ops_and_kernel_extras_are_buildable() {
         "truss-corotational",
         "cable",
         "shell3",
+        "shell3-corotational",
         "shell4",
         "shell4-corotational",
         "plate4",
@@ -1816,6 +1819,40 @@ fn staged_program_solves_two_stages_and_reports_stage_results() {
 }
 
 #[test]
+fn staged_program_supports_catenary_cable_ops() {
+    let e: f64 = 2.0e11;
+    let a: f64 = 1.0e-3;
+    let ops = vec![
+        json!({"op":"addNode","args":{"id":1,"x":0.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":2,"x":5.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":3,"x":10.0,"y":0.0,"z":0.0}}),
+        json!({"op":"fixNode","args":{"node":1,"comps":[0,1]}}),
+        json!({"op":"fixNode","args":{"node":3,"comps":[0,1]}}),
+        json!({"op":"beginStage","args":{"gravity":0.0}}),
+        json!({"op":"addCatenaryCableFromStrain","args":{"id":1,"n1":1,"n2":2,"e":e,"a":a,"eps0":-0.001,"density":7850.0}}),
+        json!({"op":"setCatenaryDistributedLoad","args":{"id":1,"wx":0.0,"wy":-1000.0,"wz":0.0,"proportional":true}}),
+        json!({"op":"addCatenaryCable","args":{"id":2,"n1":2,"n2":3,"e":e,"a":a,"unstressedLength":5.0,"density":7850.0}}),
+        json!({"op":"setCatenaryDistributedLoad","args":{"id":2,"wx":0.0,"wy":-1000.0,"wz":0.0,"proportional":true}}),
+    ];
+    let (mut session, model_id, commit) = build_model(2, Some(2), "staged", ops);
+    assert_eq!(commit["counts"]["stages"], 1);
+    assert_eq!(commit["counts"]["elements"], 2);
+    let open = solve(
+        &mut session,
+        &model_id,
+        "staged-nonlinear",
+        Some(json!({"maxIter": 60, "tol": 1e-10, "substeps": 2})),
+    );
+    assert_eq!(open["type"], "result.open", "{open}");
+    assert_eq!(open["analysis"], "staged");
+    assert_eq!(open["meta"]["converged"], true);
+    assert_eq!(open["meta"]["dofs"], 6);
+    let disp = read_f64(&mut session, &open, "displacements");
+    assert_eq!(disp.len(), 6);
+    assert!(disp.iter().all(|v| v.is_finite()));
+}
+
+#[test]
 fn staged_requires_begin_stage_and_rejects_non_staged_ops() {
     // 没有 beginStage → commit 失败（显式）。
     let (mut session, _mid, _) = {
@@ -1840,7 +1877,7 @@ fn staged_requires_begin_stage_and_rejects_non_staged_ops() {
     };
     let _ = (&mut session, _mid);
 
-    // staged 程序里不支持的 op（如 addShell4）→ invalid_op。
+    // staged 程序里不支持的 op（如 addMembrane4）→ invalid_op。
     let mut session = Session::new();
     session.handle_line(&hello().to_string());
     let (resp, _) =
@@ -1849,11 +1886,11 @@ fn staged_requires_begin_stage_and_rejects_non_staged_ops() {
     let (resp, _) = session.handle_line(
         &json!({"type":"model.extend","modelId":mid,"index":0,"ops":[
             {"op":"beginStage","args":{"gravity":0.0}},
-            {"op":"addShell4","args":{"id":1,"nodes":[1,2,3,4],"e":30e9,"nu":0.2,"thickness":0.2,"density":0.0}}
+            {"op":"addMembrane4","args":{"id":1,"nodes":[1,2,3,4],"e":30e9,"nu":0.2,"thickness":0.2,"density":0.0}}
         ]}).to_string(),
     );
     assert_eq!(resp["code"], "invalid_op", "{resp}");
-    assert_eq!(resp["op"], "addShell4");
+    assert_eq!(resp["op"], "addMembrane4");
 }
 
 // ===========================================================================
@@ -1909,6 +1946,8 @@ fn capabilities_cover_bio_analysis_and_result_features() {
         "result.chunked-read",
         "query.solid-stresses",
         "query.tension-membrane",
+        "query.catenary",
+        "query.catenary-shape",
         "staged",
         "orthotropic-2d",
         "orthotropic-3d",
@@ -2495,4 +2534,88 @@ fn catenary_cable_solves_and_queries_via_sidecar_v2() {
     let min_tension = read_f64(&mut session, &q, "minTension");
     assert!(close(min_tension[0], h_true, 1e-9));
     assert!(close(min_tension[1], h_true, 1e-9));
+
+    // catenary-shape：按请求顺序返回每个单元的采样点（扁平 xyz）。
+    let (shape, _) = session.handle_line(
+        &json!({
+            "type":"query","id":"q-cat-shape","modelId":model_id,
+            "fromResultId":result_id,"kind":"catenary-shape",
+            "args":{"catenaryElementIds":[1,2],"pointsPerElement":5}
+        })
+        .to_string(),
+    );
+    assert_eq!(shape["type"], "result.open", "{shape}");
+    assert_eq!(shape["analysis"], "query.catenary-shape");
+    assert_eq!(read_u32(&mut session, &shape, "elementIds"), vec![1, 2]);
+    assert_eq!(
+        read_u32(&mut session, &shape, "pointOffsets"),
+        vec![0, 5, 10]
+    );
+    assert_eq!(column_shape(&shape, "points"), Some(vec![10, 3]));
+    assert_eq!(shape["meta"]["pointsPerElement"], json!(5));
+    assert_eq!(shape["meta"]["pointCount"], json!(10));
+    let points = read_f64(&mut session, &shape, "points");
+    assert_eq!(points.len(), 30);
+    assert!(points.iter().all(|v| v.is_finite()));
+    // 单元 1 首点固定在节点 1；末点与节点 2 的变形位置一致。
+    assert!(close(points[0], 0.0, 1e-12));
+    assert!(close(points[1], 0.0, 1e-12));
+    assert!(
+        close(points[12], 0.5 * l_span + disp[2], 1e-9),
+        "{points:?}"
+    );
+    assert!(close(points[13], disp[3], 1e-9), "{points:?}");
+    // 采样点中段应低于首末点的弦线（真实垂度，不是直线）。
+    let chord_mid = 0.5 * (points[1] + points[13]);
+    assert!(
+        points[7] < chord_mid,
+        "point y={} chord={chord_mid}",
+        points[7]
+    );
+
+    // 参数校验：缺 args、点太少、非正整数 id、未知字段、无参数查询带 args。
+    for (args, expected_code) in [
+        (None, "invalid_query"),
+        (
+            Some(json!({"catenaryElementIds":[1],"pointsPerElement":1})),
+            "invalid_query",
+        ),
+        (
+            Some(json!({"catenaryElementIds":[0],"pointsPerElement":5})),
+            "invalid_query",
+        ),
+        (
+            Some(json!({"catenaryElementIds":[1],"pointsPerElement":5,"bogus":1})),
+            "invalid_query",
+        ),
+    ] {
+        let mut req = json!({
+            "type":"query","id":"bad","modelId":model_id,"fromResultId":result_id,
+            "kind":"catenary-shape"
+        });
+        if let Some(a) = args {
+            req["args"] = a;
+        }
+        let (bad, _) = session.handle_line(&req.to_string());
+        assert_eq!(bad["type"], "error", "{bad}");
+        assert_eq!(bad["code"], expected_code, "{bad}");
+    }
+    let (bad, _) = session.handle_line(
+        &json!({
+            "type":"query","modelId":model_id,"fromResultId":result_id,
+            "kind":"catenary","args":{"catenaryElementIds":[1],"pointsPerElement":5}
+        })
+        .to_string(),
+    );
+    assert_eq!(bad["code"], "invalid_query", "{bad}");
+    // 未知单元 id → 内核错误（不返回伪造的空结果）。
+    let (bad, _) = session.handle_line(
+        &json!({
+            "type":"query","modelId":model_id,"fromResultId":result_id,
+            "kind":"catenary-shape",
+            "args":{"catenaryElementIds":[999],"pointsPerElement":5}
+        })
+        .to_string(),
+    );
+    assert_eq!(bad["type"], "error", "{bad}");
 }

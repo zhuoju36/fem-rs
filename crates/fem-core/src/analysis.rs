@@ -579,8 +579,30 @@ pub fn solve_linear(model: &Model, loads: &Loads) -> Result<LinearResult> {
 ///
 /// 符号分解只做一次；后续 Newton 迭代 / 载荷步只需重新数值分解。
 pub fn solve_linear_with(model: &Model, loads: &Loads, gravity: f64) -> Result<LinearResult> {
-    let asm = assemble(model, loads, gravity)?;
+    let reference = catenary_reference(model)?;
+    let asm = assemble_with_reference(model, loads, gravity, reference.as_deref())?;
     solve_with_assembly(model, &asm, SolverKind::Direct, None)
+}
+
+/// 悬链线模型的**预加载参考位移**（无悬链线时 `None`）。
+///
+/// 线性静力 / 模态 / 屈曲 / P-Δ / 时程 / 影响线等"在预加载平衡构形上线性化"
+/// 的路径共用：先由 [`crate::nonlinear::solve_preload_equilibrium`] 求悬链线
+/// 单元在自身全部单元荷载下的非线性平衡，再取该构形的切线刚度。参考平衡不
+/// 含结点荷载和其它单元的等效节点荷载（它们是后续增量荷载）。
+pub(crate) fn catenary_reference(model: &Model) -> Result<Option<Vec<f64>>> {
+    if !model.has_catenary_cable() {
+        return Ok(None);
+    }
+    if !model.mpcs.is_empty() {
+        return Err(FemError::NotImplementedOwned(
+            "悬链线预加载参考构形暂不支持 MPC（刚性连接）：参考平衡在全局自由度上求解，\
+             尚未做 MPC 消元。请先去刚性连接，或改用非线性静力（solve_static_nonlinear）\
+             并在不依赖 MPC 的等效模型上求解"
+                .into(),
+        ));
+    }
+    Ok(Some(crate::nonlinear::solve_preload_equilibrium(model)?))
 }
 
 /// 求解器选择。
@@ -644,7 +666,8 @@ impl Default for IterativeOptions {
 /// 代价是对病态模型可能不收敛。
 /// 静力线性分析（对称稀疏 LDL^T + 节点最小度排序）。
 pub fn solve_linear_ldlt(model: &Model, loads: &Loads) -> Result<LinearResult> {
-    let asm = assemble(model, loads, 0.0)?;
+    let reference = catenary_reference(model)?;
+    let asm = assemble_with_reference(model, loads, 0.0, reference.as_deref())?;
     solve_with_assembly(model, &asm, SolverKind::Ldlt, None)
 }
 
@@ -653,7 +676,8 @@ pub fn solve_linear_iterative(
     loads: &Loads,
     opts: &IterativeOptions,
 ) -> Result<LinearResult> {
-    let asm = assemble(model, loads, 0.0)?;
+    let reference = catenary_reference(model)?;
+    let asm = assemble_with_reference(model, loads, 0.0, reference.as_deref())?;
     solve_with_assembly(model, &asm, SolverKind::Iterative, Some(opts))
 }
 
@@ -735,6 +759,13 @@ struct Assembly {
     f_applied_local: Vec<f64>,
     /// **局部系**下的等效节点荷载（仅 `has_axes` 时有效）。
     f_equiv_local: Vec<f64>,
+    /// **悬链线预加载参考构形**的右端偏置 `K_t(u_ref)·u_ref`（全局自由度）。
+    ///
+    /// 只在线性化路径（线性静力 / 影响线 / 复用分解）存在悬链线单元时非零：
+    /// 线性方程解的是**总位移** `u_total = u_ref + Δu`；把 `K u_ref` 加到右端
+    /// 后，`K u_total = F_inc + K u_ref` 与增量方程 `K Δu = F_inc` 严格等价。
+    /// 无悬链线时为全零，既有模型逐位不变。
+    rhs_offset: Vec<f64>,
 }
 
 impl Assembly {
@@ -747,11 +778,11 @@ impl Assembly {
         if self.has_axes {
             // 方程组建在结点局部系上：右端项必须是**局部分量**。
             // （局部轴与 MPC 同时存在已在装配入口显式拒绝，故此处无 MPC。）
-            return self.f_applied_local[gi] + self.f_equiv_local[gi];
+            return self.f_applied_local[gi] + self.f_equiv_local[gi] + self.rhs_offset[gi];
         }
         match &self.mpc {
             Some(_) => self.f_mpc[gi],
-            None => self.f_applied[gi] + self.f_equiv[gi],
+            None => self.f_applied[gi] + self.f_equiv[gi] + self.rhs_offset[gi],
         }
     }
 
@@ -777,7 +808,10 @@ impl Assembly {
             }
             let mut out = vec![0.0f64; self.n];
             for gi in 0..self.n {
-                out[gi] = self.f_applied_local[gi] + extra_local[gi] + self.f_equiv_local[gi];
+                out[gi] = self.f_applied_local[gi]
+                    + extra_local[gi]
+                    + self.f_equiv_local[gi]
+                    + self.rhs_offset[gi];
             }
             return Ok(out);
         }
@@ -785,7 +819,8 @@ impl Assembly {
             None => {
                 let mut out = vec![0.0f64; self.n];
                 for gi in 0..self.n {
-                    out[gi] = self.f_applied[gi] + extra[gi] + self.f_equiv[gi];
+                    out[gi] =
+                        self.f_applied[gi] + extra[gi] + self.f_equiv[gi] + self.rhs_offset[gi];
                 }
                 out
             }
@@ -1563,7 +1598,18 @@ pub(crate) fn ensure_no_node_axes(model: &Model) -> Result<()> {
 /// 无局部轴（或轴恰为单位矩阵）的结点 `R = I`：**跳过乘法而不是乘单位矩阵**，
 /// 保证既有模型装配值**逐位不变**。恢复结果（反力/弹簧力/单元端力）一律按
 /// **全局**分量输出。
-fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
+/// 带**悬链线预加载参考位移**的装配（`reference_u = None` 时与 [`assemble`]
+/// 逐位等价）。
+///
+/// * 单元刚度/内力在 `u_ref` 处取值（对悬链线即预加载平衡构形）；
+/// * 右端偏置 `K_t(u_ref)·u_ref` 加入 `rhs_offset`，使线性求解得到**总位移**；
+/// * 悬链线单元按 `λ = 1` 取参考荷载（与预平衡求解一致）。
+fn assemble_with_reference(
+    model: &Model,
+    loads: &Loads,
+    gravity: f64,
+    reference_u: Option<&[f64]>,
+) -> Result<Assembly> {
     if !gravity.is_finite() {
         return Err(FemError::Invalid(format!(
             "重力加速度 gravity 必须为有限值（实际 {gravity}）"
@@ -1583,8 +1629,9 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
     model.ensure_no_material_solid("线性静力")?;
     // P4-B：张拉膜只接入非线性静力（只拉状态与预张力释放没有线性语义）。
     model.ensure_no_tension_membrane("线性静力")?;
-    // ADR-0001：弹性悬链线索 v1 只接入非线性静力。
-    model.ensure_no_catenary_cable("线性静力")?;
+    // ADR-0001：悬链线索在参考预加载平衡构形上线性化（见
+    // `catenary_reference` / `assemble_with_reference`）。预加载平衡求解失败时
+    // 会在进入装配前显式报错，不会退化成直线索。
     // 端部释放的**机构限制**：两端同名平动/扭转释放已在单元建模期拒绝；
     // 这里再查全局机构（某节点自由度被全部相邻单元释放且无支座/弹簧 ⇒ 该方向
     // 无任何刚度来源）。混合释放（Conflict）是正常铰接节点，**不**报错。
@@ -1791,9 +1838,14 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
     for element in &model.elements {
         let coords = model.element_coords(element.as_ref())?;
         let dof_index = model.element_dof_indices(element.as_ref())?;
+        if reference_u.is_some() {
+            if element.is_catenary_cable() {
+                element.set_load_factor(1.0);
+            }
+        }
         let ctx = ElemCtx {
             coords: &coords,
-            u: &u_zero,
+            u: reference_u.unwrap_or(&u_zero),
             dof_index: &dof_index,
         };
         let (k_global, _) = element.tangent(&ctx)?;
@@ -2137,6 +2189,44 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
     // 放在"装配完 / 约束集合建好之后、各求解器施加指定位移之前"，这样
     // 「非零指定位移把耦合项移到右端」与「约束行换单位行」的既有逻辑原样
     // 作用在**凝聚后**的保留自由度系统上（推导见 `crate::mpc` 文档 §2）。
+    // ---- 3c. 悬链线预加载参考构形的右端偏置 `K_t(u_ref)·u_ref`
+    //
+    // 参考平衡由 `solve_preload_equilibrium` 在"施加荷载 = 0、悬链线单元荷载
+    // 按 λ=1"下求得：Σf_int(u_ref)=0（参考构形的内力平衡）。线性增量方程
+    // K_t Δu = F_inc 若要直接解总位移 u_total = u_ref+Δu，则
+    // K u_total = F_inc + K u_ref。这里把 K u_ref 算进右端；只对进入方程组的
+    // 自由度计算（下三角 → 对称作用）。
+    if reference_u.is_some() && (has_axes || mpc.is_some()) {
+        return Err(FemError::NotImplementedOwned(
+            "悬链线预加载参考构形暂不支持与结点局部坐标轴或 MPC 同时使用：\
+             参考平衡求解在全局自由度上进行，局部基 / MPC 会改变方程基。请去掉\
+             局部轴 / MPC，或改用非线性静力（solve_static_nonlinear）直接求平衡"
+                .into(),
+        ));
+    }
+    let mut rhs_offset = vec![0.0f64; n];
+    if let Some(u_ref) = reference_u {
+        if u_ref.len() != n {
+            return Err(FemError::Dimension(format!(
+                "装配参考位移长度 {} 与模型自由度数 {n} 不符",
+                u_ref.len()
+            )));
+        }
+        let mut k_u = vec![0.0f64; n];
+        for &(i, j, v) in asm.entries.iter() {
+            let gi = sys_to_dof[i];
+            let gj = sys_to_dof[j];
+            k_u[gi] += v * u_ref[gj];
+            if i != j {
+                k_u[gj] += v * u_ref[gi];
+            }
+        }
+        for si in 0..ns {
+            let gi = sys_to_dof[si];
+            rhs_offset[gi] = k_u[gi];
+        }
+    }
+
     let mut f_mpc = vec![0.0f64; n];
     let (asm, sys_to_dof, ns, mpc_rows) = match &mpc {
         None => (asm, sys_to_dof, ns, Vec::new()),
@@ -2262,6 +2352,7 @@ fn assemble(model: &Model, loads: &Loads, gravity: f64) -> Result<Assembly> {
         auto_local_axes,
         f_applied_local,
         f_equiv_local,
+        rhs_offset,
     })
 }
 
@@ -2851,7 +2942,8 @@ impl FactoredSystem {
 /// 单位行）、排序、分解与回代共用同一套函数（[`constrained_coo`] +
 /// [`ldlt_perm`] + `Ldlt`），区别只是"分解与回代被拆开"。
 pub fn assemble_and_factor(model: &Model, gravity: f64) -> Result<FactoredSystem> {
-    let assembly = assemble(model, &Loads::new(), gravity)?;
+    let reference = catenary_reference(model)?;
+    let assembly = assemble_with_reference(model, &Loads::new(), gravity, reference.as_deref())?;
     let constrained = constrained_coo(&assembly);
     let (col_ptr, row_idx, values) = constrained.to_csc();
     let perm = ldlt_perm(model, assembly.ns, &col_ptr, &row_idx);
@@ -3027,12 +3119,21 @@ fn solve_with_block_amg(
 /// 由 [`crate::modal::solve_modal`] 把振型旋回全局。集中质量必须是**各向同性**
 /// 的（每个 3 分量块内相等）才能与旋转块交换，否则显式拒绝。
 pub fn assemble_for_modal(model: &Model) -> Result<crate::modal::ModalAssembly> {
+    assemble_for_modal_with_reference(model, None)
+}
+
+/// 带**悬链线预加载参考位移**的模态装配：K 在 `reference_u` 处取切线刚度
+///（无悬链线或 `reference_u = None` 时与 [`assemble_for_modal`] 逐位等价）。
+pub fn assemble_for_modal_with_reference(
+    model: &Model,
+    reference_u: Option<&[f64]>,
+) -> Result<crate::modal::ModalAssembly> {
     // 结点局部坐标轴：模态 / 屈曲 / 瞬态 / P-Δ 的 K、M 都按**全局**振型建立，
     // 局部轴会改变特征向量方向与几何刚度的一致性 —— fail-closed，显式拒绝。
     // （P4.2 自动生成的局部基不算"用户局部轴"，不受此限，见下方处理。）
     ensure_no_node_axes(model)?;
     crate::mpc::ensure_no_mpc(model)?;
-    let asm = assemble(model, &Loads::new(), 0.0)?;
+    let asm = assemble_with_reference(model, &Loads::new(), 0.0, reference_u)?;
     let Assembly {
         asm: coo,
         sys_to_dof,

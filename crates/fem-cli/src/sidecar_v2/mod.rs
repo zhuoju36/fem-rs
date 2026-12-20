@@ -6,8 +6,8 @@
 //! * 模型按 `model.begin` → `model.extend`（分块 op 程序）→ `model.commit` 构建；
 //! * `solve` 返回 `result.open`，大结果按列用 `result.read` 分块拉取
 //!   （f64/u32 小端位模式 base64，保留 NaN/±Infinity/-0）；
-//! * 派生查询 `query`（固体应力 / 张拉膜）、`result.release`、`model.release`、
-//!   `shutdown`；`cancel` **不承诺**（见下）。
+//! * 派生查询 `query`（固体应力 / 张拉膜 / 悬链线索力 / 悬链线索形采样）、
+//!   `result.release`、`model.release`、`shutdown`；`cancel` **不承诺**（见下）。
 //!
 //! 明确不做的两件事（设计口径）：
 //!
@@ -155,6 +155,7 @@ pub const FEATURES: &[&str] = &[
     "query.solid-stresses",
     "query.tension-membrane",
     "query.catenary",
+    "query.catenary-shape",
 ];
 
 /// 能力握手负载。
@@ -254,6 +255,9 @@ struct QueryReq {
     model_id: String,
     from_result_id: String,
     kind: String,
+    /// `catenary-shape` 的采样参数；其它查询不接受。
+    #[serde(default)]
+    args: Option<Value>,
 }
 
 struct ModelEntry {
@@ -1190,7 +1194,13 @@ impl Session {
             );
         }
         let t0 = Instant::now();
-        let outcome = results::query(&model.state, &req.kind, &source.analysis, &source.columns);
+        let outcome = results::query(
+            &model.state,
+            &req.kind,
+            &source.analysis,
+            &source.columns,
+            req.args.as_ref(),
+        );
         let timing_ms = t0.elapsed().as_secs_f64() * 1e3;
         match outcome {
             Ok(built) => {

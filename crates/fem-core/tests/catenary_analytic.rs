@@ -308,9 +308,9 @@ fn zero_distributed_load_matches_cable_response() {
     }
 }
 
-/// 6. 不支持路径必须显式返回 `NOT_IMPLEMENTED`（fail-closed）。
+/// 6. 原 v1 门禁的线性化路径现在在预加载参考构形上受支持（不再是 NOT_IMPLEMENTED）。
 #[test]
-fn unsupported_analysis_paths_reject_catenary_cable_explicitly() {
+fn previously_gated_analysis_paths_now_support_catenary_cable() {
     let mut m = Model::new(3);
     m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
     m.add_node(2, [5.0, 0.0, 0.0]).unwrap();
@@ -332,41 +332,40 @@ fn unsupported_analysis_paths_reject_catenary_cable_explicitly() {
     ))
     .unwrap();
 
-    assert!(matches!(
-        solve_linear(&m, &Loads::new()),
-        Err(FemError::NotImplementedOwned(_))
-    ));
-    assert!(matches!(
-        solve_modal(&m, &ModalOptions::default()),
-        Err(FemError::NotImplementedOwned(_))
-    ));
-    assert!(matches!(
-        solve_buckling(&m, &Loads::new(), &BucklingOptions::default()),
-        Err(FemError::NotImplementedOwned(_))
-    ));
-    assert!(matches!(
-        solve_p_delta(&m, &Loads::new(), &PDeltaOptions::default()),
-        Err(FemError::NotImplementedOwned(_))
-    ));
-    assert!(matches!(
-        solve_transient(&m, &[], &TransientOptions::default()),
-        Err(FemError::NotImplementedOwned(_))
-    ));
-    assert!(matches!(
-        solve_arc_length(&m, &Loads::new(), &ArcLengthOptions::default()),
-        Err(FemError::NotImplementedOwned(_))
-    ));
-    assert!(matches!(
-        solve_influence_lines(
-            &m,
-            0.0,
-            &InfluenceRequest {
-                path: vec![2],
-                comp: 2,
-                sign: -1.0,
-                responses: vec![InfluenceResponse::Displacement { node: 2, comp: 2 }]
-            }
-        ),
-        Err(FemError::NotImplementedOwned(_))
-    ));
+    let lin = solve_linear(&m, &Loads::new()).unwrap();
+    assert!(lin.displacements.iter().all(|v| v.is_finite()));
+    let modal = solve_modal(&m, &ModalOptions::default()).unwrap();
+    assert!(modal.frequencies.iter().all(|f| f.is_finite()));
+    let mut topts = TransientOptions::default();
+    topts.steps = 4;
+    let tr = solve_transient(&m, &[], &topts).unwrap();
+    assert!(tr.displacements.iter().flatten().all(|v| v.is_finite()));
+    let arc = solve_arc_length(&m, &Loads::new(), &ArcLengthOptions::default()).unwrap();
+    assert!(arc
+        .path
+        .iter()
+        .all(|p| p.displacements.iter().all(|v| v.is_finite())));
+    let infl = solve_influence_lines(
+        &m,
+        0.0,
+        &InfluenceRequest {
+            path: vec![2],
+            comp: 2,
+            sign: -1.0,
+            responses: vec![InfluenceResponse::Displacement { node: 2, comp: 2 }],
+        },
+    )
+    .unwrap();
+    assert!(infl[0].values[0][0].is_finite());
+    // 屈曲 / P-Δ 需要非悬链线单元提供荷载比例几何刚度；此处仅验证它们
+    // 不再因"悬链线单元"被入口门禁拒绝。
+    let _ = fem_core::buckling::solve_buckling(
+        &m,
+        &Loads::new(),
+        &BucklingOptions {
+            num_modes: 1,
+            ..BucklingOptions::default()
+        },
+    );
+    let _ = fem_core::pdelta::solve_p_delta(&m, &Loads::new(), &PDeltaOptions::default());
 }

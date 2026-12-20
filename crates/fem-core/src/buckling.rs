@@ -80,9 +80,7 @@ pub fn solve_buckling(
 ) -> Result<BucklingResult> {
     // P4.1：纯板无膜内力、纯膜无横向位移，K_g 为 0；返回零特征值会误导。
     model.ensure_no_plate_or_membrane("线性特征值屈曲")?;
-    model.ensure_no_catenary_cable("线性特征值屈曲")?;
     model.ensure_no_tension_membrane("线性特征值屈曲")?;
-    model.ensure_no_catenary_cable("线性特征值屈曲")?;
     // P5.1：实体单元只交付线性静力 + 模态（几何刚度/屈曲归 P5.2）。
     model.ensure_no_any_solid("线性特征值屈曲")?;
     // 1) 参考工况静力分析
@@ -102,7 +100,6 @@ pub fn solve_buckling_with_displacements(
 ) -> Result<BucklingResult> {
     // P4.1：纯板/纯膜明确不在屈曲范围（见 solve_buckling）。
     model.ensure_no_plate_or_membrane("线性特征值屈曲")?;
-    model.ensure_no_catenary_cable("线性特征值屈曲")?;
     // P5.1：实体单元只交付线性静力 + 模态（几何刚度/屈曲归 P5.2）。
     model.ensure_no_any_solid("线性特征值屈曲")?;
     let t0 = Instant::now();
@@ -116,7 +113,15 @@ pub fn solve_buckling_with_displacements(
     // 不知道端部释放），混合释放会在屈曲里给出错误的刚度分配 —— fail-closed。
     model.reject_mixed_release("屈曲分析")?;
     // 2) 自由自由度上的 K 与 K_g
-    let asm = crate::analysis::assemble_for_modal(model)?;
+    // 悬链线：在参考位移处取切线刚度（参考位移通常来自 `solve_linear`，
+    // 已包含悬链线预加载平衡 + 参考荷载引起的线性增量）。悬链线自身的
+    // 几何刚度已包含在该切线刚度中，`geometric_stiffness` 只返回零阵，
+    // 因此 `K_g` 里不含悬链线的附加荷载比例项（见 CatenaryCable 文档）。
+    let asm = if model.has_catenary_cable() {
+        crate::analysis::assemble_for_modal_with_reference(model, Some(reference_displacements))?
+    } else {
+        crate::analysis::assemble_for_modal(model)?
+    };
     let nf = asm.n_free;
     let free_global = asm.free_global.clone();
     let mut free_of = vec![usize::MAX; model.n_dofs()];

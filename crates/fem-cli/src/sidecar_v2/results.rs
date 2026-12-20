@@ -944,7 +944,7 @@ fn solve_staged(
 }
 
 // ===========================================================================
-// 派生查询（固体应力 / 张拉膜结果）
+// 派生查询（固体应力 / 张拉膜结果 / 悬链线索力与索形）
 // ===========================================================================
 
 /// 从求解结果列中取位移向量（`arc-length` / `staged` 取末态）。
@@ -969,12 +969,15 @@ pub fn displacement_vector(
     ))
 }
 
-/// 派生查询入口：`kind` = `solid-stresses` | `tension-membrane`。
+/// 派生查询入口：`kind` = `solid-stresses` | `tension-membrane` | `catenary` |
+/// `catenary-shape`。`catenary-shape` 的采样参数放在 `args`
+/// `{catenaryElementIds, pointsPerElement}`，其它查询不接受 `args`。
 pub fn query(
     state: &ProgramState,
     kind: &str,
     analysis: &str,
     from_columns: &[(String, Column)],
+    args: Option<&Value>,
 ) -> Result<BuiltResult, SolveError> {
     let model_state = match state {
         ProgramState::Model(m) => m,
@@ -988,6 +991,7 @@ pub fn query(
     let disp = displacement_vector(from_columns, analysis)?;
     match kind {
         "solid-stresses" => {
+            reject_query_args(kind, args)?;
             let stresses = model_state
                 .model
                 .solid_stresses(&disp)
@@ -995,6 +999,7 @@ pub fn query(
             Ok(solid_stress_result(&stresses))
         }
         "tension-membrane" => {
+            reject_query_args(kind, args)?;
             let results = model_state
                 .model
                 .tension_membrane_results(&disp)
@@ -1002,19 +1007,119 @@ pub fn query(
             Ok(tension_membrane_result(&results))
         }
         "catenary" => {
+            reject_query_args(kind, args)?;
             let results = model_state
                 .model
                 .catenary_results(&disp)
                 .map_err(kernel_error)?;
             Ok(catenary_result(&results))
         }
+        "catenary-shape" => {
+            let shape_args = parse_catenary_shape_args(args)?;
+            catenary_shape_query(model_state, &disp, &shape_args)
+        }
         other => Err(SolveError::new(
             "invalid_query",
             format!(
-                "unknown query kind '{other}'; expected solid-stresses|tension-membrane|catenary"
+                "unknown query kind '{other}'; expected \
+                 solid-stresses|tension-membrane|catenary|catenary-shape"
             ),
         )),
     }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CatenaryShapeArgs {
+    catenary_element_ids: Vec<u32>,
+    points_per_element: usize,
+}
+
+fn parse_catenary_shape_args(args: Option<&Value>) -> Result<CatenaryShapeArgs, SolveError> {
+    let value = match args {
+        Some(value) if !value.is_null() => value,
+        _ => {
+            return Err(SolveError::new(
+                "invalid_query",
+                "query kind 'catenary-shape' requires args \
+                 {catenaryElementIds, pointsPerElement}",
+            ))
+        }
+    };
+    let parsed: CatenaryShapeArgs = serde_json::from_value(value.clone()).map_err(|e| {
+        SolveError::new("invalid_query", format!("invalid catenary-shape args: {e}"))
+    })?;
+    if parsed.catenary_element_ids.iter().any(|&id| id == 0) {
+        return Err(SolveError::new(
+            "invalid_query",
+            "catenary-shape args.catenaryElementIds must contain positive element ids",
+        ));
+    }
+    if parsed.points_per_element < 2 {
+        return Err(SolveError::new(
+            "invalid_query",
+            format!(
+                "catenary-shape args.pointsPerElement must be >= 2, got {}",
+                parsed.points_per_element
+            ),
+        ));
+    }
+    Ok(parsed)
+}
+
+fn reject_query_args(kind: &str, args: Option<&Value>) -> Result<(), SolveError> {
+    if args.is_some_and(|value| !value.is_null()) {
+        return Err(SolveError::new(
+            "invalid_query",
+            format!("query kind '{kind}' takes no args"),
+        ));
+    }
+    Ok(())
+}
+
+fn catenary_shape_query(
+    model_state: &super::ops::ModelState,
+    disp: &[f64],
+    args: &CatenaryShapeArgs,
+) -> Result<BuiltResult, SolveError> {
+    let mut ids = Vec::with_capacity(args.catenary_element_ids.len());
+    let mut offsets = Vec::with_capacity(args.catenary_element_ids.len() + 1);
+    let mut points = Vec::new();
+    offsets.push(0u32);
+    for &id in &args.catenary_element_ids {
+        let sampled = model_state
+            .model
+            .sample_catenary_points(id, disp, args.points_per_element)
+            .map_err(kernel_error)?;
+        ids.push(id);
+        for point in &sampled {
+            points.extend_from_slice(point);
+        }
+        offsets.push((points.len() / 3) as u32);
+    }
+    Ok(catenary_shape_result(
+        ids,
+        offsets,
+        points,
+        args.points_per_element,
+    ))
+}
+
+fn catenary_shape_result(
+    ids: Vec<u32>,
+    offsets: Vec<u32>,
+    points: Vec<f64>,
+    points_per_element: usize,
+) -> BuiltResult {
+    let mut out = BuiltResult::new("query.catenary-shape");
+    let point_count = points.len() / 3;
+    out.u32("elementIds", ids)
+        .u32("pointOffsets", offsets)
+        .f64("points", points);
+    out.meta("pointsPerElement", json!(points_per_element))
+        .meta("pointCount", json!(point_count));
+    out.shape("points", vec![point_count, 3]);
+    out
 }
 
 fn solid_stress_result(stresses: &[fem_core::solid_stress::SolidElementStress]) -> BuiltResult {

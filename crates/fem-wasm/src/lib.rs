@@ -334,10 +334,21 @@ impl FemModel {
     /// 里混用。
     ///
     /// * `e` / `nu` —— 弹性模量与泊松比；
-    /// * `thickness` —— 板厚（弯曲刚度按 `t³/12`）。
+    /// * `thickness` —— 板厚（弯曲刚度按 `t³/12`）；
+    /// * `density` —— 材料密度（自重/集中质量用）；不要时传 0；
+    /// * `pressure` —— **法向均布压力**（力/面积，`Option<f64>`，旧调用可省略）。
+    ///   正 `pressure` 沿单元法向（节点 1→2→3 右手定则），符号约定与
+    ///   `addShell4` 相同。
+    ///
+    /// 与 `addShell4` 对齐的能力：面内牵引走 [`Self::set_shell_membrane_load`]，
+    /// 温度（均匀 / 梯度）走 [`Self::set_element_temperature`]，面内初应变走
+    /// [`Self::set_element_initial_strain_2d`]，屈曲 / P-Δ 走几何刚度
+    /// [`Self::solve_buckling`] / [`Self::solve_p_delta`]；非线性 / 弧长用
+    /// [`Self::add_shell3_corotational`]。
     ///
     /// 局部系与符号约定见内核 `shell3` 模块文档。
     #[wasm_bindgen(js_name = addShell3)]
+    #[allow(clippy::too_many_arguments)]
     pub fn add_shell3(
         &mut self,
         id: u32,
@@ -345,11 +356,50 @@ impl FemModel {
         e: f64,
         nu: f64,
         thickness: f64,
+        density: f64,
+        pressure: Option<f64>,
     ) -> Result<(), wasm_bindgen::JsError> {
         let n: [u32; 3] = parse_nodes("addShell3", nodes)?;
-        self.inner
-            .add_element(Box::new(Shell3::new(id, n, e, nu, thickness)))
-            .map_err(to_js_error)
+        let mut el = Shell3::new(id, n, e, nu, thickness).with_density(density);
+        if let Some(q) = pressure {
+            el = el.with_pressure(q);
+        }
+        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+    }
+
+    /// 添加**共旋三角壳单元 `Shell3Corotational`**（3 节点，每节点 6 自由度；
+    /// 大位移、大转动、小应变；CST 膜 + DKT 弯曲 + 钻孔）。
+    ///
+    /// 参数与 [`Self::add_shell4_corotational`] 同口径：`id, nodes[3], e, nu,
+    /// thickness, density, pressure?`。局部单元与 [`Self::add_shell3`] 同一套
+    /// CST/DKT 刚度；外层是共旋框架。
+    ///
+    /// * **几何非线性**：接入 [`Self::solve_nonlinear`] / [`Self::solve_arc_length`]；
+    /// * 线性静力（`solveStatic`）在零构形取切线，等价于线性 `addShell3`；
+    /// * 模态 / 屈曲 / P-Δ / 时程 / 施工阶段 → 显式 `NOT_IMPLEMENTED`；
+    /// * 温度 → `NOT_IMPLEMENTED`（共旋下客观热应变未实现，与共旋四边形壳一致）；
+    /// * **膜荷载**：[`Self::set_shell_membrane_load`] 支持（与线性 `addShell3` 同口径）；
+    /// * **压力**：死荷载（沿初始局部法向）；
+    /// * 质量 / 自重：按参考面积（`ρtA/3`）。
+    #[wasm_bindgen(js_name = addShell3Corotational)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_shell3_corotational(
+        &mut self,
+        id: u32,
+        nodes: &[u32],
+        e: f64,
+        nu: f64,
+        thickness: f64,
+        density: f64,
+        pressure: Option<f64>,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        use fem_core::element::shell3_corotational::Shell3Corotational;
+        let n: [u32; 3] = parse_nodes("addShell3Corotational", nodes)?;
+        let mut el = Shell3Corotational::new(id, n, e, nu, thickness).with_density(density);
+        if let Some(q) = pressure {
+            el = el.with_pressure(q);
+        }
+        self.inner.add_element(Box::new(el)).map_err(to_js_error)
     }
 
     /// 添加**平壳单元**（4 节点，6 自由度/节点：u,v,w,θx,θy,θz）。
@@ -1833,6 +1883,163 @@ impl FemModel {
             .map_err(to_js_error)
     }
 
+    /// 清空 `CatenaryCable` 单元的梯形 / 局部线荷载（随后用 `addCatenaryLineLoad` 追加）。
+    #[wasm_bindgen(js_name = clearCatenaryLineLoads)]
+    pub fn clear_catenary_line_loads(&mut self, id: u32) -> Result<(), wasm_bindgen::JsError> {
+        let el = self
+            .inner
+            .elements
+            .iter_mut()
+            .find(|e| e.id() == id)
+            .ok_or_else(|| {
+                wasm_bindgen::JsError::new(&format!(
+                    "[UNKNOWN_ELEMENT] 单元 {id} 不存在，无法清空悬链线线荷载"
+                ))
+            })?;
+        el.clear_catenary_line_loads().map_err(to_js_error)
+    }
+
+    /// 给 `CatenaryCable` 追加一条梯形 / 三角形线荷载（`start` 在节点 1 端、
+    /// `end` 在节点 2 端，单位 N/m，沿无应力弧长）。
+    ///
+    /// `local = true` 时 `start/end` 分量沿参考弦线局部基 `[e1,e2,e3]`
+    ///（见内核 `CatenaryCable` 模块文档）；`false` 为全局 `[x,y,z]`。
+    /// `proportional` 缺省 `true`。
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen(js_name = addCatenaryLineLoad)]
+    pub fn add_catenary_line_load(
+        &mut self,
+        id: u32,
+        local: bool,
+        s0x: f64,
+        s0y: f64,
+        s0z: f64,
+        s1x: f64,
+        s1y: f64,
+        s1z: f64,
+        proportional: Option<bool>,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        use fem_core::element::catenary::{CatenaryLineLoad, CatenaryLoadFrame};
+        let el = self
+            .inner
+            .elements
+            .iter_mut()
+            .find(|e| e.id() == id)
+            .ok_or_else(|| {
+                wasm_bindgen::JsError::new(&format!(
+                    "[UNKNOWN_ELEMENT] 单元 {id} 不存在，无法添加悬链线线荷载"
+                ))
+            })?;
+        el.add_catenary_line_load(CatenaryLineLoad {
+            frame: if local {
+                CatenaryLoadFrame::Local
+            } else {
+                CatenaryLoadFrame::Global
+            },
+            start: [s0x, s0y, s0z],
+            end: [s1x, s1y, s1z],
+            proportional: proportional.unwrap_or(true),
+        })
+        .map_err(to_js_error)
+    }
+
+    /// 清空 `CatenaryCable` 单元的索内集中荷载。
+    #[wasm_bindgen(js_name = clearCatenaryPointLoads)]
+    pub fn clear_catenary_point_loads(&mut self, id: u32) -> Result<(), wasm_bindgen::JsError> {
+        let el = self
+            .inner
+            .elements
+            .iter_mut()
+            .find(|e| e.id() == id)
+            .ok_or_else(|| {
+                wasm_bindgen::JsError::new(&format!(
+                    "[UNKNOWN_ELEMENT] 单元 {id} 不存在，无法清空悬链线集中荷载"
+                ))
+            })?;
+        el.clear_catenary_point_loads().map_err(to_js_error)
+    }
+
+    /// 给 `CatenaryCable` 追加一条沿无应力弧长内部位置（`atFraction ∈ (0,1)`）
+    /// 的集中荷载（N）。`local = true` 时 `force` 沿参考弦线局部基。
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen(js_name = addCatenaryPointLoad)]
+    pub fn add_catenary_point_load(
+        &mut self,
+        id: u32,
+        at_fraction: f64,
+        local: bool,
+        fx: f64,
+        fy: f64,
+        fz: f64,
+        proportional: Option<bool>,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        use fem_core::element::catenary::{CatenaryLoadFrame, CatenaryPointLoad};
+        let el = self
+            .inner
+            .elements
+            .iter_mut()
+            .find(|e| e.id() == id)
+            .ok_or_else(|| {
+                wasm_bindgen::JsError::new(&format!(
+                    "[UNKNOWN_ELEMENT] 单元 {id} 不存在，无法添加悬链线集中荷载"
+                ))
+            })?;
+        el.add_catenary_point_load(CatenaryPointLoad {
+            frame: if local {
+                CatenaryLoadFrame::Local
+            } else {
+                CatenaryLoadFrame::Global
+            },
+            at_fraction,
+            force: [fx, fy, fz],
+            proportional: proportional.unwrap_or(true),
+        })
+        .map_err(to_js_error)
+    }
+
+    /// 给 `CatenaryCable` 设置均匀温度荷载（`deltaT`、线膨胀系数 `alpha`）。
+    #[wasm_bindgen(js_name = setCatenaryTemperature)]
+    pub fn set_catenary_temperature(
+        &mut self,
+        id: u32,
+        delta_t: f64,
+        alpha: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        let el = self
+            .inner
+            .elements
+            .iter_mut()
+            .find(|e| e.id() == id)
+            .ok_or_else(|| {
+                wasm_bindgen::JsError::new(&format!(
+                    "[UNKNOWN_ELEMENT] 单元 {id} 不存在，无法设置悬链线温度荷载"
+                ))
+            })?;
+        el.set_catenary_temperature(delta_t, alpha)
+            .map_err(to_js_error)
+    }
+
+    /// 给 `CatenaryCable` 设置独立的均匀初始应变荷载 `eps`（区别于构造 prestrain）。
+    #[wasm_bindgen(js_name = setCatenaryInitialStrainLoad)]
+    pub fn set_catenary_initial_strain_load(
+        &mut self,
+        id: u32,
+        eps: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        let el = self
+            .inner
+            .elements
+            .iter_mut()
+            .find(|e| e.id() == id)
+            .ok_or_else(|| {
+                wasm_bindgen::JsError::new(&format!(
+                    "[UNKNOWN_ELEMENT] 单元 {id} 不存在，无法设置悬链线初始应变荷载"
+                ))
+            })?;
+        el.set_catenary_initial_strain_load(eps)
+            .map_err(to_js_error)
+    }
+
     /// **几何非线性静力分析**（Newton–Raphson + 载荷增量 + 自动折半）。
     ///
     /// ## 参数
@@ -2213,14 +2420,15 @@ impl FemModel {
     ///
     /// 温度产生的是**约束应变（初应变）**，**不是外力**：受约束时才有内力，
     /// 自由时内力为零。内核按单元类型分派（`addFrame2D` / `addFrame3D` /
-    /// `addShell4` 支持；其它单元显式报 `NOT_IMPLEMENTED`，不静默忽略）。
+    /// `addShell4` / `addShell3` / `addPlate3` / `addPlate4` / `addMembrane3` /
+    /// `addMembrane4` 支持；共旋壳 / 膜与其它单元显式报 `NOT_IMPLEMENTED`）。
     ///
-    /// * `id` —— 单元号（`addFrame2D` / `addFrame3D` / `addShell4` 的第一个参数）；
+    /// * `id` —— 单元号（`addFrame2D` / `addFrame3D` / `addShell4` / `addShell3` 的第一个参数）；
     /// * `dtUniform` —— 均匀升温 `Δt`（K，沿截面 / 板厚常数）；
     /// * `dtGradient` —— 温度梯度（K）。各单元约定：
     ///   - `addFrame3D`：`T(+局部 z) − T(−局部 z)`（沿截面高度，绕 y 弯曲）；
     ///   - `addFrame2D`：`T(+局部 y) − T(−局部 y)`（沿截面高度，绕 z 弯曲）；
-    ///   - `addShell4`：`T(+法向) − T(−法向)`（沿板厚）；
+    ///   - `addShell4` / `addShell3`：`T(+法向) − T(−法向)`（沿板厚）；
     ///   **正值 = 正侧更热**。梯度会产生自由曲率：`κ = −α·ΔT_g/h`（框架）/
     ///   `κ = α·ΔT_g/t`（壳），受约束时产生热弯矩。
     /// * `alpha` —— **线膨胀系数** `α`（1/K），由调用方按材料给出（内核不查表）。
@@ -2236,7 +2444,7 @@ impl FemModel {
     /// 3. **不要**在 JS 侧缩放 `ΔT_g` 去抵消错误的 `h`：`ΔT_g' = ΔT_g·h/h_real`
     ///    虽然数学等价，但那是本入口缺失时的补偿补丁，现在不需要了。
     ///
-    /// 壳的温度梯度沿**板厚**，板厚已在 `addShell4` 里给出，无需此参数。
+    /// 壳的温度梯度沿**板厚**，板厚已在 `addShell4` / `addShell3` 里给出，无需此参数。
     ///
     /// 重复调用**覆盖**此前的温度状态（含 α）。
     ///
@@ -2505,7 +2713,11 @@ impl FemModel {
         self.set_element_initial_strain(id, eps0)
     }
 
-    /// 设置 **`addShell4` 单元的面内（膜）均布牵引** `(q1, q2)`（N/m²）。
+    /// 设置**壳 / 膜单元的面内（膜）均布牵引** `(q1, q2)`（N/m²）。
+    ///
+    /// 支持 `addShell4` / `addShell4Corotational` / `addShell3` /
+    /// `addShell3Corotational`（完整壳）、`addMembrane4` / `addMembrane3` 等带膜
+    /// 刚度的单元；纯板（`addPlate4` / `addPlate3` 及共旋版）显式拒绝。
     ///
     /// 与 [`Self::add_shell4`] 的法向压力 `pressure` **相互独立**：两者可同时
     /// 存在，一致节点力相加；膜荷载只影响**面内（膜）**变形，压力只影响面外
@@ -2514,8 +2726,8 @@ impl FemModel {
     /// ## 方向约定（`q1/q2` 到底沿哪里）
     ///
     /// * `q1` 沿局部 **`e1`**：节点 **1→2** 边的方向；
-    /// * `q2` 沿局部 **`e2` = `e3 × e1`**，其中 `e3` 是节点 1→2→3→4 右手定则
-    ///   的法向（与 `addShell4` 的 `pressure` 同一个 `e3`）；
+    /// * `q2` 沿局部 **`e2` = `e3 × e1`**，其中 `e3` 是节点 1→2→3→4（三角壳
+    ///   1→2→3）右手定则的法向（与 `pressure` 同一个 `e3`）；
     /// * **正值沿该局部轴正向**。分量是**局部轴**下的量，不是全局 X/Y：
     ///   斜板/墙要用全局方向时，调用方先投影到该单元的 `(e1, e2)`：
     ///   `q1 = p_vec·e1`、`q2 = p_vec·e2`（`p_vec` 为单位面积牵引向量）。
@@ -2527,12 +2739,13 @@ impl FemModel {
     ///
     /// 4 节点双线性形函数下 `f_i = ∫ N_i·(q1 e1 + q2 e2) dA`；平面矩形退化为
     /// `f_i = (A/4)(q1 e1 + q2 e2)`，一般四边形用 2×2 Gauss，翘曲单元用**投影
-    /// 面积**（见 `fem_core::element::shell4` 模块文档"面内荷载（膜荷载）"）。
+    /// 面积**；三角壳（3 节点 CST）退化为 `f_i = (A/3)(q1 e1 + q2 e2)`。
     ///
     /// 错误：
     /// * 参数非有限 → `INVALID_MODEL`（不把可疑数值带进单元状态）；
     /// * 单元不存在 → `UNKNOWN_ELEMENT`；
-    /// * 单元不是 `shell4` → `NOT_IMPLEMENTED`（不静默忽略）。
+    /// * 单元不支持膜荷载（纯板 / 框架 / 实体等）→ `INVALID_MODEL` / `NOT_IMPLEMENTED`
+    ///   （不静默忽略）。
     #[wasm_bindgen(js_name = setShellMembraneLoad)]
     pub fn set_shell_membrane_load(
         &mut self,
@@ -2558,7 +2771,7 @@ impl FemModel {
                     "[UNKNOWN_ELEMENT] setShellMembraneLoad: 未知单元 {id}"
                 ))
             })?;
-        // 非 Shell4 单元由 Element 的默认实现显式报 NOT_IMPLEMENTED
+        // 不支持膜荷载的单元由各自的 Element 实现显式报错。
         el.set_membrane_load(q1, q2).map_err(to_js_error)
     }
 

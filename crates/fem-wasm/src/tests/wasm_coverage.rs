@@ -96,12 +96,35 @@ mod wasm_coverage_tests {
         ms3.add_node(1, 0.0, 0.0, 0.0).unwrap();
         ms3.add_node(2, l, 0.0, 0.0).unwrap();
         ms3.add_node(3, 0.0, l, 0.0).unwrap();
-        ms3.add_shell3(1, &[1, 2, 3], e, nu, t).unwrap();
+        ms3.add_shell3(1, &[1, 2, 3], e, nu, t, 0.0, None).unwrap();
         ms3.fix_node(1, &[0, 1, 2, 3, 4, 5]).unwrap();
         ms3.fix_node(3, &[0, 1, 2, 3, 4, 5]).unwrap();
         ms3.add_load(2, 2, -100.0).unwrap();
         let rs3 = solve_linear(&ms3.inner, &ms3.loads).unwrap();
         assert!(rs3.displacements[8] < 0.0);
+
+        // addShell3Corotational：完整共旋三角壳 + 压力 + 膜荷载
+        let mut ms3c = FemModel::new(6);
+        ms3c.add_node(1, 0.0, 0.0, 0.0).unwrap();
+        ms3c.add_node(2, l, 0.0, 0.0).unwrap();
+        ms3c.add_node(3, 0.0, l, 0.0).unwrap();
+        ms3c.add_shell3_corotational(1, &[1, 2, 3], e, nu, 0.1, 0.0, Some(-100.0))
+            .unwrap();
+        ms3c.set_shell_membrane_load(1, 100.0, 0.0).unwrap();
+        ms3c.fix_node(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+        ms3c.fix_node(3, &[0, 1, 2, 3, 4, 5]).unwrap();
+        let rs3c = solve_static_nonlinear(
+            &ms3c.inner,
+            &ms3c.loads,
+            &NonlinearOptions {
+                load_steps: 2,
+                max_iter: 30,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(rs3c.converged);
+        assert!(rs3c.displacements[6 + 2] < 0.0);
 
         // addPlate4Corotational / addShell4Corotational：悬臂非线性
         let run_quad_corot = |is_shell: bool| {
@@ -472,7 +495,7 @@ mod wasm_coverage_tests {
         ms3.add_node(1, 0.0, 0.0, 0.0).unwrap();
         ms3.add_node(2, l, 0.0, 0.0).unwrap();
         ms3.add_node(3, 0.0, l, 0.0).unwrap();
-        ms3.add_shell3(1, &[1, 2, 3], e, nu, t).unwrap();
+        ms3.add_shell3(1, &[1, 2, 3], e, nu, t, 0.0, None).unwrap();
         ms3.fix_node(1, &[0, 1, 2, 3, 4, 5]).unwrap();
         ms3.fix_node(3, &[0, 1, 2, 3, 4, 5]).unwrap();
         ms3.add_load(2, 2, -100.0).unwrap();
@@ -963,5 +986,33 @@ mod wasm_coverage_tests {
             .unwrap();
         assert_eq!(pts.len(), 5);
         assert!((pts[4][1] - mid_uy).abs() < 1e-12);
+    }
+
+    #[test]
+    fn catenary_advanced_load_bindings_and_linear_solve() {
+        let mut m = FemModel::new(3);
+        m.add_node(1, 0.0, 0.0, 0.0).unwrap();
+        m.add_node(2, 10.0, 0.0, 0.0).unwrap();
+        m.fix_node(1, &[0, 1, 2]).unwrap();
+        m.fix_node(2, &[0, 1, 2]).unwrap();
+        m.add_catenary_cable(1, 1, 2, 2.0e11, 1.0e-3, 10.0, None, None, None, None)
+            .unwrap();
+        m.clear_catenary_line_loads(1).unwrap();
+        m.add_catenary_line_load(1, false, 0.0, 0.0, -1_000.0, 0.0, 0.0, -2_000.0, Some(true))
+            .unwrap();
+        m.clear_catenary_point_loads(1).unwrap();
+        m.add_catenary_point_load(1, 0.5, false, 0.0, 0.0, -5_000.0, Some(true))
+            .unwrap();
+        m.set_catenary_temperature(1, -50.0, 1.2e-5).unwrap();
+        m.set_catenary_initial_strain_load(1, -1.0e-4).unwrap();
+
+        let result = fem_core::analysis::solve_linear(&m.inner, &m.loads).unwrap();
+        // 两端全固定：竖向反力之和 = 梯形总荷载 + 索内集中力 = 20000。
+        let total_z = (1_000.0 + 2_000.0) / 2.0 * 10.0 + 5_000.0;
+        let sum_z = result.reactions[2] + result.reactions[5];
+        assert!(
+            (sum_z - total_z).abs() < 1e-6 * total_z,
+            "reaction sum {sum_z} vs expected {total_z}"
+        );
     }
 }

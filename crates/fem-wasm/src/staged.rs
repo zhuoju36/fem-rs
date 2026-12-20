@@ -1,12 +1,14 @@
 use fem_core::analysis::Loads;
 use fem_core::element::frame3d::Frame3D;
 use fem_core::element::frame3d_plastic::Frame3DPlastic;
+use fem_core::element::shell3::Shell3;
+use fem_core::element::shell4::Shell4;
 use fem_core::element::truss::Truss;
 use fem_core::model::Model;
 use js_sys::{Float64Array, Uint32Array};
 use wasm_bindgen::prelude::*;
 
-use crate::helpers::to_js_error;
+use crate::helpers::{parse_nodes, to_js_error};
 
 // ======================================================================
 // 施工阶段非线性：StagedFemModel / solveStagedNonlinear
@@ -83,6 +85,26 @@ enum StagedElem {
         /// 材料密度（kg/m³）；`0` = 无质量。用于 `beginStage(g)` 的阶段自重。
         density: f64,
     },
+    Shell3 {
+        id: u32,
+        n: [u32; 3],
+        e: f64,
+        nu: f64,
+        thickness: f64,
+        /// 材料密度（kg/m³）；`0` = 无质量。用于出生阶段自重 / 质量。
+        density: f64,
+        /// 法向均布压力（力/面积，正沿初始局部 +e3）。
+        pressure: Option<f64>,
+    },
+    Shell4 {
+        id: u32,
+        n: [u32; 4],
+        e: f64,
+        nu: f64,
+        thickness: f64,
+        density: f64,
+        pressure: Option<f64>,
+    },
     CatenaryCable {
         id: u32,
         n: [u32; 2],
@@ -104,6 +126,8 @@ impl StagedElem {
             | StagedElem::Truss { id, .. }
             | StagedElem::TrussCorotational { id, .. }
             | StagedElem::Cable { id, .. }
+            | StagedElem::Shell3 { id, .. }
+            | StagedElem::Shell4 { id, .. }
             | StagedElem::CatenaryCable { id, .. } => *id,
         }
     }
@@ -120,6 +144,8 @@ impl StagedElem {
             | StagedElem::Truss { .. }
             | StagedElem::TrussCorotational { .. }
             | StagedElem::Cable { .. }
+            | StagedElem::Shell3 { .. }
+            | StagedElem::Shell4 { .. }
             | StagedElem::CatenaryCable { .. } => "global",
         }
     }
@@ -136,6 +162,8 @@ impl StagedElem {
             StagedElem::Truss { .. } => "truss",
             StagedElem::TrussCorotational { .. } => "truss-corotational",
             StagedElem::Cable { .. } => "cable",
+            StagedElem::Shell3 { .. } => "shell3",
+            StagedElem::Shell4 { .. } => "shell4",
             StagedElem::CatenaryCable { .. } => "catenary-cable",
         }
     }
@@ -219,6 +247,36 @@ impl StagedElem {
                 let mut el = Cable::new(*id, *n, *e, *a, ndim).with_density(*density);
                 if *eps0 != 0.0 {
                     el = el.with_initial_strain(*eps0);
+                }
+                Box::new(el)
+            }
+            StagedElem::Shell3 {
+                id,
+                n,
+                e,
+                nu,
+                thickness,
+                density,
+                pressure,
+            } => {
+                let mut el = Shell3::new(*id, *n, *e, *nu, *thickness).with_density(*density);
+                if let Some(q) = pressure {
+                    el = el.with_pressure(*q);
+                }
+                Box::new(el)
+            }
+            StagedElem::Shell4 {
+                id,
+                n,
+                e,
+                nu,
+                thickness,
+                density,
+                pressure,
+            } => {
+                let mut el = Shell4::new(*id, *n, *e, *nu, *thickness).with_density(*density);
+                if let Some(q) = pressure {
+                    el = el.with_pressure(*q);
                 }
                 Box::new(el)
             }
@@ -325,6 +383,8 @@ pub struct StagedFemModel {
     /// `(单元 id, 全局均布荷载 [wx,wy,wz], 是否比例)`：悬链线索自身的
     /// 沿无应力弧长分布荷载（每个阶段模型都重建）。
     catenary_loads: Vec<(u32, [f64; 3], bool)>,
+    /// `(单元 id, q1, q2)`：壳的面内（膜）均布牵引；每个阶段模型都重建。
+    shell_membrane_loads: Vec<(u32, f64, f64)>,
 }
 
 impl StagedFemModel {
@@ -376,7 +436,13 @@ impl StagedFemModel {
             if *stage > k {
                 continue;
             }
-            m.add_element(def.build(ndim)?).map_err(to_js_error)?;
+            let mut el = def.build(ndim)?;
+            for (id, q1, q2) in &self.shell_membrane_loads {
+                if *id == def.id() {
+                    el.set_membrane_load(*q1, *q2).map_err(to_js_error)?;
+                }
+            }
+            m.add_element(el).map_err(to_js_error)?;
             // ⚠️ 旧单元也必须重建自己的分布荷载（内核的调用约定：反力/端力
             // 恢复要用每个单元自己的 f_equiv）。
             for (id, comp, q1, q2) in &self.udls {
@@ -417,6 +483,7 @@ impl StagedFemModel {
             loads: Vec::new(),
             udls: Vec::new(),
             catenary_loads: Vec::new(),
+            shell_membrane_loads: Vec::new(),
         }
     }
 
@@ -435,6 +502,7 @@ impl StagedFemModel {
             loads: Vec::new(),
             udls: Vec::new(),
             catenary_loads: Vec::new(),
+            shell_membrane_loads: Vec::new(),
         })
     }
 
@@ -722,6 +790,139 @@ impl StagedFemModel {
                 density,
             },
         ));
+        Ok(())
+    }
+
+    /// 添加**施工阶段线性三角壳 `Shell3`**（CST 膜 + DKT 弯曲 + 钻孔，
+    /// 3 结点 × 6 自由度）。
+    ///
+    /// 参数与 [`crate::FemModel::add_shell3`] 同口径：`id, nodes[3], e, nu,
+    /// thickness, density, pressure?`。阶段求解器只支持**线性** Shell3
+    /// （`staged_supported` 仅对完整 Shell 行为为真）；共旋三角壳没有阶段入口。
+    /// 出生阶段按 `u_act` 做到无应力安装，`density` 在出生阶段参与自重。
+    #[wasm_bindgen(js_name = addShell3)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_shell3(
+        &mut self,
+        id: u32,
+        nodes: &[u32],
+        e: f64,
+        nu: f64,
+        thickness: f64,
+        density: f64,
+        pressure: Option<f64>,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        let n: [u32; 3] = parse_nodes("StagedFemModel.addShell3", nodes)?;
+        self.check_new_element_id(id)?;
+        let stage = self.current_stage()?;
+        let density = staged_density(Some(density))?;
+        if n.iter().any(|node| self.node_xyz(*node).is_none()) {
+            return Err(wasm_bindgen::JsError::new(
+                "[UNKNOWN_NODE] addShell3 的结点必须先 addNode",
+            ));
+        }
+        if let Some(q) = pressure {
+            if !q.is_finite() {
+                return Err(wasm_bindgen::JsError::new(&format!(
+                    "[INVALID_MODEL] addShell3: pressure 必须是有限值，实际 {q}"
+                )));
+            }
+        }
+        self.elems.push((
+            stage,
+            StagedElem::Shell3 {
+                id,
+                n,
+                e,
+                nu,
+                thickness,
+                density,
+                pressure,
+            },
+        ));
+        Ok(())
+    }
+
+    /// 添加**施工阶段线性四角壳 `Shell4`**（Q4 膜 + MITC4 弯曲 + 钻孔，
+    /// 4 结点 × 6 自由度）。
+    ///
+    /// 参数与 [`crate::FemModel::add_shell4`] 同口径：`id, nodes[4], e, nu,
+    /// thickness, density, pressure?`。阶段求解器只支持线性壳；共旋壳没有入口。
+    #[wasm_bindgen(js_name = addShell4)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_shell4(
+        &mut self,
+        id: u32,
+        nodes: &[u32],
+        e: f64,
+        nu: f64,
+        thickness: f64,
+        density: f64,
+        pressure: Option<f64>,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        let n: [u32; 4] = parse_nodes("StagedFemModel.addShell4", nodes)?;
+        self.check_new_element_id(id)?;
+        let stage = self.current_stage()?;
+        let density = staged_density(Some(density))?;
+        if n.iter().any(|node| self.node_xyz(*node).is_none()) {
+            return Err(wasm_bindgen::JsError::new(
+                "[UNKNOWN_NODE] addShell4 的结点必须先 addNode",
+            ));
+        }
+        if let Some(q) = pressure {
+            if !q.is_finite() {
+                return Err(wasm_bindgen::JsError::new(&format!(
+                    "[INVALID_MODEL] addShell4: pressure 必须是有限值，实际 {q}"
+                )));
+            }
+        }
+        self.elems.push((
+            stage,
+            StagedElem::Shell4 {
+                id,
+                n,
+                e,
+                nu,
+                thickness,
+                density,
+                pressure,
+            },
+        ));
+        Ok(())
+    }
+
+    /// 设置/覆盖施工阶段壳单元的面内（膜）均布牵引 `(q1, q2)`（N/m²）。
+    ///
+    /// 壳阶段的荷载是单元自身属性：随该单元在**它出生后的每个阶段模型**里重建；
+    /// 出生阶段的内核增量只计新激活单元的等效荷载，旧单元不会重复计入。
+    #[wasm_bindgen(js_name = setShellMembraneLoad)]
+    pub fn set_shell_membrane_load(
+        &mut self,
+        id: u32,
+        q1: f64,
+        q2: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        if !q1.is_finite() || !q2.is_finite() {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[INVALID_MODEL] setShellMembraneLoad: 面内牵引必须是有限值（N/m²），\
+                 实际 q1 = {q1}, q2 = {q2}"
+            )));
+        }
+        let exists = self.elems.iter().any(|(_, el)| el.id() == id);
+        if !exists {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[UNKNOWN_ELEMENT] setShellMembraneLoad: 未知单元 {id}"
+            )));
+        }
+        if !self.elems.iter().any(|(_, el)| {
+            el.id() == id && matches!(el, StagedElem::Shell3 { .. } | StagedElem::Shell4 { .. })
+        }) {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[INVALID_MODEL] setShellMembraneLoad: 单元 {id} 不是施工阶段壳单元（Shell3 / Shell4）"
+            )));
+        }
+        self.shell_membrane_loads.retain(|(eid, _, _)| *eid != id);
+        self.shell_membrane_loads.push((id, q1, q2));
         Ok(())
     }
 

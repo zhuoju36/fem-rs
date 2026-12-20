@@ -318,6 +318,38 @@ fn extract(resolved: &[ResolvedResponse], result: &LinearResult) -> Vec<f64> {
         .collect()
 }
 
+/// 影响线 / 移动荷载包的悬链线**松弛守卫**。
+///
+/// 线性影响线要求参考构形下每个悬链线单元都是张紧的（切线刚度正定、横向
+/// 刚度有定义）。若某根索在预加载平衡下松弛（或最小张力为 0），"单位移动
+/// 荷载的线性响应"与该索的状态切换有关，叠加原理不再成立 —— 显式拒绝并
+/// 指出具体单元，而不是静默用很小的正则刚度算出一条没有物理意义的影响线。
+fn ensure_catenary_taut_at_reference(model: &Model, analysis: &str) -> Result<()> {
+    if !model.has_catenary_cable() {
+        return Ok(());
+    }
+    let reference = crate::analysis::catenary_reference(model)?
+        .ok_or_else(|| FemError::Invalid("悬链线参考位移缺失（内部错误）".into()))?;
+    let results = model.catenary_results(&reference)?;
+    for result in results {
+        if result.response.state == crate::element::catenary::CatenaryState::Slack
+            || result.response.min_tension <= 0.0
+        {
+            return Err(FemError::NotImplementedOwned(format!(
+                "{analysis}：悬链线索单元 {} 在预加载参考构形下松弛 / 最小张力为 0 \
+                 （T1={:.6e}, T2={:.6e}, Tmin={:.6e}）。松弛索没有唯一的线性横向刚度，\
+                 线性影响线 / 移动荷载包络没有明确定义。请施加足够预张力 / 缩短无应力长度 \
+                 使索张紧，或改用非线性静力 / 弧长法",
+                result.element,
+                result.response.tension_1,
+                result.response.tension_2,
+                result.response.min_tension
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// 求解影响线。
 ///
 /// 对 `request.path` 的每个结点 `path[k]`，在分量 `request.comp` 上施加
@@ -349,7 +381,7 @@ pub fn solve_influence_lines_with_stats(
     // P5.2b：材料非线性实体（hex8_j2）需要 Newton + 塑性状态机；影响线是**线性**
     // 静力（叠加原理），屈服后叠加不再成立 —— 显式拒绝，不静默按线弹性算。
     model.ensure_no_material_solid("影响线（线性静力）")?;
-    model.ensure_no_catenary_cable("影响线（线性静力）")?;
+    ensure_catenary_taut_at_reference(model, "影响线（线性静力）")?;
     validate_path(model, &request.path, request.comp)?;
     check_finite(request.sign, &[])?;
     let resolved = resolve_responses(model, &request.responses)?;
@@ -404,7 +436,7 @@ pub fn solve_moving_envelope_with_stats(
     crate::analysis::ensure_no_node_axes(model)?;
     // P5.2b：同影响线 —— 材料非线性实体不在线性叠加路径上。
     model.ensure_no_material_solid("移动荷载包络（线性静力）")?;
-    model.ensure_no_catenary_cable("移动荷载包络（线性静力）")?;
+    ensure_catenary_taut_at_reference(model, "移动荷载包络（线性静力）")?;
     validate_path(model, &request.path, request.comp)?;
     if request.convoy.is_empty() {
         return Err(FemError::Invalid(

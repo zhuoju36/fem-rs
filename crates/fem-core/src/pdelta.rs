@@ -132,7 +132,9 @@
 
 use web_time::Instant;
 
-use crate::analysis::{assemble_for_modal, solve_linear, ElementForces, Loads};
+use crate::analysis::{
+    assemble_for_modal, assemble_for_modal_with_reference, solve_linear, ElementForces, Loads,
+};
 use crate::assembly::CooAssembler;
 use crate::element::ElemCtx;
 use crate::error::{FemError, Result};
@@ -296,7 +298,6 @@ pub fn solve_p_delta(model: &Model, loads: &Loads, opts: &PDeltaOptions) -> Resu
     // P4.1：纯板/纯膜没有几何刚度（K_g 物理上为 0），不在 P-Δ 范围。
     model.ensure_no_plate_or_membrane("P-Δ 二阶分析")?;
     model.ensure_no_tension_membrane("P-Δ 二阶分析")?;
-    model.ensure_no_catenary_cable("P-Δ 二阶分析")?;
     // P5.1：实体单元只交付线性静力 + 模态（P-Δ 需要几何刚度，实体归 P5.2）。
     model.ensure_no_any_solid("P-Δ 二阶分析")?;
     // 混合释放（Conflict）是线性静力的合法铰接节点，但 P-Δ 的几何刚度没有做
@@ -340,7 +341,13 @@ pub fn solve_p_delta(model: &Model, loads: &Loads, opts: &PDeltaOptions) -> Resu
             total_ms: t0.elapsed().as_secs_f64() * 1e3,
         });
     }
-    let asm = assemble_for_modal(model)?;
+    // 悬链线：K_L 取参考位移（线性解 = 预加载平衡 + 参考荷载增量）处的切线
+    // 刚度；悬链线自身的几何刚度已含在切线内，`geometric_stiffness` 返回零阵。
+    let asm = if model.has_catenary_cable() {
+        assemble_for_modal_with_reference(model, Some(&u_lin))?
+    } else {
+        assemble_for_modal(model)?
+    };
     let nf = asm.n_free;
     debug_assert_eq!(nf, n_free);
     let free_global = asm.free_global.clone();

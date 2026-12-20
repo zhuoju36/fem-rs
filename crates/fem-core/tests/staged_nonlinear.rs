@@ -1626,6 +1626,133 @@ fn staged_shell4_pressure_membrane_load_temperature_and_gravity() {
 }
 
 #[test]
+fn staged_shell3_pressure_membrane_load_and_gravity() {
+    use fem_core::element::shell3::Shell3;
+
+    let (lx, ly, t, e, nu, rho, g) = (2.0, 2.0, 0.2, 30e9, 0.2, 2500.0, 9.81);
+    let area = 0.5 * lx * ly;
+    let q_press = -5000.0;
+    let (qx, qy) = (1200.0, -800.0);
+
+    let mut m = Model::new(6);
+    for (id, xyz) in [
+        (1u32, [0.0, 0.0, 0.0]),
+        (2u32, [lx, 0.0, 0.0]),
+        (3u32, [0.0, ly, 0.0]),
+    ] {
+        m.add_node(id, xyz).unwrap();
+    }
+    // 消除 6 个刚体模态但保留变形自由度（全固定会触发"无自由度 + 外荷载"拒绝）。
+    m.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+    m.fix(2, &[1, 2, 3, 4, 5]).unwrap();
+    m.fix(3, &[2, 3, 4, 5]).unwrap();
+    let sh = Shell3::new(1, [1, 2, 3], e, nu, t)
+        .with_density(rho)
+        .with_pressure(q_press)
+        .with_membrane_load(qx, qy);
+    m.add_element(Box::new(sh)).unwrap();
+
+    let res = solve_staged_nonlinear(
+        &[StagedNonlinearStage {
+            model: &m,
+            loads: &Loads::new(),
+            gravity: g,
+        }],
+        &opts(20, 1e-10, 2),
+    )
+    .unwrap();
+    assert!(res.converged);
+
+    let rx_sum: f64 = (1..=3)
+        .map(|id| res.stages[0].reactions[dof(&m, id, 0)])
+        .sum();
+    let ry_sum: f64 = (1..=3)
+        .map(|id| res.stages[0].reactions[dof(&m, id, 1)])
+        .sum();
+    let rz_sum: f64 = (1..=3)
+        .map(|id| res.stages[0].reactions[dof(&m, id, 2)])
+        .sum();
+    let sw_total = rho * t * area * g;
+    assert_close(rx_sum, -(qx * area), 1e-8, "Shell3 膜荷载 Rx 平衡");
+    assert_close(ry_sum, -(qy * area), 1e-8, "Shell3 膜荷载 Ry 平衡");
+    assert_close(
+        rz_sum,
+        -(q_press * area - sw_total),
+        1e-8,
+        "Shell3 压力+自重 Rz 平衡",
+    );
+    // 出生阶段（阶段 0，u_act = 0）的单元端力不应为零（荷载确实装配了）。
+    let f = &res.stages[0].element_forces[0].local;
+    assert!(f.iter().any(|v| v.abs() > 1e-3), "Shell3 阶段端力应非零");
+}
+
+#[test]
+fn staged_shell3_later_stage_born_stress_free_with_u_act() {
+    use fem_core::element::shell3::Shell3;
+
+    let build = |with_second: bool| {
+        let mut m = Model::new(6);
+        for (id, xyz) in [
+            (1u32, [0.0, 0.0, 0.0]),
+            (2u32, [4.0, 0.0, 0.0]),
+            (3u32, [0.0, 3.0, 0.0]),
+            (4u32, [4.0, 3.0, 0.0]),
+        ] {
+            m.add_node(id, xyz).unwrap();
+        }
+        m.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+        m.fix(2, &[0, 1, 2, 3, 4, 5]).unwrap();
+        m.add_element(Box::new(Shell3::new(1, [1, 2, 3], 30e9, 0.2, 0.2)))
+            .unwrap();
+        if with_second {
+            m.add_element(Box::new(Shell3::new(2, [2, 4, 3], 30e9, 0.2, 0.2)))
+                .unwrap();
+        }
+        m
+    };
+
+    let m1 = build(false);
+    let m2 = build(true);
+    let mut l1 = Loads::new();
+    l1.insert((3, 2), -1000.0);
+    let l2 = Loads::new();
+    let res = solve_staged_nonlinear(
+        &[
+            StagedNonlinearStage {
+                model: &m1,
+                loads: &l1,
+                gravity: 0.0,
+            },
+            StagedNonlinearStage {
+                model: &m2,
+                loads: &l2,
+                gravity: 0.0,
+            },
+        ],
+        &opts(20, 1e-9, 1),
+    )
+    .unwrap();
+    assert!(res.converged);
+
+    // 阶段 2 只新生三角壳 2（无新增荷载）：旧结点位移不变，新单元按安装构形
+    // u_act 出生，端力为零。
+    for d in 0..18 {
+        assert_close(
+            res.stages[1].displacements[d],
+            res.stages[0].displacements[d],
+            1e-9,
+            "阶段 2 旧结点位移保持不变",
+        );
+    }
+    let f2 = &res.stages[1].element_forces[1].local;
+    let max_f2 = f2.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+    assert!(max_f2 < 1e-7, "新生 Shell3 应无应力，max|f| = {max_f2}");
+    for c in 18..24 {
+        assert!(res.stages[1].displacements[c].is_finite());
+    }
+}
+
+#[test]
 fn staged_error_paths_validation_and_cutbacks() {
     use fem_core::error::FemError;
     use fem_core::model::DofRef;

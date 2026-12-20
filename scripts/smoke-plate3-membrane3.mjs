@@ -191,9 +191,9 @@ function legacyProbe() {
         const n3 = id(i + 1, j + 1);
         const n4 = id(i, j + 1);
         eid++;
-        m.addShell3(eid, [n1, n2, n3], E, nu, t);
+        m.addShell3(eid, [n1, n2, n3], E, nu, t, 0.0, null);
         eid++;
-        m.addShell3(eid, [n1, n3, n4], E, nu, t);
+        m.addShell3(eid, [n1, n3, n4], E, nu, t, 0.0, null);
         for (const nd of [n1, n2, n3]) m.addLoad(nd, 2, (-q * cell) / 3);
         for (const nd of [n1, n3, n4]) m.addLoad(nd, 2, (-q * cell) / 3);
       }

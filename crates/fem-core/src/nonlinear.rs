@@ -550,7 +550,7 @@ pub fn solve_static_nonlinear(
     loads: &crate::analysis::Loads,
     opts: &NonlinearOptions,
 ) -> Result<NonlinearResult> {
-    solve_static_nonlinear_impl(model, loads, None, opts)
+    solve_static_nonlinear_impl(model, loads, None, opts, false)
 }
 
 /// **增量（暖启动）非线性静力分析**：从给定位移构形 `u_initial` 出发加载到
@@ -613,7 +613,37 @@ pub fn solve_static_nonlinear_from(
             "增量非线性静力：初始位移含非有限值（NaN/Inf）".into(),
         ));
     }
-    solve_static_nonlinear_impl(model, loads, Some(u_initial), opts)
+    solve_static_nonlinear_impl(model, loads, Some(u_initial), opts, false)
+}
+
+/// **悬链线预加载参考平衡**（供线性静力 / 模态 / 屈曲 / P-Δ / 时程 / 影响线
+/// 等"在预加载构形上线性化"的路径调用）。
+///
+/// 求解 `Σ f_int(u) = 0`，其中悬链线单元按其**全部单元荷载**（恒定 dead load、
+/// 比例 distributed_load / 线荷载 / 集中荷载、温度与初始应变）在当前 `λ = 1`
+/// 下平衡；其余线性单元只有常切线刚度。结点荷载与其它单元的等效节点荷载
+/// **不**参与参考平衡（它们是后续增量荷载）。
+///
+/// 返回参考位移；模型没有悬链线单元时返回零位移。
+pub(crate) fn solve_preload_equilibrium(model: &Model) -> Result<Vec<f64>> {
+    if !model.has_catenary_cable() {
+        return Ok(vec![0.0; model.n_dofs()]);
+    }
+    let opts = NonlinearOptions {
+        load_steps: 1,
+        max_iter: 80,
+        tol: 1e-11,
+        energy_tol: 1e-12,
+        max_cutbacks: 12,
+    };
+    let result =
+        solve_static_nonlinear_impl(model, &crate::analysis::Loads::new(), None, &opts, true)?;
+    if !result.converged {
+        return Err(FemError::Invalid(
+            "悬链线预加载参考平衡未收敛：无法为后续线性化分析建立平衡构形".into(),
+        ));
+    }
+    Ok(result.displacements)
 }
 
 /// [`solve_static_nonlinear`] / [`solve_static_nonlinear_from`] 的公共实现。
@@ -625,6 +655,7 @@ fn solve_static_nonlinear_impl(
     loads: &crate::analysis::Loads,
     u_initial: Option<&[f64]>,
     opts: &NonlinearOptions,
+    reference_only: bool,
 ) -> Result<NonlinearResult> {
     let t0 = Instant::now();
     let n = model.n_dofs();
@@ -632,14 +663,20 @@ fn solve_static_nonlinear_impl(
     // 结点局部坐标轴：Newton 装配/残差写在**全局**自由度上，局部轴目前只在线性
     // 静力里实现 —— 显式拒绝（fail-closed），绝不静默按全局轴算错。
     crate::analysis::ensure_no_node_axes(model)?;
-    // P4.1：纯板/纯膜只支持线性静力 + 模态（非线性需要共旋板/膜，P4.2）。
-    model.ensure_no_linear_plate_or_membrane("非线性静力")?;
-    // P5.1：实体单元只交付线性静力 + 模态（几何非线性用 hex8_tl，P5.2）。
-    model.ensure_no_solid("非线性静力")?;
-    // P5.2b：`hex8_tl`（几何非线性）与 `hex8_j2`（材料非线性）不能混用：
-    // 几何+材料耦合（有限变形弹塑性）未实现，两套运动学假设混在一个 Newton
-    // 里结果不可解释。
-    model.ensure_no_mixed_solid_nonlinearity("非线性静力")?;
+    // 参考预平衡（仅悬链线预加载）：线性 / 模态等路径在零构形上先求悬链线的
+    // 预加载平衡，再把线性单元按各自切线刚度并入同一个 Newton。这里只跳过
+    // "非线性静力专属"的单元类型门禁（线性板/壳、线性实体在参考平衡里只有
+    // 常切线刚度，Newton 可以安全使用）；其余门禁保持不变。
+    if !reference_only {
+        // P4.1：纯板/纯膜只支持线性静力 + 模态（非线性需要共旋板/膜，P4.2）。
+        model.ensure_no_linear_plate_or_membrane("非线性静力")?;
+        // P5.1：实体单元只交付线性静力 + 模态（几何非线性用 hex8_tl，P5.2）。
+        model.ensure_no_solid("非线性静力")?;
+        // P5.2b：`hex8_tl`（几何非线性）与 `hex8_j2`（材料非线性）不能混用：
+        // 几何+材料耦合（有限变形弹塑性）未实现，两套运动学假设混在一个 Newton
+        // 里结果不可解释。
+        model.ensure_no_mixed_solid_nonlinearity("非线性静力")?;
+    }
 
     // 弹簧支座 + 位移约束的防御性断言（Model API 已双向拒绝，这里守住求解入口）
     check_spring_constraint_conflicts(model)?;
@@ -658,7 +695,17 @@ fn solve_static_nonlinear_impl(
     let states = model.dof_states()?;
 
     // 外荷载（全局分量）先算：零刚度自动约束的"荷载无传力路径"检查要用它。
-    let ext = external_load(model, loads)?;
+    // 参考预平衡模式：只保留悬链线单元自身的荷载（它们在单元内力里，按 λ
+    // 缩放）；其余单元的等效节点荷载 / 结点荷载属于"施加荷载"，留给后续的
+    // 线性增量分析，因此这里把外荷载清零。
+    let ext = if reference_only {
+        ExternalLoad {
+            applied: vec![0.0; n],
+            equiv: vec![0.0; n],
+        }
+    } else {
+        external_load(model, loads)?
+    };
     // `f_ext_all` = 残差 RHS 用的总外荷载 `f_applied + f_equiv`（按 λ 缩放）；
     // `f_applied_all` = **真实外力**，只用于反力（`R = Σf_int − λ·f_applied`）。
     let f_ext_all = ext.total();
@@ -710,6 +757,34 @@ fn solve_static_nonlinear_impl(
     // ---------- 无自由自由度：全约束/全指定构形，直接求该构形下的内力 ----------
     if nf == 0 {
         if prescribed.is_empty() {
+            if reference_only {
+                // 参考预平衡：全约束构形下位移恒为 0，不需要解方程。
+                // 线性化路径仍可在此基础上组装切线（例如两端固定的预张索）。
+                let u = vec![0.0f64; n];
+                let (_, element_forces) = crate::analysis::recover_element_forces(model, &u)?;
+                return Ok(NonlinearResult {
+                    displacements: u.clone(),
+                    reactions: vec![0.0; n],
+                    spring_forces: vec![0.0; n],
+                    element_forces,
+                    load_factor: 1.0,
+                    steps: 1,
+                    total_iterations: 0,
+                    step_iterations: vec![0],
+                    residual_history: Vec::new(),
+                    step_history: vec![StepSnapshot {
+                        load_factor: 1.0,
+                        displacements: u,
+                        iterations: 0,
+                    }],
+                    negative_pivots: Vec::new(),
+                    instability_detected: false,
+                    snap_through_suspected: false,
+                    warning: None,
+                    converged: true,
+                    total_ms: t0.elapsed().as_secs_f64() * 1e3,
+                });
+            }
             return Err(FemError::Invalid("非线性分析：没有自由自由度".into()));
         }
         let mut u = vec![0.0f64; n];

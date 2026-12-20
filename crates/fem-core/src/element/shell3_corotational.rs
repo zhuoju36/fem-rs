@@ -713,7 +713,10 @@ impl Element for Shell3Corotational {
                 self.id
             )));
         }
-        if self.behavior == Shell3Behavior::Membrane {
+        if matches!(
+            self.behavior,
+            Shell3Behavior::Shell | Shell3Behavior::Membrane
+        ) {
             self.membrane = Some([q1, q2]);
             return Ok(());
         }

@@ -15,7 +15,9 @@
 
 use fem_core::analysis::Loads;
 use fem_core::element::cable::Cable;
-use fem_core::element::catenary::CatenaryCable;
+use fem_core::element::catenary::{
+    CatenaryCable, CatenaryLineLoad, CatenaryLoadFrame, CatenaryPointLoad,
+};
 use fem_core::element::continuum::{Hex8, Tet4};
 use fem_core::element::frame2d::{Frame2D, Releases2D};
 use fem_core::element::frame3d::{Frame3D, Releases3D, SHEAR_FACTOR_RECT};
@@ -29,6 +31,7 @@ use fem_core::element::plate_membrane_corotational::{
     Membrane3Corotational, Membrane4Corotational, Plate3Corotational, Plate4Corotational,
 };
 use fem_core::element::shell3::Shell3;
+use fem_core::element::shell3_corotational::Shell3Corotational;
 use fem_core::element::shell4::Shell4;
 use fem_core::element::shell4_corotational::Shell4Corotational;
 use fem_core::element::tension_membrane::TensionMembrane4;
@@ -582,12 +585,101 @@ struct SetCatenaryDistributedLoadArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CatenaryLineLoadSpec {
+    #[serde(default)]
+    frame: Option<String>,
+    start: [f64; 3],
+    end: [f64; 3],
+    #[serde(default)]
+    proportional: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetCatenaryLineLoadsArgs {
+    id: u32,
+    loads: Vec<CatenaryLineLoadSpec>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CatenaryPointLoadSpec {
+    at_fraction: f64,
+    #[serde(default)]
+    frame: Option<String>,
+    force: [f64; 3],
+    #[serde(default)]
+    proportional: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ClearCatenaryLoadsArgs {
+    id: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AddCatenaryLineLoadArgs {
+    id: u32,
+    local: bool,
+    s0x: f64,
+    s0y: f64,
+    s0z: f64,
+    s1x: f64,
+    s1y: f64,
+    s1z: f64,
+    #[serde(default)]
+    proportional: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AddCatenaryPointLoadArgs {
+    id: u32,
+    at_fraction: f64,
+    local: bool,
+    fx: f64,
+    fy: f64,
+    fz: f64,
+    #[serde(default)]
+    proportional: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetCatenaryPointLoadsArgs {
+    id: u32,
+    loads: Vec<CatenaryPointLoadSpec>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetCatenaryTemperatureArgs {
+    id: u32,
+    delta_t: f64,
+    alpha: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetCatenaryInitialStrainLoadArgs {
+    id: u32,
+    eps: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct AddShell3Args {
     id: u32,
     nodes: Vec<u32>,
     e: f64,
     nu: f64,
     thickness: f64,
+    #[serde(default)]
+    density: f64,
+    #[serde(default)]
+    pressure: Option<f64>,
     #[serde(default)]
     ortho: Option<Ortho2dSpec>,
 }
@@ -941,6 +1033,16 @@ fn closed_form_series(kind: &str, a: f64, b: f64, c: f64) -> Result<TimeSeries, 
 // ===========================================================================
 
 /// 施加一个 `FemModel` op。返回 `Err` 时调用方必须把该模型作废。
+fn parse_catenary_frame(raw: Option<&str>, where_: &str) -> Result<CatenaryLoadFrame, OpError> {
+    match raw.map(|v| v.to_ascii_lowercase()).as_deref() {
+        None | Some("global") => Ok(CatenaryLoadFrame::Global),
+        Some("local") => Ok(CatenaryLoadFrame::Local),
+        Some(other) => Err(OpError::invalid_model(format!(
+            "{where_}: frame 必须是 \"global\" 或 \"local\"，实际 {other:?}"
+        ))),
+    }
+}
+
 pub fn apply_model_op(m: &mut ModelState, op: &str, args: &Value) -> Result<(), OpError> {
     match op {
         "addNode" => {
@@ -1277,9 +1379,28 @@ pub fn apply_model_op(m: &mut ModelState, op: &str, args: &Value) -> Result<(), 
         "addShell3" => {
             let a: AddShell3Args = parse_args(op, args)?;
             let n: [u32; 3] = nodes("addShell3", &a.nodes)?;
-            let mut el = Shell3::new(a.id, n, a.e, a.nu, a.thickness);
+            let mut el = Shell3::new(a.id, n, a.e, a.nu, a.thickness).with_density(a.density);
+            if let Some(q) = a.pressure {
+                el = el.with_pressure(q);
+            }
             apply_ortho2d_no_shear!(el, a.ortho, "addShell3", a.id);
             m.add_element(Box::new(el), "shell3", "global", "addShell3")?;
+        }
+        "addShell3Corotational" => {
+            let a: AddSurfaceArgs = parse_args(op, args)?;
+            let n: [u32; 3] = nodes("addShell3Corotational", &a.nodes)?;
+            let mut el =
+                Shell3Corotational::new(a.id, n, a.e, a.nu, a.thickness).with_density(a.density);
+            if let Some(q) = a.pressure {
+                el = el.with_pressure(q);
+            }
+            apply_ortho2d_no_shear!(el, a.ortho, "addShell3Corotational", a.id);
+            m.add_element(
+                Box::new(el),
+                "shell3-corotational",
+                "global",
+                "addShell3Corotational",
+            )?;
         }
         "addShell4" => {
             let a: AddSurfaceArgs = parse_args(op, args)?;
@@ -1553,6 +1674,105 @@ pub fn apply_model_op(m: &mut ModelState, op: &str, args: &Value) -> Result<(), 
                 .map_err(|e| {
                     OpError::invalid_model(format!("setCatenaryDistributedLoad({}): {e}", a.id))
                 })?;
+        }
+        "setCatenaryLineLoads" => {
+            let a: SetCatenaryLineLoadsArgs = parse_args(op, args)?;
+            let mut loads = Vec::with_capacity(a.loads.len());
+            for (i, spec) in a.loads.iter().enumerate() {
+                let frame = parse_catenary_frame(
+                    spec.frame.as_deref(),
+                    &format!("setCatenaryLineLoads({}) 第 {i} 条", a.id),
+                )?;
+                loads.push(CatenaryLineLoad {
+                    frame,
+                    start: spec.start,
+                    end: spec.end,
+                    proportional: spec.proportional.unwrap_or(true),
+                });
+            }
+            let el = find_element_mut(m, a.id, "setCatenaryLineLoads")?;
+            el.set_catenary_line_loads(loads).map_err(|e| {
+                OpError::invalid_model(format!("setCatenaryLineLoads({}): {e}", a.id))
+            })?;
+        }
+        "clearCatenaryLineLoads" => {
+            let a: ClearCatenaryLoadsArgs = parse_args(op, args)?;
+            let el = find_element_mut(m, a.id, "clearCatenaryLineLoads")?;
+            el.clear_catenary_line_loads().map_err(|e| {
+                OpError::invalid_model(format!("clearCatenaryLineLoads({}): {e}", a.id))
+            })?;
+        }
+        "addCatenaryLineLoad" => {
+            let a: AddCatenaryLineLoadArgs = parse_args(op, args)?;
+            let el = find_element_mut(m, a.id, "addCatenaryLineLoad")?;
+            el.add_catenary_line_load(CatenaryLineLoad {
+                frame: if a.local {
+                    CatenaryLoadFrame::Local
+                } else {
+                    CatenaryLoadFrame::Global
+                },
+                start: [a.s0x, a.s0y, a.s0z],
+                end: [a.s1x, a.s1y, a.s1z],
+                proportional: a.proportional.unwrap_or(true),
+            })
+            .map_err(|e| OpError::invalid_model(format!("addCatenaryLineLoad({}): {e}", a.id)))?;
+        }
+        "clearCatenaryPointLoads" => {
+            let a: ClearCatenaryLoadsArgs = parse_args(op, args)?;
+            let el = find_element_mut(m, a.id, "clearCatenaryPointLoads")?;
+            el.clear_catenary_point_loads().map_err(|e| {
+                OpError::invalid_model(format!("clearCatenaryPointLoads({}): {e}", a.id))
+            })?;
+        }
+        "addCatenaryPointLoad" => {
+            let a: AddCatenaryPointLoadArgs = parse_args(op, args)?;
+            let el = find_element_mut(m, a.id, "addCatenaryPointLoad")?;
+            el.add_catenary_point_load(CatenaryPointLoad {
+                frame: if a.local {
+                    CatenaryLoadFrame::Local
+                } else {
+                    CatenaryLoadFrame::Global
+                },
+                at_fraction: a.at_fraction,
+                force: [a.fx, a.fy, a.fz],
+                proportional: a.proportional.unwrap_or(true),
+            })
+            .map_err(|e| OpError::invalid_model(format!("addCatenaryPointLoad({}): {e}", a.id)))?;
+        }
+        "setCatenaryPointLoads" => {
+            let a: SetCatenaryPointLoadsArgs = parse_args(op, args)?;
+            let mut loads = Vec::with_capacity(a.loads.len());
+            for (i, spec) in a.loads.iter().enumerate() {
+                let frame = parse_catenary_frame(
+                    spec.frame.as_deref(),
+                    &format!("setCatenaryPointLoads({}) 第 {i} 条", a.id),
+                )?;
+                loads.push(CatenaryPointLoad {
+                    frame,
+                    at_fraction: spec.at_fraction,
+                    force: spec.force,
+                    proportional: spec.proportional.unwrap_or(true),
+                });
+            }
+            let el = find_element_mut(m, a.id, "setCatenaryPointLoads")?;
+            el.set_catenary_point_loads(loads).map_err(|e| {
+                OpError::invalid_model(format!("setCatenaryPointLoads({}): {e}", a.id))
+            })?;
+        }
+        "setCatenaryTemperature" => {
+            let a: SetCatenaryTemperatureArgs = parse_args(op, args)?;
+            let el = find_element_mut(m, a.id, "setCatenaryTemperature")?;
+            el.set_catenary_temperature(a.delta_t, a.alpha)
+                .map_err(|e| {
+                    OpError::invalid_model(format!("setCatenaryTemperature({}): {e}", a.id))
+                })?;
+        }
+        "setCatenaryInitialStrainLoad" => {
+            let a: SetCatenaryInitialStrainLoadArgs = parse_args(op, args)?;
+            let el = find_element_mut(m, a.id, "setCatenaryInitialStrainLoad")?;
+            el.set_catenary_initial_strain_load(a.eps).map_err(|e| {
+                OpError::invalid_model(format!("setCatenaryInitialStrainLoad({}): {e}", a.id))
+            })?;
         }
         "setElementInitialStrain2D" => {
             let a: SetInitialStrain2DArgs = parse_args(op, args)?;
@@ -1908,6 +2128,33 @@ enum StagedElem {
         eps0: f64,
         density: f64,
     },
+    Shell3 {
+        id: u32,
+        n: [u32; 3],
+        e: f64,
+        nu: f64,
+        thickness: f64,
+        density: f64,
+        pressure: Option<f64>,
+    },
+    Shell4 {
+        id: u32,
+        n: [u32; 4],
+        e: f64,
+        nu: f64,
+        thickness: f64,
+        density: f64,
+        pressure: Option<f64>,
+    },
+    CatenaryCable {
+        id: u32,
+        n: [u32; 2],
+        e: f64,
+        a: f64,
+        /// 设计构形下的无应力原长（出生阶段按实际安装弦长重算）。
+        unstressed_length: f64,
+        density: f64,
+    },
 }
 
 impl StagedElem {
@@ -1918,7 +2165,10 @@ impl StagedElem {
             | StagedElem::Frame3DPlastic { id, .. }
             | StagedElem::Truss { id, .. }
             | StagedElem::TrussCorotational { id, .. }
-            | StagedElem::Cable { id, .. } => *id,
+            | StagedElem::Cable { id, .. }
+            | StagedElem::Shell3 { id, .. }
+            | StagedElem::Shell4 { id, .. }
+            | StagedElem::CatenaryCable { id, .. } => *id,
         }
     }
 
@@ -1929,7 +2179,10 @@ impl StagedElem {
             StagedElem::Frame3DCorotational { .. }
             | StagedElem::Truss { .. }
             | StagedElem::TrussCorotational { .. }
-            | StagedElem::Cable { .. } => "global",
+            | StagedElem::Cable { .. }
+            | StagedElem::Shell3 { .. }
+            | StagedElem::Shell4 { .. }
+            | StagedElem::CatenaryCable { .. } => "global",
         }
     }
 
@@ -1941,6 +2194,9 @@ impl StagedElem {
             StagedElem::Truss { .. } => "truss",
             StagedElem::TrussCorotational { .. } => "truss-corotational",
             StagedElem::Cable { .. } => "cable",
+            StagedElem::Shell3 { .. } => "shell3",
+            StagedElem::Shell4 { .. } => "shell4",
+            StagedElem::CatenaryCable { .. } => "catenary-cable",
         }
     }
 
@@ -2022,6 +2278,47 @@ impl StagedElem {
                 }
                 Box::new(el)
             }
+            StagedElem::Shell3 {
+                id,
+                n,
+                e,
+                nu,
+                thickness,
+                density,
+                pressure,
+            } => {
+                let mut el = Shell3::new(*id, *n, *e, *nu, *thickness).with_density(*density);
+                if let Some(q) = pressure {
+                    el = el.with_pressure(*q);
+                }
+                Box::new(el)
+            }
+            StagedElem::Shell4 {
+                id,
+                n,
+                e,
+                nu,
+                thickness,
+                density,
+                pressure,
+            } => {
+                let mut el = Shell4::new(*id, *n, *e, *nu, *thickness).with_density(*density);
+                if let Some(q) = pressure {
+                    el = el.with_pressure(*q);
+                }
+                Box::new(el)
+            }
+            StagedElem::CatenaryCable {
+                id,
+                n,
+                e,
+                a,
+                unstressed_length,
+                density,
+            } => Box::new(
+                CatenaryCable::new(*id, *n, *e, *a, *unstressed_length, ndim)
+                    .with_density(*density),
+            ),
         })
     }
 }
@@ -2040,6 +2337,10 @@ pub struct StagedState {
     loads: Vec<(usize, u32, usize, f64)>,
     /// `(单元 id, 局部分量, q1, q2)` 单元自身分布荷载（每个阶段都重建）
     udls: Vec<(u32, usize, f64, f64)>,
+    /// `(单元 id, q1, q2)` 壳的面内（膜）均布牵引（每个阶段都重建）
+    shell_membrane_loads: Vec<(u32, f64, f64)>,
+    /// `(单元 id, 全局均布荷载 [wx,wy,wz], 是否比例)`：悬链线索荷载（每个阶段重建）
+    catenary_loads: Vec<(u32, [f64; 3], bool)>,
     pub ops: usize,
 }
 
@@ -2062,6 +2363,8 @@ impl StagedState {
             elems: Vec::new(),
             loads: Vec::new(),
             udls: Vec::new(),
+            shell_membrane_loads: Vec::new(),
+            catenary_loads: Vec::new(),
             ops: 0,
         })
     }
@@ -2094,6 +2397,11 @@ impl StagedState {
         }
     }
 
+    fn staged_ndim(&self) -> usize {
+        let dim = self.dim.unwrap_or(self.ndf.min(3));
+        self.ndf.min(dim)
+    }
+
     /// 按阶段重放：阶段 `k` 的活动子模型 + 该阶段的增量荷载。
     pub fn build_stage(&self, k: usize) -> Result<(Model, Loads), OpError> {
         let mut m = match self.dim {
@@ -2114,8 +2422,15 @@ impl StagedState {
             if *stage > k {
                 continue;
             }
-            let el = def.build(ndim)?;
+            let mut el = def.build(ndim)?;
             let id = def.id();
+            for (mid, q1, q2) in &self.shell_membrane_loads {
+                if *mid == id {
+                    el.set_membrane_load(*q1, *q2).map_err(|e| {
+                        OpError::invalid_model(format!("staged setShellMembraneLoad({id}): {e}"))
+                    })?;
+                }
+            }
             m.add_element(el)
                 .map_err(|e| OpError::invalid_model(format!("staged add_element({id}): {e}")))?;
             for (eid, comp, q1, q2) in &self.udls {
@@ -2123,6 +2438,16 @@ impl StagedState {
                     m.set_element_local_distributed_load(*eid, *comp, *q1, *q2)
                         .map_err(|e| {
                             OpError::invalid_model(format!("staged setFrameLoad({eid}): {e}"))
+                        })?;
+                }
+            }
+            for (eid, w, proportional) in &self.catenary_loads {
+                if *eid == id {
+                    m.set_catenary_distributed_load(*eid, *w, *proportional)
+                        .map_err(|e| {
+                            OpError::invalid_model(format!(
+                                "staged setCatenaryDistributedLoad({eid}): {e}"
+                            ))
                         })?;
                 }
             }
@@ -2389,6 +2714,262 @@ pub fn apply_staged_op(s: &mut StagedState, op: &str, args: &Value) -> Result<()
                     density,
                 },
             ));
+        }
+        "addCatenaryCable" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct Args {
+                id: u32,
+                n1: u32,
+                n2: u32,
+                e: f64,
+                a: f64,
+                unstressed_length: f64,
+                #[serde(default)]
+                density: Option<f64>,
+            }
+            let a: Args = parse_args(op, args)?;
+            s.check_new_element_id(a.id)?;
+            let stage = s.current_stage()?;
+            let density = StagedState::density(a.density)?;
+            if !s.nodes.iter().any(|(id, _)| *id == a.n1)
+                || !s.nodes.iter().any(|(id, _)| *id == a.n2)
+            {
+                return Err(OpError::invalid_model(
+                    "staged addCatenaryCable: endpoints must be added with addNode first",
+                ));
+            }
+            let ndim = s.staged_ndim();
+            CatenaryCable::new(a.id, [a.n1, a.n2], a.e, a.a, a.unstressed_length, ndim)
+                .validate()
+                .map_err(|e| {
+                    OpError::invalid_model(format!("staged addCatenaryCable({}): {e}", a.id))
+                })?;
+            s.elems.push((
+                stage,
+                StagedElem::CatenaryCable {
+                    id: a.id,
+                    n: [a.n1, a.n2],
+                    e: a.e,
+                    a: a.a,
+                    unstressed_length: a.unstressed_length,
+                    density,
+                },
+            ));
+        }
+        "addCatenaryCableFromStrain" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct Args {
+                id: u32,
+                n1: u32,
+                n2: u32,
+                e: f64,
+                a: f64,
+                eps0: f64,
+                #[serde(default)]
+                density: Option<f64>,
+            }
+            let a: Args = parse_args(op, args)?;
+            s.check_new_element_id(a.id)?;
+            let stage = s.current_stage()?;
+            let density = StagedState::density(a.density)?;
+            let find_node = |node: u32| {
+                s.nodes
+                    .iter()
+                    .find(|(id, _)| *id == node)
+                    .map(|(_, xyz)| *xyz)
+            };
+            let p1 = find_node(a.n1).ok_or_else(|| {
+                OpError::invalid_model(
+                    "staged addCatenaryCableFromStrain: endpoint must be added with addNode first",
+                )
+            })?;
+            let p2 = find_node(a.n2).ok_or_else(|| {
+                OpError::invalid_model(
+                    "staged addCatenaryCableFromStrain: endpoint must be added with addNode first",
+                )
+            })?;
+            let reference = CatenaryCable::from_initial_strain(
+                a.id,
+                [a.n1, a.n2],
+                a.e,
+                a.a,
+                a.eps0,
+                s.staged_ndim(),
+                [p1, p2],
+            )
+            .map_err(|e| {
+                OpError::invalid_model(format!("staged addCatenaryCableFromStrain({}): {e}", a.id))
+            })?;
+            reference.validate().map_err(|e| {
+                OpError::invalid_model(format!("staged addCatenaryCableFromStrain({}): {e}", a.id))
+            })?;
+            s.elems.push((
+                stage,
+                StagedElem::CatenaryCable {
+                    id: a.id,
+                    n: [a.n1, a.n2],
+                    e: a.e,
+                    a: a.a,
+                    unstressed_length: reference.unstressed_length,
+                    density,
+                },
+            ));
+        }
+        "setCatenaryDistributedLoad" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct Args {
+                id: u32,
+                wx: f64,
+                wy: f64,
+                wz: f64,
+                #[serde(default)]
+                proportional: Option<bool>,
+            }
+            let a: Args = parse_args(op, args)?;
+            if ![a.wx, a.wy, a.wz].iter().all(|v| v.is_finite()) {
+                return Err(OpError::invalid_model(
+                    "staged setCatenaryDistributedLoad: load components must be finite",
+                ));
+            }
+            if !s
+                .elems
+                .iter()
+                .any(|(_, e)| e.id() == a.id && matches!(e, StagedElem::CatenaryCable { .. }))
+            {
+                return Err(OpError::invalid_model(format!(
+                    "staged setCatenaryDistributedLoad({}): element is not an added CatenaryCable",
+                    a.id
+                )));
+            }
+            s.catenary_loads.retain(|(id, _, _)| *id != a.id);
+            s.catenary_loads
+                .push((a.id, [a.wx, a.wy, a.wz], a.proportional.unwrap_or(true)));
+        }
+        "addShell3" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct Args {
+                id: u32,
+                nodes: Vec<u32>,
+                e: f64,
+                nu: f64,
+                thickness: f64,
+                density: f64,
+                #[serde(default)]
+                pressure: Option<f64>,
+            }
+            let a: Args = parse_args(op, args)?;
+            let n: [u32; 3] = nodes("staged addShell3", &a.nodes)?;
+            s.check_new_element_id(a.id)?;
+            let stage = s.current_stage()?;
+            let density = StagedState::density(Some(a.density))?;
+            if let Some(q) = a.pressure {
+                if !q.is_finite() {
+                    return Err(OpError::invalid_model(format!(
+                        "staged addShell3({}): pressure must be finite, got {q}",
+                        a.id
+                    )));
+                }
+            }
+            if n.iter()
+                .any(|node| !s.nodes.iter().any(|(id, _)| id == node))
+            {
+                return Err(OpError::invalid_model(
+                    "staged addShell3: all nodes must be added with addNode first",
+                ));
+            }
+            s.elems.push((
+                stage,
+                StagedElem::Shell3 {
+                    id: a.id,
+                    n,
+                    e: a.e,
+                    nu: a.nu,
+                    thickness: a.thickness,
+                    density,
+                    pressure: a.pressure,
+                },
+            ));
+        }
+        "addShell4" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct Args {
+                id: u32,
+                nodes: Vec<u32>,
+                e: f64,
+                nu: f64,
+                thickness: f64,
+                density: f64,
+                #[serde(default)]
+                pressure: Option<f64>,
+            }
+            let a: Args = parse_args(op, args)?;
+            let n: [u32; 4] = nodes("staged addShell4", &a.nodes)?;
+            s.check_new_element_id(a.id)?;
+            let stage = s.current_stage()?;
+            let density = StagedState::density(Some(a.density))?;
+            if let Some(q) = a.pressure {
+                if !q.is_finite() {
+                    return Err(OpError::invalid_model(format!(
+                        "staged addShell4({}): pressure must be finite, got {q}",
+                        a.id
+                    )));
+                }
+            }
+            if n.iter()
+                .any(|node| !s.nodes.iter().any(|(id, _)| id == node))
+            {
+                return Err(OpError::invalid_model(
+                    "staged addShell4: all nodes must be added with addNode first",
+                ));
+            }
+            s.elems.push((
+                stage,
+                StagedElem::Shell4 {
+                    id: a.id,
+                    n,
+                    e: a.e,
+                    nu: a.nu,
+                    thickness: a.thickness,
+                    density,
+                    pressure: a.pressure,
+                },
+            ));
+        }
+        "setShellMembraneLoad" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct Args {
+                id: u32,
+                q1: f64,
+                q2: f64,
+            }
+            let a: Args = parse_args(op, args)?;
+            if !a.q1.is_finite() || !a.q2.is_finite() {
+                return Err(OpError::invalid_model(
+                    "staged setShellMembraneLoad: q1/q2 must be finite",
+                ));
+            }
+            if !s.elems.iter().any(|(_, e)| e.id() == a.id) {
+                return Err(OpError::invalid_model(format!(
+                    "staged setShellMembraneLoad({}): element not added yet",
+                    a.id
+                )));
+            }
+            if !s.elems.iter().any(|(_, e)| {
+                e.id() == a.id && matches!(e, StagedElem::Shell3 { .. } | StagedElem::Shell4 { .. })
+            }) {
+                return Err(OpError::invalid_model(format!(
+                    "staged setShellMembraneLoad({}): element is not a Shell3 / Shell4",
+                    a.id
+                )));
+            }
+            s.shell_membrane_loads.retain(|(id, _, _)| *id != a.id);
+            s.shell_membrane_loads.push((a.id, a.q1, a.q2));
         }
         "setFrameLoad" => {
             #[derive(Deserialize)]
