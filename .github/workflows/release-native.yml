@@ -37,6 +37,7 @@ jobs:
             bin_ext: .exe
             archive_ext: zip
             smoke: true
+          # macOS native is arm64-only; darwin-x64 is intentionally not built.
           - os: macos-latest
             target: aarch64-apple-darwin
             asset_label: darwin-arm64
@@ -45,14 +46,6 @@ jobs:
             bin_ext: ''
             archive_ext: tar.gz
             smoke: true
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            asset_label: darwin-x64
-            platform: darwin
-            arch: x64
-            bin_ext: ''
-            archive_ext: tar.gz
-            smoke: false
 
     runs-on: ${{ matrix.os }}
     steps:
@@ -195,10 +188,10 @@ jobs:
           if ! gh release view native-latest >/dev/null 2>&1; then
             gh release create native-latest \
               --title "Native Sidecar Latest" \
-              --notes "Automated prebuilt native binaries (Windows / macOS / Linux)." \
+              --notes "Automated prebuilt native binaries (Windows / macOS arm64 / Linux)." \
               --prerelease
           fi
           gh release upload native-latest artifacts/* --clobber
           gh release edit native-latest \
             --target "${{ github.sha }}" \
-            --notes "Automated prebuilt native binaries (Win/macOS/Linux) from \`${{ github.sha }}\`."
+            --notes "Automated prebuilt native binaries (Win/macOS arm64/Linux) from \`${{ github.sha }}\`."
