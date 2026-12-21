@@ -106,8 +106,10 @@ fn linear_static_solves_about_preloaded_equilibrium_and_superposes() {
 fn modal_about_preload_is_finite_and_stiffer_with_more_prestress() {
     let soft = cable_chain(20.0, 20.6, 500.0, true);
     let stiff = cable_chain(20.0, 20.05, 500.0, true);
-    let mut opts = ModalOptions::default();
-    opts.num_modes = 2;
+    let opts = ModalOptions {
+        num_modes: 2,
+        ..Default::default()
+    };
     let r_soft = solve_modal(&soft, &opts).unwrap();
     let r_stiff = solve_modal(&stiff, &opts).unwrap();
     assert!(r_soft.converged && r_stiff.converged);

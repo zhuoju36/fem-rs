@@ -1042,7 +1042,9 @@ impl FemModel {
         load_factor: Option<f64>,
     ) -> Result<Float64Array, wasm_bindgen::JsError> {
         let pts = match load_factor {
-            Some(lam) => self.inner.sample_catenary_points_at(id, disp, n_points, lam),
+            Some(lam) => self
+                .inner
+                .sample_catenary_points_at(id, disp, n_points, lam),
             None => self.inner.sample_catenary_points(id, disp, n_points),
         }
         .map_err(to_js_error)?;

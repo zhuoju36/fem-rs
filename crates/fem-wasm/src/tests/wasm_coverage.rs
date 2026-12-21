@@ -96,7 +96,8 @@ mod wasm_coverage_tests {
         ms3.add_node(1, 0.0, 0.0, 0.0).unwrap();
         ms3.add_node(2, l, 0.0, 0.0).unwrap();
         ms3.add_node(3, 0.0, l, 0.0).unwrap();
-        ms3.add_shell3(1, &[1, 2, 3], e, nu, t, Some(0.0), None).unwrap();
+        ms3.add_shell3(1, &[1, 2, 3], e, nu, t, Some(0.0), None)
+            .unwrap();
         ms3.fix_node(1, &[0, 1, 2, 3, 4, 5]).unwrap();
         ms3.fix_node(3, &[0, 1, 2, 3, 4, 5]).unwrap();
         ms3.add_load(2, 2, -100.0).unwrap();
@@ -495,7 +496,8 @@ mod wasm_coverage_tests {
         ms3.add_node(1, 0.0, 0.0, 0.0).unwrap();
         ms3.add_node(2, l, 0.0, 0.0).unwrap();
         ms3.add_node(3, 0.0, l, 0.0).unwrap();
-        ms3.add_shell3(1, &[1, 2, 3], e, nu, t, Some(0.0), None).unwrap();
+        ms3.add_shell3(1, &[1, 2, 3], e, nu, t, Some(0.0), None)
+            .unwrap();
         ms3.fix_node(1, &[0, 1, 2, 3, 4, 5]).unwrap();
         ms3.fix_node(3, &[0, 1, 2, 3, 4, 5]).unwrap();
         ms3.add_load(2, 2, -100.0).unwrap();
@@ -1028,7 +1030,10 @@ mod wasm_coverage_tests {
         assert!(fem_core::analysis::solve_linear(&ms.inner, &ms.loads).is_ok());
 
         // catenary_results_at 按指定 λ 求端力并自动还原 load_factor = 1.0
-        let lam_res = m.inner.catenary_results_at(&result.displacements, 0.5).unwrap();
+        let lam_res = m
+            .inner
+            .catenary_results_at(&result.displacements, 0.5)
+            .unwrap();
         let lam_sum_z = lam_res[0].response.end_force_1[2] + lam_res[0].response.end_force_2[2];
         assert!(
             (lam_sum_z - 0.5 * total_z).abs() < 1e-6 * total_z,

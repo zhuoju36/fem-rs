@@ -61,6 +61,7 @@
 //! * `temperature_change` + `thermal_expansion`：均匀自由热应变 `ε_T=αΔT`；
 //! * `initial_strain_load`：独立初应变荷载 `ε_init`（区别于构造 `prestrain` /
 //!   `unstressed_length`：后者改无应力几何，本字段改本构自由应变）。
+//!
 //! 两者叠加为 `stretch = 1 + ε_T + ε_init`：等效无应力长度 `L_s·stretch`，`EA`
 //! 不变，总荷载仍按参考 `L_s` 积分（不随温度改变总自重）。
 //!
@@ -686,7 +687,7 @@ impl CatenaryCable {
             e1[i] = ctx.coords[1][i] - ctx.coords[0][i];
         }
         let len = norm3(e1);
-        if !(len > 0.0) || !len.is_finite() {
+        if !len.is_finite() || len <= 0.0 {
             return Err(FemError::DegenerateElement(format!(
                 "catenary_cable {} 的参考弦长为零或非有限值，无法定义局部荷载方向",
                 self.id
@@ -705,7 +706,7 @@ impl CatenaryCable {
         let proj = dot3(reference, e1);
         let mut e2 = sub3(reference, scale3(e1, proj));
         let e2_len = norm3(e2);
-        if !(e2_len > 1e-12) || !e2_len.is_finite() {
+        if !e2_len.is_finite() || e2_len <= 1e-12 {
             return Err(FemError::DegenerateElement(format!(
                 "catenary_cable {} 无法构造稳定的参考局部基",
                 self.id
@@ -730,8 +731,8 @@ impl CatenaryCable {
             ),
         };
         // 与既有全局均布荷载的二维口径一致：2D 只保留平面内分量。
-        for c in self.comps.len()..3 {
-            out[c] = 0.0;
+        for v in out.iter_mut().skip(self.comps.len()) {
+            *v = 0.0;
         }
         out
     }
@@ -979,15 +980,15 @@ impl CatenaryCable {
         let mut x = [0.0f64; 3];
         let mut j = [[0.0f64; 3]; 3];
         let flex_el = l_s / ea;
-        for r in 0..3 {
-            j[r][r] = flex_el;
+        for (r, row) in j.iter_mut().enumerate() {
+            row[r] = flex_el;
         }
         let t_floor = 1e-14 * ea.max(1.0);
         let bounds = profile.segment_bounds();
         for pair in bounds.windows(2) {
             let (s0, s1) = (pair[0], pair[1]);
             let len = s1 - s0;
-            if !(len > 0.0) {
+            if len.is_nan() || len <= 0.0 {
                 continue;
             }
             for k in 0..8 {
@@ -1041,7 +1042,7 @@ impl CatenaryCable {
         for pair in bounds.windows(2) {
             let (s0, s1) = (pair[0], pair[1]);
             let len = s1 - s0;
-            if !(len > 0.0) {
+            if len.is_nan() || len <= 0.0 {
                 continue;
             }
             for k in 0..=32 {
@@ -1238,7 +1239,9 @@ impl CatenaryCable {
                     if nc == 3 { a[2] + alpha * da[2] } else { 0.0 },
                 ];
                 // 试探步若临时穿过 |T(s)| <= t_floor 退化区，折半回溯而不是直接中止。
-                if let Ok((x_next, _)) = self.eval_chord_and_flexibility_for_profile(a_next, profile) {
+                if let Ok((x_next, _)) =
+                    self.eval_chord_and_flexibility_for_profile(a_next, profile)
+                {
                     let r_next_norm = norm3(sub3(x_next, dx));
                     if r_next_norm < (1.0 - 1e-4 * alpha) * r_norm || r_next_norm <= tol {
                         a = a_next;
@@ -1463,7 +1466,7 @@ impl CatenaryCable {
             let lo = s0.max(0.0);
             let hi = s1.min(s);
             let len = hi - lo;
-            if !(len > 0.0) {
+            if len.is_nan() || len <= 0.0 {
                 continue;
             }
             for k in 0..8 {
@@ -1662,13 +1665,13 @@ impl Element for CatenaryCable {
         }
         let l_ref = l_ref_sq.sqrt();
         let l_actual = l_actual_sq.sqrt();
-        if !(l_ref > 0.0) || !l_ref.is_finite() {
+        if !l_ref.is_finite() || l_ref <= 0.0 {
             return Err(FemError::DegenerateElement(format!(
                 "catenary_cable {} 的参考弦长为零或非有限值",
                 self.id
             )));
         }
-        if !(l_actual > 0.0) || !l_actual.is_finite() {
+        if !l_actual.is_finite() || l_actual <= 0.0 {
             return Err(FemError::DegenerateElement(format!(
                 "catenary_cable {} 在安装构形下两端重合（实际弦长 {l_actual}）",
                 self.id

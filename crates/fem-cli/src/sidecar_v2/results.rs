@@ -1174,7 +1174,7 @@ fn parse_catenary_shape_args(args: Option<&Value>) -> Result<CatenaryShapeArgs, 
     let parsed: CatenaryShapeArgs = serde_json::from_value(value.clone()).map_err(|e| {
         SolveError::new("invalid_query", format!("invalid catenary-shape args: {e}"))
     })?;
-    if parsed.catenary_element_ids.iter().any(|&id| id == 0) {
+    if parsed.catenary_element_ids.contains(&0) {
         return Err(SolveError::new(
             "invalid_query",
             "catenary-shape args.catenaryElementIds must contain positive element ids",

@@ -471,8 +471,8 @@ fn non_uniform_backtracking_recovers_when_full_step_overshoots_tension_floor() {
             force: [0.0, -2_000.0, 0.0],
             proportional: true,
         });
-    let cable2 = CatenaryCable::new(2, [2, 3], 1.5e11, 5.0e-4, 20.1, 2)
-        .with_line_load(CatenaryLineLoad {
+    let cable2 =
+        CatenaryCable::new(2, [2, 3], 1.5e11, 5.0e-4, 20.1, 2).with_line_load(CatenaryLineLoad {
             frame: CatenaryLoadFrame::Global,
             start: [0.0, -40.0, 0.0],
             end: [0.0, -160.0, 0.0],

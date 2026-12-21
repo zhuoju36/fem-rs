@@ -69,7 +69,9 @@ mod shell_initial_strain_tests {
         }
         match kind {
             Shell2DKind::Shell4 => m.add_shell4(1, &[1, 2, 3, 4], e, nu, t, 0.0, None).unwrap(),
-            Shell2DKind::Shell3 => m.add_shell3(1, &[1, 2, 3], e, nu, t, Some(0.0), None).unwrap(),
+            Shell2DKind::Shell3 => m
+                .add_shell3(1, &[1, 2, 3], e, nu, t, Some(0.0), None)
+                .unwrap(),
             Shell2DKind::Membrane3 => m.add_membrane3(1, &[1, 2, 3], e, nu, t, 0.0).unwrap(),
         }
         m.set_element_initial_strain_2d(1, ex, ey, gxy).unwrap();

@@ -1838,10 +1838,8 @@ fn assemble_with_reference(
     for element in &model.elements {
         let coords = model.element_coords(element.as_ref())?;
         let dof_index = model.element_dof_indices(element.as_ref())?;
-        if reference_u.is_some() {
-            if element.is_catenary_cable() {
-                element.set_load_factor(1.0);
-            }
+        if reference_u.is_some() && element.is_catenary_cable() {
+            element.set_load_factor(1.0);
         }
         let ctx = ElemCtx {
             coords: &coords,
@@ -2221,8 +2219,7 @@ fn assemble_with_reference(
                 k_u[gj] += v * u_ref[gi];
             }
         }
-        for si in 0..ns {
-            let gi = sys_to_dof[si];
+        for &gi in sys_to_dof.iter().take(ns) {
             rhs_offset[gi] = k_u[gi];
         }
     }

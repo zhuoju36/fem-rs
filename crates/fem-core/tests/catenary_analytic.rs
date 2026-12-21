@@ -2,16 +2,15 @@
 
 use fem_core::analysis::{solve_linear, Loads};
 use fem_core::arclength::{solve_arc_length, ArcLengthOptions};
-use fem_core::buckling::{solve_buckling, BucklingOptions};
+use fem_core::buckling::BucklingOptions;
 use fem_core::element::cable::Cable;
 use fem_core::element::catenary::CatenaryCable;
 use fem_core::element::{ElemCtx, Element};
-use fem_core::error::FemError;
 use fem_core::influence::{solve_influence_lines, InfluenceRequest, InfluenceResponse};
 use fem_core::modal::{solve_modal, ModalOptions};
 use fem_core::model::Model;
 use fem_core::nonlinear::{solve_static_nonlinear, solve_static_nonlinear_from, NonlinearOptions};
-use fem_core::pdelta::{solve_p_delta, PDeltaOptions};
+use fem_core::pdelta::PDeltaOptions;
 use fem_core::transient::{solve_transient, TransientOptions};
 
 fn opts(steps: usize) -> NonlinearOptions {
@@ -336,8 +335,10 @@ fn previously_gated_analysis_paths_now_support_catenary_cable() {
     assert!(lin.displacements.iter().all(|v| v.is_finite()));
     let modal = solve_modal(&m, &ModalOptions::default()).unwrap();
     assert!(modal.frequencies.iter().all(|f| f.is_finite()));
-    let mut topts = TransientOptions::default();
-    topts.steps = 4;
+    let topts = TransientOptions {
+        steps: 4,
+        ..Default::default()
+    };
     let tr = solve_transient(&m, &[], &topts).unwrap();
     assert!(tr.displacements.iter().flatten().all(|v| v.is_finite()));
     let arc = solve_arc_length(&m, &Loads::new(), &ArcLengthOptions::default()).unwrap();

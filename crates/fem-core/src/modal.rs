@@ -712,15 +712,15 @@ fn recover_modal_forces_with_reference(
     let states = model.dof_states()?;
     let mut reaction_dofs = Vec::new();
     let mut spring_dofs = Vec::new();
-    for pos in 0..model.n_nodes() {
-        for c in 0..model.ndf {
+    for (pos, row) in states.iter().enumerate().take(model.n_nodes()) {
+        for (c, state) in row.iter().enumerate().take(model.ndf) {
             let d = model.dof_index(pos, c);
             if model.has_spring(pos, c) {
                 spring_dofs.push(d);
             }
             // 显式约束且仍提供刚度 ⇒ 反力定义一致；端部释放且被约束的分量
             // （DofState::Released）在模态方程里已被剔除，没有反力可报。
-            if model.is_fixed(pos, c) && states[pos][c].contributes_stiffness() {
+            if model.is_fixed(pos, c) && state.contributes_stiffness() {
                 reaction_dofs.push(d);
             }
         }
@@ -879,10 +879,10 @@ fn recover_modal_forces_with_reference(
 
     let reactions = if reactions_supported {
         let mut tables = Vec::with_capacity(num_modes);
-        for j in 0..num_modes {
+        for f_int in f_internal.iter().take(num_modes) {
             let mut r = vec![0.0f64; n];
             for &d in &reaction_dofs {
-                r[d] = f_internal[j][d];
+                r[d] = f_int[d];
             }
             tables.push(r);
         }

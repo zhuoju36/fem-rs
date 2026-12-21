@@ -1072,7 +1072,7 @@ fn shell3_geometric_stiffness_is_symmetric_and_sign_follows_membrane_stress() {
         asym <= 1e-12 * kmax,
         "几何刚度应保持对称：max|K−Kᵀ| = {asym:.3e}，量级 {kmax:.3e}"
     );
-    let mut v = vec![0.0f64; 18];
+    let mut v = [0.0f64; 18];
     v[6 * 2 + 2] = 1.0;
     let quad = |kg: &[f64]| {
         let mut s = 0.0f64;
@@ -1152,7 +1152,7 @@ fn shell3_corotational_accepts_shell_loads_and_rejects_temperature() {
 #[test]
 fn shell3_density_gives_modal_and_transient_mass() {
     let (t, rho) = (0.1, 7850.0);
-    let coords = vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 1.5, 0.0]];
+    let coords = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 1.5, 0.0]];
     let build = || {
         let mut m = Model::new(6);
         for (k, p) in coords.iter().enumerate() {
@@ -1219,19 +1219,29 @@ fn shell3_geometric_stiffness_subtracts_thermal_and_initial_strain_and_validates
     let heated = Shell3::new(1, [1, 2, 3], E, NU, 0.1)
         .with_thermal_expansion(alpha)
         .with_temperature(dt, 0.0);
-    let kg_heated = heated.geometric_stiffness(&ctx(&coords, &zero, &dof)).unwrap();
-    let max_abs_kg = kg_heated.iter().copied().fold(0.0f64, |m, v| m.max(v.abs()));
+    let kg_heated = heated
+        .geometric_stiffness(&ctx(&coords, &zero, &dof))
+        .unwrap();
+    let max_abs_kg = kg_heated
+        .iter()
+        .copied()
+        .fold(0.0f64, |m, v| m.max(v.abs()));
     assert!(max_abs_kg > 1.0, "受约束升温 Shell3 的 K_g 不应为零");
     // θx/θy 主对角（局部 3, 4 等）在受压时为负
     let trace_rot = kg_heated[3 * 18 + 3] + kg_heated[4 * 18 + 4];
-    assert!(trace_rot < 0.0, "受压热应力 K_g 弯曲对角和应为负，实际 {trace_rot}");
+    assert!(
+        trace_rot < 0.0,
+        "受压热应力 K_g 弯曲对角和应为负，实际 {trace_rot}"
+    );
 
     // 2. 自由热膨胀位移（ε_x = ε_y = αΔT）：机械应变为 0，K_g 应精确为 0。
     let mut u_free = vec![0.0f64; 18];
     let free_eps = alpha * dt;
     u_free[6] = free_eps * 1.0; // 节点 2 x = 1
     u_free[12 + 1] = free_eps * 1.0; // 节点 3 y = 1
-    let kg_free = heated.geometric_stiffness(&ctx(&coords, &u_free, &dof)).unwrap();
+    let kg_free = heated
+        .geometric_stiffness(&ctx(&coords, &u_free, &dof))
+        .unwrap();
     let max_free = kg_free.iter().copied().fold(0.0f64, |m, v| m.max(v.abs()));
     assert!(
         max_free < 1e-10 * max_abs_kg,

@@ -312,6 +312,9 @@ fn staged_density(density: Option<f64>) -> Result<f64, JsError> {
     }
 }
 
+/// `(单元 id, 正交材料, 材料角 rad, 可选横向剪切 (g13, g23))`
+type ShellOrtho2DEntry = (u32, Orthotropic2D, f64, Option<(f64, f64)>);
+
 /// **施工阶段建模器**（`solveStagedNonlinear` 的 JS 侧入口）。
 ///
 /// ## 为什么单独一个建模器（而不是把 `FemModel[]` 传进来）
@@ -396,7 +399,7 @@ pub struct StagedFemModel {
     /// `(单元 id, q1, q2)`：壳的面内（膜）均布牵引；每个阶段模型都重建。
     shell_membrane_loads: Vec<(u32, f64, f64)>,
     /// `(单元 id, 正交材料, 材料角 rad, 可选横向剪切 (g13, g23))`。
-    shell_ortho_2d: Vec<(u32, Orthotropic2D, f64, Option<(f64, f64)>)>,
+    shell_ortho_2d: Vec<ShellOrtho2DEntry>,
     /// `(单元 id, dt_uniform, dt_gradient, alpha)`：壳/框架等温度荷载。
     element_temperatures: Vec<(u32, f64, f64, f64)>,
     /// `(单元 id, ex, ey, gxy)`：壳/膜面内初始应变。
@@ -1376,7 +1379,8 @@ impl StagedFemModel {
                 "[INVALID_MODEL] setElementTemperature: dtUniform/dtGradient/alpha 必须为有限值",
             ));
         }
-        self.element_temperatures.retain(|(eid, _, _, _)| *eid != id);
+        self.element_temperatures
+            .retain(|(eid, _, _, _)| *eid != id);
         self.element_temperatures
             .push((id, dt_uniform, dt_gradient, alpha));
         Ok(())

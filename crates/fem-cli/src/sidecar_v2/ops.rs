@@ -2323,6 +2323,9 @@ impl StagedElem {
     }
 }
 
+/// `(单元 id, 正交材料, 材料角 rad, 可选横向剪切 (g13, g23))`
+type ShellOrtho2DEntry = (u32, Orthotropic2D, f64, Option<(f64, f64)>);
+
 /// 施工阶段建模状态（与 wasm `StagedFemModel` 同构）。
 pub struct StagedState {
     ndf: usize,
@@ -2350,7 +2353,7 @@ pub struct StagedState {
     /// `(单元 id, eps)`：悬链线索独立初应变荷载（每个阶段重建）
     catenary_initial_strains: Vec<(u32, f64)>,
     /// `(单元 id, 正交材料, 材料角 rad, 可选横向剪切 (g13, g23))`
-    shell_ortho_2d: Vec<(u32, Orthotropic2D, f64, Option<(f64, f64)>)>,
+    shell_ortho_2d: Vec<ShellOrtho2DEntry>,
     /// `(单元 id, dt_uniform, dt_gradient, alpha)`
     element_temperatures: Vec<(u32, f64, f64, f64)>,
     /// `(单元 id, ex, ey, gxy)`
@@ -2483,14 +2486,18 @@ impl StagedState {
                 for (eid, load) in &self.catenary_line_loads {
                     if *eid == id {
                         el_mut.add_catenary_line_load(*load).map_err(|e| {
-                            OpError::invalid_model(format!("staged addCatenaryLineLoad({eid}): {e}"))
+                            OpError::invalid_model(format!(
+                                "staged addCatenaryLineLoad({eid}): {e}"
+                            ))
                         })?;
                     }
                 }
                 for (eid, load) in &self.catenary_point_loads {
                     if *eid == id {
                         el_mut.add_catenary_point_load(*load).map_err(|e| {
-                            OpError::invalid_model(format!("staged addCatenaryPointLoad({eid}): {e}"))
+                            OpError::invalid_model(format!(
+                                "staged addCatenaryPointLoad({eid}): {e}"
+                            ))
                         })?;
                     }
                 }
@@ -2995,7 +3002,12 @@ pub fn apply_staged_op(s: &mut StagedState, op: &str, args: &Value) -> Result<()
                     spec.frame.as_deref(),
                     &format!("staged setCatenaryLineLoads({}) 第 {i} 条", a.id),
                 )?;
-                if spec.start.iter().chain(spec.end.iter()).any(|v| !v.is_finite()) {
+                if spec
+                    .start
+                    .iter()
+                    .chain(spec.end.iter())
+                    .any(|v| !v.is_finite())
+                {
                     return Err(OpError::invalid_model(
                         "staged setCatenaryLineLoads: components must be finite",
                     ));
@@ -3319,9 +3331,9 @@ pub fn apply_staged_op(s: &mut StagedState, op: &str, args: &Value) -> Result<()
                     a.id
                 )));
             }
-            s.shell_initial_strains_2d.retain(|(id, _, _, _)| *id != a.id);
             s.shell_initial_strains_2d
-                .push((a.id, a.ex, a.ey, a.gxy));
+                .retain(|(id, _, _, _)| *id != a.id);
+            s.shell_initial_strains_2d.push((a.id, a.ex, a.ey, a.gxy));
         }
         "setFrameLoad" => {
             #[derive(Deserialize)]

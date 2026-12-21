@@ -1747,8 +1747,8 @@ fn staged_shell3_later_stage_born_stress_free_with_u_act() {
     let f2 = &res.stages[1].element_forces[1].local;
     let max_f2 = f2.iter().fold(0.0f64, |a, v| a.max(v.abs()));
     assert!(max_f2 < 1e-7, "新生 Shell3 应无应力，max|f| = {max_f2}");
-    for c in 18..24 {
-        assert!(res.stages[1].displacements[c].is_finite());
+    for &u in &res.stages[1].displacements[18..24] {
+        assert!(u.is_finite());
     }
 }
 
