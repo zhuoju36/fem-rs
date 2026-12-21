@@ -844,10 +844,10 @@ impl CatenaryCable {
         let mut j_geom = [[0.0; 3]; 3];
         let mut x_geom = [0.0; 3];
 
-        // 若 W 相对张力较小或张力端点极小，改用 8 点 Gauss-Legendre 求积（无 W=0 或 0/0 奇异）
+        // 若 W 相对张力较小或极弱均布荷载且两端均受拉，改用 8 点 Gauss-Legendre 求积（无 W=0 或 0/0 奇异）
         let t_min = t0.min(t1);
         let t_max = t0.max(t1).max(1e-300);
-        if w_mag <= 0.15 * t_min && t_min > 1e-12 * ea {
+        if (w_mag <= 0.15 * t_min && t_min > 1e-12 * ea) || (w_mag <= 1e-300 && t_min > 0.0) {
             for k in 0..8 {
                 let xi = GL8_NODES[k];
                 let wt = GL8_WEIGHTS[k] * l_s;
@@ -1088,11 +1088,37 @@ impl CatenaryCable {
         let l_chord = norm3(dx);
         let k_ax = ea / l_s;
         let w_tol = 1e-13 * ea.max(1.0);
-        let has_load = profile
-            .lines
-            .iter()
-            .any(|(s, e)| norm3(*s).max(norm3(*e)) > w_tol / l_s.max(1.0))
-            || profile.points.iter().any(|(_, f)| norm3(*f) > w_tol);
+        let w_line_tol = w_tol / l_s.max(1.0);
+        let has_load = if let Some(uniform) = profile.uniform {
+            norm3(uniform) > w_line_tol
+        } else {
+            let (mut net_start, mut net_end) = ([0.0f64; 3], [0.0f64; 3]);
+            for &(s, e) in &profile.lines {
+                net_start = add3(net_start, s);
+                net_end = add3(net_end, e);
+            }
+            let has_line = norm3(net_start).max(norm3(net_end)) > w_line_tol;
+            let mut has_point = false;
+            if !has_line && !profile.points.is_empty() {
+                let s_tol = 1e-12 * l_s.max(1.0);
+                let mut i = 0;
+                while i < profile.points.len() {
+                    let s_cur = profile.points[i].0;
+                    let mut net_f = profile.points[i].1;
+                    let mut j = i + 1;
+                    while j < profile.points.len() && (profile.points[j].0 - s_cur).abs() <= s_tol {
+                        net_f = add3(net_f, profile.points[j].1);
+                        j += 1;
+                    }
+                    if norm3(net_f) > w_tol {
+                        has_point = true;
+                        break;
+                    }
+                    i = j;
+                }
+            }
+            has_line || has_point
+        };
 
         // 退化 1：有效荷载为零 → 精确直线紧/松索（自由伸长率含温度 / 初应变）
         if !has_load {
@@ -1166,13 +1192,16 @@ impl CatenaryCable {
             }
         }
 
-        // 初值生成：冷启动与暖启动择残差较小者
+        // 初值生成：冷启动与暖启动择残差较小者（暖启动若越过新荷载的张力地板则安全回退冷启动）
         let cold = self.initial_guess_profile(dx, profile);
         let mut a = if let Some(warm) = *self.trial_a.borrow() {
             let (xc, _) = self.eval_chord_and_flexibility_for_profile(cold, profile)?;
-            let (xw, _) = self.eval_chord_and_flexibility_for_profile(warm, profile)?;
-            if norm3(sub3(xw, dx)) < norm3(sub3(xc, dx)) {
-                warm
+            if let Ok((xw, _)) = self.eval_chord_and_flexibility_for_profile(warm, profile) {
+                if norm3(sub3(xw, dx)) < norm3(sub3(xc, dx)) {
+                    warm
+                } else {
+                    cold
+                }
             } else {
                 cold
             }
@@ -1208,21 +1237,31 @@ impl CatenaryCable {
                     a[1] + alpha * da[1],
                     if nc == 3 { a[2] + alpha * da[2] } else { 0.0 },
                 ];
-                let (x_next, _) = self.eval_chord_and_flexibility_for_profile(a_next, profile)?;
-                let r_next_norm = norm3(sub3(x_next, dx));
-                if r_next_norm < (1.0 - 1e-4 * alpha) * r_norm || r_next_norm <= tol {
-                    a = a_next;
-                    accepted = true;
-                    break;
+                // 试探步若临时穿过 |T(s)| <= t_floor 退化区，折半回溯而不是直接中止。
+                if let Ok((x_next, _)) = self.eval_chord_and_flexibility_for_profile(a_next, profile) {
+                    let r_next_norm = norm3(sub3(x_next, dx));
+                    if r_next_norm < (1.0 - 1e-4 * alpha) * r_norm || r_next_norm <= tol {
+                        a = a_next;
+                        accepted = true;
+                        break;
+                    }
                 }
                 alpha *= 0.5;
             }
             if !accepted {
-                a = [
+                let a_damped = [
                     a[0] + 0.05 * da[0],
                     a[1] + 0.05 * da[1],
                     if nc == 3 { a[2] + 0.05 * da[2] } else { 0.0 },
                 ];
+                if self
+                    .eval_chord_and_flexibility_for_profile(a_damped, profile)
+                    .is_ok()
+                {
+                    a = a_damped;
+                } else {
+                    break;
+                }
             }
         }
 
@@ -1731,6 +1770,10 @@ impl Element for CatenaryCable {
         self.load_factor.set(1.0);
         *self.committed_a.borrow_mut() = None;
         *self.trial_a.borrow_mut() = None;
+        self.clear_staged_installation();
+    }
+
+    fn clear_staged_state(&self) {
         self.clear_staged_installation();
     }
 

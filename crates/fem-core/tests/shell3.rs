@@ -1206,3 +1206,57 @@ fn shell3_density_gives_modal_and_transient_mass() {
         "Shell3 时程应产生非零位移"
     );
 }
+
+#[test]
+fn shell3_geometric_stiffness_subtracts_thermal_and_initial_strain_and_validates_density() {
+    let coords = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let dof: Vec<usize> = (0..18).collect();
+    let zero = vec![0.0f64; 18];
+    let alpha = 1.2e-5;
+    let dt = 80.0;
+
+    // 1. 全约束均一升温（u = 0, ΔT > 0）：产生压膜内力，局部转角 K_g 主对角应为负（软化/压屈）。
+    let heated = Shell3::new(1, [1, 2, 3], E, NU, 0.1)
+        .with_thermal_expansion(alpha)
+        .with_temperature(dt, 0.0);
+    let kg_heated = heated.geometric_stiffness(&ctx(&coords, &zero, &dof)).unwrap();
+    let max_abs_kg = kg_heated.iter().copied().fold(0.0f64, |m, v| m.max(v.abs()));
+    assert!(max_abs_kg > 1.0, "受约束升温 Shell3 的 K_g 不应为零");
+    // θx/θy 主对角（局部 3, 4 等）在受压时为负
+    let trace_rot = kg_heated[3 * 18 + 3] + kg_heated[4 * 18 + 4];
+    assert!(trace_rot < 0.0, "受压热应力 K_g 弯曲对角和应为负，实际 {trace_rot}");
+
+    // 2. 自由热膨胀位移（ε_x = ε_y = αΔT）：机械应变为 0，K_g 应精确为 0。
+    let mut u_free = vec![0.0f64; 18];
+    let free_eps = alpha * dt;
+    u_free[6] = free_eps * 1.0; // 节点 2 x = 1
+    u_free[12 + 1] = free_eps * 1.0; // 节点 3 y = 1
+    let kg_free = heated.geometric_stiffness(&ctx(&coords, &u_free, &dof)).unwrap();
+    let max_free = kg_free.iter().copied().fold(0.0f64, |m, v| m.max(v.abs()));
+    assert!(
+        max_free < 1e-10 * max_abs_kg,
+        "自由热膨胀无机械应力时 K_g 应为零，实际 {max_free}"
+    );
+
+    // 3. initial_strain 同样进入 K_g。
+    let pre = Shell3::new(2, [1, 2, 3], E, NU, 0.1).with_initial_strain_2d(free_eps, free_eps, 0.0);
+    let kg_pre = pre.geometric_stiffness(&ctx(&coords, &zero, &dof)).unwrap();
+    for (a, b) in kg_heated.iter().zip(kg_pre.iter()) {
+        assert!((a - b).abs() <= 1e-10 * max_abs_kg.max(1.0));
+    }
+
+    // 4. NaN / Inf / 负密度必须被模型添加门禁显式拒绝。
+    for bad in [f64::NAN, f64::INFINITY, -1.0] {
+        let mut m = Model::new(6);
+        m.add_node(1, coords[0]).unwrap();
+        m.add_node(2, coords[1]).unwrap();
+        m.add_node(3, coords[2]).unwrap();
+        assert!(
+            m.add_element(Box::new(
+                Shell3::new(1, [1, 2, 3], E, NU, 0.1).with_density(bad)
+            ))
+            .is_err(),
+            "密度 {bad} 必须被拒绝"
+        );
+    }
+}

@@ -659,6 +659,11 @@ fn solve_static_nonlinear_impl(
 ) -> Result<NonlinearResult> {
     let t0 = Instant::now();
     let n = model.n_dofs();
+    if u_initial.is_none() {
+        for el in &model.elements {
+            el.clear_staged_state();
+        }
+    }
 
     // 结点局部坐标轴：Newton 装配/残差写在**全局**自由度上，局部轴目前只在线性
     // 静力里实现 —— 显式拒绝（fail-closed），绝不静默按全局轴算错。

@@ -392,3 +392,103 @@ fn invalid_advanced_load_parameters_fail_closed() {
     assert!(el.set_temperature(1.0, f64::NAN).is_err());
     assert!(el.set_initial_strain_load(-1.5).is_err());
 }
+
+#[test]
+fn cancelling_catenary_loads_fall_back_to_zero_load_straight_branch() {
+    use fem_core::element::catenary::CatenaryState;
+
+    let e = 2.0e11;
+    let a = 1.0e-3;
+    let coords = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]];
+    let u = [0.0; 4];
+    let dof = [0, 1, 2, 3];
+    let c = ctx(&coords, &u, &dof);
+
+    // 1. 松弛索 + 相互抵消的恒/比例均布荷载：净荷载为 0，不能落入 0.0 / 0.0 = NaN。
+    let slack_cancelled = CatenaryCable::new(10, [1, 2], e, a, 10.5, 2)
+        .with_dead_load([0.0, -500.0, 0.0])
+        .with_distributed_load([0.0, 500.0, 0.0]);
+    let rs = slack_cancelled.response(&c).unwrap();
+    assert_eq!(rs.state, CatenaryState::Slack);
+    assert_eq!(rs.tension_1, 0.0);
+    assert_eq!(rs.tension_2, 0.0);
+
+    // 2. 张紧索 + 相互抵消的梯形线荷载与集中力：与零荷载直索一致。
+    let taut_cancelled = CatenaryCable::new(11, [1, 2], e, a, 9.9, 2)
+        .with_line_load(CatenaryLineLoad {
+            frame: CatenaryLoadFrame::Global,
+            start: [0.0, -200.0, 0.0],
+            end: [0.0, -600.0, 0.0],
+            proportional: false,
+        })
+        .with_line_load(CatenaryLineLoad {
+            frame: CatenaryLoadFrame::Global,
+            start: [0.0, 200.0, 0.0],
+            end: [0.0, 600.0, 0.0],
+            proportional: true,
+        })
+        .with_point_load(CatenaryPointLoad {
+            frame: CatenaryLoadFrame::Global,
+            at_fraction: 0.4,
+            force: [0.0, -800.0, 0.0],
+            proportional: false,
+        })
+        .with_point_load(CatenaryPointLoad {
+            frame: CatenaryLoadFrame::Global,
+            at_fraction: 0.4,
+            force: [0.0, 800.0, 0.0],
+            proportional: true,
+        });
+    let zero_taut = CatenaryCable::new(12, [1, 2], e, a, 9.9, 2);
+    let rt = taut_cancelled.response(&c).unwrap();
+    let rz = zero_taut.response(&c).unwrap();
+    assert_eq!(rt.state, CatenaryState::Taut);
+    assert_close(rt.tension_1, rz.tension_1, 1e-12, "抵消后直索张力 1");
+    assert_close(rt.tension_2, rz.tension_2, 1e-12, "抵消后直索张力 2");
+}
+
+#[test]
+fn non_uniform_backtracking_recovers_when_full_step_overshoots_tension_floor() {
+    use fem_core::analysis::Loads;
+    use fem_core::model::Model;
+    use fem_core::nonlinear::{solve_static_nonlinear, NonlinearOptions};
+
+    // 较软且长跨度松弛索加载高比例梯形/集中荷载：Newton 试探步容易过冲，
+    // 回溯线搜索应对最小张力退化区做折半回退而非直接报错中止。
+    let mut m = Model::new(2);
+    m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    m.add_node(2, [20.0, 0.0, 0.0]).unwrap();
+    m.add_node(3, [40.0, 0.0, 0.0]).unwrap();
+    for c_idx in 0..2 {
+        m.set_constraint(1, c_idx, 0.0).unwrap();
+        m.set_constraint(3, c_idx, 0.0).unwrap();
+    }
+    let cable1 = CatenaryCable::new(1, [1, 2], 1.5e11, 5.0e-4, 20.1, 2)
+        .with_distributed_load([0.0, -50.0, 0.0])
+        .with_point_load(CatenaryPointLoad {
+            frame: CatenaryLoadFrame::Global,
+            at_fraction: 0.5,
+            force: [0.0, -2_000.0, 0.0],
+            proportional: true,
+        });
+    let cable2 = CatenaryCable::new(2, [2, 3], 1.5e11, 5.0e-4, 20.1, 2)
+        .with_line_load(CatenaryLineLoad {
+            frame: CatenaryLoadFrame::Global,
+            start: [0.0, -40.0, 0.0],
+            end: [0.0, -160.0, 0.0],
+            proportional: true,
+        });
+    m.add_element(Box::new(cable1)).unwrap();
+    m.add_element(Box::new(cable2)).unwrap();
+
+    let opts = NonlinearOptions {
+        load_steps: 4,
+        max_iter: 80,
+        tol: 1e-8,
+        energy_tol: 1e-10,
+        max_cutbacks: 10,
+    };
+    let res = solve_static_nonlinear(&m, &Loads::new(), &opts).unwrap();
+    assert!(res.converged);
+    assert!(res.displacements.iter().all(|v| v.is_finite()));
+}

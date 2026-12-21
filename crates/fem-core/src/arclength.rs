@@ -421,6 +421,18 @@ fn assemble(
         el.set_trial(&ctx)?;
         let (kl_global, fl_global) = el.tangent(&ctx)?;
         let df_lam_global = el.load_factor_derivative(&ctx)?;
+        let df_lam_rot = if rotation.has_any {
+            crate::analysis::rotate_element_vector(
+                model,
+                el.as_ref(),
+                &rotation.rot,
+                &df_lam_global,
+                dof_index.len(),
+            )?
+        } else {
+            None
+        };
+        let df_lam: &[f64] = df_lam_rot.as_deref().unwrap_or(&df_lam_global);
         let kl_rot = if rotation.has_any {
             crate::analysis::rotate_element_stiffness(
                 model,
@@ -507,7 +519,7 @@ fn assemble(
                 all[dof_index[a]] += fl[a];
             }
             if fa != usize::MAX {
-                dfint_dlam[fa] += df_lam_global[a];
+                dfint_dlam[fa] += df_lam[a];
             }
             for b in 0..m {
                 let fb = free_of[dof_index[b]];
@@ -1097,6 +1109,18 @@ pub fn solve_arc_length(
     };
     let f_ref: Vec<f64> = free.iter().map(|&g| f_ext_all_sys[g]).collect();
     let f_ref_norm = norm(&f_ref);
+    for el in &model.elements {
+        el.clear_staged_state();
+    }
+    struct ArcLengthLoadFactorGuard<'a>(&'a Model);
+    impl Drop for ArcLengthLoadFactorGuard<'_> {
+        fn drop(&mut self) {
+            for el in &self.0.elements {
+                el.set_load_factor(1.0);
+            }
+        }
+    }
+    let _load_factor_guard = ArcLengthLoadFactorGuard(model);
     let u0 = vec![0.0f64; n];
     let psi = {
         let sys0 = assemble(model, &u0, 0.0, &free, &free_of, false, &rotation)?;

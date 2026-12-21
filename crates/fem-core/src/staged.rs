@@ -299,6 +299,30 @@ pub fn solve_staged_nonlinear(
     }
     validate(stages, options)?;
 
+    // 每次完整施工阶段序列都从干净的单元状态起步（防止同一批 Model 被反复调用时
+    // 复用上一轮 `staged_born` / 塑性铰历史）；若途中出错，则由守卫清理残留状态，
+    // 正常完成时保留末阶段状态供 `export_stage_state` 等诊断查询。
+    for stage in stages {
+        stage.model.reset_state();
+    }
+    struct StagedFailureGuard<'a> {
+        stages: &'a [StagedNonlinearStage<'a>],
+        armed: bool,
+    }
+    impl Drop for StagedFailureGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                for stage in self.stages {
+                    stage.model.reset_state();
+                }
+            }
+        }
+    }
+    let mut failure_guard = StagedFailureGuard {
+        stages,
+        armed: true,
+    };
+
     let n = stages[0].model.n_dofs();
     let mut u_prev = vec![0.0f64; n];
     // 累计**总**外荷载（真实外力 + 等效节点荷载），用于残差 `F_prev`。
@@ -553,6 +577,7 @@ pub fn solve_staged_nonlinear(
     }
 
     let converged = results.iter().all(|r| r.converged);
+    failure_guard.armed = false;
     Ok(StagedNonlinearResult {
         stages: results,
         converged,

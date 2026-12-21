@@ -531,6 +531,14 @@ impl Shell3 {
                 o.validate()?;
             }
         }
+        if !self.density.is_finite() || self.density < 0.0 {
+            return Err(FemError::Invalid(format!(
+                "{} {} 的密度 density 必须是有限非负数，实际 {}",
+                self.behavior.label(),
+                self.id,
+                self.density
+            )));
+        }
         super::validate_positive(self.behavior.label(), self.id, "t", self.thickness)
     }
 
@@ -1264,6 +1272,35 @@ impl Shell3 {
     /// **膜应力**（局部板坐标，`[σxx, σyy, σxy]`）。
     ///
     /// CST 是常应变单元，只有 1 个采样点。
+    /// 由中面总应变扣除自由热应变与面内初始应变，得到机械膜应变。
+    fn mechanical_membrane_strain(&self, eps: [f64; 3]) -> [f64; 3] {
+        // 纯膜均匀升温：机械应变 = 总应变 − 自由热应变 − 面内初始应变
+        // （梯度不影响中面膜应力）。`α == 0` 且无初应变时完全走原路径（逐位不变）。
+        let e0_vec = if self.ortho.is_some() {
+            self.ortho_thermal_membrane_strain()
+        } else if self.alpha != 0.0 {
+            let e = self.alpha * self.dt_uniform;
+            [e, e, 0.0]
+        } else {
+            [0.0; 3]
+        };
+        let eps0 = match self.initial_strain {
+            Some(e) if self.behavior.has_membrane() => e,
+            _ => [0.0f64; 3],
+        };
+        if eps0[0] != 0.0 || eps0[1] != 0.0 || eps0[2] != 0.0 {
+            [
+                eps[0] - e0_vec[0] - eps0[0],
+                eps[1] - e0_vec[1] - eps0[1],
+                eps[2] - e0_vec[2] - eps0[2],
+            ]
+        } else if e0_vec[0] != 0.0 || e0_vec[1] != 0.0 || e0_vec[2] != 0.0 {
+            [eps[0] - e0_vec[0], eps[1] - e0_vec[1], eps[2] - e0_vec[2]]
+        } else {
+            eps
+        }
+    }
+
     pub fn membrane_stress(&self, ctx: &ElemCtx) -> Result<Vec<[f64; 3]>> {
         let (lxy, _) = self.local_xy(ctx)?;
         let dp = self.d_plane()?;
@@ -1285,31 +1322,7 @@ impl Shell3 {
             eps[2] += dny * u[6 * i] + dnx * u[6 * i + 1];
         }
         let mut sig = [0.0f64; 3];
-        // 纯膜均匀升温：机械应变 = 总应变 − 自由热应变 − 面内初始应变
-        // （梯度不影响中面膜应力）。`α == 0` 且无初应变时完全走原路径（逐位不变）。
-        let e0_vec = if self.ortho.is_some() {
-            self.ortho_thermal_membrane_strain()
-        } else if self.alpha != 0.0 {
-            let e = self.alpha * self.dt_uniform;
-            [e, e, 0.0]
-        } else {
-            [0.0; 3]
-        };
-        let eps0 = match self.initial_strain {
-            Some(e) if self.behavior.has_membrane() => e,
-            _ => [0.0f64; 3],
-        };
-        let em = if eps0[0] != 0.0 || eps0[1] != 0.0 || eps0[2] != 0.0 {
-            [
-                eps[0] - e0_vec[0] - eps0[0],
-                eps[1] - e0_vec[1] - eps0[1],
-                eps[2] - e0_vec[2] - eps0[2],
-            ]
-        } else if e0_vec[0] != 0.0 || e0_vec[1] != 0.0 || e0_vec[2] != 0.0 {
-            [eps[0] - e0_vec[0], eps[1] - e0_vec[1], eps[2] - e0_vec[2]]
-        } else {
-            eps
-        };
+        let em = self.mechanical_membrane_strain(eps);
         for rr in 0..3 {
             for cc in 0..3 {
                 sig[rr] += dp[rr * 3 + cc] * em[cc];
@@ -1621,9 +1634,10 @@ impl Element for Shell3 {
             }
             eps[rr] = acc;
         }
+        let em = self.mechanical_membrane_strain(eps);
         let mut sig = [0.0f64; 3];
         for rr in 0..3 {
-            sig[rr] = dp[rr * 3] * eps[0] + dp[rr * 3 + 1] * eps[1] + dp[rr * 3 + 2] * eps[2];
+            sig[rr] = dp[rr * 3] * em[0] + dp[rr * 3 + 1] * em[1] + dp[rr * 3 + 2] * em[2];
         }
         let (nx, ny, nxy) = (sig[0] * t, sig[1] * t, sig[2] * t);
 

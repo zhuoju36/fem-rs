@@ -277,3 +277,104 @@ fn catenary_birth_preparation_is_idempotent() {
     let installed = ((5.0 + 1.0_f64).powi(2) + 2.0_f64.powi(2)).sqrt();
     assert_rel(state[0], installed, 1e-12, "重复调用后原长不应继续缩放");
 }
+
+#[test]
+fn reusing_staged_models_resets_catenary_state_and_nonstaged_clears_it() {
+    use fem_core::nonlinear::{solve_static_nonlinear, NonlinearOptions};
+
+    let span = 10.0;
+    let l_s = 4.99;
+    let mut stage0 = Model::new(2);
+    let mut stage1 = Model::new(2);
+    for m in [&mut stage0, &mut stage1] {
+        for (id, x) in [(1u32, 0.0), (2, 5.0), (3, span)] {
+            m.add_node(id, [x, 0.0, 0.0]).unwrap();
+        }
+        for c in 0..2 {
+            m.set_constraint(1, c, 0.0).unwrap();
+            m.set_constraint(3, c, 0.0).unwrap();
+        }
+        m.add_spring(2, 1, 50_000.0).unwrap();
+    }
+    let mk = |id: u32, n1: u32, n2: u32| {
+        CatenaryCable::new(id, [n1, n2], E, A, l_s, 2).with_density(RHO)
+    };
+    stage0.add_element(Box::new(mk(1, 1, 2))).unwrap();
+    stage1.add_element(Box::new(mk(1, 1, 2))).unwrap();
+    stage1.add_element(Box::new(mk(2, 2, 3))).unwrap();
+
+    let o = staged_opts();
+    // 第一次施工阶段求解：无节点外力，只开阶段 0/1 自重
+    let r1 = solve_staged_nonlinear(
+        &[
+            StagedNonlinearStage {
+                model: &stage0,
+                loads: &Loads::new(),
+                gravity: GRAV,
+            },
+            StagedNonlinearStage {
+                model: &stage1,
+                loads: &Loads::new(),
+                gravity: GRAV,
+            },
+        ],
+        &o,
+    )
+    .unwrap();
+    assert!(r1.converged);
+
+    // 复用同一批 stage0 / stage1，改为大集中荷载 + 无自重重算：不得保留上一轮 staged_l_s / staged_dead_load！
+    let mut big_load = Loads::new();
+    big_load.insert((2, 1), -5_000.0);
+    let r2 = solve_staged_nonlinear(
+        &[
+            StagedNonlinearStage {
+                model: &stage0,
+                loads: &big_load,
+                gravity: 0.0,
+            },
+            StagedNonlinearStage {
+                model: &stage1,
+                loads: &Loads::new(),
+                gravity: 0.0,
+            },
+        ],
+        &o,
+    )
+    .unwrap();
+    assert!(r2.converged);
+    let ux2 = r2.stages[0].displacements[dof(&stage0, 2, 0)];
+    let uy2 = r2.stages[0].displacements[dof(&stage0, 2, 1)];
+    let installed = ((span - 5.0 - ux2).powi(2) + uy2 * uy2).sqrt();
+    let expected_installed = l_s * (installed / (span - 5.0));
+    let born = stage1
+        .elements
+        .iter()
+        .find(|el| el.id() == 2)
+        .expect("阶段 1 缺少索 2");
+    let state2 = born.export_stage_state().unwrap();
+    assert_rel(
+        state2[0],
+        expected_installed,
+        1e-10,
+        "复用 Model 重跑阶段求解应重算出生原长",
+    );
+    assert_eq!([state2[1], state2[2], state2[3]], [0.0, 0.0, 0.0]);
+
+    // 随后把 stage1 直接交给非阶段非线性静力：必须清除上一轮 staged_l_s 残留。
+    let nl = solve_static_nonlinear(
+        &stage1,
+        &Loads::new(),
+        &NonlinearOptions {
+            load_steps: 4,
+            max_iter: 60,
+            tol: 1e-9,
+            energy_tol: 1e-10,
+            max_cutbacks: 8,
+        },
+    )
+    .unwrap();
+    assert!(nl.converged);
+    let cleared = born.export_stage_state().unwrap();
+    assert_rel(cleared[0], l_s, 1e-12, "非阶段求解必须清掉阶段重算的原长");
+}

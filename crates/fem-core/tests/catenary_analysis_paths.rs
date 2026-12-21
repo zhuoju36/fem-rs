@@ -266,3 +266,85 @@ fn arc_length_tracks_catenary_with_load_factor_derivative() {
     let linear = solve_linear(&m, &Loads::new()).unwrap();
     assert!(linear.displacements.iter().all(|v| v.is_finite()));
 }
+
+#[test]
+fn arc_length_rotates_dfint_dlam_on_inclined_plate_and_resets_load_factor_on_error() {
+    use fem_core::element::shell3::Shell3Behavior;
+    use fem_core::element::shell3_corotational::Shell3Corotational;
+
+    // 1. 倾斜共旋纯膜（触发 P4.2 自动节点局部基 rotation.has_any = true）+ 比例悬链线索：
+    //    在原坐标系与绕 X 轴旋转 theta 后的等价坐标系下，`arc_scale` 与加载路径应保持帧客观性。
+    let build_tilted = |extra_rot_x: f64| {
+        let mut m = Model::new(6);
+        let tilt = 0.52f64 + extra_rot_x;
+        let rot = |p: [f64; 3]| -> [f64; 3] {
+            [
+                p[0],
+                p[1] * tilt.cos() - p[2] * tilt.sin(),
+                p[1] * tilt.sin() + p[2] * tilt.cos(),
+            ]
+        };
+        let pts = [
+            (1u32, [0.0, 0.0, 0.0]),
+            (2, [4.0, 0.0, 0.0]),
+            (3, [0.0, 3.0, 0.0]),
+            (4, [4.0, 3.0, 0.0]),
+        ];
+        for (id, p) in pts {
+            m.add_node(id, rot(p)).unwrap();
+        }
+        // 固定三点，留节点 2 平动自由（只接悬链线 + 纯膜：自动约束会消掉膜法向刚度为零方向）
+        for id in [1u32, 3, 4] {
+            m.fix(id, &[0, 1, 2, 3, 4, 5]).unwrap();
+        }
+        m.fix(2, &[3, 4, 5]).unwrap();
+        let mem = Shell3Corotational::new(1, [1, 2, 3], 3.0e10, 0.2, 0.05)
+            .with_behavior(Shell3Behavior::Membrane);
+        m.add_element(Box::new(mem)).unwrap();
+        let q = rot([0.0, 0.0, -300.0]);
+        let cable = CatenaryCable::new(2, [4, 2], E, A, 2.95, 3).with_distributed_load(q);
+        m.add_element(Box::new(cable)).unwrap();
+        m
+    };
+
+    let m0 = build_tilted(0.0);
+    let m1 = build_tilted(0.41);
+    let opts = ArcLengthOptions {
+        max_steps: 2,
+        max_iter: 40,
+        tol: 1e-9,
+        psi: 0.1,
+        adaptive: true,
+    };
+    let r0 = solve_arc_length(&m0, &Loads::new(), &opts).unwrap();
+    let r1 = solve_arc_length(&m1, &Loads::new(), &opts).unwrap();
+    let rel = (r0.arc_scale - r1.arc_scale).abs() / r0.arc_scale.max(1.0);
+    assert!(
+        rel < 1e-9,
+        "倾斜纯膜共有节点上的 dfint_dlam 必须旋到自动局部基：arc_scale {} vs {}",
+        r0.arc_scale,
+        r1.arc_scale
+    );
+
+    // 2. 弧长法提前出错时，必须仍把单元 load_factor 恢复到 1.0。
+    let mut singular = Model::new(2);
+    singular.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    singular.add_node(2, [10.0, 0.0, 0.0]).unwrap();
+    singular.set_constraint(1, 0, 0.0).unwrap();
+    singular.set_constraint(1, 1, 0.0).unwrap();
+    singular
+        .add_element(Box::new(
+            CatenaryCable::new(1, [1, 2], E, A, 9.9, 2).with_distributed_load([0.0, -200.0, 0.0]),
+        ))
+        .unwrap();
+    assert!(solve_arc_length(&singular, &Loads::new(), &opts).is_err());
+    // 修正约束前不改元素直接组装切线：若 load_factor 被清回 1.0，则 catenary_results 仍反映 λ=1 的分布荷载。
+    let u_zero = vec![0.0; singular.n_dofs()];
+    let res = singular.catenary_results(&u_zero).unwrap();
+    // 节点 1 与节点 2 的竖向反力之和应等于总均布荷载 |-200 * 9.9| = 1980（而非 λ=0 时的 0）。
+    let fy_sum = res[0].response.end_force_1[1] + res[0].response.end_force_2[1];
+    assert!(
+        (fy_sum - 1980.0).abs() < 1e-6,
+        "弧长法提前出错后必须恢复 load_factor=1.0，实际 ΣFy={fy_sum}"
+    );
+}
