@@ -1789,3 +1789,109 @@ fn wasm_orthotropic_api_and_error_gates() {
     let err_ni = m.set_frame3d_ortho_shear(1, 1e9, 1e9, 1e9).unwrap_err();
     assert!(format!("{err_ni:?}").contains("NOT_IMPLEMENTED"));
 }
+
+/// **native 侧逐模端力打包语义**：`pack_modal_forces` 是 wasm getter 与 sidecar
+/// 列的共同布局来源，这里验证 CSR 偏移、逐模偏移、反力表与显式缺省。
+#[test]
+fn pack_modal_forces_layout_and_omissions() {
+    use fem_core::modal::{recover_modal_forces, solve_modal, ModalOptions};
+
+    let (e, a, l, m) = (200e9, 0.01, 5.0, 1000.0);
+    let mut model = FemModel::new(1);
+    model.add_node(1, 0.0, 0.0, 0.0).unwrap();
+    model.add_node(2, l, 0.0, 0.0).unwrap();
+    model.add_truss(1, 1, 2, e, a, None).unwrap();
+    model.fix_node(1, &[0]).unwrap();
+    model.add_nodal_mass(2, 0, m).unwrap();
+    model.add_spring(2, 0, 2.0e5).unwrap();
+
+    let modal = solve_modal(
+        &model.inner,
+        &ModalOptions {
+            num_modes: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let forces = recover_modal_forces(&model.inner, &modal).unwrap();
+    let packed = crate::results::pack_modal_forces(&forces);
+    assert!(packed.included);
+    assert!(packed.element_forces_available);
+    assert!(packed.reactions_available);
+    assert_eq!(packed.element_ids, vec![1]);
+    assert_eq!(packed.element_force_offsets, vec![0, 2]);
+    assert_eq!(packed.mode_element_force_offsets, vec![0, 2]);
+    assert_eq!(packed.mode_element_forces.len(), 2);
+    assert_eq!(packed.reaction_dofs, vec![0]);
+    assert_eq!(packed.omitted_reaction_dofs, vec![1]);
+    assert_eq!(packed.mode_reactions.len(), 2);
+    assert_eq!(packed.mode_reactions[1], 0.0);
+    assert!(packed.omitted.iter().any(|(q, _)| q == "spring-reactions"));
+    assert!(packed.omitted.iter().any(|(q, _)| q == "element-stresses"));
+    let k = e * a / l;
+    let phi = modal.modes[0][1];
+    assert!((packed.mode_element_forces[0] - (-k * phi)).abs() < 1e-6 * k * phi.abs().max(1.0));
+    assert!((packed.mode_reactions[0] - (-k * phi)).abs() < 1e-6 * k * phi.abs().max(1.0));
+}
+
+/// **wasm32 侧逐模端力 / 反力 API 冒烟**：
+/// `solveModalWithForces` 的 getter 布局、`solveModal` 默认不包含逐模力、
+/// 以及 `omitted` 显式说明。
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen_test]
+fn modal_with_forces_wasm_api_exposes_per_mode_tables() {
+    let (e, a, l, m) = (200e9, 0.01, 5.0, 1000.0);
+    let mut model = FemModel::new(1);
+    model.add_node(1, 0.0, 0.0, 0.0).unwrap();
+    model.add_node(2, l, 0.0, 0.0).unwrap();
+    model.add_truss(1, 1, 2, e, a, None).unwrap();
+    model.fix_node(1, &[0]).unwrap();
+    model.add_nodal_mass(2, 0, m).unwrap();
+
+    let r = model.solve_modal_with_forces_js(1).unwrap();
+    let modes = r.modes();
+    let phi = js_sys::Float64Array::from(modes.get(0)).to_vec();
+    let mf = r.mode_forces();
+    assert!(mf.included());
+    assert!(mf.element_forces_available());
+    assert!(mf.reactions_available());
+    assert_eq!(mf.element_ids().to_vec(), vec![1]);
+    assert_eq!(mf.element_force_offsets().to_vec(), vec![0, 2]);
+    assert_eq!(mf.mode_element_force_offsets().to_vec(), vec![0, 2]);
+    let fe = mf.mode_element_forces().to_vec();
+    assert_eq!(fe.len(), 2);
+    let k = e * a / l;
+    assert!((fe[0] - (-k * phi[1])).abs() < 1e-6 * k * phi[1].abs().max(1.0));
+    assert!((fe[1] - (k * phi[1])).abs() < 1e-6 * k * phi[1].abs().max(1.0));
+    assert_eq!(mf.reaction_dofs().to_vec(), vec![0]);
+    assert!(mf.omitted_reaction_dofs().to_vec().is_empty());
+    let reactions = mf.mode_reactions().to_vec();
+    assert_eq!(reactions.len(), 2);
+    assert!((reactions[0] - (-k * phi[1])).abs() < 1e-6 * k * phi[1].abs().max(1.0));
+    assert_eq!(reactions[1], 0.0);
+    let omitted = mf.omitted();
+    let mut keys = Vec::new();
+    for i in 0..omitted.length() {
+        let obj = omitted.get(i);
+        let key = js_sys::Reflect::get(&obj, &JsValue::from_str("quantity"))
+            .unwrap()
+            .as_string()
+            .unwrap();
+        let reason = js_sys::Reflect::get(&obj, &JsValue::from_str("reason"))
+            .unwrap()
+            .as_string()
+            .unwrap();
+        assert!(!reason.is_empty());
+        keys.push(key);
+    }
+    assert!(keys.iter().any(|s| s == "element-stresses"));
+    assert!(keys.iter().any(|s| s == "von-mises"));
+
+    // 既有 solveModal 不改变语义：默认不包含逐模力字段。
+    let plain = model.solve_modal_js(1).unwrap();
+    let pmf = plain.mode_forces();
+    assert!(!pmf.included());
+    assert!(!pmf.element_forces_available());
+    assert!(pmf.mode_element_forces().to_vec().is_empty());
+    assert_eq!(plain.frequencies().to_vec().len(), 1);
+}

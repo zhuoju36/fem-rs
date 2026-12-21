@@ -1090,6 +1090,13 @@ impl Element for Frame3DPlastic {
         }
     }
 
+    fn linearized_local_end_forces(&self, ctx: &ElemCtx, f_global: &[f64]) -> Result<Vec<f64>> {
+        // 模态逐模恢复：f_global 是 K_t·φ 的线性化增量，不是当前构形的内力；
+        // 不能用带塑性历史的 evaluate() 替换它。只做与弹性框架相同的几何变换
+        // （局部坐标 / 端部刚域），保证结果与模态振型成线性比例。
+        self.elastic.local_end_forces(ctx, f_global)
+    }
+
     // 集中塑性铰单元**不承担**分布荷载/自重/质量：返回零（见模块文档 §4）。
     // 需要分布荷载时请换算成等效节点力，或另建弹性 Frame3D 承担重力。
     fn equivalent_nodal_loads(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {

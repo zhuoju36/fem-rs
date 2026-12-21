@@ -19,7 +19,7 @@ use fem_core::element::shell4::Shell4;
 use fem_core::element::truss::Truss;
 use fem_core::element::truss_plastic::TrussPlastic;
 use fem_core::material::{BimodularElastic1D, Orthotropic2D, Orthotropic3D, PlaneKind};
-use fem_core::modal::{solve_modal, ModalOptions};
+use fem_core::modal::{solve_modal, ModalForces, ModalOptions, ModalResult};
 use fem_core::model::Model;
 use fem_core::pdelta::{solve_p_delta, PDeltaOptions};
 use fem_core::transient::{
@@ -38,8 +38,8 @@ mod tests;
 
 pub use bench::{bench, bench_ex, bench_ldlt, version};
 pub use results::{
-    ArcLengthResultJs, BucklingResultJs, ModalParticipationJs, ModalResultJs, NonlinearResultJs,
-    PDeltaResultJs, StaticResult, TransientResultJs,
+    ArcLengthResultJs, BucklingResultJs, ModalForcesJs, ModalParticipationJs, ModalResultJs,
+    NonlinearResultJs, PDeltaResultJs, StaticResult, TransientResultJs,
 };
 pub use staged::{StagedFemModel, StagedNonlinearResultJs};
 
@@ -49,6 +49,149 @@ use helpers::{
     solid_stress_point_to_js, to_js_error, unsupported,
 };
 use results::nonlinear_to_js;
+
+/// 把内核模态结果（以及可选的逐模端力 / 反力）转成 JS 结果对象。
+///
+/// `solveModal` 传 `None`（既有字段逐个不变，逐模力字段为空且 `included = false`）；
+/// `solveModalWithForces` 传 `Some`，字段布局与 sidecar v2 的
+/// `modeElementForces` / `modeReactions` 等列同一语义。
+fn modal_result_to_js(r: &ModalResult, forces: Option<&ModalForces>) -> ModalResultJs {
+    let modes = js_sys::Array::new();
+    for m in &r.modes {
+        modes.push(&Float64Array::from(&m[..]));
+    }
+    let (pf, pem, pcr, pcrs, ptm, pnm, pnd) = match &r.participation {
+        Some(p) => {
+            let n_modes = p.factors.len() / 3;
+            let mut table = vec![0.0f64; n_modes * 3];
+            for d in 0..3 {
+                let mut sum = 0.0;
+                for k in 0..n_modes {
+                    sum += p.effective_mass[k * 3 + d];
+                    table[k * 3 + d] = if p.total_mass[d] > 0.0 {
+                        sum / p.total_mass[d]
+                    } else {
+                        0.0
+                    };
+                }
+            }
+            (
+                Float64Array::from(&p.factors[..]),
+                Float64Array::from(&p.effective_mass[..]),
+                Float64Array::from(&p.cumulative_ratio[..]),
+                Float64Array::from(&table[..]),
+                Float64Array::from(&p.total_mass[..]),
+                n_modes as u32,
+                3u32,
+            )
+        }
+        None => (
+            Float64Array::new_with_length(0),
+            Float64Array::new_with_length(0),
+            Float64Array::new_with_length(0),
+            Float64Array::new_with_length(0),
+            Float64Array::new_with_length(0),
+            0,
+            3,
+        ),
+    };
+    let packed = forces.map(results::pack_modal_forces);
+    let (
+        mode_element_forces,
+        mode_element_force_offsets,
+        element_force_offsets,
+        element_ids,
+        mode_reactions,
+        reaction_dofs,
+        omitted_reaction_dofs,
+        included,
+        element_forces_available,
+        reactions_available,
+        omitted,
+    ) = match packed {
+        Some(p) => {
+            let omitted_arr = js_sys::Array::new();
+            for (quantity, reason) in &p.omitted {
+                let obj = js_sys::Object::new();
+                let _ = js_sys::Reflect::set(
+                    &obj,
+                    &JsValue::from_str("quantity"),
+                    &JsValue::from_str(quantity),
+                );
+                let _ = js_sys::Reflect::set(
+                    &obj,
+                    &JsValue::from_str("reason"),
+                    &JsValue::from_str(reason),
+                );
+                omitted_arr.push(&obj);
+            }
+            (
+                Float64Array::from(&p.mode_element_forces[..]),
+                Uint32Array::from(&p.mode_element_force_offsets[..]),
+                Uint32Array::from(&p.element_force_offsets[..]),
+                Uint32Array::from(&p.element_ids[..]),
+                Float64Array::from(&p.mode_reactions[..]),
+                Uint32Array::from(&p.reaction_dofs[..]),
+                Uint32Array::from(&p.omitted_reaction_dofs[..]),
+                p.included,
+                p.element_forces_available,
+                p.reactions_available,
+                omitted_arr,
+            )
+        }
+        None => (
+            Float64Array::new_with_length(0),
+            Uint32Array::new_with_length(0),
+            Uint32Array::new_with_length(0),
+            Uint32Array::new_with_length(0),
+            Float64Array::new_with_length(0),
+            Uint32Array::new_with_length(0),
+            Uint32Array::new_with_length(0),
+            false,
+            false,
+            false,
+            js_sys::Array::new(),
+        ),
+    };
+    ModalResultJs {
+        frequencies: Float64Array::from(&r.frequencies[..]),
+        eigenvalues: Float64Array::from(&r.eigenvalues[..]),
+        modes,
+        iterations: r.iterations as u32,
+        converged: r.converged,
+        participation_factors: pf,
+        participation_effective_mass: pem,
+        participation_cumulative_ratio: pcr,
+        participation_cumulative_ratios: pcrs,
+        participation_total_mass: ptm,
+        participation_num_modes: pnm,
+        participation_num_dirs: pnd,
+        auto_constrained: Uint32Array::from(
+            &r.auto_constrained
+                .iter()
+                .map(|&d| d as u32)
+                .collect::<Vec<u32>>()[..],
+        ),
+        auto_local_axis_nodes: Uint32Array::from(
+            &r.auto_local_axes
+                .iter()
+                .map(|a| a.node)
+                .collect::<Vec<u32>>()[..],
+        ),
+        auto_local_axes: Float64Array::from(&auto_axes_flat(&r.auto_local_axes)[..]),
+        mode_element_forces,
+        mode_element_force_offsets,
+        element_force_offsets,
+        element_ids,
+        mode_reactions,
+        reaction_dofs,
+        omitted_reaction_dofs,
+        mode_forces_included: included,
+        mode_element_forces_available: element_forces_available,
+        mode_reactions_available: reactions_available,
+        mode_force_omitted: omitted,
+    }
+}
 
 /// 有限元模型（JS 侧对象）。
 #[wasm_bindgen]
@@ -3192,6 +3335,9 @@ impl FemModel {
     /// * `totalMass` —— 各方向总质量（自由自由度，长度 3）。
     ///
     /// 请求阶数超过有质量自由度数时只返回 `rank(M)` 阶（其余为无限频率）。
+    ///
+    /// 本入口**不**恢复逐模端力 / 反力（保持既有结果与开销）；需要时用
+    /// [`Self::solve_modal_with_forces_js`]（JS 名 `solveModalWithForces`）。
     #[wasm_bindgen(js_name = solveModal)]
     pub fn solve_modal_js(&self, num_modes: u32) -> Result<ModalResultJs, wasm_bindgen::JsError> {
         let opts = ModalOptions {
@@ -3199,73 +3345,42 @@ impl FemModel {
             ..Default::default()
         };
         let r = solve_modal(&self.inner, &opts).map_err(to_js_error)?;
-        let modes = js_sys::Array::new();
-        for m in &r.modes {
-            modes.push(&Float64Array::from(&m[..]));
-        }
-        // 参与系数：展平 + 逐阶累计表（判断阶数够不够用）
-        let (pf, pem, pcr, pcrs, ptm, pnm, pnd) = match &r.participation {
-            Some(p) => {
-                let n_modes = p.factors.len() / 3;
-                let mut table = vec![0.0f64; n_modes * 3];
-                for d in 0..3 {
-                    let mut sum = 0.0;
-                    for k in 0..n_modes {
-                        sum += p.effective_mass[k * 3 + d];
-                        table[k * 3 + d] = if p.total_mass[d] > 0.0 {
-                            sum / p.total_mass[d]
-                        } else {
-                            0.0
-                        };
-                    }
-                }
-                (
-                    Float64Array::from(&p.factors[..]),
-                    Float64Array::from(&p.effective_mass[..]),
-                    Float64Array::from(&p.cumulative_ratio[..]),
-                    Float64Array::from(&table[..]),
-                    Float64Array::from(&p.total_mass[..]),
-                    n_modes as u32,
-                    3u32,
-                )
-            }
-            None => (
-                Float64Array::new_with_length(0),
-                Float64Array::new_with_length(0),
-                Float64Array::new_with_length(0),
-                Float64Array::new_with_length(0),
-                Float64Array::new_with_length(0),
-                0,
-                3,
-            ),
+        Ok(modal_result_to_js(&r, None))
+    }
+
+    /// **模态分析 + 逐模端力 / 支座反力恢复**（ADR-0075 决策 3）。
+    ///
+    /// 返回与 [`Self::solve_modal_js`] 完全相同的模态字段（频率 / 振型 / 参与系数），
+    /// 额外在 `modeForces` 上给出**逐模态**（未做 SRSS / CQC / ABS 组合）的：
+    ///
+    /// * `modeElementForces` —— 逐模单元局部端力，CSR 布局与 `solveStatic()` 的
+    ///   `elementForces` 一致（`elementIds` / `elementForceOffsets` 同口径），
+    ///   另加 `modeElementForceOffsets` 按模态切分；
+    /// * `modeReactions` —— 逐模支座反力（`模态数 × nDofs` 展平），只对
+    ///   `reactionDofs` 中的显式约束自由度有效；
+    /// * `omitted` —— 显式未提供的量（壳/实体应力、von Mises、弹簧支座反力等），
+    ///   以及因体积上限整表省略的说明；**不会补零冒充完整结果**。
+    ///
+    /// 逐模端力是 `K_t(u_ref)·φ_j` 的**线性化增量**（不含自重 / 参考构形静力
+    /// 内力），按 `q_j = Γ_j·S_a(T_j)/ω_j²` 缩放后才得到物理响应。谱组合与方向
+    /// 组合在 TS 侧完成，内核不做。
+    ///
+    /// 单位 / 符号与 `solveStatic().elementForces` 相同；2D/3D 框架为局部坐标，
+    /// 桁架 / 共旋 / 壳 / 实体为全局节点分量（与静力结果 `bases` 同口径）。
+    /// 单张表（端力或反力）超过 2,000,000 个标量时整表省略并说明原因，模态位移
+    /// 结果仍完整返回。
+    #[wasm_bindgen(js_name = solveModalWithForces)]
+    pub fn solve_modal_with_forces_js(
+        &self,
+        num_modes: u32,
+    ) -> Result<ModalResultJs, wasm_bindgen::JsError> {
+        let opts = ModalOptions {
+            num_modes: num_modes as usize,
+            ..Default::default()
         };
-        Ok(ModalResultJs {
-            frequencies: Float64Array::from(&r.frequencies[..]),
-            eigenvalues: Float64Array::from(&r.eigenvalues[..]),
-            modes,
-            iterations: r.iterations as u32,
-            converged: r.converged,
-            participation_factors: pf,
-            participation_effective_mass: pem,
-            participation_cumulative_ratio: pcr,
-            participation_cumulative_ratios: pcrs,
-            participation_total_mass: ptm,
-            participation_num_modes: pnm,
-            participation_num_dirs: pnd,
-            auto_constrained: Uint32Array::from(
-                &r.auto_constrained
-                    .iter()
-                    .map(|&d| d as u32)
-                    .collect::<Vec<u32>>()[..],
-            ),
-            auto_local_axis_nodes: Uint32Array::from(
-                &r.auto_local_axes
-                    .iter()
-                    .map(|a| a.node)
-                    .collect::<Vec<u32>>()[..],
-            ),
-            auto_local_axes: Float64Array::from(&auto_axes_flat(&r.auto_local_axes)[..]),
-        })
+        let r = solve_modal(&self.inner, &opts).map_err(to_js_error)?;
+        let forces = fem_core::modal::recover_modal_forces(&self.inner, &r).map_err(to_js_error)?;
+        Ok(modal_result_to_js(&r, Some(&forces)))
     }
 
     /// 添加**节点集中质量**（动力/模态分析用）。

@@ -709,6 +709,20 @@ pub trait Element: std::fmt::Debug {
         Ok(f_global.to_vec())
     }
 
+    /// **线性化增量**端力（模态逐模恢复用）：把全局节点力增量 `f_global` 变换到
+    /// 该单元的端力口径（局部坐标 / 全局节点分量），符号与 [`Self::local_end_forces`]
+    /// 相同。
+    ///
+    /// 与 [`Self::local_end_forces`] 的区别：这里 `f_global` 是**线性化**内力增量
+    /// `K_t(u_ref)·φ`（不是当前构形的非线性内力），因此实现**必须**忽略单元自身的
+    /// 塑性/材料历史，只做几何变换（端部刚域、局部坐标旋转等）与自重扣除无关的
+    /// 线性映射。默认实现直接调用 [`Self::local_end_forces`]；目前只有带材料状态、
+    /// 且其 `local_end_forces` 会返回状态相关内力的单元（如 `Frame3DPlastic`）需要
+    /// 覆盖此方法。
+    fn linearized_local_end_forces(&self, ctx: &ElemCtx, f_global: &[f64]) -> Result<Vec<f64>> {
+        self.local_end_forces(ctx, f_global)
+    }
+
     /// 单元自重在重力加速度 `g` 下分配到各节点的力（全局分量）。
     ///
     /// 同时用于生成集中质量（后续动力分析用）。

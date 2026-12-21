@@ -271,6 +271,28 @@ pub struct ModalResultJs {
     pub(crate) auto_local_axis_nodes: Uint32Array,
     /// P4.2 自动结点局部基（每个结点 9 个，行主序）
     pub(crate) auto_local_axes: Float64Array,
+    /// 逐模单元局部端力（CSR；`solveModalWithForces` 才有内容）。
+    pub(crate) mode_element_forces: Float64Array,
+    /// 逐模端力表的**按模态**偏移（长度 = 模态数 + 1）。
+    pub(crate) mode_element_force_offsets: Uint32Array,
+    /// 每个单元端力的偏移（长度 = 单元数 + 1；同一份布局在所有模态复用）。
+    pub(crate) element_force_offsets: Uint32Array,
+    /// 单元编号（顺序 = `Model::elements`）。
+    pub(crate) element_ids: Uint32Array,
+    /// 逐模支座反力（全局分量，`模态数 × nDofs` 展平；仅 `reactionDofs` 有效）。
+    pub(crate) mode_reactions: Float64Array,
+    /// 反力有效的全局自由度（升序）。
+    pub(crate) reaction_dofs: Uint32Array,
+    /// 被显式省略的弹簧支座自由度（升序）。
+    pub(crate) omitted_reaction_dofs: Uint32Array,
+    /// 是否请求并包含逐模端力 / 反力。
+    pub(crate) mode_forces_included: bool,
+    /// 逐模端力表是否可用（`false` = 整体省略，原因见 `modeForces.omitted`）。
+    pub(crate) mode_element_forces_available: bool,
+    /// 逐模反力表是否可用。
+    pub(crate) mode_reactions_available: bool,
+    /// 显式未提供的量，元素为 `{quantity, reason}` 对象（与 sidecar 同形）。
+    pub(crate) mode_force_omitted: js_sys::Array,
 }
 
 #[wasm_bindgen]
@@ -346,6 +368,210 @@ impl ModalResultJs {
     #[wasm_bindgen(getter, js_name = cumulativeRatio)]
     pub fn cumulative_ratio(&self) -> Float64Array {
         self.participation_cumulative_ratio.clone()
+    }
+
+    /// 逐模单元端力 / 支座反力（`solveModalWithForces` 才会填充；`solveModal`
+    /// 返回 `modeForces.included = false`）。
+    ///
+    /// 逐模结果**未做** SRSS / CQC / ABS 组合，各阶可分别取用；谱组合与方向
+    /// 组合由上层 TS 按响应谱方法完成。
+    #[wasm_bindgen(getter, js_name = modeForces)]
+    pub fn mode_forces(&self) -> ModalForcesJs {
+        ModalForcesJs {
+            included: self.mode_forces_included,
+            element_forces_available: self.mode_element_forces_available,
+            reactions_available: self.mode_reactions_available,
+            element_ids: self.element_ids.clone(),
+            element_force_offsets: self.element_force_offsets.clone(),
+            mode_element_forces: self.mode_element_forces.clone(),
+            mode_element_force_offsets: self.mode_element_force_offsets.clone(),
+            mode_reactions: self.mode_reactions.clone(),
+            reaction_dofs: self.reaction_dofs.clone(),
+            omitted_reaction_dofs: self.omitted_reaction_dofs.clone(),
+            omitted: self.mode_force_omitted.clone(),
+        }
+    }
+}
+
+/// 逐模态单元端力 / 支座反力（JS 侧）。
+///
+/// 由 [`ModalResultJs::mode_forces`] 取得；`solveModalWithForces(numModes)` 才会
+/// 填充，`solveModal(numModes)` 返回 `included = false`（既有协议不变）。
+///
+/// ## 布局
+///
+/// * `elementIds` / `elementForceOffsets`：与 `solveStatic()` 的端力 CSR 完全同
+///   一口径（`offset` 长度 = 单元数 + 1，首元素 0），单元顺序 = 模型单元顺序；
+/// * `modeElementForces`：`模态数 × Σ_单元(端力长度)` 展平，第 `j` 阶从
+///   `modeElementForceOffsets[j]` 开始；阶内第 `i` 个单元从
+///   `elementForceOffsets[i]` 开始；
+/// * `modeElementForceOffsets`：长度 = 模态数 + 1；
+/// * `modeReactions`：`模态数 × nDofs` 展平（第 `j` 阶在
+///   `[j*nDofs, (j+1)*nDofs)`；`nDofs = modes[0].length`）；
+/// * `reactionDofs`：反力有效的自由度（模型显式约束）；`omittedReactionDofs`
+///   是**未提供**的弹簧支座自由度（表中为 0 不代表反力为 0）；
+/// * `omitted`：对象数组 `{quantity, reason}`（与 sidecar
+///   `meta.modeForces.omitted` 同形）；`quantity` 的稳定标识为
+///   `element-stresses` / `von-mises` / `spring-reactions` / `mode-reactions` /
+///   `mode-element-forces`。
+///
+/// ## 单位 / 符号
+///
+/// 端力与 `solveStatic().elementForces` 同一坐标基与符号（局部坐标，同
+/// `ElementForces` 约定）；是**线性化模态增量**，按 `q_j = Γ_j·S_a/ω_j²` 缩放后
+/// 才是第 `j` 阶物理响应，再按 SRSS / CQC / ABS 组合。内核不做组合。
+///
+/// ⚠️ 壳 / 实体应力、von Mises 不在本结果中（见 `omitted`），不要由位移幅值反推。
+#[wasm_bindgen]
+pub struct ModalForcesJs {
+    pub(crate) included: bool,
+    pub(crate) element_forces_available: bool,
+    pub(crate) reactions_available: bool,
+    pub(crate) element_ids: Uint32Array,
+    pub(crate) element_force_offsets: Uint32Array,
+    pub(crate) mode_element_forces: Float64Array,
+    pub(crate) mode_element_force_offsets: Uint32Array,
+    pub(crate) mode_reactions: Float64Array,
+    pub(crate) reaction_dofs: Uint32Array,
+    pub(crate) omitted_reaction_dofs: Uint32Array,
+    pub(crate) omitted: js_sys::Array,
+}
+
+#[wasm_bindgen]
+impl ModalForcesJs {
+    /// 是否包含逐模端力 / 反力（`solveModal` 为 `false`）。
+    #[wasm_bindgen(getter)]
+    pub fn included(&self) -> bool {
+        self.included
+    }
+
+    /// 逐模端力表是否可用；`false` 时 `modeElementForces` 为空，原因见 `omitted`。
+    #[wasm_bindgen(getter, js_name = elementForcesAvailable)]
+    pub fn element_forces_available(&self) -> bool {
+        self.element_forces_available
+    }
+
+    /// 逐模反力表是否可用；`false` 时 `modeReactions` 为空，原因见 `omitted`。
+    #[wasm_bindgen(getter, js_name = reactionsAvailable)]
+    pub fn reactions_available(&self) -> bool {
+        self.reactions_available
+    }
+
+    /// 单元编号（顺序 = 模型单元顺序）。
+    #[wasm_bindgen(getter, js_name = elementIds)]
+    pub fn element_ids(&self) -> Uint32Array {
+        self.element_ids.clone()
+    }
+
+    /// 每个单元端力的偏移（长度 = 单元数 + 1）。
+    #[wasm_bindgen(getter, js_name = elementForceOffsets)]
+    pub fn element_force_offsets(&self) -> Uint32Array {
+        self.element_force_offsets.clone()
+    }
+
+    /// 逐模端力展平值。
+    #[wasm_bindgen(getter, js_name = modeElementForces)]
+    pub fn mode_element_forces(&self) -> Float64Array {
+        self.mode_element_forces.clone()
+    }
+
+    /// 逐模端力的按模态偏移（长度 = 模态数 + 1）。
+    #[wasm_bindgen(getter, js_name = modeElementForceOffsets)]
+    pub fn mode_element_force_offsets(&self) -> Uint32Array {
+        self.mode_element_force_offsets.clone()
+    }
+
+    /// 逐模反力（`模态数 × nDofs` 展平）。
+    #[wasm_bindgen(getter, js_name = modeReactions)]
+    pub fn mode_reactions(&self) -> Float64Array {
+        self.mode_reactions.clone()
+    }
+
+    /// 反力有效的全局自由度（升序）。
+    #[wasm_bindgen(getter, js_name = reactionDofs)]
+    pub fn reaction_dofs(&self) -> Uint32Array {
+        self.reaction_dofs.clone()
+    }
+
+    /// 被显式省略的弹簧支座自由度（升序；反力表中为 0 不代表反力为 0）。
+    #[wasm_bindgen(getter, js_name = omittedReactionDofs)]
+    pub fn omitted_reaction_dofs(&self) -> Uint32Array {
+        self.omitted_reaction_dofs.clone()
+    }
+
+    /// 显式未提供的量，元素为 `{quantity, reason}` 对象。
+    #[wasm_bindgen(getter)]
+    pub fn omitted(&self) -> js_sys::Array {
+        self.omitted.clone()
+    }
+}
+
+/// 逐模端力 / 反力的原生打包结果（不依赖 `js_sys`，便于 native 测试验证暴露语义）。
+pub(crate) struct PackedModalForces {
+    pub(crate) included: bool,
+    pub(crate) element_forces_available: bool,
+    pub(crate) reactions_available: bool,
+    pub(crate) element_ids: Vec<u32>,
+    pub(crate) element_force_offsets: Vec<u32>,
+    pub(crate) mode_element_forces: Vec<f64>,
+    pub(crate) mode_element_force_offsets: Vec<u32>,
+    pub(crate) mode_reactions: Vec<f64>,
+    pub(crate) reaction_dofs: Vec<u32>,
+    pub(crate) omitted_reaction_dofs: Vec<u32>,
+    pub(crate) omitted: Vec<(String, String)>,
+}
+
+/// 把内核 [`fem_core::modal::ModalForces`] 打包成 wasm 侧 CSR / 扁平数组。
+///
+/// 与 sidecar 输出同一语义（端力 CSR、逐模偏移、反力表、显式缺省）；
+/// 这里不碰 JS 类型，因此 native 测试可以直接断言布局。
+pub(crate) fn pack_modal_forces(forces: &fem_core::modal::ModalForces) -> PackedModalForces {
+    let mut element_ids = Vec::new();
+    let mut element_force_offsets = vec![0u32];
+    let mut mode_element_forces = Vec::new();
+    let mut mode_element_force_offsets = vec![0u32];
+    if let Some(tables) = &forces.element_forces {
+        if let Some(first) = tables.first() {
+            for ef in first {
+                element_ids.push(ef.element_id);
+                let next =
+                    element_force_offsets.last().copied().unwrap_or(0) + ef.local.len() as u32;
+                element_force_offsets.push(next);
+            }
+        }
+        for table in tables {
+            for ef in table {
+                mode_element_forces.extend_from_slice(&ef.local);
+            }
+            mode_element_force_offsets.push(mode_element_forces.len() as u32);
+        }
+    }
+    let mut mode_reactions = Vec::new();
+    if let Some(tables) = &forces.reactions {
+        for table in tables {
+            mode_reactions.extend_from_slice(table);
+        }
+    }
+    PackedModalForces {
+        included: true,
+        element_forces_available: forces.element_forces.is_some(),
+        reactions_available: forces.reactions.is_some(),
+        element_ids,
+        element_force_offsets,
+        mode_element_forces,
+        mode_element_force_offsets,
+        mode_reactions,
+        reaction_dofs: forces.reaction_dofs.iter().map(|&d| d as u32).collect(),
+        omitted_reaction_dofs: forces
+            .omitted_reaction_dofs
+            .iter()
+            .map(|&d| d as u32)
+            .collect(),
+        omitted: forces
+            .omitted
+            .iter()
+            .map(|o| (o.quantity.to_string(), o.reason.clone()))
+            .collect(),
     }
 }
 

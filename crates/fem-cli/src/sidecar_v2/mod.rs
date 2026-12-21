@@ -98,6 +98,7 @@ pub const FEATURES: &[&str] = &[
     // 分析 / 求解选项
     "gravity",
     "modal.participation",
+    "modal.mode-forces",
     "staged",
     // 结果字段
     "result.chunked-read",

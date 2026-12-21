@@ -765,6 +765,111 @@ fn modal_reports_frequencies_participation_and_auto_fields() {
     assert!(auto.is_empty());
 }
 
+/// 逐模端力 / 反力：默认 modal 结果不变；`includeModeForces` 打开后新增列与
+/// `modeForces` 元数据，布局与 wasm `solveModalWithForces` 同一语义。
+#[test]
+fn modal_mode_forces_are_opt_in_and_expose_per_mode_tables() {
+    let (mut session, model_id) = cantilever_model();
+    let plain = solve(
+        &mut session,
+        &model_id,
+        "modal",
+        Some(json!({"numModes": 2})),
+    );
+    assert_eq!(plain["type"], "result.open");
+    assert!(
+        plain["meta"].get("modeForces").is_none(),
+        "未请求时不应出现 modeForces 元数据：{:?}",
+        plain["meta"]
+    );
+    assert!(plain["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|c| c["name"] != "modeElementForces"));
+
+    let open = solve(
+        &mut session,
+        &model_id,
+        "modal",
+        Some(json!({"numModes": 2, "includeModeForces": true})),
+    );
+    assert_eq!(open["type"], "result.open", "{open}");
+    assert_eq!(open["meta"]["modeForces"]["included"], true);
+    assert_eq!(open["meta"]["modeForces"]["numModes"], 2);
+    assert_eq!(open["meta"]["modeForces"]["elementForcesAvailable"], true);
+    assert_eq!(open["meta"]["modeForces"]["reactionsAvailable"], true);
+
+    // 端力 CSR：单元编号 / 单元内偏移与静力同口径；按模态偏移单独给出。
+    assert_eq!(read_u32(&mut session, &open, "elementIds"), vec![1]);
+    assert_eq!(
+        read_u32(&mut session, &open, "elementForceOffsets"),
+        vec![0, 12]
+    );
+    assert_eq!(
+        read_u32(&mut session, &open, "modeElementForceOffsets"),
+        vec![0, 12, 24]
+    );
+    assert_eq!(column_shape(&open, "modeElementForces"), Some(vec![2, 12]));
+    let forces = read_f64(&mut session, &open, "modeElementForces");
+    assert_eq!(forces.len(), 24);
+    assert!(forces.iter().any(|v| v.abs() > 1e-9), "逐模端力不应全零");
+    assert_eq!(open["meta"]["elementTypes"], json!(["frame3d"]));
+    assert_eq!(open["meta"]["elementBases"], json!(["local"]));
+
+    // 反力：模态数 × nDofs 展平；固定端 6 个分量有效。
+    assert_eq!(read_f64(&mut session, &open, "modeReactions").len(), 24);
+    assert_eq!(column_shape(&open, "modeReactions"), Some(vec![2, 12]));
+    assert_eq!(
+        open["meta"]["modeForces"]["reactionDofs"],
+        json!([0, 1, 2, 3, 4, 5])
+    );
+    assert_eq!(open["meta"]["modeForces"]["omittedReactionDofs"], json!([]));
+
+    let omitted = open["meta"]["modeForces"]["omitted"]
+        .as_array()
+        .expect("omitted 应为数组");
+    assert!(omitted.iter().any(|o| o["quantity"] == "element-stresses"));
+    assert!(omitted.iter().any(|o| o["quantity"] == "von-mises"));
+    // 没有弹簧支座时不应出现 spring-reactions。
+    assert!(!omitted.iter().any(|o| o["quantity"] == "spring-reactions"));
+}
+
+/// 弹簧支座反力在 sidecar 中同样显式省略（列出自由度与原因，不补零冒充）。
+#[test]
+fn modal_mode_forces_list_omitted_spring_reaction_dofs() {
+    let ops = vec![
+        json!({"op":"addNode","args":{"id":1,"x":0.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":2,"x":5.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addTruss","args":{"id":1,"n1":1,"n2":2,"e":200e9,"a":0.01}}),
+        json!({"op":"fixNode","args":{"node":1,"comps":[0]}}),
+        json!({"op":"addNodalMass","args":{"node":2,"comp":0,"mass":1000.0}}),
+        json!({"op":"addSpring","args":{"node":2,"comp":0,"k":2.0e5}}),
+    ];
+    let (mut session, model_id, _) = build_model(1, None, "model", ops);
+    let open = solve(
+        &mut session,
+        &model_id,
+        "modal",
+        Some(json!({"numModes": 1, "includeModeForces": true})),
+    );
+    assert_eq!(open["type"], "result.open", "{open}");
+    assert_eq!(open["meta"]["modeForces"]["reactionDofs"], json!([0]));
+    assert_eq!(
+        open["meta"]["modeForces"]["omittedReactionDofs"],
+        json!([1])
+    );
+    let omitted = open["meta"]["modeForces"]["omitted"]
+        .as_array()
+        .expect("omitted 应为数组");
+    assert!(omitted.iter().any(|o| o["quantity"] == "spring-reactions"));
+    // 端力表仍然完整给出（弹簧不产生单元端力，固定端反力仍由单元轴力恢复）。
+    assert_eq!(open["meta"]["modeForces"]["elementForcesAvailable"], true);
+    let reactions = read_f64(&mut session, &open, "modeReactions");
+    assert_eq!(reactions.len(), 2);
+    assert_eq!(reactions[1], 0.0);
+}
+
 #[test]
 fn buckling_entry_reports_factors_modes_and_reference_displacements() {
     // 竖向悬臂柱（沿 z），柱顶轴压 P。Euler 临界荷载 P_cr = π²EI/(4L²)

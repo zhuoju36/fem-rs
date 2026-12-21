@@ -7,7 +7,8 @@
 //! 当前覆盖 7 个内核分析入口 + 施工阶段：
 //! `linear` / `modal` / `buckling` / `pdelta` / `nonlinear` / `arc-length` /
 //! `transient`，以及 `staged`（`FemrsStagedModel` 的 `solve`）。
-//! 反应谱不在这里：它由 Bio 用 `modal` 的 `participation.*` 在 TS 里组合。
+//! 反应谱不在这里：它由 Bio 用 `modal` 的 `participation.*`（以及可选的
+//! `includeModeForces` 逐模端力 / 反力）在 TS 里组合。
 
 use std::collections::HashMap;
 
@@ -192,6 +193,84 @@ fn element_meta(ids: &[u32], records: &[ElemRecord]) -> (Vec<String>, Vec<String
     (types, bases)
 }
 
+/// 逐模端力 / 反力列（ADR-0075 决策 3）。
+///
+/// 列布局与 wasm `solveModalWithForces(...).modeForces` 同一语义：
+///
+/// * `modeElementForces`：`[mode][element][localDof]` 展平；单元内偏移用
+///   `elementForceOffsets`（与静力 `elementForces` 同口径），模态间偏移用
+///   `modeElementForceOffsets`（长度 = 模态数 + 1）；
+/// * `modeReactions`：`[mode][globalDof]` 展平（长度 = 模态数 × nDofs）；
+/// * `elementIds` / `elementForceOffsets` / `elementTypes` / `elementBases`
+///   与静力结果完全同口径（`bases` = `local` 或 `global`）；
+/// * 元数据 `modeForces` 给出 `reactionDofs`（有效反力自由度）、
+///   `omittedReactionDofs`（显式省略的弹簧支座自由度）与 `omitted`
+///   （`[{quantity, reason}]`，例如 `element-stresses` / `von-mises` /
+///   `spring-reactions` / 体积上限导致的 `mode-element-forces` / `mode-reactions`）。
+///
+/// 整表因体积上限省略时**不输出对应列**，只保留 `modeForces` 说明；模态本身的
+/// 频率 / 振型 / 参与系数列不受影响。
+fn mode_force_columns(
+    res: &mut BuiltResult,
+    forces: &fem_core::modal::ModalForces,
+    records: &[ElemRecord],
+    n_dofs: usize,
+) {
+    if let Some(tables) = &forces.element_forces {
+        let mut ids = Vec::new();
+        let mut element_offsets = vec![0u32];
+        let mut per_mode = 0usize;
+        if let Some(first) = tables.first() {
+            for ef in first {
+                ids.push(ef.element_id);
+                per_mode += ef.local.len();
+                element_offsets.push(per_mode as u32);
+            }
+        }
+        let mut flat = Vec::with_capacity(per_mode * tables.len());
+        let mut mode_offsets = vec![0u32];
+        for table in tables {
+            for ef in table {
+                flat.extend_from_slice(&ef.local);
+            }
+            mode_offsets.push(flat.len() as u32);
+        }
+        res.f64("modeElementForces", flat);
+        res.u32("modeElementForceOffsets", mode_offsets);
+        res.u32("elementForceOffsets", element_offsets);
+        res.u32("elementIds", ids.clone());
+        let (types, bases) = element_meta(&ids, records);
+        res.meta("elementTypes", json!(types));
+        res.meta("elementBases", json!(bases));
+        res.shape("modeElementForces", vec![tables.len(), per_mode]);
+    }
+    if let Some(tables) = &forces.reactions {
+        let mut flat = Vec::with_capacity(tables.len() * n_dofs);
+        for mode in tables {
+            flat.extend_from_slice(mode);
+        }
+        res.f64("modeReactions", flat);
+        res.shape("modeReactions", vec![tables.len(), n_dofs]);
+    }
+    let omitted: Vec<Value> = forces
+        .omitted
+        .iter()
+        .map(|o| json!({"quantity": o.quantity, "reason": o.reason}))
+        .collect();
+    res.meta(
+        "modeForces",
+        json!({
+            "included": true,
+            "numModes": forces.num_modes,
+            "elementForcesAvailable": forces.element_forces.is_some(),
+            "reactionsAvailable": forces.reactions.is_some(),
+            "reactionDofs": forces.reaction_dofs,
+            "omittedReactionDofs": forces.omitted_reaction_dofs,
+            "omitted": omitted,
+        }),
+    );
+}
+
 fn flat_modes(modes: &[Vec<f64>]) -> (Vec<f64>, usize) {
     let cols = modes.first().map(|m| m.len()).unwrap_or(0);
     let mut flat = Vec::with_capacity(modes.len() * cols);
@@ -277,6 +356,12 @@ struct ModalOptionsDto {
     max_iter: Option<usize>,
     #[serde(default)]
     tol: Option<f64>,
+    /// 是否同时恢复逐模态单元端力 / 支座反力（缺省 `false` = 既有结果不变）。
+    ///
+    /// 见 [`solve_modal_entry`] 的 `modeElementForces` / `modeReactions` 列与
+    /// `modeForces` 元数据。
+    #[serde(default)]
+    include_mode_forces: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -546,6 +631,11 @@ fn solve_modal_entry(
         mo.tol = t;
     }
     let r = solve_modal(&state.model, &mo).map_err(kernel_error)?;
+    let mode_forces = if opts.include_mode_forces {
+        Some(fem_core::modal::recover_modal_forces(&state.model, &r).map_err(kernel_error)?)
+    } else {
+        None
+    };
     let (modes, mode_len) = flat_modes(&r.modes);
     let num_modes = r.modes.len();
     let mut out = BuiltResult::new("modal");
@@ -588,6 +678,9 @@ fn solve_modal_entry(
         out.shape("participation.factors", vec![pm, 3])
             .shape("participation.effectiveMass", vec![pm, 3])
             .shape("participation.cumulativeRatios", vec![pm, 3]);
+    }
+    if let Some(forces) = &mode_forces {
+        mode_force_columns(&mut out, forces, &state.records, state.model.n_dofs());
     }
     Ok(out)
 }

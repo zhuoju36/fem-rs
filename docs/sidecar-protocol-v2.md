@@ -128,7 +128,7 @@ v2 是**破坏性协议**：`hello.protocolVersion` 必须等于 `2`，否则回
 | 传入 `analysis` | 内核入口 | options（camelCase，未知字段失败） |
 |---|---|---|
 | `linear` | `solve_linear_with` / `_ldlt` / `_iterative` | `gravity?`, `solver?` (`direct`/`lu`/`ldlt`/`amg-pcg`/`amg`/`iterative`) |
-| `modal` | `solve_modal` | `numModes?`, `maxIter?`, `tol?` |
+| `modal` | `solve_modal` | `numModes?`, `maxIter?`, `tol?`, `includeModeForces?` |
 | `buckling` | `solve_buckling` | `numModes?`, `maxIter?`, `tol?` |
 | `pdelta` / `p-delta` | `solve_p_delta` | `maxIter?`, `tol?` / `tolerance?` |
 | `nonlinear` / `nonlinear-static` | `solve_static_nonlinear` | `loadSteps?`, `maxIter?`, `tol?` / `tolerance?` |
@@ -172,6 +172,23 @@ v2 是**破坏性协议**：`hello.protocolVersion` 必须等于 `2`，否则回
   `autoLocalAxisNodes`、`autoLocalAxes`。
   `meta`：`iterations`、`converged`、`modeLength`、`numModes`、`ndf`、
   `participation:{numModes,numDirs}`。
+  - `includeModeForces: true`（缺省 `false`，既有结果不变；握手 feature
+    `modal.mode-forces`）时额外给出**逐模态**（未做 SRSS / CQC / ABS 组合）
+    端力与支座反力：`modeElementForces`（`[mode][element][localDof]` 展平）、
+    `modeElementForceOffsets`（长度 = 模态数 + 1）、`elementForceOffsets`
+    （长度 = 单元数 + 1）、`elementIds`，`meta` 中 `elementTypes` /
+    `elementBases` 与静力同口径；`modeReactions`（`[mode][nDofs]` 展平）。
+    `meta.modeForces = {included, numModes, elementForcesAvailable,
+    reactionsAvailable, reactionDofs, omittedReactionDofs, omitted:[{quantity,reason}]}`。
+  - 逐模端力是线性化增量 `K_t(u_ref)·φ_j`（局部坐标，frame2d/frame3d；
+    桁架 / 共旋 / 壳 / 实体为全局节点分量），按 `q_j = Γ_j·S_a(T_j)/ω_j²`
+    缩放后再由上层组合。壳 / 实体**应力**、von Mises、弹簧支座反力不在本轮
+    范围内，在 `omitted` 中显式列出（不补零）。弹簧支座反力有效自由度只含
+    显式约束（`reactionDofs`），弹簧自由度列入 `omittedReactionDofs`；
+    倾斜纯板/纯膜自动局部基的约束分量按局部基定义，本轮整张反力表省略并说明。
+  - 单表标量上限 2,000,000（端力表与反力表分别计）；超限时整表省略、不截断，
+    对应列不输出、`modeForces` 里 `*Available=false` 并带 `omitted` 原因，
+    模态位移 / 振型 / 参与系数仍完整返回。
 - `buckling`：`factors`、`modes`、`referenceDisplacements`；`meta`：
   `iterations`、`converged`、`modeLength`、`numModes`、`ndf`。
 - `pdelta`：`displacements`、`reactions`、`springForces`、

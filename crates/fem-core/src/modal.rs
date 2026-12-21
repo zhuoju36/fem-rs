@@ -82,6 +82,8 @@
 
 use web_time::Instant;
 
+use crate::analysis::ElementForces;
+use crate::element::ElemCtx;
 use crate::error::{FemError, Result};
 use crate::model::Model;
 
@@ -558,5 +560,437 @@ impl ModalAssembly {
                 y[self.row_idx[p]] += self.values[p] * xj;
             }
         }
+    }
+}
+
+// ===========================================================================
+// 逐模态单元端力 / 支座反力恢复（ADR-0075 决策 3）
+// ===========================================================================
+
+/// 逐模态端力 / 反力**单张表**允许的最大标量数（ADR-0075 第 3 条）。
+///
+/// 上限按每张表分别计算：
+/// * 端力表：`模态数 × Σ_单元(该单元局部自由度数)`；
+/// * 反力表：`模态数 × 模型自由度总数`。
+///
+/// 超过上限时**整张表省略**并写入 [`ModalForces::omitted`]，绝不截断成"半个结果"；
+/// 模态分析本身的频率 / 振型 / 参与系数结果不受影响。
+pub const MODAL_FORCE_MAX_SCALARS: usize = 2_000_000;
+
+/// 逐模恢复结果中**显式没有提供**的结果量。
+///
+/// `quantity` 是稳定标识，供 wasm / sidecar / TS 侧分派：
+///
+/// | `quantity` | 含义 |
+/// |---|---|
+/// | `"element-stresses"` | 壳 / 实体应力（未做逐模恢复） |
+/// | `"von-mises"` | 等效应力（需要多分量同时对应；逐模恢复不提供） |
+/// | `"spring-reactions"` | 弹簧支座反力（本轮不纳入；见 `omitted_reaction_dofs`） |
+/// | `"mode-reactions"` | 整张反力表未恢复（体积上限或自动局部基） |
+/// | `"mode-element-forces"` | 整张端力表未恢复（体积上限） |
+///
+/// **这些量都不存在"补零"的字段**：缺省即未提供，调用方必须按 `omitted` 显式说明。
+#[derive(Debug, Clone)]
+pub struct ModalForceOmission {
+    /// 稳定标识（见类型文档）。
+    pub quantity: &'static str,
+    /// 未提供的原因（可直接展示给用户）。
+    pub reason: String,
+}
+
+/// 由模态振型恢复的逐模态单元端力与支座反力（未做谱组合）。
+///
+/// ## 物理量与口径
+///
+/// 对第 `j` 阶质量归一化振型 `φ_j`（`φ_jᵀ M φ_j = 1`），本结构给出
+///
+/// ```text
+///   f_j^elem = L_e · K_t(u_ref) · φ_j      （局部坐标端力增量）
+///   R_j      = (K_t(u_ref) · φ_j)|约束     （支座反力增量）
+/// ```
+///
+/// 其中 `L_e` 是该单元的"全局节点力 → 端力"变换（与静力结果
+/// [`ElementForces`] 同一实现与符号约定），`K_t(u_ref)` 是模态分析所用的切线刚度：
+/// 无悬链线时 `u_ref = 0`（共旋/材料非线性单元在初始构形线性化）；有悬链线时为
+/// 预加载参考构形。
+///
+/// **不包含**：参考构形上的静力内力 / 自重等效荷载 / 初始应变力。这些是静力
+/// 基线，不属于地震模态增量；RSA 组合时由 TS 侧与静力工况另行组合。
+/// 因为是**线性化增量**，端力 / 反力与模态坐标 `q_j` 成正比：
+///
+/// ```text
+///   物理量 = q_j · f_j ,   q_j = Γ_j^d · S_a(T_j) / ω_j²   （或位移谱等效式）
+/// ```
+///
+/// 单位：端力与反力均与静力结果同单位（平动 N、转动 N·m）**除以模态坐标的
+/// 归一化因子**；乘 `q_j`（单位 m·√kg，本仓库质量归一化约定下）后得到物理量。
+/// 逐模结果应保持符号（线性缩放），由上层按 SRSS / CQC / ABS 组合；内核不做任何
+/// 谱组合或符号恢复。
+///
+/// ## 覆盖范围与缺省
+///
+/// * **端力**：所有能进入模态分析的单元都按与静力相同顺序、相同局部/全局口径
+///   给出（2D/3D 框架为局部坐标，桁架 / 共旋 / 壳 / 实体为全局节点分量）。
+/// * **反力**：只给出模型**显式约束**自由度的反力；弹簧支座反力本轮不纳入，
+///   在 [`Self::omitted_reaction_dofs`] 中逐自由度列出。零刚度自动约束自由度
+///   不是支座，其模态反力恒为零，不列入反力表。
+/// * **倾斜纯板/纯膜自动局部基**：其约束分量按局部基定义，本轮不恢复逐模反力
+///   （整张反力表省略并说明原因），端力照常恢复。
+/// * 壳/实体应力、von Mises、弹簧力等不在本结果中，见 [`Self::omitted`]。
+#[derive(Debug, Clone)]
+pub struct ModalForces {
+    /// 返回的模态阶数（= `element_forces` / `reactions` 各支的长度）。
+    pub num_modes: usize,
+    /// 逐模单元局部端力：`element_forces[j]` 按 `Model::elements` 顺序给出第 `j`
+    /// 阶振型的端力。`None` = 因超过体积上限整表省略（原因见 [`Self::omitted`]）。
+    pub element_forces: Option<Vec<Vec<ElementForces>>>,
+    /// 逐模支座反力（全局分量）：`reactions[j]` 长度 = `model.n_dofs()`。
+    ///
+    /// 只有 [`Self::reaction_dofs`] 中的自由度是有效反力；其余分量为 0
+    /// （自由自由度反力恒为 0，弹簧支座自由度是被省略的未定义项，见
+    /// [`Self::omitted_reaction_dofs`]）。`None` = 整表未恢复。
+    pub reactions: Option<Vec<Vec<f64>>>,
+    /// 反力有效的全局自由度（升序）：模型显式约束且仍参与刚度的自由度。
+    pub reaction_dofs: Vec<usize>,
+    /// 被省略的弹簧支座全局自由度（升序）；这些自由度在反力表里为 0 但
+    /// **不代表反力为 0**。仅在反力表已提供时有意义。
+    pub omitted_reaction_dofs: Vec<usize>,
+    /// 本轮显式未提供的结果量及原因（见 [`ModalForceOmission`]）。
+    pub omitted: Vec<ModalForceOmission>,
+}
+
+/// 由模态结果恢复逐模态单元端力与支座反力（**不**做 SRSS / CQC / ABS 组合）。
+///
+/// 输入 `modal` 必须是 `solve_modal` 对同一 `model` 的结果（振型长度必须等于
+/// `model.n_dofs()`）。本函数会按模态分析同一套参考构形重新求悬链线预加载参考
+/// （模型含悬链线单元时），因此也适用于事后单独查询。
+///
+/// 不修改模型、不依赖上一次静力分析的单元状态（会清理框架单元残留的自重一致
+/// 荷载状态）。逐模结果可分别取用，供 TS 侧按 SRSS / CQC / ABS 组合。
+pub fn recover_modal_forces(model: &Model, modal: &ModalResult) -> Result<ModalForces> {
+    let reference = crate::analysis::catenary_reference(model)?;
+    recover_modal_forces_with_reference(
+        model,
+        &modal.modes,
+        &modal.auto_local_axes,
+        reference.as_deref(),
+        MODAL_FORCE_MAX_SCALARS,
+    )
+}
+
+/// [`recover_modal_forces`] 的实现（显式传入悬链线参考位移与体积上限，便于
+/// `solve_modal` 复用同一份参考构形，也便于单元测试覆盖上限路径）。
+fn recover_modal_forces_with_reference(
+    model: &Model,
+    modes: &[Vec<f64>],
+    auto_local_axes: &[crate::analysis::AutoLocalAxis],
+    reference_u: Option<&[f64]>,
+    max_scalars: usize,
+) -> Result<ModalForces> {
+    let n = model.n_dofs();
+    let num_modes = modes.len();
+    for (j, mode) in modes.iter().enumerate() {
+        if mode.len() != n {
+            return Err(FemError::Dimension(format!(
+                "第 {j} 阶振型长度 {} 与模型自由度数 {n} 不符",
+                mode.len()
+            )));
+        }
+    }
+    if let Some(u_ref) = reference_u {
+        if u_ref.len() != n {
+            return Err(FemError::Dimension(format!(
+                "悬链线参考位移长度 {} 与模型自由度数 {n} 不符",
+                u_ref.len()
+            )));
+        }
+    }
+    let zero = vec![0.0f64; n];
+    let u_ref: &[f64] = reference_u.unwrap_or(&zero);
+
+    // ---- 反力自由度 / 显式省略的弹簧支座自由度
+    let states = model.dof_states()?;
+    let mut reaction_dofs = Vec::new();
+    let mut spring_dofs = Vec::new();
+    for pos in 0..model.n_nodes() {
+        for c in 0..model.ndf {
+            let d = model.dof_index(pos, c);
+            if model.has_spring(pos, c) {
+                spring_dofs.push(d);
+            }
+            // 显式约束且仍提供刚度 ⇒ 反力定义一致；端部释放且被约束的分量
+            // （DofState::Released）在模态方程里已被剔除，没有反力可报。
+            if model.is_fixed(pos, c) && states[pos][c].contributes_stiffness() {
+                reaction_dofs.push(d);
+            }
+        }
+    }
+
+    let mut omitted: Vec<ModalForceOmission> = vec![
+        ModalForceOmission {
+            quantity: "element-stresses",
+            reason: "壳 / 实体应力不在本轮逐模恢复范围（ADR-0075 第 3 条）；不能由位移幅值反推"
+                .into(),
+        },
+        ModalForceOmission {
+            quantity: "von-mises",
+            reason: "等效应力需要多分量同时对应的派生量，模态组合不保持分量相关性，本轮不提供"
+                .into(),
+        },
+    ];
+
+    // 倾斜纯板/纯膜的自动局部基：约束分量按局部基解释，与全局反力分量不是同一
+    // 套编号；为避免给出看似全局、实则错位的反力，整张反力表显式省略。
+    let reactions_supported = auto_local_axes.is_empty();
+    if !reactions_supported {
+        omitted.push(ModalForceOmission {
+            quantity: "mode-reactions",
+            reason: "模型含倾斜纯板/纯膜的自动局部基：约束分量按局部基定义，本轮不恢复其逐模反力"
+                .into(),
+        });
+    }
+
+    // ---- 端力表尺寸预检
+    let mut element_data = Vec::with_capacity(model.elements.len());
+    let mut scalars_per_mode = 0usize;
+    for element in &model.elements {
+        let coords = model.element_coords(element.as_ref())?;
+        let dof_index = model.element_dof_indices(element.as_ref())?;
+        scalars_per_mode = scalars_per_mode.saturating_add(dof_index.len());
+        element_data.push((coords, dof_index));
+    }
+    let force_scalars = num_modes.saturating_mul(scalars_per_mode);
+    let force_supported = force_scalars <= max_scalars;
+    if !force_supported {
+        omitted.push(ModalForceOmission {
+            quantity: "mode-element-forces",
+            reason: format!(
+                "逐模端力共 {force_scalars} 个标量，超过单表上限 {max_scalars}；整表省略，不截断"
+            ),
+        });
+    }
+
+    // ---- 反力表尺寸预检
+    let reaction_scalars = num_modes.saturating_mul(n);
+    let reactions_supported = reactions_supported && reaction_scalars <= max_scalars;
+    if auto_local_axes.is_empty() && !reactions_supported {
+        omitted.push(ModalForceOmission {
+            quantity: "mode-reactions",
+            reason: format!(
+                "逐模反力共 {reaction_scalars} 个标量，超过单表上限 {max_scalars}；整表省略，不截断"
+            ),
+        });
+    }
+    if reactions_supported && !spring_dofs.is_empty() {
+        omitted.push(ModalForceOmission {
+            quantity: "spring-reactions",
+            reason: "弹簧支座反力不在本轮逐模恢复范围（ADR-0075 第 3 条）；反力表中这些自由度为零\
+                     只是未定义，不代表反力为 0"
+                .into(),
+        });
+    }
+
+    if !force_supported && !reactions_supported {
+        return Ok(ModalForces {
+            num_modes,
+            element_forces: None,
+            reactions: None,
+            reaction_dofs: Vec::new(),
+            omitted_reaction_dofs: Vec::new(),
+            omitted,
+        });
+    }
+
+    let mut element_forces: Option<Vec<Vec<ElementForces>>> = if force_supported {
+        Some(
+            (0..num_modes)
+                .map(|_| Vec::with_capacity(model.elements.len()))
+                .collect(),
+        )
+    } else {
+        None
+    };
+    let mut f_internal = if reactions_supported {
+        vec![vec![0.0f64; n]; num_modes]
+    } else {
+        Vec::new()
+    };
+
+    for (element, (coords, dof_index)) in model.elements.iter().zip(element_data.iter()) {
+        let ctx = ElemCtx {
+            coords,
+            u: u_ref,
+            dof_index,
+        };
+        // 与模态装配同一参考状态：悬链线在参考构形上取切线刚度。
+        if reference_u.is_some() && element.is_catenary_cable() {
+            element.set_load_factor(1.0);
+        }
+        let (k_global, _f_at_ref) = element.tangent(&ctx)?;
+        let nl = dof_index.len();
+        if k_global.len() != nl * nl {
+            return Err(FemError::Dimension(format!(
+                "element {} returned {} stiffness entries, expected {}",
+                element.id(),
+                k_global.len(),
+                nl * nl
+            )));
+        }
+        // 清理框架单元残留的自重一致荷载状态（`local_end_forces` 会扣它）。
+        // 模态增量不含自重，必须保证这里为空。
+        let _ = element.equivalent_nodal_loads(&ctx)?;
+        for (j, mode) in modes.iter().enumerate() {
+            let mut u_e = vec![0.0f64; nl];
+            for (a, &d) in dof_index.iter().enumerate() {
+                u_e[a] = mode[d];
+            }
+            // 线性化端力增量：K_t(u_ref) · φ_j（不是 ε 构形下的非线性内力）。
+            let mut f_global = vec![0.0f64; nl];
+            for a in 0..nl {
+                let row = &k_global[a * nl..(a + 1) * nl];
+                let mut s = 0.0;
+                for b in 0..nl {
+                    s += row[b] * u_e[b];
+                }
+                f_global[a] = s;
+            }
+            if reactions_supported {
+                for (a, &d) in dof_index.iter().enumerate() {
+                    f_internal[j][d] += f_global[a];
+                }
+            }
+            if let Some(tables) = element_forces.as_mut() {
+                let local = element.linearized_local_end_forces(&ctx, &f_global)?;
+                if local.len() != nl {
+                    return Err(FemError::Dimension(format!(
+                        "element {} returned {} local end forces, expected {}",
+                        element.id(),
+                        local.len(),
+                        nl
+                    )));
+                }
+                tables[j].push(ElementForces {
+                    element_id: element.id(),
+                    local,
+                });
+            }
+        }
+    }
+
+    let reactions = if reactions_supported {
+        let mut tables = Vec::with_capacity(num_modes);
+        for j in 0..num_modes {
+            let mut r = vec![0.0f64; n];
+            for &d in &reaction_dofs {
+                r[d] = f_internal[j][d];
+            }
+            tables.push(r);
+        }
+        Some(tables)
+    } else {
+        None
+    };
+
+    Ok(ModalForces {
+        num_modes,
+        element_forces,
+        reactions,
+        reaction_dofs: if reactions_supported {
+            reaction_dofs
+        } else {
+            Vec::new()
+        },
+        omitted_reaction_dofs: if reactions_supported {
+            spring_dofs
+        } else {
+            Vec::new()
+        },
+        omitted,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::element::truss::Truss;
+
+    fn sdof_model() -> (Model, ModalResult) {
+        let (e, a, l, m) = (200e9, 0.01, 5.0, 1000.0);
+        let mut model = Model::new(1);
+        model.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+        model.add_node(2, [l, 0.0, 0.0]).unwrap();
+        model
+            .add_element(Box::new(Truss::new(1, [1, 2], e, a, 1)))
+            .unwrap();
+        model.fix(1, &[0]).unwrap();
+        model.add_nodal_mass(2, 0, m).unwrap();
+        let modal = solve_modal(
+            &model,
+            &ModalOptions {
+                num_modes: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        (model, modal)
+    }
+
+    /// 超过单表标量上限：整表省略（不截断），模态本身仍可正常返回。
+    #[test]
+    fn mode_force_tables_are_omitted_whole_over_cap() {
+        let (model, modal) = sdof_model();
+        let forces = recover_modal_forces_with_reference(
+            &model,
+            &modal.modes,
+            &modal.auto_local_axes,
+            None,
+            1,
+        )
+        .unwrap();
+        assert!(forces.element_forces.is_none());
+        assert!(forces.reactions.is_none());
+        assert!(forces
+            .omitted
+            .iter()
+            .any(|o| o.quantity == "mode-element-forces"));
+        assert!(forces
+            .omitted
+            .iter()
+            .any(|o| o.quantity == "mode-reactions"));
+        // 上限足够时两张表都应完整给出。
+        let ok = recover_modal_forces_with_reference(
+            &model,
+            &modal.modes,
+            &modal.auto_local_axes,
+            None,
+            2,
+        )
+        .unwrap();
+        assert!(ok.element_forces.is_some() && ok.reactions.is_some());
+    }
+
+    /// 倾斜纯板/纯膜的自动局部基：反力整表显式省略，端力仍恢复。
+    #[test]
+    fn auto_local_basis_omits_reactions_explicitly() {
+        let (model, modal) = sdof_model();
+        let fake_axes = vec![crate::analysis::AutoLocalAxis {
+            node: 1,
+            axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        }];
+        let forces = recover_modal_forces_with_reference(
+            &model,
+            &modal.modes,
+            &fake_axes,
+            None,
+            MODAL_FORCE_MAX_SCALARS,
+        )
+        .unwrap();
+        assert!(forces.reactions.is_none());
+        assert!(forces.reaction_dofs.is_empty());
+        assert!(forces.element_forces.is_some());
+        assert!(forces
+            .omitted
+            .iter()
+            .any(|o| o.quantity == "mode-reactions"));
     }
 }
