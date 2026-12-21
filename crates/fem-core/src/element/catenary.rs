@@ -1916,6 +1916,54 @@ impl crate::model::Model {
                 "该单元不是悬链线索单元 CatenaryCable，不支持悬链线弧长采样",
             ))
     }
+
+    fn with_catenary_load_factor<T, F: FnOnce() -> Result<T>>(
+        &self,
+        load_factor: f64,
+        f: F,
+    ) -> Result<T> {
+        if !load_factor.is_finite() {
+            return Err(FemError::Invalid(format!(
+                "悬链线结果恢复：载荷因子 load_factor 必须有限，实际 {load_factor}"
+            )));
+        }
+        if (load_factor - 1.0).abs() == 0.0 {
+            return f();
+        }
+        struct RestoreGuard<'a>(&'a crate::model::Model);
+        impl Drop for RestoreGuard<'_> {
+            fn drop(&mut self) {
+                for el in &self.0.elements {
+                    el.set_load_factor(1.0);
+                }
+            }
+        }
+        for el in &self.elements {
+            el.set_load_factor(load_factor);
+        }
+        let _guard = RestoreGuard(self);
+        f()
+    }
+
+    /// 在指定载荷因子 `load_factor`（如弧长法末步 `λ`）下恢复模型中所有 `CatenaryCable` 的端力与张力。
+    pub fn catenary_results_at(
+        &self,
+        u: &[f64],
+        load_factor: f64,
+    ) -> Result<Vec<CatenaryElementResult>> {
+        self.with_catenary_load_factor(load_factor, || self.catenary_results(u))
+    }
+
+    /// 在指定载荷因子 `load_factor`（如弧长法末步 `λ`）下沿 `CatenaryCable` 无应力弧长采样 `n_points` 个空间点。
+    pub fn sample_catenary_points_at(
+        &self,
+        id: u32,
+        u: &[f64],
+        n_points: usize,
+        load_factor: f64,
+    ) -> Result<Vec<[f64; 3]>> {
+        self.with_catenary_load_factor(load_factor, || self.sample_catenary_points(id, u, n_points))
+    }
 }
 
 /// 某载荷因子下、旋到全局坐标后的完整悬链线索荷载布置。

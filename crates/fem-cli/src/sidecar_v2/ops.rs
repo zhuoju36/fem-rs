@@ -2341,6 +2341,20 @@ pub struct StagedState {
     shell_membrane_loads: Vec<(u32, f64, f64)>,
     /// `(单元 id, 全局均布荷载 [wx,wy,wz], 是否比例)`：悬链线索荷载（每个阶段重建）
     catenary_loads: Vec<(u32, [f64; 3], bool)>,
+    /// `(单元 id, 线荷载)`：悬链线索梯形/局部线荷载（每个阶段重建）
+    catenary_line_loads: Vec<(u32, CatenaryLineLoad)>,
+    /// `(单元 id, 索内集中力)`：悬链线索弧长内部集中荷载（每个阶段重建）
+    catenary_point_loads: Vec<(u32, CatenaryPointLoad)>,
+    /// `(单元 id, deltaT, alpha)`：悬链线索温度荷载（每个阶段重建）
+    catenary_temperatures: Vec<(u32, f64, f64)>,
+    /// `(单元 id, eps)`：悬链线索独立初应变荷载（每个阶段重建）
+    catenary_initial_strains: Vec<(u32, f64)>,
+    /// `(单元 id, 正交材料, 材料角 rad, 可选横向剪切 (g13, g23))`
+    shell_ortho_2d: Vec<(u32, Orthotropic2D, f64, Option<(f64, f64)>)>,
+    /// `(单元 id, dt_uniform, dt_gradient, alpha)`
+    element_temperatures: Vec<(u32, f64, f64, f64)>,
+    /// `(单元 id, ex, ey, gxy)`
+    shell_initial_strains_2d: Vec<(u32, f64, f64, f64)>,
     pub ops: usize,
 }
 
@@ -2365,6 +2379,13 @@ impl StagedState {
             udls: Vec::new(),
             shell_membrane_loads: Vec::new(),
             catenary_loads: Vec::new(),
+            catenary_line_loads: Vec::new(),
+            catenary_point_loads: Vec::new(),
+            catenary_temperatures: Vec::new(),
+            catenary_initial_strains: Vec::new(),
+            shell_ortho_2d: Vec::new(),
+            element_temperatures: Vec::new(),
+            shell_initial_strains_2d: Vec::new(),
             ops: 0,
         })
     }
@@ -2431,6 +2452,13 @@ impl StagedState {
                     })?;
                 }
             }
+            for (eid, ortho, angle, ts) in &self.shell_ortho_2d {
+                if *eid == id {
+                    el.set_orthotropic_2d(*ortho, *angle, *ts).map_err(|e| {
+                        OpError::invalid_model(format!("staged setElementOrthotropic2D({id}): {e}"))
+                    })?;
+                }
+            }
             m.add_element(el)
                 .map_err(|e| OpError::invalid_model(format!("staged add_element({id}): {e}")))?;
             for (eid, comp, q1, q2) in &self.udls {
@@ -2447,6 +2475,60 @@ impl StagedState {
                         .map_err(|e| {
                             OpError::invalid_model(format!(
                                 "staged setCatenaryDistributedLoad({eid}): {e}"
+                            ))
+                        })?;
+                }
+            }
+            if let Some(el_mut) = m.elements.last_mut() {
+                for (eid, load) in &self.catenary_line_loads {
+                    if *eid == id {
+                        el_mut.add_catenary_line_load(*load).map_err(|e| {
+                            OpError::invalid_model(format!("staged addCatenaryLineLoad({eid}): {e}"))
+                        })?;
+                    }
+                }
+                for (eid, load) in &self.catenary_point_loads {
+                    if *eid == id {
+                        el_mut.add_catenary_point_load(*load).map_err(|e| {
+                            OpError::invalid_model(format!("staged addCatenaryPointLoad({eid}): {e}"))
+                        })?;
+                    }
+                }
+                for (eid, dt, alpha) in &self.catenary_temperatures {
+                    if *eid == id {
+                        el_mut.set_catenary_temperature(*dt, *alpha).map_err(|e| {
+                            OpError::invalid_model(format!(
+                                "staged setCatenaryTemperature({eid}): {e}"
+                            ))
+                        })?;
+                    }
+                }
+                for (eid, eps) in &self.catenary_initial_strains {
+                    if *eid == id {
+                        el_mut.set_catenary_initial_strain_load(*eps).map_err(|e| {
+                            OpError::invalid_model(format!(
+                                "staged setCatenaryInitialStrainLoad({eid}): {e}"
+                            ))
+                        })?;
+                    }
+                }
+            }
+            for (eid, dt_u, dt_g, alpha) in &self.element_temperatures {
+                if *eid == id {
+                    m.set_element_temperature(*eid, *dt_u, *dt_g, *alpha)
+                        .map_err(|e| {
+                            OpError::invalid_model(format!(
+                                "staged setElementTemperature({eid}): {e}"
+                            ))
+                        })?;
+                }
+            }
+            for (eid, ex, ey, gxy) in &self.shell_initial_strains_2d {
+                if *eid == id {
+                    m.set_element_initial_strain_2d(*eid, *ex, *ey, *gxy)
+                        .map_err(|e| {
+                            OpError::invalid_model(format!(
+                                "staged setElementInitialStrain2D({eid}): {e}"
                             ))
                         })?;
                 }
@@ -2848,6 +2930,225 @@ pub fn apply_staged_op(s: &mut StagedState, op: &str, args: &Value) -> Result<()
             s.catenary_loads
                 .push((a.id, [a.wx, a.wy, a.wz], a.proportional.unwrap_or(true)));
         }
+        "clearCatenaryLineLoads" => {
+            let a: ClearCatenaryLoadsArgs = parse_args(op, args)?;
+            if !s
+                .elems
+                .iter()
+                .any(|(_, e)| e.id() == a.id && matches!(e, StagedElem::CatenaryCable { .. }))
+            {
+                return Err(OpError::invalid_model(format!(
+                    "staged clearCatenaryLineLoads({}): element is not an added CatenaryCable",
+                    a.id
+                )));
+            }
+            s.catenary_line_loads.retain(|(id, _)| *id != a.id);
+        }
+        "addCatenaryLineLoad" => {
+            let a: AddCatenaryLineLoadArgs = parse_args(op, args)?;
+            if !s
+                .elems
+                .iter()
+                .any(|(_, e)| e.id() == a.id && matches!(e, StagedElem::CatenaryCable { .. }))
+            {
+                return Err(OpError::invalid_model(format!(
+                    "staged addCatenaryLineLoad({}): element is not an added CatenaryCable",
+                    a.id
+                )));
+            }
+            let start = [a.s0x, a.s0y, a.s0z];
+            let end = [a.s1x, a.s1y, a.s1z];
+            if start.iter().chain(end.iter()).any(|v| !v.is_finite()) {
+                return Err(OpError::invalid_model(
+                    "staged addCatenaryLineLoad: components must be finite",
+                ));
+            }
+            s.catenary_line_loads.push((
+                a.id,
+                CatenaryLineLoad {
+                    frame: if a.local {
+                        CatenaryLoadFrame::Local
+                    } else {
+                        CatenaryLoadFrame::Global
+                    },
+                    start,
+                    end,
+                    proportional: a.proportional.unwrap_or(true),
+                },
+            ));
+        }
+        "setCatenaryLineLoads" => {
+            let a: SetCatenaryLineLoadsArgs = parse_args(op, args)?;
+            if !s
+                .elems
+                .iter()
+                .any(|(_, e)| e.id() == a.id && matches!(e, StagedElem::CatenaryCable { .. }))
+            {
+                return Err(OpError::invalid_model(format!(
+                    "staged setCatenaryLineLoads({}): element is not an added CatenaryCable",
+                    a.id
+                )));
+            }
+            let mut loads = Vec::with_capacity(a.loads.len());
+            for (i, spec) in a.loads.iter().enumerate() {
+                let frame = parse_catenary_frame(
+                    spec.frame.as_deref(),
+                    &format!("staged setCatenaryLineLoads({}) 第 {i} 条", a.id),
+                )?;
+                if spec.start.iter().chain(spec.end.iter()).any(|v| !v.is_finite()) {
+                    return Err(OpError::invalid_model(
+                        "staged setCatenaryLineLoads: components must be finite",
+                    ));
+                }
+                loads.push(CatenaryLineLoad {
+                    frame,
+                    start: spec.start,
+                    end: spec.end,
+                    proportional: spec.proportional.unwrap_or(true),
+                });
+            }
+            s.catenary_line_loads.retain(|(id, _)| *id != a.id);
+            for load in loads {
+                s.catenary_line_loads.push((a.id, load));
+            }
+        }
+        "clearCatenaryPointLoads" => {
+            let a: ClearCatenaryLoadsArgs = parse_args(op, args)?;
+            if !s
+                .elems
+                .iter()
+                .any(|(_, e)| e.id() == a.id && matches!(e, StagedElem::CatenaryCable { .. }))
+            {
+                return Err(OpError::invalid_model(format!(
+                    "staged clearCatenaryPointLoads({}): element is not an added CatenaryCable",
+                    a.id
+                )));
+            }
+            s.catenary_point_loads.retain(|(id, _)| *id != a.id);
+        }
+        "addCatenaryPointLoad" => {
+            let a: AddCatenaryPointLoadArgs = parse_args(op, args)?;
+            if !s
+                .elems
+                .iter()
+                .any(|(_, e)| e.id() == a.id && matches!(e, StagedElem::CatenaryCable { .. }))
+            {
+                return Err(OpError::invalid_model(format!(
+                    "staged addCatenaryPointLoad({}): element is not an added CatenaryCable",
+                    a.id
+                )));
+            }
+            if !a.at_fraction.is_finite() || a.at_fraction <= 0.0 || a.at_fraction >= 1.0 {
+                return Err(OpError::invalid_model(format!(
+                    "staged addCatenaryPointLoad({}): atFraction must be in (0, 1), got {}",
+                    a.id, a.at_fraction
+                )));
+            }
+            let force = [a.fx, a.fy, a.fz];
+            if force.iter().any(|v| !v.is_finite()) {
+                return Err(OpError::invalid_model(
+                    "staged addCatenaryPointLoad: components must be finite",
+                ));
+            }
+            s.catenary_point_loads.push((
+                a.id,
+                CatenaryPointLoad {
+                    frame: if a.local {
+                        CatenaryLoadFrame::Local
+                    } else {
+                        CatenaryLoadFrame::Global
+                    },
+                    at_fraction: a.at_fraction,
+                    force,
+                    proportional: a.proportional.unwrap_or(true),
+                },
+            ));
+        }
+        "setCatenaryPointLoads" => {
+            let a: SetCatenaryPointLoadsArgs = parse_args(op, args)?;
+            if !s
+                .elems
+                .iter()
+                .any(|(_, e)| e.id() == a.id && matches!(e, StagedElem::CatenaryCable { .. }))
+            {
+                return Err(OpError::invalid_model(format!(
+                    "staged setCatenaryPointLoads({}): element is not an added CatenaryCable",
+                    a.id
+                )));
+            }
+            let mut loads = Vec::with_capacity(a.loads.len());
+            for (i, spec) in a.loads.iter().enumerate() {
+                let frame = parse_catenary_frame(
+                    spec.frame.as_deref(),
+                    &format!("staged setCatenaryPointLoads({}) 第 {i} 条", a.id),
+                )?;
+                if !spec.at_fraction.is_finite()
+                    || spec.at_fraction <= 0.0
+                    || spec.at_fraction >= 1.0
+                {
+                    return Err(OpError::invalid_model(format!(
+                        "staged setCatenaryPointLoads({}): atFraction must be in (0, 1), got {}",
+                        a.id, spec.at_fraction
+                    )));
+                }
+                if spec.force.iter().any(|v| !v.is_finite()) {
+                    return Err(OpError::invalid_model(
+                        "staged setCatenaryPointLoads: components must be finite",
+                    ));
+                }
+                loads.push(CatenaryPointLoad {
+                    frame,
+                    at_fraction: spec.at_fraction,
+                    force: spec.force,
+                    proportional: spec.proportional.unwrap_or(true),
+                });
+            }
+            s.catenary_point_loads.retain(|(id, _)| *id != a.id);
+            for load in loads {
+                s.catenary_point_loads.push((a.id, load));
+            }
+        }
+        "setCatenaryTemperature" => {
+            let a: SetCatenaryTemperatureArgs = parse_args(op, args)?;
+            if !s
+                .elems
+                .iter()
+                .any(|(_, e)| e.id() == a.id && matches!(e, StagedElem::CatenaryCable { .. }))
+            {
+                return Err(OpError::invalid_model(format!(
+                    "staged setCatenaryTemperature({}): element is not an added CatenaryCable",
+                    a.id
+                )));
+            }
+            if !a.delta_t.is_finite() || !a.alpha.is_finite() {
+                return Err(OpError::invalid_model(
+                    "staged setCatenaryTemperature: deltaT/alpha must be finite",
+                ));
+            }
+            s.catenary_temperatures.retain(|(id, _, _)| *id != a.id);
+            s.catenary_temperatures.push((a.id, a.delta_t, a.alpha));
+        }
+        "setCatenaryInitialStrainLoad" => {
+            let a: SetCatenaryInitialStrainLoadArgs = parse_args(op, args)?;
+            if !s
+                .elems
+                .iter()
+                .any(|(_, e)| e.id() == a.id && matches!(e, StagedElem::CatenaryCable { .. }))
+            {
+                return Err(OpError::invalid_model(format!(
+                    "staged setCatenaryInitialStrainLoad({}): element is not an added CatenaryCable",
+                    a.id
+                )));
+            }
+            if !a.eps.is_finite() || a.eps <= -1.0 {
+                return Err(OpError::invalid_model(format!(
+                    "staged setCatenaryInitialStrainLoad({}): eps must be finite and > -1, got {}",
+                    a.id, a.eps
+                )));
+            }
+            s.catenary_initial_strains.retain(|(id, _)| *id != a.id);
+            s.catenary_initial_strains.push((a.id, a.eps));
+        }
         "addShell3" => {
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -2857,6 +3158,7 @@ pub fn apply_staged_op(s: &mut StagedState, op: &str, args: &Value) -> Result<()
                 e: f64,
                 nu: f64,
                 thickness: f64,
+                #[serde(default)]
                 density: f64,
                 #[serde(default)]
                 pressure: Option<f64>,
@@ -2903,6 +3205,7 @@ pub fn apply_staged_op(s: &mut StagedState, op: &str, args: &Value) -> Result<()
                 e: f64,
                 nu: f64,
                 thickness: f64,
+                #[serde(default)]
                 density: f64,
                 #[serde(default)]
                 pressure: Option<f64>,
@@ -2970,6 +3273,55 @@ pub fn apply_staged_op(s: &mut StagedState, op: &str, args: &Value) -> Result<()
             }
             s.shell_membrane_loads.retain(|(id, _, _)| *id != a.id);
             s.shell_membrane_loads.push((a.id, a.q1, a.q2));
+        }
+        "setElementOrthotropic2D" => {
+            let a: SetElementOrthotropic2DArgs = parse_args(op, args)?;
+            let (mat, ts) = build_ortho2d(
+                op, a.id, a.e1, a.e2, a.nu12, a.g12, a.e3, a.nu13, a.nu23, a.alpha1, a.alpha2,
+                a.g13, a.g23,
+            )?;
+            if !s.elems.iter().any(|(_, e)| e.id() == a.id) {
+                return Err(OpError::invalid_model(format!(
+                    "staged setElementOrthotropic2D({}): element not added yet",
+                    a.id
+                )));
+            }
+            s.shell_ortho_2d.retain(|(id, _, _, _)| *id != a.id);
+            s.shell_ortho_2d.push((a.id, mat, a.mat_angle_rad, ts));
+        }
+        "setElementTemperature" | "setFrameTemperature" | "setShellTemperature" => {
+            let a: SetTemperatureArgs = parse_args(op, args)?;
+            if !a.dt_uniform.is_finite() || !a.dt_gradient.is_finite() || !a.alpha.is_finite() {
+                return Err(OpError::invalid_model(format!(
+                    "staged {op}: dtUniform/dtGradient/alpha must be finite"
+                )));
+            }
+            if !s.elems.iter().any(|(_, e)| e.id() == a.id) {
+                return Err(OpError::invalid_model(format!(
+                    "staged {op}({}): element not added yet",
+                    a.id
+                )));
+            }
+            s.element_temperatures.retain(|(id, _, _, _)| *id != a.id);
+            s.element_temperatures
+                .push((a.id, a.dt_uniform, a.dt_gradient, a.alpha));
+        }
+        "setElementInitialStrain2D" => {
+            let a: SetInitialStrain2DArgs = parse_args(op, args)?;
+            if !a.ex.is_finite() || !a.ey.is_finite() || !a.gxy.is_finite() {
+                return Err(OpError::invalid_model(
+                    "staged setElementInitialStrain2D: ex/ey/gxy must be finite",
+                ));
+            }
+            if !s.elems.iter().any(|(_, e)| e.id() == a.id) {
+                return Err(OpError::invalid_model(format!(
+                    "staged setElementInitialStrain2D({}): element not added yet",
+                    a.id
+                )));
+            }
+            s.shell_initial_strains_2d.retain(|(id, _, _, _)| *id != a.id);
+            s.shell_initial_strains_2d
+                .push((a.id, a.ex, a.ey, a.gxy));
         }
         "setFrameLoad" => {
             #[derive(Deserialize)]

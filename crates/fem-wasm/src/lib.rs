@@ -356,11 +356,11 @@ impl FemModel {
         e: f64,
         nu: f64,
         thickness: f64,
-        density: f64,
+        density: Option<f64>,
         pressure: Option<f64>,
     ) -> Result<(), wasm_bindgen::JsError> {
         let n: [u32; 3] = parse_nodes("addShell3", nodes)?;
-        let mut el = Shell3::new(id, n, e, nu, thickness).with_density(density);
+        let mut el = Shell3::new(id, n, e, nu, thickness).with_density(density.unwrap_or(0.0));
         if let Some(q) = pressure {
             el = el.with_pressure(q);
         }
@@ -849,12 +849,21 @@ impl FemModel {
 
     /// 恢复模型中所有**弹性悬链线索单元**（`CatenaryCable`）的端力、张力与松弛状态。
     ///
+    /// `loadFactor` 为可选载荷因子（缺省 `1.0`；用于弧长法末态等 `λ ≠ 1` 状态）。
     /// 返回对象数组（按单元添加顺序）：
     /// `{ element, endForce1, endForce2, tension1, tension2, minTension, slack }`
     #[wasm_bindgen(js_name = catenaryResults)]
-    pub fn catenary_results(&self, disp: &[f64]) -> Result<js_sys::Array, wasm_bindgen::JsError> {
+    pub fn catenary_results(
+        &self,
+        disp: &[f64],
+        load_factor: Option<f64>,
+    ) -> Result<js_sys::Array, wasm_bindgen::JsError> {
         use fem_core::element::catenary::CatenaryState;
-        let results = self.inner.catenary_results(disp).map_err(to_js_error)?;
+        let results = match load_factor {
+            Some(lam) => self.inner.catenary_results_at(disp, lam),
+            None => self.inner.catenary_results(disp),
+        }
+        .map_err(to_js_error)?;
         let out = js_sys::Array::new();
         for item in &results {
             let r = &item.response;
@@ -879,17 +888,21 @@ impl FemModel {
 
     /// 沿指定 `CatenaryCable` 单元的无应力弧长等距采样 `nPoints` 个空间坐标点
     /// （返回扁平 `Float64Array` `[x0, y0, z0, x1, y1, z1, ...]`，用于绘制真实悬链线垂度）。
+    ///
+    /// `loadFactor` 为可选载荷因子（缺省 `1.0`；用于弧长法末态等 `λ ≠ 1` 状态）。
     #[wasm_bindgen(js_name = sampleCatenaryPoints)]
     pub fn sample_catenary_points(
         &self,
         id: u32,
         disp: &[f64],
         n_points: usize,
+        load_factor: Option<f64>,
     ) -> Result<Float64Array, wasm_bindgen::JsError> {
-        let pts = self
-            .inner
-            .sample_catenary_points(id, disp, n_points)
-            .map_err(to_js_error)?;
+        let pts = match load_factor {
+            Some(lam) => self.inner.sample_catenary_points_at(id, disp, n_points, lam),
+            None => self.inner.sample_catenary_points(id, disp, n_points),
+        }
+        .map_err(to_js_error)?;
         let mut flat = Vec::with_capacity(pts.len() * 3);
         for p in pts {
             flat.extend_from_slice(&p);

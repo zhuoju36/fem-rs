@@ -184,8 +184,9 @@ fn handshake_reports_version_capabilities_and_session() {
     assert!(features.iter().any(|f| f == "result.element-forces"));
     assert!(features.iter().any(|f| f == "query.solid-stresses"));
     assert!(features.iter().any(|f| f == "query.catenary-shape"));
-    // Bio 的 22 类元素全部声明；内核额外的 truss/frame2d 不在 elements 里。
-    assert_eq!(BIO_ELEMENTS.len(), 22);
+    // Bio 的 23 类元素全部声明；内核额外的 truss/frame2d 不在 elements 里。
+    assert_eq!(BIO_ELEMENTS.len(), 23);
+    assert!(BIO_ELEMENTS.contains(&"shell3-corotational"));
     assert!(!BIO_ELEMENTS.contains(&"truss"));
     assert!(!BIO_ELEMENTS.contains(&"frame2d"));
     assert!(features.iter().any(|f| f == "kernel-element.truss"));
@@ -2618,4 +2619,88 @@ fn catenary_cable_solves_and_queries_via_sidecar_v2() {
         .to_string(),
     );
     assert_eq!(bad["type"], "error", "{bad}");
+}
+
+#[test]
+fn arc_length_catenary_query_uses_final_lambda_and_staged_supports_advanced_ops() {
+    // 1. 弧长法 + query("catenary") / query("catenary-shape") 必须按末步 λ（而非 λ=1）求端力与索形。
+    let mut ops = vec![
+        json!({"op":"addNode","args":{"id":1,"x":0.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":2,"x":10.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":3,"x":20.0,"y":0.0,"z":0.0}}),
+        json!({"op":"fixNode","args":{"node":1,"comps":[0,1]}}),
+        json!({"op":"fixNode","args":{"node":3,"comps":[0,1]}}),
+    ];
+    let q = -400.0;
+    for (id, n1, n2) in [(1u32, 1u32, 2u32), (2, 2, 3)] {
+        ops.push(json!({"op":"addCatenaryCableFromStrain","args":{"id":id,"n1":n1,"n2":n2,"e":2.0e11,"a":1.0e-3,"eps0":-0.005}}));
+        ops.push(json!({"op":"setCatenaryDistributedLoad","args":{"id":id,"wx":0.0,"wy":q,"wz":0.0,"proportional":true}}));
+    }
+    let (mut session, model_id, _) = build_model(2, None, "model", ops);
+    let open = solve(
+        &mut session,
+        &model_id,
+        "arc-length",
+        Some(json!({"maxSteps":2,"maxIter":40,"tol":1e-9,"psi":0.1})),
+    );
+    assert_eq!(open["type"], "result.open", "{open}");
+    let lams = read_f64(&mut session, &open, "loadFactors");
+    let final_lam = *lams.last().unwrap();
+    assert!(
+        (final_lam - 1.0).abs() > 1e-2,
+        "arc-length final λ should differ from 1.0 for this test, got {final_lam}"
+    );
+
+    let (cat_q, _) = session.handle_line(
+        &json!({"type":"query","id":"qc","modelId":model_id,"fromResultId":open["resultId"],"kind":"catenary"}).to_string(),
+    );
+    assert_eq!(cat_q["type"], "result.open", "{cat_q}");
+    let f1 = read_f64(&mut session, &cat_q, "endForce1");
+    let f2 = read_f64(&mut session, &cat_q, "endForce2");
+    // 平衡核对：单索两端的 Y 方向内力之和 = -(λ * q * L_s)，不能等于 λ=1 的值。
+    let l_s = 10.0 * (1.0 - 0.005);
+    let expected_fy_sum = -final_lam * q * l_s;
+    let actual_fy_sum = f1[1] + f2[1];
+    assert!(
+        close(actual_fy_sum, expected_fy_sum, 1e-6),
+        "arc-length catenary query ΣFy={actual_fy_sum} vs expected at final λ={expected_fy_sum}"
+    );
+
+    let (shape_q, _) = session.handle_line(
+        &json!({
+            "type":"query","id":"qs","modelId":model_id,"fromResultId":open["resultId"],
+            "kind":"catenary-shape","args":{"catenaryElementIds":[1],"pointsPerElement":5}
+        })
+        .to_string(),
+    );
+    assert_eq!(shape_q["type"], "result.open", "{shape_q}");
+
+    // 2. staged addShell3 支持省略 density，以及 staged catenary/shell 高级荷载 op。
+    let staged_ops = vec![
+        json!({"op":"addNode","args":{"id":1,"x":0.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":2,"x":10.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":3,"x":0.0,"y":2.0,"z":0.0}}),
+        json!({"op":"fixNode","args":{"node":1,"comps":[0,1,2,3,4,5]}}),
+        json!({"op":"fixNode","args":{"node":2,"comps":[0,1,2,3,4,5]}}),
+        json!({"op":"beginStage","args":{"gravity":0.0}}),
+        json!({"op":"addCatenaryCable","args":{"id":1,"n1":1,"n2":3,"e":2.0e11,"a":1.0e-3,"unstressedLength":1.99}}),
+        json!({"op":"addCatenaryLineLoad","args":{"id":1,"local":false,"s0x":0.0,"s0y":0.0,"s0z":-100.0,"s1x":0.0,"s1y":0.0,"s1z":-200.0,"proportional":true}}),
+        json!({"op":"addCatenaryPointLoad","args":{"id":1,"atFraction":0.5,"local":false,"fx":0.0,"fy":0.0,"fz":-500.0,"proportional":true}}),
+        json!({"op":"setCatenaryTemperature","args":{"id":1,"deltaT":-20.0,"alpha":1.2e-5}}),
+        json!({"op":"setCatenaryInitialStrainLoad","args":{"id":1,"eps":-1.0e-4}}),
+        json!({"op":"addShell3","args":{"id":2,"nodes":[1,2,3],"e":30e9,"nu":0.2,"thickness":0.2}}),
+        json!({"op":"setShellTemperature","args":{"id":2,"dtUniform":10.0,"dtGradient":0.0,"alpha":1.0e-5}}),
+        json!({"op":"setElementInitialStrain2D","args":{"id":2,"ex":-1.0e-4,"ey":0.0,"gxy":0.0}}),
+        json!({"op":"setElementOrthotropic2D","args":{"id":2,"e1":30e9,"e2":20e9,"nu12":0.2,"g12":10e9,"matAngleRad":0.0}}),
+    ];
+    let (mut session2, staged_id, commit2) = build_model(6, None, "staged", staged_ops);
+    assert_eq!(commit2["counts"]["elements"], 2);
+    let staged_res = solve(
+        &mut session2,
+        &staged_id,
+        "staged-nonlinear",
+        Some(json!({"substeps":2,"maxIter":40,"tolerance":1e-8})),
+    );
+    assert_eq!(staged_res["type"], "result.open", "{staged_res}");
+    assert_eq!(staged_res["meta"]["converged"], json!(true));
 }

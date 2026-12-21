@@ -1,9 +1,11 @@
 use fem_core::analysis::Loads;
+use fem_core::element::catenary::{CatenaryLineLoad, CatenaryLoadFrame, CatenaryPointLoad};
 use fem_core::element::frame3d::Frame3D;
 use fem_core::element::frame3d_plastic::Frame3DPlastic;
 use fem_core::element::shell3::Shell3;
 use fem_core::element::shell4::Shell4;
 use fem_core::element::truss::Truss;
+use fem_core::material::Orthotropic2D;
 use fem_core::model::Model;
 use js_sys::{Float64Array, Uint32Array};
 use wasm_bindgen::prelude::*;
@@ -383,8 +385,22 @@ pub struct StagedFemModel {
     /// `(单元 id, 全局均布荷载 [wx,wy,wz], 是否比例)`：悬链线索自身的
     /// 沿无应力弧长分布荷载（每个阶段模型都重建）。
     catenary_loads: Vec<(u32, [f64; 3], bool)>,
+    /// `(单元 id, 线荷载)`：悬链线索的梯形/局部线荷载（每个阶段模型都重建）。
+    catenary_line_loads: Vec<(u32, CatenaryLineLoad)>,
+    /// `(单元 id, 索内集中力)`：悬链线索的弧长内部集中荷载（每个阶段模型都重建）。
+    catenary_point_loads: Vec<(u32, CatenaryPointLoad)>,
+    /// `(单元 id, deltaT, alpha)`：悬链线索温度荷载（每个阶段模型都重建）。
+    catenary_temperatures: Vec<(u32, f64, f64)>,
+    /// `(单元 id, eps)`：悬链线索独立初应变荷载（每个阶段模型都重建）。
+    catenary_initial_strains: Vec<(u32, f64)>,
     /// `(单元 id, q1, q2)`：壳的面内（膜）均布牵引；每个阶段模型都重建。
     shell_membrane_loads: Vec<(u32, f64, f64)>,
+    /// `(单元 id, 正交材料, 材料角 rad, 可选横向剪切 (g13, g23))`。
+    shell_ortho_2d: Vec<(u32, Orthotropic2D, f64, Option<(f64, f64)>)>,
+    /// `(单元 id, dt_uniform, dt_gradient, alpha)`：壳/框架等温度荷载。
+    element_temperatures: Vec<(u32, f64, f64, f64)>,
+    /// `(单元 id, ex, ey, gxy)`：壳/膜面内初始应变。
+    shell_initial_strains_2d: Vec<(u32, f64, f64, f64)>,
 }
 
 impl StagedFemModel {
@@ -437,23 +453,68 @@ impl StagedFemModel {
                 continue;
             }
             let mut el = def.build(ndim)?;
-            for (id, q1, q2) in &self.shell_membrane_loads {
-                if *id == def.id() {
+            let id = def.id();
+            for (eid, q1, q2) in &self.shell_membrane_loads {
+                if *eid == id {
                     el.set_membrane_load(*q1, *q2).map_err(to_js_error)?;
+                }
+            }
+            for (eid, ortho, angle, ts) in &self.shell_ortho_2d {
+                if *eid == id {
+                    el.set_orthotropic_2d(*ortho, *angle, *ts)
+                        .map_err(to_js_error)?;
                 }
             }
             m.add_element(el).map_err(to_js_error)?;
             // ⚠️ 旧单元也必须重建自己的分布荷载（内核的调用约定：反力/端力
             // 恢复要用每个单元自己的 f_equiv）。
-            for (id, comp, q1, q2) in &self.udls {
-                if *id == def.id() {
-                    m.set_element_local_distributed_load(*id, *comp, *q1, *q2)
+            for (eid, comp, q1, q2) in &self.udls {
+                if *eid == id {
+                    m.set_element_local_distributed_load(*eid, *comp, *q1, *q2)
                         .map_err(to_js_error)?;
                 }
             }
-            for (id, w, proportional) in &self.catenary_loads {
-                if *id == def.id() {
-                    m.set_catenary_distributed_load(*id, *w, *proportional)
+            for (eid, w, proportional) in &self.catenary_loads {
+                if *eid == id {
+                    m.set_catenary_distributed_load(*eid, *w, *proportional)
+                        .map_err(to_js_error)?;
+                }
+            }
+            if let Some(el_mut) = m.elements.last_mut() {
+                for (eid, load) in &self.catenary_line_loads {
+                    if *eid == id {
+                        el_mut.add_catenary_line_load(*load).map_err(to_js_error)?;
+                    }
+                }
+                for (eid, load) in &self.catenary_point_loads {
+                    if *eid == id {
+                        el_mut.add_catenary_point_load(*load).map_err(to_js_error)?;
+                    }
+                }
+                for (eid, dt, alpha) in &self.catenary_temperatures {
+                    if *eid == id {
+                        el_mut
+                            .set_catenary_temperature(*dt, *alpha)
+                            .map_err(to_js_error)?;
+                    }
+                }
+                for (eid, eps) in &self.catenary_initial_strains {
+                    if *eid == id {
+                        el_mut
+                            .set_catenary_initial_strain_load(*eps)
+                            .map_err(to_js_error)?;
+                    }
+                }
+            }
+            for (eid, dt_u, dt_g, alpha) in &self.element_temperatures {
+                if *eid == id {
+                    m.set_element_temperature(*eid, *dt_u, *dt_g, *alpha)
+                        .map_err(to_js_error)?;
+                }
+            }
+            for (eid, ex, ey, gxy) in &self.shell_initial_strains_2d {
+                if *eid == id {
+                    m.set_element_initial_strain_2d(*eid, *ex, *ey, *gxy)
                         .map_err(to_js_error)?;
                 }
             }
@@ -483,7 +544,14 @@ impl StagedFemModel {
             loads: Vec::new(),
             udls: Vec::new(),
             catenary_loads: Vec::new(),
+            catenary_line_loads: Vec::new(),
+            catenary_point_loads: Vec::new(),
+            catenary_temperatures: Vec::new(),
+            catenary_initial_strains: Vec::new(),
             shell_membrane_loads: Vec::new(),
+            shell_ortho_2d: Vec::new(),
+            element_temperatures: Vec::new(),
+            shell_initial_strains_2d: Vec::new(),
         }
     }
 
@@ -492,18 +560,9 @@ impl StagedFemModel {
     pub fn new_with_dim(ndf: u32, dim: u32) -> Result<StagedFemModel, wasm_bindgen::JsError> {
         // 立即校验 dim（非法组合在建模时就报，而不是拖到 solve）
         Model::new_with_dim(ndf as usize, dim as usize).map_err(to_js_error)?;
-        Ok(StagedFemModel {
-            ndf: ndf as usize,
-            dim: Some(dim as usize),
-            nodes: Vec::new(),
-            constraints: Vec::new(),
-            stages: Vec::new(),
-            elems: Vec::new(),
-            loads: Vec::new(),
-            udls: Vec::new(),
-            catenary_loads: Vec::new(),
-            shell_membrane_loads: Vec::new(),
-        })
+        let mut model = Self::new(ndf);
+        model.dim = Some(dim as usize);
+        Ok(model)
     }
 
     /// 添加**全局**结点（所有阶段共用；结点编号必须全局一致）。
@@ -1061,6 +1120,302 @@ impl StagedFemModel {
         self.catenary_loads.retain(|(eid, _, _)| *eid != id);
         self.catenary_loads
             .push((id, w, proportional.unwrap_or(true)));
+        Ok(())
+    }
+
+    /// 清空施工阶段悬链线索的梯形 / 局部线荷载。
+    #[wasm_bindgen(js_name = clearCatenaryLineLoads)]
+    pub fn clear_catenary_line_loads(&mut self, id: u32) -> Result<(), wasm_bindgen::JsError> {
+        if !self
+            .elems
+            .iter()
+            .any(|(_, el)| el.id() == id && matches!(el, StagedElem::CatenaryCable { .. }))
+        {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[UNKNOWN_ELEMENT] 单元 {id} 不是已添加的 CatenaryCable"
+            )));
+        }
+        self.catenary_line_loads.retain(|(eid, _)| *eid != id);
+        Ok(())
+    }
+
+    /// 为施工阶段悬链线索追加一条梯形 / 局部线荷载。
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen(js_name = addCatenaryLineLoad)]
+    pub fn add_catenary_line_load(
+        &mut self,
+        id: u32,
+        local: bool,
+        s0x: f64,
+        s0y: f64,
+        s0z: f64,
+        s1x: f64,
+        s1y: f64,
+        s1z: f64,
+        proportional: Option<bool>,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        if !self
+            .elems
+            .iter()
+            .any(|(_, el)| el.id() == id && matches!(el, StagedElem::CatenaryCable { .. }))
+        {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[UNKNOWN_ELEMENT] 单元 {id} 不是已添加的 CatenaryCable"
+            )));
+        }
+        let start = [s0x, s0y, s0z];
+        let end = [s1x, s1y, s1z];
+        if start.iter().chain(end.iter()).any(|v| !v.is_finite()) {
+            return Err(wasm_bindgen::JsError::new(
+                "[INVALID_MODEL] 悬链线线荷载分量必须为有限值",
+            ));
+        }
+        self.catenary_line_loads.push((
+            id,
+            CatenaryLineLoad {
+                frame: if local {
+                    CatenaryLoadFrame::Local
+                } else {
+                    CatenaryLoadFrame::Global
+                },
+                start,
+                end,
+                proportional: proportional.unwrap_or(true),
+            },
+        ));
+        Ok(())
+    }
+
+    /// 清空施工阶段悬链线索的索内集中荷载。
+    #[wasm_bindgen(js_name = clearCatenaryPointLoads)]
+    pub fn clear_catenary_point_loads(&mut self, id: u32) -> Result<(), wasm_bindgen::JsError> {
+        if !self
+            .elems
+            .iter()
+            .any(|(_, el)| el.id() == id && matches!(el, StagedElem::CatenaryCable { .. }))
+        {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[UNKNOWN_ELEMENT] 单元 {id} 不是已添加的 CatenaryCable"
+            )));
+        }
+        self.catenary_point_loads.retain(|(eid, _)| *eid != id);
+        Ok(())
+    }
+
+    /// 为施工阶段悬链线索追加一条弧长内部集中荷载。
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen(js_name = addCatenaryPointLoad)]
+    pub fn add_catenary_point_load(
+        &mut self,
+        id: u32,
+        at_fraction: f64,
+        local: bool,
+        fx: f64,
+        fy: f64,
+        fz: f64,
+        proportional: Option<bool>,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        if !self
+            .elems
+            .iter()
+            .any(|(_, el)| el.id() == id && matches!(el, StagedElem::CatenaryCable { .. }))
+        {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[UNKNOWN_ELEMENT] 单元 {id} 不是已添加的 CatenaryCable"
+            )));
+        }
+        if !at_fraction.is_finite() || at_fraction <= 0.0 || at_fraction >= 1.0 {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[INVALID_MODEL] addCatenaryPointLoad: atFraction 必须满足 0 < atFraction < 1，实际 {at_fraction}"
+            )));
+        }
+        let force = [fx, fy, fz];
+        if force.iter().any(|v| !v.is_finite()) {
+            return Err(wasm_bindgen::JsError::new(
+                "[INVALID_MODEL] 悬链线集中荷载分量必须为有限值",
+            ));
+        }
+        self.catenary_point_loads.push((
+            id,
+            CatenaryPointLoad {
+                frame: if local {
+                    CatenaryLoadFrame::Local
+                } else {
+                    CatenaryLoadFrame::Global
+                },
+                at_fraction,
+                force,
+                proportional: proportional.unwrap_or(true),
+            },
+        ));
+        Ok(())
+    }
+
+    /// 为施工阶段悬链线索设置温度荷载（覆盖）。
+    #[wasm_bindgen(js_name = setCatenaryTemperature)]
+    pub fn set_catenary_temperature(
+        &mut self,
+        id: u32,
+        delta_t: f64,
+        alpha: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        if !self
+            .elems
+            .iter()
+            .any(|(_, el)| el.id() == id && matches!(el, StagedElem::CatenaryCable { .. }))
+        {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[UNKNOWN_ELEMENT] 单元 {id} 不是已添加的 CatenaryCable"
+            )));
+        }
+        if !delta_t.is_finite() || !alpha.is_finite() {
+            return Err(wasm_bindgen::JsError::new(
+                "[INVALID_MODEL] setCatenaryTemperature: deltaT 与 alpha 必须为有限值",
+            ));
+        }
+        self.catenary_temperatures.retain(|(eid, _, _)| *eid != id);
+        self.catenary_temperatures.push((id, delta_t, alpha));
+        Ok(())
+    }
+
+    /// 为施工阶段悬链线索设置独立初始应变荷载（覆盖）。
+    #[wasm_bindgen(js_name = setCatenaryInitialStrainLoad)]
+    pub fn set_catenary_initial_strain_load(
+        &mut self,
+        id: u32,
+        eps: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        if !self
+            .elems
+            .iter()
+            .any(|(_, el)| el.id() == id && matches!(el, StagedElem::CatenaryCable { .. }))
+        {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[UNKNOWN_ELEMENT] 单元 {id} 不是已添加的 CatenaryCable"
+            )));
+        }
+        if !eps.is_finite() || eps <= -1.0 {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[INVALID_MODEL] setCatenaryInitialStrainLoad: eps 必须有限且 > -1，实际 {eps}"
+            )));
+        }
+        self.catenary_initial_strains.retain(|(eid, _)| *eid != id);
+        self.catenary_initial_strains.push((id, eps));
+        Ok(())
+    }
+
+    /// 为施工阶段 Shell3 / Shell4 设置正交各向异性材料（与 `FemModel.setElementOrthotropic2D` 同签名）。
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen(js_name = setElementOrthotropic2D)]
+    pub fn set_element_orthotropic_2d(
+        &mut self,
+        id: u32,
+        e1: f64,
+        e2: f64,
+        nu12: f64,
+        g12: f64,
+        mat_angle_rad: f64,
+        e3: Option<f64>,
+        nu13: Option<f64>,
+        nu23: Option<f64>,
+        alpha1: Option<f64>,
+        alpha2: Option<f64>,
+        g13: Option<f64>,
+        g23: Option<f64>,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        let mut ortho = Orthotropic2D::new(e1, e2, nu12, g12);
+        match (e3, nu13, nu23) {
+            (Some(v_e3), Some(v_nu13), Some(v_nu23)) => {
+                ortho = ortho.with_out_of_plane(v_e3, v_nu13, v_nu23);
+            }
+            (None, None, None) => {}
+            _ => {
+                return Err(wasm_bindgen::JsError::new(
+                    "[INVALID_MODEL] setElementOrthotropic2D: 面外参数 e3 / nu13 / nu23 必须同时给出或同时省略",
+                ));
+            }
+        }
+        if alpha1.is_some() || alpha2.is_some() {
+            ortho = ortho.with_thermal(alpha1.unwrap_or(0.0), alpha2.unwrap_or(0.0));
+        }
+        let ts = match (g13, g23) {
+            (Some(v13), Some(v23)) => Some((v13, v23)),
+            (None, None) => None,
+            _ => {
+                return Err(wasm_bindgen::JsError::new(
+                    "[INVALID_MODEL] setElementOrthotropic2D: 横向剪切模量 g13 / g23 必须同时给出或同时省略",
+                ));
+            }
+        };
+        if !self.elems.iter().any(|(_, e)| e.id() == id) {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[UNKNOWN_ELEMENT] 单元 {id} 尚未添加"
+            )));
+        }
+        self.shell_ortho_2d.retain(|(eid, _, _, _)| *eid != id);
+        self.shell_ortho_2d.push((id, ortho, mat_angle_rad, ts));
+        Ok(())
+    }
+
+    /// 为施工阶段单元设置温度荷载（均匀 + 梯度）。
+    #[wasm_bindgen(js_name = setElementTemperature)]
+    pub fn set_element_temperature(
+        &mut self,
+        id: u32,
+        dt_uniform: f64,
+        dt_gradient: f64,
+        alpha: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        if !self.elems.iter().any(|(_, e)| e.id() == id) {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[UNKNOWN_ELEMENT] 单元 {id} 尚未添加"
+            )));
+        }
+        if !dt_uniform.is_finite() || !dt_gradient.is_finite() || !alpha.is_finite() {
+            return Err(wasm_bindgen::JsError::new(
+                "[INVALID_MODEL] setElementTemperature: dtUniform/dtGradient/alpha 必须为有限值",
+            ));
+        }
+        self.element_temperatures.retain(|(eid, _, _, _)| *eid != id);
+        self.element_temperatures
+            .push((id, dt_uniform, dt_gradient, alpha));
+        Ok(())
+    }
+
+    /// [`Self::set_element_temperature`] 的壳专用别名。
+    #[wasm_bindgen(js_name = setShellTemperature)]
+    pub fn set_shell_temperature(
+        &mut self,
+        id: u32,
+        dt_uniform: f64,
+        dt_gradient: f64,
+        alpha: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        self.set_element_temperature(id, dt_uniform, dt_gradient, alpha)
+    }
+
+    /// 为施工阶段 Shell3 / Shell4 设置面内初始应变 `(ex, ey, gxy)`。
+    #[wasm_bindgen(js_name = setElementInitialStrain2D)]
+    pub fn set_element_initial_strain_2d(
+        &mut self,
+        id: u32,
+        ex: f64,
+        ey: f64,
+        gxy: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        if !self.elems.iter().any(|(_, e)| e.id() == id) {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[UNKNOWN_ELEMENT] 单元 {id} 尚未添加"
+            )));
+        }
+        if !ex.is_finite() || !ey.is_finite() || !gxy.is_finite() {
+            return Err(wasm_bindgen::JsError::new(
+                "[INVALID_MODEL] setElementInitialStrain2D: ex/ey/gxy 必须为有限值",
+            ));
+        }
+        self.shell_initial_strains_2d
+            .retain(|(eid, _, _, _)| *eid != id);
+        self.shell_initial_strains_2d.push((id, ex, ey, gxy));
         Ok(())
     }
 

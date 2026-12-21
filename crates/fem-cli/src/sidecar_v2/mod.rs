@@ -53,7 +53,7 @@ pub const MAX_RESULTS: usize = 16;
 pub const MAX_OPS_PER_CHUNK: usize = 10_000;
 pub const MAX_RESULT_VALUES_PER_READ: usize = 1_048_576;
 
-/// Bio 的 22 种元素类型词表（`FEMRS_SUPPORTED_TYPES`）。
+/// Bio 的 23 种元素类型词表（`FEMRS_SUPPORTED_TYPES`）。
 pub const BIO_ELEMENTS: &[&str] = &[
     "frame3d",
     "frame3d-corotational",
@@ -61,6 +61,7 @@ pub const BIO_ELEMENTS: &[&str] = &[
     "truss-corotational",
     "cable",
     "shell3",
+    "shell3-corotational",
     "shell4",
     "shell4-corotational",
     "plate4",

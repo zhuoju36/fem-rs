@@ -96,7 +96,7 @@ mod wasm_coverage_tests {
         ms3.add_node(1, 0.0, 0.0, 0.0).unwrap();
         ms3.add_node(2, l, 0.0, 0.0).unwrap();
         ms3.add_node(3, 0.0, l, 0.0).unwrap();
-        ms3.add_shell3(1, &[1, 2, 3], e, nu, t, 0.0, None).unwrap();
+        ms3.add_shell3(1, &[1, 2, 3], e, nu, t, Some(0.0), None).unwrap();
         ms3.fix_node(1, &[0, 1, 2, 3, 4, 5]).unwrap();
         ms3.fix_node(3, &[0, 1, 2, 3, 4, 5]).unwrap();
         ms3.add_load(2, 2, -100.0).unwrap();
@@ -495,7 +495,7 @@ mod wasm_coverage_tests {
         ms3.add_node(1, 0.0, 0.0, 0.0).unwrap();
         ms3.add_node(2, l, 0.0, 0.0).unwrap();
         ms3.add_node(3, 0.0, l, 0.0).unwrap();
-        ms3.add_shell3(1, &[1, 2, 3], e, nu, t, 0.0, None).unwrap();
+        ms3.add_shell3(1, &[1, 2, 3], e, nu, t, Some(0.0), None).unwrap();
         ms3.fix_node(1, &[0, 1, 2, 3, 4, 5]).unwrap();
         ms3.fix_node(3, &[0, 1, 2, 3, 4, 5]).unwrap();
         ms3.add_load(2, 2, -100.0).unwrap();
@@ -1014,5 +1014,67 @@ mod wasm_coverage_tests {
             (sum_z - total_z).abs() < 1e-6 * total_z,
             "reaction sum {sum_z} vs expected {total_z}"
         );
+
+        // addShell3 可省略 density（None -> 0.0）
+        let mut ms = FemModel::new(6);
+        ms.add_node(1, 0.0, 0.0, 0.0).unwrap();
+        ms.add_node(2, 1.0, 0.0, 0.0).unwrap();
+        ms.add_node(3, 0.0, 1.0, 0.0).unwrap();
+        ms.add_shell3(1, &[1, 2, 3], 30e9, 0.2, 0.1, None, None)
+            .unwrap();
+        ms.fix_node(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+        ms.fix_node(2, &[0, 1, 2, 3, 4, 5]).unwrap();
+        ms.add_load(3, 2, -10.0).unwrap();
+        assert!(fem_core::analysis::solve_linear(&ms.inner, &ms.loads).is_ok());
+
+        // catenary_results_at 按指定 λ 求端力并自动还原 load_factor = 1.0
+        let lam_res = m.inner.catenary_results_at(&result.displacements, 0.5).unwrap();
+        let lam_sum_z = lam_res[0].response.end_force_1[2] + lam_res[0].response.end_force_2[2];
+        assert!(
+            (lam_sum_z - 0.5 * total_z).abs() < 1e-6 * total_z,
+            "at lambda=0.5 sum_z={lam_sum_z} vs {}",
+            0.5 * total_z
+        );
+        let restored = m.inner.catenary_results(&result.displacements).unwrap();
+        let restored_sum_z =
+            restored[0].response.end_force_1[2] + restored[0].response.end_force_2[2];
+        assert!((restored_sum_z - total_z).abs() < 1e-6 * total_z);
+
+        // StagedFemModel 支持悬链线与壳高级荷载/正交材料
+        let mut st = crate::staged::StagedFemModel::new(6);
+        st.add_node(1, 0.0, 0.0, 0.0).unwrap();
+        st.add_node(2, 10.0, 0.0, 0.0).unwrap();
+        st.add_node(3, 0.0, 2.0, 0.0).unwrap();
+        st.fix_node(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+        st.fix_node(2, &[0, 1, 2, 3, 4, 5]).unwrap();
+        st.begin_stage(0.0).unwrap();
+        st.add_catenary_cable(1, 1, 3, 2.0e11, 1.0e-3, 1.99, None)
+            .unwrap();
+        st.add_catenary_line_load(1, false, 0.0, 0.0, -100.0, 0.0, 0.0, -200.0, Some(true))
+            .unwrap();
+        st.add_catenary_point_load(1, 0.5, false, 0.0, 0.0, -500.0, Some(true))
+            .unwrap();
+        st.set_catenary_temperature(1, -20.0, 1.2e-5).unwrap();
+        st.set_catenary_initial_strain_load(1, -1.0e-4).unwrap();
+        st.add_shell3(2, &[1, 2, 3], 30e9, 0.2, 0.2, 0.0, None)
+            .unwrap();
+        st.set_shell_temperature(2, 10.0, 0.0, 1.0e-5).unwrap();
+        st.set_element_initial_strain_2d(2, -1.0e-4, 0.0, 0.0)
+            .unwrap();
+        st.set_element_orthotropic_2d(
+            2, 30e9, 20e9, 0.2, 10e9, 0.0, None, None, None, None, None, None, None,
+        )
+        .unwrap();
+        let (stage_model, stage_loads) = st.build_stage(0).unwrap();
+        let sr = fem_core::staged::solve_staged_nonlinear(
+            &[fem_core::staged::StagedNonlinearStage {
+                model: &stage_model,
+                loads: &stage_loads,
+                gravity: 0.0,
+            }],
+            &fem_core::staged::StagedNonlinearOptions::default(),
+        )
+        .unwrap();
+        assert!(sr.converged);
     }
 }

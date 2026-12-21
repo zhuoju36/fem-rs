@@ -969,6 +969,29 @@ pub fn displacement_vector(
     ))
 }
 
+/// 从求解结果列中取弧长末态载荷因子（非弧长分析恒为 1.0）。
+fn arc_length_final_lambda(
+    columns: &[(String, Column)],
+    analysis: &str,
+) -> Result<f64, SolveError> {
+    if analysis != "arc-length" {
+        return Ok(1.0);
+    }
+    let Some((_, Column::F64(lams))) = columns.iter().find(|(n, _)| n == "loadFactors") else {
+        return Ok(1.0);
+    };
+    let Some(&last) = lams.last() else {
+        return Ok(1.0);
+    };
+    if !last.is_finite() {
+        return Err(SolveError::new(
+            "invalid_query",
+            format!("arc-length result has non-finite final load factor {last}"),
+        ));
+    }
+    Ok(last)
+}
+
 /// 派生查询入口：`kind` = `solid-stresses` | `tension-membrane` | `catenary` |
 /// `catenary-shape`。`catenary-shape` 的采样参数放在 `args`
 /// `{catenaryElementIds, pointsPerElement}`，其它查询不接受 `args`。
@@ -989,6 +1012,7 @@ pub fn query(
         }
     };
     let disp = displacement_vector(from_columns, analysis)?;
+    let lam = arc_length_final_lambda(from_columns, analysis)?;
     match kind {
         "solid-stresses" => {
             reject_query_args(kind, args)?;
@@ -1010,13 +1034,13 @@ pub fn query(
             reject_query_args(kind, args)?;
             let results = model_state
                 .model
-                .catenary_results(&disp)
+                .catenary_results_at(&disp, lam)
                 .map_err(kernel_error)?;
             Ok(catenary_result(&results))
         }
         "catenary-shape" => {
             let shape_args = parse_catenary_shape_args(args)?;
-            catenary_shape_query(model_state, &disp, &shape_args)
+            catenary_shape_query(model_state, &disp, lam, &shape_args)
         }
         other => Err(SolveError::new(
             "invalid_query",
@@ -1080,6 +1104,7 @@ fn reject_query_args(kind: &str, args: Option<&Value>) -> Result<(), SolveError>
 fn catenary_shape_query(
     model_state: &super::ops::ModelState,
     disp: &[f64],
+    load_factor: f64,
     args: &CatenaryShapeArgs,
 ) -> Result<BuiltResult, SolveError> {
     let mut ids = Vec::with_capacity(args.catenary_element_ids.len());
@@ -1089,7 +1114,7 @@ fn catenary_shape_query(
     for &id in &args.catenary_element_ids {
         let sampled = model_state
             .model
-            .sample_catenary_points(id, disp, args.points_per_element)
+            .sample_catenary_points_at(id, disp, args.points_per_element, load_factor)
             .map_err(kernel_error)?;
         ids.push(id);
         for point in &sampled {
