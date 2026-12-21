@@ -724,6 +724,13 @@ pub(crate) fn nonlinear_to_js(r: fem_core::nonlinear::NonlinearResult) -> Nonlin
         offsets.push(flat.len() as u32);
         ids.push(ef.element_id);
     }
+    // 逐增量步的荷载因子与总位移：按步行主序扁平化，体积比 Vec<Vec<f64>> 小。
+    let mut step_load_factors: Vec<f64> = Vec::with_capacity(r.step_history.len());
+    let mut step_displacements: Vec<f64> = Vec::new();
+    for step in &r.step_history {
+        step_load_factors.push(step.load_factor);
+        step_displacements.extend_from_slice(&step.displacements);
+    }
     // 残差历史：同样用 CSR 压成两个数组
     let mut hist: Vec<f64> = Vec::new();
     let mut hist_off: Vec<u32> = Vec::with_capacity(r.residual_history.len() + 1);
@@ -745,6 +752,8 @@ pub(crate) fn nonlinear_to_js(r: fem_core::nonlinear::NonlinearResult) -> Nonlin
                 .map(|&n| n as u32)
                 .collect::<Vec<u32>>()[..],
         ),
+        step_load_factors: Float64Array::from(&step_load_factors[..]),
+        step_displacements: Float64Array::from(&step_displacements[..]),
         residual_history: Float64Array::from(&hist[..]),
         residual_offsets: Uint32Array::from(&hist_off[..]),
         negative_pivots: Uint32Array::from(
@@ -791,6 +800,10 @@ pub struct NonlinearResultJs {
     pub(crate) element_force_offsets: Uint32Array,
     pub(crate) element_ids: Uint32Array,
     pub(crate) step_iterations: Uint32Array,
+    /// 每个成功增量步的荷载因子（长度 = `steps`）。
+    pub(crate) step_load_factors: Float64Array,
+    /// 每个成功增量步的总位移，按步行主序扁平化（长度 = `steps` × 总自由度数）。
+    pub(crate) step_displacements: Float64Array,
     pub(crate) residual_history: Float64Array,
     pub(crate) residual_offsets: Uint32Array,
     pub(crate) negative_pivots: Uint32Array,
@@ -865,6 +878,25 @@ impl NonlinearResultJs {
     #[wasm_bindgen(getter, js_name = stepIterations)]
     pub fn step_iterations(&self) -> Uint32Array {
         self.step_iterations.clone()
+    }
+
+    /// **每个成功增量步的荷载因子**（`Float64Array`，长度 = `steps`）。
+    ///
+    /// 第 `i` 步的收敛荷载因子；载荷控制下最后一步通常为 1。与
+    /// `stepDisplacements` 的第 `i` 行、`stepIterations[i]` 一一对应。
+    #[wasm_bindgen(getter, js_name = stepLoadFactors)]
+    pub fn step_load_factors(&self) -> Float64Array {
+        self.step_load_factors.clone()
+    }
+
+    /// **每个成功增量步的位移**（`Float64Array`，长度 = `steps` × 总自由度）。
+    ///
+    /// 按步行主序扁平化：第 `i` 步是 `[i*ndof .. (i+1)*ndof]`，行宽与
+    /// [`Self::displacements`] 相同。界面可据此逐荷载步显示变形；
+    /// 失败/折半的试探步不在其中。
+    #[wasm_bindgen(getter, js_name = stepDisplacements)]
+    pub fn step_displacements(&self) -> Float64Array {
+        self.step_displacements.clone()
     }
 
     /// Newton 迭代总次数。

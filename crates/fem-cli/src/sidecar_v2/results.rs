@@ -686,10 +686,18 @@ fn solve_nonlinear_entry(
         residual_flat.extend_from_slice(step);
         residual_offsets.push(residual_flat.len() as u32);
     }
+    let mut step_load_factors: Vec<f64> = Vec::with_capacity(r.step_history.len());
+    let mut step_displacements: Vec<f64> = Vec::new();
+    for step in &r.step_history {
+        step_load_factors.push(step.load_factor);
+        step_displacements.extend_from_slice(&step.displacements);
+    }
     out.u32(
         "stepIterations",
         r.step_iterations.iter().map(|&n| n as u32).collect(),
     )
+    .f64("stepLoadFactors", step_load_factors)
+    .f64("stepDisplacements", step_displacements)
     .f64("residualHistory", residual_flat)
     .u32("residualOffsets", residual_offsets)
     .u32(
