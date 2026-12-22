@@ -1834,6 +1834,40 @@ fn pack_modal_forces_layout_and_omissions() {
     assert!((packed.mode_reactions[0] - (-k * phi)).abs() < 1e-6 * k * phi.abs().max(1.0));
 }
 
+/// F-17：逐模端力整表省略时偏移数组必须为空（不是 `[0]`），且 `numModes`
+/// 仍要如实给出本次模态阶数。
+#[test]
+fn pack_modal_forces_omitted_table_has_empty_offsets_and_num_modes() {
+    use fem_core::modal::{ModalForceOmission, ModalForces};
+
+    let forces = ModalForces {
+        num_modes: 3,
+        element_forces: None,
+        reactions: Some(vec![vec![0.0; 2]; 3]),
+        reaction_dofs: vec![0],
+        omitted_reaction_dofs: Vec::new(),
+        omitted: vec![ModalForceOmission {
+            quantity: "mode-element-forces",
+            reason: "over cap".into(),
+        }],
+    };
+    let packed = crate::results::pack_modal_forces(&forces);
+    assert_eq!(packed.num_modes, 3);
+    assert!(!packed.element_forces_available);
+    assert!(
+        packed.element_force_offsets.is_empty(),
+        "整表省略时 elementForceOffsets 必须为空，不能是 [0]"
+    );
+    assert!(
+        packed.mode_element_force_offsets.is_empty(),
+        "整表省略时 modeElementForceOffsets 必须为空，不能是 [0]"
+    );
+    assert!(packed.element_ids.is_empty());
+    assert!(packed.mode_element_forces.is_empty());
+    assert!(packed.reactions_available);
+    assert_eq!(packed.mode_reactions.len(), 6);
+}
+
 /// **wasm32 侧逐模端力 / 反力 API 冒烟**：
 /// `solveModalWithForces` 的 getter 布局、`solveModal` 默认不包含逐模力、
 /// 以及 `omitted` 显式说明。
@@ -1853,6 +1887,7 @@ fn modal_with_forces_wasm_api_exposes_per_mode_tables() {
     let phi = js_sys::Float64Array::from(modes.get(0)).to_vec();
     let mf = r.mode_forces();
     assert!(mf.included());
+    assert_eq!(mf.num_modes(), 1, "numModes 必须等于本次模态阶数");
     assert!(mf.element_forces_available());
     assert!(mf.reactions_available());
     assert_eq!(mf.element_ids().to_vec(), vec![1]);
@@ -1891,6 +1926,7 @@ fn modal_with_forces_wasm_api_exposes_per_mode_tables() {
     let plain = model.solve_modal_js(1).unwrap();
     let pmf = plain.mode_forces();
     assert!(!pmf.included());
+    assert_eq!(pmf.num_modes(), 0, "未请求逐模力时 numModes 为 0");
     assert!(!pmf.element_forces_available());
     assert!(pmf.mode_element_forces().to_vec().is_empty());
     assert_eq!(plain.frequencies().to_vec().len(), 1);

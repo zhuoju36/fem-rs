@@ -989,6 +989,16 @@ fn nonlinear_and_arclength_entries_report_diagnostics_and_paths() {
     assert_eq!(open["meta"]["instabilityDetected"], false);
     let step_iters = read_u32(&mut session, &open, "stepIterations");
     assert!(step_iters.len() >= 2);
+    // F-17：`stepDisplacements` 按步行主序扁平，列描述必须带 [steps, nDofs]。
+    assert_eq!(
+        column_shape(&open, "stepDisplacements"),
+        Some(vec![2, 12]),
+        "stepDisplacements 应声明 shape=[steps, nDofs]"
+    );
+    assert_eq!(
+        read_f64(&mut session, &open, "stepDisplacements").len(),
+        2 * 12
+    );
     let residual = read_f64(&mut session, &open, "residualHistory");
     let residual_off = read_u32(&mut session, &open, "residualOffsets");
     assert_eq!(residual_off.len(), step_iters.len() + 1);
@@ -1332,6 +1342,42 @@ fn all_22_bio_element_ops_and_kernel_extras_are_buildable() {
     assert_eq!(open["type"], "result.open", "{open}");
     assert_eq!(open["meta"]["elementTypes"], json!(["frame2d", "truss"]));
     assert_eq!(open["meta"]["elementBases"], json!(["local", "global"]));
+}
+
+/// ADR-0076 F-06：非零长 Link 的端力是 SAP2000 局部 `(u, v, w)`，sidecar 的
+/// `elementBases` 必须标 `local`（不能沿用旧的 `global`）。
+#[test]
+fn link_end_forces_use_sap2000_local_basis() {
+    let ops = vec![
+        json!({"op":"addNode","args":{"id":1,"x":0.0,"y":0.0,"z":0.0}}),
+        // 斜向 Link：u 轴 = (0.6, 0.8, 0)，v 轴 = (0, 0, 1)，w 轴 = (0.8, -0.6, 0)
+        json!({"op":"addNode","args":{"id":2,"x":3.0,"y":4.0,"z":0.0}}),
+        json!({"op":"addLink","args":{"id":1,"n1":1,"n2":2,"k1":1e6,"k2":0.0,"k3":0.0,"k4":0.0,"k5":0.0,"k6":0.0}}),
+        json!({"op":"fixNode","args":{"node":1,"comps":[0,1,2,3,4,5]}}),
+        // 只留 node2 的全局 X 平动自由，其余方向约束（link 只有 k1，避免奇异）
+        json!({"op":"fixNode","args":{"node":2,"comps":[1,2,3,4,5]}}),
+        json!({"op":"addLoad","args":{"node":2,"comp":0,"value":1000.0}}),
+    ];
+    let (mut session, model_id, _) = build_model(6, None, "model", ops);
+    let open = solve(&mut session, &model_id, "linear", None);
+    assert_eq!(open["type"], "result.open", "{open}");
+    assert_eq!(open["meta"]["elementTypes"], json!(["link"]));
+    assert_eq!(
+        open["meta"]["elementBases"],
+        json!(["local"]),
+        "Link::local_end_forces 是 SAP2000 局部 (u,v,w)"
+    );
+    let forces = read_f64(&mut session, &open, "elementForces");
+    assert_eq!(forces.len(), 12);
+    // 只有局部 u 有刚度（k1）；node2 其余方向被约束，因此全局 X 荷载 1000 在
+    // 局部 u 上的端力幅值 = 1000 / u_x = 1000 / 0.6（平衡要求 f_u·0.6 = 1000）。
+    // 若按全局分量误读，i 端会读成 (-1000, -1333.33, 0)；SAP2000 局部则是
+    // (-1666.67, 0, 0)，v 分量必须是 0。
+    let fu = 1000.0 / 0.6;
+    assert!(close(forces[0], -fu, 1e-9), "{forces:?}");
+    assert!(close(forces[6], fu, 1e-9), "{forces:?}");
+    assert!(close(forces[1], 0.0, 1e-12), "{forces:?}");
+    assert!(close(forces[2], 0.0, 1e-12), "{forces:?}");
 }
 
 // ===========================================================================

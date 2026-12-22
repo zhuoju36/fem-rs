@@ -180,8 +180,9 @@ v2 是**破坏性协议**：`hello.protocolVersion` 必须等于 `2`，否则回
     `elementBases` 与静力同口径；`modeReactions`（`[mode][nDofs]` 展平）。
     `meta.modeForces = {included, numModes, elementForcesAvailable,
     reactionsAvailable, reactionDofs, omittedReactionDofs, omitted:[{quantity,reason}]}`。
-  - 逐模端力是线性化增量 `K_t(u_ref)·φ_j`（局部坐标，frame2d/frame3d；
-    桁架 / 共旋 / 壳 / 实体为全局节点分量），按 `q_j = Γ_j·S_a(T_j)/ω_j²`
+  - 逐模端力是线性化增量 `K_t(u_ref)·φ_j`（局部坐标，frame2d/frame3d；Link 为
+    SAP2000 局部 `(u,v,w)`，与静力端力同口径；桁架 / 共旋 / 壳 / 实体为全局节点分量），
+    按 `q_j = Γ_j·S_a(T_j)/ω_j²`
     缩放后再由上层组合。壳 / 实体**应力**、von Mises、弹簧支座反力不在本轮
     范围内，在 `omitted` 中显式列出（不补零）。弹簧支座反力有效自由度只含
     显式约束（`reactionDofs`），弹簧自由度列入 `omittedReactionDofs`；
@@ -197,7 +198,9 @@ v2 是**破坏性协议**：`hello.protocolVersion` 必须等于 `2`，否则回
   `negativePivots`、`ndf`，以及可选的 `criticalFactorEstimate`、`warning`
   （内核导出时才有；比 wasm 多这两个诊断）。
 - `nonlinear`：`displacements`、`reactions`、`springForces`、端力三件套、
-  `stepIterations`、`residualHistory`、`residualOffsets`、`negativePivots`；
+  `stepIterations`、`stepLoadFactors`、`stepDisplacements`（按步行主序扁平，
+  行宽 `model.nDofs`，列描述带 `shape:[steps, nDofs]`，ADR-0076 F-17）、
+  `residualHistory`、`residualOffsets`、`negativePivots`；
   `meta`：`iterations`、`steps`（内核实际步数）、`loadFactor`、`converged`、
   `instabilityDetected`、`snapThroughSuspected`、`ndf`，可选 `warning`。
 - `arc-length`：`loadFactors`、`displacements`（点行主序扁平，行宽
@@ -219,9 +222,15 @@ v2 是**破坏性协议**：`hello.protocolVersion` 必须等于 `2`，否则回
   `elementTypes`/`elementBases`（同时以 `elementForceTypes`/`elementForceBases`
   给出，对齐 `FemrsStagedResult` 字段名）。
 - **端力口径**：`elementTypes` / `elementBases` 与 `elementIds` 一一对应；
-  `frame3d` / `frame2d` / `frame3d-plastic` 是 `"local"`，其余（壳、板/膜、
-  共旋单元、桁架、索、实体、Link）是 `"global"`。Bio 侧可直接用这两列构建
+  `frame3d` / `frame2d` / `frame3d-plastic` 是 `"local"`；**`Link` 也是
+  `"local"`**（`Link::local_end_forces` 按 SAP2000 局部 `(u, v, w)` 体系给出；
+  两结点重合且 `beta = 0` 时该局部系与全局系重合，数值不变）。其余（壳、板/膜、
+  共旋单元、桁架、索、实体）是 `"global"`。Bio 侧可直接用这两列构建
   `ElementLocalEndForces.bases/types`，无需再从 IR 反查。
+- **端部位移口径与端力不同**：`linear` 的 `elementEndDisplacements` 中 `Link` 走
+  `Element::end_displacements` 默认实现，是**全局节点分量**（标 `"global"`）；
+  只有 `frame3d` / `frame2d` 是局部端面位移（标 `"local"`）。不要直接把端力的
+  `elementBases` 套到端位移上。
 - 端部位移只对 `linear` 导出（`pdelta` / 非线性内核结果没有该字段）。
 
 ### 4.2 模型 op

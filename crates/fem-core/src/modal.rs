@@ -249,23 +249,68 @@ pub(crate) fn jacobi_eigen(a: &mut [f64], n: usize) -> (Vec<f64>, Vec<f64>) {
     (w, vecs)
 }
 
+/// solve_modal 与逐模力恢复共用的**全部**能力守卫（ADR-0076 F-05/F-17）。
+///
+/// 逐模端力 / 反力恢复是模态分析的派生产物：凡是模态本身不支持的模型（不
+/// 支持的单元、结点局部轴、MPC），恢复入口也必须拒绝，不能在那里"算出来"
+/// 一个模态分析永远不会给出的结果。集中质量在自动局部基下非各向同性的校验
+/// 由 [`crate::analysis::assemble_for_modal_with_reference`] 承担（恢复入口
+/// 不重新装配，故不需要重复）。
+fn ensure_modal_supported(model: &Model, analysis: &str) -> Result<()> {
+    // P5.2：几何非线性实体（hex8_tl）不接入模态 —— 集中质量按初始体积给出，
+    // 没有 TL 一致质量/TL 刚度线性化的语义，预应力模态也未实现。线性
+    // hex8/tet4 的模态（P5.1）不受影响。
+    model.ensure_no_geometric_solid(analysis)?;
+    model.ensure_no_tension_membrane(analysis)?;
+    // P5.2b：材料非线性实体（hex8_j2）不接入模态 —— 它需要 Newton 迭代与
+    // 每步 commit/rollback 的塑性状态机，模态没有"当前切线/塑性状态"语义。
+    model.ensure_no_material_solid(analysis)?;
+    // P4.2：**共旋**板/膜（plate4_corotational / membrane4_corotational）只接入
+    // 几何非线性（非线性静力 / 弧长），模态从未实现（没有预应力/切线刚度语义）。
+    // 线性 plate4/membrane4 的模态不受影响。
+    model.ensure_no_corotational_plate_or_membrane(analysis)?;
+    // 结点局部轴与 MPC：模态的 K/M 按全局振型建立、质量是集中对角阵，
+    // 两者都接不住（与 `assemble_for_modal_with_reference` 同一 fail-closed 口径）。
+    crate::analysis::ensure_no_node_axes(model)?;
+    crate::mpc::ensure_no_mpc(model)?;
+    Ok(())
+}
+
 /// 模态分析（子空间迭代）。
 ///
 /// 质量来自：单元自重（材料密度）+ `Model::add_nodal_mass` 指定的节点集中质量。
 pub fn solve_modal(model: &Model, opts: &ModalOptions) -> Result<ModalResult> {
+    Ok(solve_modal_inner(model, opts)?.0)
+}
+
+/// 模态分析 + 逐模态端力 / 支座反力恢复（ADR-0075 决策 3、ADR-0076 F-05）。
+///
+/// 与 [`solve_modal`] 使用**同一次** `catenary_reference(model)`：先在同一悬链线
+/// 预加载参考构形上求模态，再用同一份参考位移恢复逐模力。这样
+/// `CatenaryCable + 塑性单元` 混合模型不会因"重新求一次预加载参考"而二次提交
+/// 塑性状态（[`recover_modal_forces`] 独立调用时仍会自行求参考构形，供事后查询）。
+pub fn solve_modal_with_forces(
+    model: &Model,
+    opts: &ModalOptions,
+) -> Result<(ModalResult, ModalForces)> {
+    let (result, reference) = solve_modal_inner(model, opts)?;
+    let forces = recover_modal_forces_with_reference(
+        model,
+        &result.modes,
+        &result.auto_local_axes,
+        reference.as_deref(),
+        MODAL_FORCE_MAX_SCALARS,
+    )?;
+    Ok((result, forces))
+}
+
+/// [`solve_modal`] 的共同实现，同时回传本次模态分析所用的悬链线参考位移。
+fn solve_modal_inner(
+    model: &Model,
+    opts: &ModalOptions,
+) -> Result<(ModalResult, Option<Vec<f64>>)> {
     let t0 = Instant::now();
-    // P5.2：几何非线性实体（hex8_tl）不接入模态 —— 集中质量按初始体积给出，
-    // 没有 TL 一致质量/TL 刚度线性化的语义，预应力模态也未实现。线性
-    // hex8/tet4 的模态（P5.1）不受影响。
-    model.ensure_no_geometric_solid("模态分析")?;
-    model.ensure_no_tension_membrane("模态分析")?;
-    // P5.2b：材料非线性实体（hex8_j2）不接入模态 —— 它需要 Newton 迭代与
-    // 每步 commit/rollback 的塑性状态机，模态没有"当前切线/塑性状态"语义。
-    model.ensure_no_material_solid("模态分析")?;
-    // P4.2：**共旋**板/膜（plate4_corotational / membrane4_corotational）只接入
-    // 几何非线性（非线性静力 / 弧长），模态从未实现（没有预应力/切线刚度语义）。
-    // 线性 plate4/membrane4 的模态不受影响。
-    model.ensure_no_corotational_plate_or_membrane("模态分析")?;
+    ensure_modal_supported(model, "模态分析")?;
     // 悬链线：先求预加载参考平衡，再在参考构形的切线刚度上做模态
     // （参考平衡只含悬链线单元自身荷载；比例 / 恒定 / 温度 / 初应变均已计入）。
     let catenary_ref = crate::analysis::catenary_reference(model)?;
@@ -424,17 +469,20 @@ pub fn solve_modal(model: &Model, opts: &ModalOptions) -> Result<ModalResult> {
         None
     };
 
-    Ok(ModalResult {
-        eigenvalues: lambda,
-        frequencies,
-        modes,
-        iterations,
-        converged,
-        participation,
-        total_ms: t0.elapsed().as_secs_f64() * 1e3,
-        auto_constrained: asm.auto_constrained.clone(),
-        auto_local_axes: asm.auto_local_axes.clone(),
-    })
+    Ok((
+        ModalResult {
+            eigenvalues: lambda,
+            frequencies,
+            modes,
+            iterations,
+            converged,
+            participation,
+            total_ms: t0.elapsed().as_secs_f64() * 1e3,
+            auto_constrained: asm.auto_constrained.clone(),
+            auto_local_axes: asm.auto_local_axes.clone(),
+        },
+        catenary_ref,
+    ))
 }
 
 /// 由质量归一化振型（自由自由度向量）计算参与系数与有效模态质量。
@@ -665,9 +713,15 @@ pub struct ModalForces {
 /// `model.n_dofs()`）。本函数会按模态分析同一套参考构形重新求悬链线预加载参考
 /// （模型含悬链线单元时），因此也适用于事后单独查询。
 ///
+/// 与 [`solve_modal`] 执行**同一套**能力守卫（不支持的单元、结点局部轴、MPC）；
+/// 并且校验振型与悬链线参考位移的分量均为有限值（ADR-0076 F-17）。若调用方同时
+/// 需要模态结果，优先用 [`solve_modal_with_forces`] 以复用同一次悬链线预加载
+/// 参考构形（ADR-0076 F-05）。
+///
 /// 不修改模型、不依赖上一次静力分析的单元状态（会清理框架单元残留的自重一致
 /// 荷载状态）。逐模结果可分别取用，供 TS 侧按 SRSS / CQC / ABS 组合。
 pub fn recover_modal_forces(model: &Model, modal: &ModalResult) -> Result<ModalForces> {
+    ensure_modal_supported(model, "模态端力恢复")?;
     let reference = crate::analysis::catenary_reference(model)?;
     recover_modal_forces_with_reference(
         model,
@@ -679,14 +733,18 @@ pub fn recover_modal_forces(model: &Model, modal: &ModalResult) -> Result<ModalF
 }
 
 /// [`recover_modal_forces`] 的实现（显式传入悬链线参考位移与体积上限，便于
-/// `solve_modal` 复用同一份参考构形，也便于单元测试覆盖上限路径）。
-fn recover_modal_forces_with_reference(
+/// `solve_modal_with_forces` 复用同一份参考构形，也便于单元测试覆盖上限路径）。
+///
+/// 本函数同样是公开入口：旧调用方可以自行求模态并传入参考位移；它仍然强制执行
+/// 全套能力守卫与有限性校验（ADR-0076 F-17），不会因为"显式传了参考位移"而绕过。
+pub fn recover_modal_forces_with_reference(
     model: &Model,
     modes: &[Vec<f64>],
     auto_local_axes: &[crate::analysis::AutoLocalAxis],
     reference_u: Option<&[f64]>,
     max_scalars: usize,
 ) -> Result<ModalForces> {
+    ensure_modal_supported(model, "模态端力恢复")?;
     let n = model.n_dofs();
     let num_modes = modes.len();
     for (j, mode) in modes.iter().enumerate() {
@@ -696,12 +754,22 @@ fn recover_modal_forces_with_reference(
                 mode.len()
             )));
         }
+        if let Some((i, &v)) = mode.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+            return Err(FemError::Invalid(format!(
+                "第 {j} 阶振型第 {i} 个分量不是有限值（{v}）：无法恢复逐模端力"
+            )));
+        }
     }
     if let Some(u_ref) = reference_u {
         if u_ref.len() != n {
             return Err(FemError::Dimension(format!(
                 "悬链线参考位移长度 {} 与模型自由度数 {n} 不符",
                 u_ref.len()
+            )));
+        }
+        if let Some((i, &v)) = u_ref.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+            return Err(FemError::Invalid(format!(
+                "悬链线参考位移第 {i} 个分量不是有限值（{v}）：无法恢复逐模端力"
             )));
         }
     }

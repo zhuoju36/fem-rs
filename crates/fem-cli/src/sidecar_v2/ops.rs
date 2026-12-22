@@ -1583,7 +1583,11 @@ pub fn apply_model_op(m: &mut ModelState, op: &str, args: &Value) -> Result<(), 
             let el = Link::new(a.id, a.n1, a.n2, [a.k1, a.k2, a.k3, a.k4, a.k5, a.k6]);
             el.validate()
                 .map_err(|e| OpError::invalid_model(format!("addLink({}): {e}", a.id)))?;
-            m.add_element(Box::new(el), "link", "global", "addLink")?;
+            // ADR-0076 F-06：`Link::local_end_forces` 在非零长（或 beta ≠ 0）时
+            // 把端力旋到 SAP2000 局部 `(u, v, w)` 体系；零长且 beta = 0 时该局部
+            // 系就是全局系、数值相同。统一标 `local` 才与内核输出口径一致
+            // （标 `global` 会让消费方把局部分量当全局分量读）。
+            m.add_element(Box::new(el), "link", "local", "addLink")?;
         }
         "setFrameLoad" => {
             let a: SetFrameLoadArgs = parse_args(op, args)?;

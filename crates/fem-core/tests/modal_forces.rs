@@ -11,10 +11,18 @@ mod common;
 
 use common::assert_rel;
 use fem_core::analysis::recover_element_forces;
+use fem_core::element::catenary::CatenaryCable;
 use fem_core::element::frame2d::Frame2D;
+use fem_core::element::hex8_j2::Hex8J2;
+use fem_core::element::hex8_tl::Hex8TL;
+use fem_core::element::plate_membrane_corotational::Plate4Corotational;
 use fem_core::element::shell3::Shell3;
+use fem_core::element::tension_membrane::TensionMembrane4;
 use fem_core::element::truss::Truss;
-use fem_core::modal::{recover_modal_forces, solve_modal, ModalForces, ModalOptions};
+use fem_core::modal::{
+    recover_modal_forces, recover_modal_forces_with_reference, solve_modal,
+    solve_modal_with_forces, ModalForces, ModalOptions, ModalResult,
+};
 use fem_core::model::Model;
 
 fn has_omission(forces: &ModalForces, quantity: &str) -> bool {
@@ -227,4 +235,226 @@ fn shell_element_forces_recovered_and_stresses_explicitly_omitted() {
     assert!(has_omission(&forces, "element-stresses"));
     assert!(has_omission(&forces, "von-mises"));
     assert_eq!(forces.reaction_dofs.len(), 12);
+}
+
+fn empty_modal_result() -> ModalResult {
+    ModalResult {
+        eigenvalues: Vec::new(),
+        frequencies: Vec::new(),
+        modes: Vec::new(),
+        iterations: 0,
+        converged: true,
+        participation: None,
+        total_ms: 0.0,
+        auto_constrained: Vec::new(),
+        auto_local_axes: Vec::new(),
+    }
+}
+
+/// F-05：`solve_modal_with_forces` 应是 `solve_modal` 的超集，逐模力与独立
+/// `recover_modal_forces` 的结果一致（同一模型、同一参考构形）。
+#[test]
+fn solve_modal_with_forces_matches_solve_then_recover() {
+    let (e, a, l, m) = (200e9, 0.01, 5.0, 1000.0);
+    let mut model = Model::new(1);
+    model.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    model.add_node(2, [l, 0.0, 0.0]).unwrap();
+    model
+        .add_element(Box::new(Truss::new(1, [1, 2], e, a, 1)))
+        .unwrap();
+    model.fix(1, &[0]).unwrap();
+    model.add_nodal_mass(2, 0, m).unwrap();
+
+    let opts = ModalOptions {
+        num_modes: 1,
+        ..Default::default()
+    };
+    let (modal, forces) = solve_modal_with_forces(&model, &opts).unwrap();
+    let reference = recover_modal_forces(&model, &modal).unwrap();
+    assert_eq!(forces.num_modes, reference.num_modes);
+    assert_eq!(forces.reaction_dofs, reference.reaction_dofs);
+    assert_eq!(forces.omitted.len(), reference.omitted.len());
+    let got = forces.element_forces.as_ref().expect("端力表应可用");
+    let expect = reference.element_forces.as_ref().expect("端力表应可用");
+    assert_eq!(got.len(), expect.len());
+    for (a, b) in got.iter().zip(expect.iter()) {
+        assert_eq!(a.len(), b.len());
+        for (fa, fb) in a.iter().zip(b.iter()) {
+            assert_eq!(fa.element_id, fb.element_id);
+            assert_eq!(fa.local.len(), fb.local.len());
+            for (va, vb) in fa.local.iter().zip(fb.local.iter()) {
+                assert_eq!(va, vb, "同一参考构形下两条路径的逐模端力应一致");
+            }
+        }
+    }
+}
+
+/// F-17：恢复入口必须复用 `solve_modal` 的全部 6 项能力守卫。
+#[test]
+fn modal_force_recovery_rejects_every_unsupported_modal_feature() {
+    fn assert_rejected(label: &str, model: &Model) {
+        let err = recover_modal_forces(model, &empty_modal_result())
+            .expect_err(&format!("{label}: 恢复入口必须拒绝该模型"));
+        assert_eq!(
+            err.code(),
+            "NOT_IMPLEMENTED",
+            "{label}: 应报 NOT_IMPLEMENTED，实际 {err:?}"
+        );
+    }
+
+    // 1) hex8_tl（几何非线性实体）
+    let mut m = Model::new(3);
+    m.elements.push(Box::new(Hex8TL::new(
+        1,
+        [1, 2, 3, 4, 5, 6, 7, 8],
+        200e9,
+        0.3,
+    )));
+    assert_rejected("hex8_tl", &m);
+
+    // 2) 张拉膜
+    let mut m = Model::new(3);
+    m.elements.push(Box::new(TensionMembrane4::new(
+        1,
+        [1, 2, 3, 4],
+        200e9,
+        0.3,
+        0.01,
+    )));
+    assert_rejected("tension_membrane4", &m);
+
+    // 3) hex8_j2（材料非线性实体）
+    let mut m = Model::new(3);
+    m.elements.push(Box::new(Hex8J2::new(
+        1,
+        [1, 2, 3, 4, 5, 6, 7, 8],
+        200e9,
+        0.3,
+        235e6,
+        2e9,
+    )));
+    assert_rejected("hex8_j2", &m);
+
+    // 4) 共旋纯板
+    let mut m = Model::new(6);
+    m.elements.push(Box::new(Plate4Corotational::new(
+        1,
+        [1, 2, 3, 4],
+        200e9,
+        0.3,
+        0.1,
+    )));
+    assert_rejected("plate4_corotational", &m);
+
+    // 5) 结点局部坐标轴
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let mut m = Model::new(3);
+    m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    m.add_node(2, [5.0, 0.0, 0.0]).unwrap();
+    m.add_element(Box::new(Truss::new(1, [1, 2], 200e9, 0.01, 3)))
+        .unwrap();
+    m.fix(1, &[0, 1, 2]).unwrap();
+    m.set_node_axes(2, [[s, s, 0.0], [-s, s, 0.0], [0.0, 0.0, 1.0]])
+        .unwrap();
+    assert_rejected("node_axes", &m);
+
+    // 6) MPC（刚性连接）
+    let mut m = Model::new(6);
+    m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    m.add_node(2, [0.0, 0.0, 0.0]).unwrap();
+    m.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+    m.add_rigid_link(1, 2).unwrap();
+    assert_rejected("mpc", &m);
+}
+
+/// F-17：振型与悬链线参考位移的非有限值必须被拒绝，不能把 NaN 传进恢复。
+#[test]
+fn modal_force_recovery_rejects_non_finite_modes_and_reference() {
+    let (e, a, l, m) = (200e9, 0.01, 5.0, 1000.0);
+    let mut model = Model::new(1);
+    model.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    model.add_node(2, [l, 0.0, 0.0]).unwrap();
+    model
+        .add_element(Box::new(Truss::new(1, [1, 2], e, a, 1)))
+        .unwrap();
+    model.fix(1, &[0]).unwrap();
+    model.add_nodal_mass(2, 0, m).unwrap();
+    let modal = solve_modal(
+        &model,
+        &ModalOptions {
+            num_modes: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut bad_modes = modal.modes.clone();
+    bad_modes[0][1] = f64::NAN;
+    let err = recover_modal_forces_with_reference(
+        &model,
+        &bad_modes,
+        &modal.auto_local_axes,
+        None,
+        fem_core::modal::MODAL_FORCE_MAX_SCALARS,
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), "INVALID_MODEL", "{err:?}");
+
+    let n = model.n_dofs();
+    let mut bad_reference = vec![0.0; n];
+    bad_reference[1] = f64::INFINITY;
+    let err = recover_modal_forces_with_reference(
+        &model,
+        &modal.modes,
+        &modal.auto_local_axes,
+        Some(&bad_reference),
+        fem_core::modal::MODAL_FORCE_MAX_SCALARS,
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), "INVALID_MODEL", "{err:?}");
+}
+
+/// F-05：带悬链线预加载的模型走 `solve_modal_with_forces`（只求一次参考构形）
+/// 与"先求模态再独立恢复"的结果应一致，且逐模端力有限。
+#[test]
+fn solve_modal_with_forces_handles_catenary_preload() {
+    let (e, a, rho) = (2.0e11, 1.0e-3, 7850.0);
+    let mut model = Model::new(2);
+    for (id, x) in [(1u32, 0.0), (2, 10.0), (3, 20.0)] {
+        model.add_node(id, [x, 0.0, 0.0]).unwrap();
+    }
+    for c in 0..2 {
+        model.set_constraint(1, c, 0.0).unwrap();
+        model.set_constraint(3, c, 0.0).unwrap();
+    }
+    for (id, n1, n2) in [(1u32, 1u32, 2u32), (2, 2, 3)] {
+        let el = CatenaryCable::new(id, [n1, n2], e, a, 10.5, 2)
+            .with_density(rho)
+            .with_distributed_load([0.0, -600.0, 0.0]);
+        model.add_element(Box::new(el)).unwrap();
+    }
+    let opts = ModalOptions {
+        num_modes: 2,
+        ..Default::default()
+    };
+    let (modal, forces) = solve_modal_with_forces(&model, &opts).unwrap();
+    assert!(modal.converged);
+    let standalone = recover_modal_forces(&model, &modal).unwrap();
+    let got = forces.element_forces.as_ref().expect("端力表应可用");
+    let expect = standalone.element_forces.as_ref().expect("端力表应可用");
+    assert_eq!(got.len(), expect.len());
+    for (table_a, table_b) in got.iter().zip(expect.iter()) {
+        for (fa, fb) in table_a.iter().zip(table_b.iter()) {
+            assert_eq!(fa.element_id, fb.element_id);
+            assert_eq!(fa.local.len(), fb.local.len());
+            for (va, vb) in fa.local.iter().zip(fb.local.iter()) {
+                assert!(va.is_finite(), "逐模端力必须有限：{va}");
+                let scale = vb.abs().max(1.0);
+                assert!(
+                    (va - vb).abs() <= 1e-9 * scale,
+                    "同一次参考构形下两条路径应一致：{va} vs {vb}"
+                );
+            }
+        }
+    }
 }

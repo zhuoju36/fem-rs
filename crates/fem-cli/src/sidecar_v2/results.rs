@@ -17,7 +17,7 @@ use fem_core::analysis::{
 };
 use fem_core::arclength::{solve_arc_length, ArcLengthOptions};
 use fem_core::buckling::{solve_buckling, BucklingOptions};
-use fem_core::modal::{solve_modal, ModalOptions};
+use fem_core::modal::{solve_modal, solve_modal_with_forces, ModalOptions};
 use fem_core::nonlinear::{solve_static_nonlinear, NonlinearOptions};
 use fem_core::pdelta::{solve_p_delta, PDeltaOptions};
 use fem_core::staged::{solve_staged_nonlinear, StagedNonlinearOptions, StagedNonlinearStage};
@@ -630,11 +630,13 @@ fn solve_modal_entry(
     if let Some(t) = opts.tol {
         mo.tol = t;
     }
-    let r = solve_modal(&state.model, &mo).map_err(kernel_error)?;
-    let mode_forces = if opts.include_mode_forces {
-        Some(fem_core::modal::recover_modal_forces(&state.model, &r).map_err(kernel_error)?)
+    let (r, mode_forces) = if opts.include_mode_forces {
+        // F-05：与模态分析共用同一次悬链线预加载参考构形，避免二次预加载污染
+        // `CatenaryCable + 塑性单元` 模型的塑性状态。
+        let (r, forces) = solve_modal_with_forces(&state.model, &mo).map_err(kernel_error)?;
+        (r, Some(forces))
     } else {
-        None
+        (solve_modal(&state.model, &mo).map_err(kernel_error)?, None)
     };
     let (modes, mode_len) = flat_modes(&r.modes);
     let num_modes = r.modes.len();
@@ -810,6 +812,11 @@ fn solve_nonlinear_entry(
     if let Some(w) = &r.warning {
         out.meta("warning", json!(w));
     }
+    // NOTE: `stepDisplacements` 按步行主序扁平，行宽 nDofs（ADR-0076 F-17）。
+    out.shape(
+        "stepDisplacements",
+        vec![r.step_history.len(), state.model.n_dofs()],
+    );
     Ok(out)
 }
 

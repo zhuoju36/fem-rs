@@ -192,6 +192,14 @@ jobs:
               --prerelease
           fi
           gh release upload native-latest artifacts/* --clobber
+          # ADR-0076 F-17：macOS x64 原生构建已退役；滚动发布只上传当前矩阵，
+          # 必须显式删除 native-latest 上遗留的旧 darwin-x64 资产（含校验和），
+          # 否则客户端仍会下载到过期的 x64 二进制。
+          for retired in \
+            femrs-native-darwin-x64.tar.gz \
+            femrs-native-darwin-x64.tar.gz.sha256; do
+            gh release delete-asset native-latest "$retired" --yes 2>/dev/null || true
+          done
           gh release edit native-latest \
             --target "${{ github.sha }}" \
             --notes "Automated prebuilt native binaries (Win/macOS arm64/Linux) from \`${{ github.sha }}\`."

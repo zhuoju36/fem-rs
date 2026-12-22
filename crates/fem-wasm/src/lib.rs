@@ -19,7 +19,9 @@ use fem_core::element::shell4::Shell4;
 use fem_core::element::truss::Truss;
 use fem_core::element::truss_plastic::TrussPlastic;
 use fem_core::material::{BimodularElastic1D, Orthotropic2D, Orthotropic3D, PlaneKind};
-use fem_core::modal::{solve_modal, ModalForces, ModalOptions, ModalResult};
+use fem_core::modal::{
+    solve_modal, solve_modal_with_forces, ModalForces, ModalOptions, ModalResult,
+};
 use fem_core::model::Model;
 use fem_core::pdelta::{solve_p_delta, PDeltaOptions};
 use fem_core::transient::{
@@ -105,6 +107,7 @@ fn modal_result_to_js(r: &ModalResult, forces: Option<&ModalForces>) -> ModalRes
         reaction_dofs,
         omitted_reaction_dofs,
         included,
+        mode_forces_num_modes,
         element_forces_available,
         reactions_available,
         omitted,
@@ -134,6 +137,7 @@ fn modal_result_to_js(r: &ModalResult, forces: Option<&ModalForces>) -> ModalRes
                 Uint32Array::from(&p.reaction_dofs[..]),
                 Uint32Array::from(&p.omitted_reaction_dofs[..]),
                 p.included,
+                p.num_modes,
                 p.element_forces_available,
                 p.reactions_available,
                 omitted_arr,
@@ -148,6 +152,7 @@ fn modal_result_to_js(r: &ModalResult, forces: Option<&ModalForces>) -> ModalRes
             Uint32Array::new_with_length(0),
             Uint32Array::new_with_length(0),
             false,
+            0,
             false,
             false,
             js_sys::Array::new(),
@@ -187,6 +192,7 @@ fn modal_result_to_js(r: &ModalResult, forces: Option<&ModalForces>) -> ModalRes
         reaction_dofs,
         omitted_reaction_dofs,
         mode_forces_included: included,
+        mode_forces_num_modes,
         mode_element_forces_available: element_forces_available,
         mode_reactions_available: reactions_available,
         mode_force_omitted: omitted,
@@ -3380,8 +3386,9 @@ impl FemModel {
             num_modes: num_modes as usize,
             ..Default::default()
         };
-        let r = solve_modal(&self.inner, &opts).map_err(to_js_error)?;
-        let forces = fem_core::modal::recover_modal_forces(&self.inner, &r).map_err(to_js_error)?;
+        // F-05：与 solve_modal 共用同一次悬链线预加载参考构形，避免二次预加载
+        // 在 `CatenaryCable + 塑性单元` 模型上污染塑性状态。
+        let (r, forces) = solve_modal_with_forces(&self.inner, &opts).map_err(to_js_error)?;
         Ok(modal_result_to_js(&r, Some(&forces)))
     }
 

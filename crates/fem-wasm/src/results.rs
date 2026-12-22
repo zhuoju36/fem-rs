@@ -287,6 +287,8 @@ pub struct ModalResultJs {
     pub(crate) omitted_reaction_dofs: Uint32Array,
     /// 是否请求并包含逐模端力 / 反力。
     pub(crate) mode_forces_included: bool,
+    /// 逐模力对应的模态阶数（= `modes.length`；`solveModal` 无逐模力时为 0）。
+    pub(crate) mode_forces_num_modes: u32,
     /// 逐模端力表是否可用（`false` = 整体省略，原因见 `modeForces.omitted`）。
     pub(crate) mode_element_forces_available: bool,
     /// 逐模反力表是否可用。
@@ -379,6 +381,7 @@ impl ModalResultJs {
     pub fn mode_forces(&self) -> ModalForcesJs {
         ModalForcesJs {
             included: self.mode_forces_included,
+            num_modes: self.mode_forces_num_modes,
             element_forces_available: self.mode_element_forces_available,
             reactions_available: self.mode_reactions_available,
             element_ids: self.element_ids.clone(),
@@ -402,10 +405,14 @@ impl ModalResultJs {
 ///
 /// * `elementIds` / `elementForceOffsets`：与 `solveStatic()` 的端力 CSR 完全同
 ///   一口径（`offset` 长度 = 单元数 + 1，首元素 0），单元顺序 = 模型单元顺序；
+///   整表省略（`elementForcesAvailable = false`）时 `elementIds` /
+///   `elementForceOffsets` / `modeElementForceOffsets` 都是**空数组**（不是 `[0]`）；
 /// * `modeElementForces`：`模态数 × Σ_单元(端力长度)` 展平，第 `j` 阶从
 ///   `modeElementForceOffsets[j]` 开始；阶内第 `i` 个单元从
 ///   `elementForceOffsets[i]` 开始；
 /// * `modeElementForceOffsets`：长度 = 模态数 + 1；
+/// * `numModes`：本次逐模结果对应的模态阶数（= `modes.length`；与 sidecar
+///   `meta.modeForces.numModes` 同语义）；
 /// * `modeReactions`：`模态数 × nDofs` 展平（第 `j` 阶在
 ///   `[j*nDofs, (j+1)*nDofs)`；`nDofs = modes[0].length`）；
 /// * `reactionDofs`：反力有效的自由度（模型显式约束）；`omittedReactionDofs`
@@ -417,7 +424,8 @@ impl ModalResultJs {
 ///
 /// ## 单位 / 符号
 ///
-/// 端力与 `solveStatic().elementForces` 同一坐标基与符号（局部坐标，同
+/// 端力与 `solveStatic().elementForces` 同一坐标基与符号（frame2d/frame3d 局部
+/// 坐标、Link 为 SAP2000 局部 `(u,v,w)`、其余单元为全局节点分量，同
 /// `ElementForces` 约定）；是**线性化模态增量**，按 `q_j = Γ_j·S_a/ω_j²` 缩放后
 /// 才是第 `j` 阶物理响应，再按 SRSS / CQC / ABS 组合。内核不做组合。
 ///
@@ -425,6 +433,8 @@ impl ModalResultJs {
 #[wasm_bindgen]
 pub struct ModalForcesJs {
     pub(crate) included: bool,
+    /// 本次逐模结果对应的模态阶数（= `modes.length`）。
+    pub(crate) num_modes: u32,
     pub(crate) element_forces_available: bool,
     pub(crate) reactions_available: bool,
     pub(crate) element_ids: Uint32Array,
@@ -443,6 +453,15 @@ impl ModalForcesJs {
     #[wasm_bindgen(getter)]
     pub fn included(&self) -> bool {
         self.included
+    }
+
+    /// 本次逐模结果对应的模态阶数（= `modes.length`）。
+    ///
+    /// 与 sidecar v2 `meta.modeForces.numModes` 同一语义，用于上层校验"逐模力
+    /// 与模态同阶"。`included = false` 时为 0。
+    #[wasm_bindgen(getter, js_name = numModes)]
+    pub fn num_modes(&self) -> u32 {
+        self.num_modes
     }
 
     /// 逐模端力表是否可用；`false` 时 `modeElementForces` 为空，原因见 `omitted`。
@@ -509,6 +528,7 @@ impl ModalForcesJs {
 /// 逐模端力 / 反力的原生打包结果（不依赖 `js_sys`，便于 native 测试验证暴露语义）。
 pub(crate) struct PackedModalForces {
     pub(crate) included: bool,
+    pub(crate) num_modes: u32,
     pub(crate) element_forces_available: bool,
     pub(crate) reactions_available: bool,
     pub(crate) element_ids: Vec<u32>,
@@ -527,10 +547,14 @@ pub(crate) struct PackedModalForces {
 /// 这里不碰 JS 类型，因此 native 测试可以直接断言布局。
 pub(crate) fn pack_modal_forces(forces: &fem_core::modal::ModalForces) -> PackedModalForces {
     let mut element_ids = Vec::new();
-    let mut element_force_offsets = vec![0u32];
+    // 整表省略（element_forces == None）时偏移数组必须为空，而不是 `[0]`：
+    // `[0]` 会看起来像"0 个单元的合法 CSR 表"，与 `elementForcesAvailable=false`
+    // 自相矛盾（ADR-0076 F-17）。
+    let mut element_force_offsets = Vec::new();
     let mut mode_element_forces = Vec::new();
-    let mut mode_element_force_offsets = vec![0u32];
+    let mut mode_element_force_offsets = Vec::new();
     if let Some(tables) = &forces.element_forces {
+        element_force_offsets.push(0);
         if let Some(first) = tables.first() {
             for ef in first {
                 element_ids.push(ef.element_id);
@@ -539,6 +563,7 @@ pub(crate) fn pack_modal_forces(forces: &fem_core::modal::ModalForces) -> Packed
                 element_force_offsets.push(next);
             }
         }
+        mode_element_force_offsets.push(0);
         for table in tables {
             for ef in table {
                 mode_element_forces.extend_from_slice(&ef.local);
@@ -554,6 +579,7 @@ pub(crate) fn pack_modal_forces(forces: &fem_core::modal::ModalForces) -> Packed
     }
     PackedModalForces {
         included: true,
+        num_modes: forces.num_modes as u32,
         element_forces_available: forces.element_forces.is_some(),
         reactions_available: forces.reactions.is_some(),
         element_ids,
