@@ -2855,3 +2855,41 @@ fn arc_length_catenary_query_uses_final_lambda_and_staged_supports_advanced_ops(
     assert_eq!(staged_res["type"], "result.open", "{staged_res}");
     assert_eq!(staged_res["meta"]["converged"], json!(true));
 }
+
+/// `setFrameLoad` 的 `"x"` 分量（局部轴向）：单杆悬臂、左端固定，
+/// 线性轴向分布荷载 `q1=0 → q2=300 N/m`，右端位移应与
+/// `u(L) = L²(q1 + 2q2)/(6EA)` 一致。
+#[test]
+fn set_frame_load_axial_component_is_applied() {
+    let l = 4.0f64;
+    let (e, a) = (210e9f64, 0.01f64);
+    let (q1, q2) = (0.0f64, 300.0f64);
+    let frame = json!({
+        "id": 1,
+        "n1": 1,
+        "n2": 2,
+        "e": e,
+        "a": a,
+        "iy": 1e-4,
+        "iz": 2e-4,
+        "j": 1e-4,
+        "nu": 0.3,
+    });
+    let ops = vec![
+        json!({"op":"addNode","args":{"id":1,"x":0.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":2,"x":l,"y":0.0,"z":0.0}}),
+        json!({"op":"addFrame3D","args":frame}),
+        json!({"op":"setFrameLoad","args":{"id":1,"comp":"x","q1":q1,"q2":q2}}),
+        json!({"op":"fixNode","args":{"node":1,"comps":[0,1,2,3,4,5]}}),
+    ];
+    let (mut session, model_id, _) = build_model(6, None, "model", ops);
+    let open = solve(&mut session, &model_id, "linear", None);
+    assert_eq!(open["type"], "result.open", "{open}");
+    let disp = read_f64(&mut session, &open, "displacements");
+    let expected = l * l * (q1 + 2.0 * q2) / (6.0 * e * a);
+    let actual = disp[6];
+    assert!(
+        (actual - expected).abs() <= 1e-10 * expected.abs(),
+        "axial distributed load: actual={actual}, expected={expected}"
+    );
+}

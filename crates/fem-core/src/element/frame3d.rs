@@ -212,15 +212,16 @@
 //!
 //! # 分布荷载的形函数与符号约定
 //!
-//! 单元支持**横向**的线性分布荷载（局部 y / z），两端集度 `q1`（节点 1）、
+//! 单元支持**局部 x / y / z 三个方向**的线性分布荷载，两端集度 `q1`（节点 1）、
 //! `q2`（节点 2）：
 //!
 //! ```text
 //!   q(s) = q1 + (q2 − q1)·s/L,     s ∈ [0, L]（节点 1 → 节点 2）
 //! ```
 //!
-//! * `q1 / q2` 单位 **力/长度**，沿局部 **+y**（[`Frame3D::udl_y`]）或
-//!   **+z**（[`Frame3D::udl_z`]）；向下压局部 +y 梁就传负值；
+//! * `q1 / q2` 单位 **力/长度**，沿局部 **+x**（[`Frame3D::udl_x`]）、
+//!   **+y**（[`Frame3D::udl_y`]）或 **+z**（[`Frame3D::udl_z`]）；
+//!   向下压局部 +y 梁就传负值；
 //! * `q1 == q2 = q` 即**均布**（[`Frame3D::with_udl`]）（三角形取 `q1 = 0`
 //!   或 `q2 = 0`，梯形取两者不等）；
 //! * 局部轴：`x` 由节点 1 指向节点 2，`y` 在全局 x–y 平面内与 `x` 垂直，
@@ -708,6 +709,15 @@ pub struct Frame3D {
     pub g_z_override: Option<f64>,
     /// 两端释放
     pub releases: [Releases3D; 2],
+    /// 局部 x（轴向）方向**分布荷载的两端集度** `(q1, q2)`（力/长度，沿局部 +x）。
+    ///
+    /// `q1` 在节点 1（`s = 0`）、`q2` 在节点 2（`s = L`），中间按
+    /// `q(s) = q1 + (q2 − q1)·s/L` 线性变化。`q1 == q2` 即**均布**轴向荷载。
+    ///
+    /// 几何非线性 / 材料非线性单元（`frame3d-corotational`、`frame3d-plastic`）
+    /// 没有分布荷载入口，适配层仍把它们折算成等效节点荷载；这里是**线性
+    /// `frame3d`** 的真实轴向分布荷载，用于按杆长积分求轴力与变形。
+    pub udl_x: Option<(f64, f64)>,
     /// 局部 y 方向**分布荷载的两端集度** `(q1, q2)`（力/长度，沿局部 +y）。
     ///
     /// `q1` 在节点 1（`s = 0`）、`q2` 在节点 2（`s = L`），中间按
@@ -800,6 +810,7 @@ impl Frame3D {
             g_y_override: None,
             g_z_override: None,
             releases: [Releases3D::fixed(), Releases3D::fixed()],
+            udl_x: None,
             udl_y: None,
             udl_z: None,
             density: 0.0,
@@ -956,6 +967,19 @@ impl Frame3D {
     /// 集度沿局部 **+z**；语义与 [`Self::with_trap_y`] 相同。
     pub fn with_trap_z(mut self, q1: f64, q2: f64) -> Self {
         self.udl_z = Some((q1, q2));
+        self
+    }
+
+    /// 设置局部 x 方向**线性分布荷载**：两端集度 `q1`（节点 1）、`q2`（节点 2）。
+    ///
+    /// 集度沿局部 **+x**（节点 1 → 节点 2），中间按
+    /// `q(s) = q1 + (q2 − q1)·s/L` 线性变化；`q1 == q2` 退化为均布。
+    ///
+    /// 轴向一致节点荷载：`F_i = L(2q1 + q2)/6`、`F_j = L(q1 + 2q2)/6`
+    /// （节点 1 / 2 的局部轴向自由度），不产生端弯矩。`q1 == q2` 时走
+    /// `qL/2` 的均布分支，与旧路径逐位一致。
+    pub fn with_trap_x(mut self, q1: f64, q2: f64) -> Self {
+        self.udl_x = Some((q1, q2));
         self
     }
 
@@ -1498,12 +1522,13 @@ impl Frame3D {
         }
     }
 
-    /// **局部一致节点荷载**（12 分量）：局部轴向均布 `qx` +
+    /// **局部一致节点荷载**（12 分量）：局部轴向线性分布荷载 `qx = (q1, q2)` +
     /// 局部 y / z 向线性分布荷载 `qy = (q1, q2)`、`qz = (q1, q2)`。
     ///
     /// 与经典梁单元的一致节点荷载同口径（Hermite 形函数积分）：
     ///
-    /// * 轴向均布 `qx`：两端各 `qx·L/2`（无端弯矩）；
+    /// * 轴向线性分布 `qx`：`F_i = L(2q1 + q2)/6`、`F_j = L(q1 + 2q2)/6`
+    ///   （无端弯矩）；`q1 == q2` 时仍是两端各 `q·L/2`（走旧表达式，逐位一致）；
     /// * 局部 y 向分布 `qy`：闭式见 [`Self::trapezoid_hermite`]，
     ///   直接对应 `(v1, rz1, v2, rz2)`（`rz = dv/ds`）；
     /// * 局部 z 向分布 `qz`：同一闭式，但 `ry = −dw/ds`，故
@@ -1511,11 +1536,18 @@ impl Frame3D {
     ///
     /// 一致荷载与"半半集中"的差别正在于端弯矩项：少了它，杆件根部/跨中的弯矩
     /// 会按 `~1/n²` 偏小（`n` = 单元数），重力工况的承载力验算偏不安全。
-    fn local_consistent_load(qx: f64, qy: (f64, f64), qz: (f64, f64), l: f64) -> [f64; 12] {
+    fn local_consistent_load(qx: (f64, f64), qy: (f64, f64), qz: (f64, f64), l: f64) -> [f64; 12] {
         let mut f = [0.0; 12];
-        // 轴向：均布轴力只产生两端 qx·L/2
-        f[0] = qx * l / 2.0;
-        f[6] = qx * l / 2.0;
+        // 轴向：线性分布的一致节点力。q1 == q2 时保留旧的 q·L/2 表达式，
+        // 使均布自重/热荷载与改造前逐位一致。
+        if qx.0 == qx.1 {
+            let q = qx.0;
+            f[0] = q * l / 2.0;
+            f[6] = q * l / 2.0;
+        } else {
+            f[0] = l * (2.0 * qx.0 + qx.1) / 6.0;
+            f[6] = l * (qx.0 + 2.0 * qx.1) / 6.0;
+        }
         // 局部 y（绕 z 弯曲）：rz = dv/ds
         let (v1, t1, v2, t2) = Self::trapezoid_hermite(qy.0, qy.1, l);
         f[1] = v1;
@@ -1538,9 +1570,10 @@ impl Frame3D {
     /// （`ε_eff = α·Δt + ε0`）。
     fn local_equivalent_load(&self, l: f64) -> Result<Vec<f64>> {
         // `udl_*` 为 `None` 时对应方向无荷载（取 (0,0) 与原先"不写该分量"等价）
+        let qx = self.udl_x.unwrap_or((0.0, 0.0));
         let qy = self.udl_y.unwrap_or((0.0, 0.0));
         let qz = self.udl_z.unwrap_or((0.0, 0.0));
-        let mut f = Self::local_consistent_load(0.0, qy, qz, l).to_vec();
+        let mut f = Self::local_consistent_load(qx, qy, qz, l).to_vec();
         if self.thermal_active() {
             let th = self.local_thermal_load(l)?;
             for (fi, ti) in f.iter_mut().zip(th.iter()) {
@@ -1569,7 +1602,7 @@ impl Frame3D {
         let qx = -w * t[0][2];
         let qy = -w * t[1][2];
         let qz = -w * t[2][2];
-        Ok(Self::local_consistent_load(qx, (qy, qy), (qz, qz), l).to_vec())
+        Ok(Self::local_consistent_load((qx, qx), (qy, qy), (qz, qz), l).to_vec())
     }
 
     /// 两端刚臂偏移是否全零（⇒ 走改造前的代码路径，逐位一致）。
@@ -2059,12 +2092,13 @@ impl Element for Frame3D {
             )));
         }
         match comp {
+            0 => self.udl_x = Some((q1, q2)),
             1 => self.udl_y = Some((q1, q2)),
             2 => self.udl_z = Some((q1, q2)),
             other => {
                 return Err(FemError::Invalid(format!(
-                    "frame3d {} 的局部分布荷载方向只能是 1（局部 y）或 2（局部 z），\
-                     实际 {other}（0 为轴向，当前不提供线性轴力分布荷载）",
+                    "frame3d {} 的局部分布荷载方向只能是 0（局部 x，轴向）、\
+                     1（局部 y）或 2（局部 z），实际 {other}",
                     self.id
                 )))
             }

@@ -280,7 +280,7 @@ op 帧只允许 `{"op": "...", "args": {...}}` 两个键；`args` 的未知字�
 - `ortho` 对象内的未知字段、成组/长度不合法的参数严格失败：未知字段
   `invalid_op_args`；成组/长度/不支持元素 `invalid_model`（`setter` 的语义
   校验与 wasm 一致，例如 `localAngles` 长度必须为 3、`matAxes` 必须为 9）。
-- 单元后置：`setFrameLoad{id,comp:"y"|"z",q1,q2}`、
+- 单元后置：`setFrameLoad{id,comp:"x"|"y"|"z",q1,q2}`（`x` 为局部轴向分布荷载）、
   `setFrame3DReleases{id,releaseI,releaseJ}`、
   `setElementTemperature{id,dtUniform,dtGradient,alpha}`（`setFrameTemperature` /
   `setShellTemperature` 同义别名）、`setSolidTemperature{id,dtUniform,alpha}`、
@@ -321,8 +321,8 @@ op 帧只允许 `{"op": "...", "args": {...}}` 两个键；`args` 的未知字�
 与 `FemrsStagedModel` 同一套 op，但 op 集合只有：
 `addNode`、`fixNode`、`beginStage{gravity}`、`addFrame3D`、`addFrame3DCorotational`、
 `addFrame3DPlastic`、`addTruss`、`addTrussCorotational`、`addCable{...,eps0}`、
-`setFrameLoad{id,comp:number,q1,q2}`（`comp` 是数字 1/2，与 `FemrsStagedModel`
-一致，区别于普通程序的 `"y"`/`"z"` 字符串）、`addLoad{node,comp,value}`。
+`setFrameLoad{id,comp:number,q1,q2}`（`comp` 是数字 0/1/2，与 `FemrsStagedModel`
+一致，区别于普通程序的 `"x"`/`"y"`/`"z"` 字符串）、`addLoad{node,comp,value}`。
 `beginStage` 之前加单元/荷载显式失败；同一 id 重复显式失败；不支持的 op
 （如 `addShell4`）返回 `invalid_op`。阶段单元可带可选 `density`（内核
 `StagedFemModel` 已支持，Bio 当前未传）；共旋/塑性铰带 `density>0` 且

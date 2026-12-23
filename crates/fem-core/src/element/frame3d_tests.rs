@@ -1703,3 +1703,61 @@ fn singular_kbb_is_wrapped_with_actionable_message() {
     assert!(msg.contains("K_bb"), "应说明 K_bb 奇异：{msg}");
     assert!(msg.contains("请调整释放组合"), "应给可操作建议：{msg}");
 }
+
+/// 轴向分布荷载：`set_local_distributed_load(0, q1, q2)` 写入 `udl_x`，
+/// 一致节点力按 `L(2q1+q2)/6` / `L(q1+2q2)/6` 分配；悬臂杆自由端位移
+/// 与解析积分 `q(x)=q1+(q2−q1)x/L` 的 `u(L)=L²(q1+2q2)/(6EA)` 对拍。
+#[test]
+fn axial_distributed_load_consistent_and_solved() {
+    let (e, nu, by, hz, l) = (2.0e11, 0.3, 0.3, 0.4, 4.0);
+    let a = by * hz;
+    let (q1, q2) = (100.0, 300.0);
+
+    let mut el = Frame3D::new(1, [1, 2], e, nu, a, 2e-4, 5e-4, 1e-4);
+    el.set_local_distributed_load(0, q1, q2)
+        .expect("frame3d 应接受轴向分布荷载");
+    let c = ctx([[0.0, 0.0, 0.0], [l, 0.0, 0.0]], vec![0.0; 12]);
+    let f = el.equivalent_nodal_loads(&c).unwrap();
+    assert_rel(f[0], l * (2.0 * q1 + q2) / 6.0, 1e-12, "i 端轴向一致节点力");
+    assert_rel(f[6], l * (q1 + 2.0 * q2) / 6.0, 1e-12, "j 端轴向一致节点力");
+
+    let model = cantilever_along_x(el, l);
+    let res = solve_linear(&model, &Loads::new()).unwrap();
+    assert_rel(
+        res.displacements[6],
+        l * l * (q1 + 2.0 * q2) / (6.0 * e * a),
+        1e-10,
+        "线性轴向分布荷载下的自由端位移",
+    );
+}
+
+/// 均布轴向荷载走 `qL/2` 旧分支：与 `with_udl` 的横向路径一样，
+/// 均布轴向荷载不引入端弯矩，且自由端位移为 `qL²/(2EA)`。
+#[test]
+fn uniform_axial_load_displacement() {
+    let (e, nu, by, hz, l) = (2.0e11, 0.3, 0.3, 0.4, 4.0);
+    let a = by * hz;
+    let q = -250.0;
+    let el = Frame3D::new(1, [1, 2], e, nu, a, 2e-4, 5e-4, 1e-4).with_trap_x(q, q);
+    let model = cantilever_along_x(el, l);
+    let res = solve_linear(&model, &Loads::new()).unwrap();
+    assert_rel(
+        res.displacements[6],
+        q * l * l / (2.0 * e * a),
+        1e-10,
+        "均布轴向荷载下的自由端位移",
+    );
+    for (index, label) in [
+        (7usize, "横向 v"),
+        (8, "横向 w"),
+        (9, "扭转 rx"),
+        (10, "弯曲 ry"),
+        (11, "弯曲 rz"),
+    ] {
+        assert!(
+            res.displacements[index].abs() < 1e-12,
+            "轴向荷载不应产生{label}：{}",
+            res.displacements[index]
+        );
+    }
+}

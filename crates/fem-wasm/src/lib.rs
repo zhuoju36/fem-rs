@@ -1414,8 +1414,9 @@ impl FemModel {
     /// 剪切模量 `G = E/(2(1+ν))`；**扭转刚度 `GJ` 也用同一个 `G`**。
     ///
     /// * `udl_y` / `udl_z` —— 局部 y / z 方向**均布**荷载（力/长度）。这里只收均布；
-    ///   需要三角形/梯形（线性变化）分布荷载时，添加单元后调用
-    ///   [`Self::set_frame_load`]`(id, "y"|"z", q1, q2)`。
+    ///   需要三角形/梯形（线性变化）分布荷载、或局部轴向（`"x"`）分布荷载时，
+    ///   添加单元后调用 [`Self::set_frame_load`]`(id, "x"|"y"|"z", q1, q2)`
+    ///   （`"x"` 是局部轴向，没有 add 位置的参数）。
     /// * `density` —— 材料密度（kg/m³，可选；>0 时参与自重与质量）
     /// * `nu` —— 泊松比。`None` → **0.3**。⚠️ 0.3 只是**本 wasm 绑定层**的缺省，
     ///   内核 `Frame3D::new` 要求调用方必填 ν（不再写死 0.3）。
@@ -2547,10 +2548,11 @@ impl FemModel {
     ///
     /// * `id` —— 单元号（`addFrame*` 的第一个参数）；
     /// * `comp` —— 局部平动方向：`"y"` 或 `"z"`（2D 框架只有 `"y"`）；
-    /// * `q1` / `q2` —— 两端集度（N/m，沿局部 **+y / +z**）：`q1` 在节点 1
+    /// * `q1` / `q2` —— 两端集度（N/m，沿局部 **+x / +y / +z**）：`q1` 在节点 1
     ///   （`s = 0`）、`q2` 在节点 2（`s = L`），中间按
     ///   `q(s) = q1 + (q2 − q1)·s/L` 线性变化。三角形荷载取 `q1 = 0`（或 `q2 = 0`）；
-    ///   `q1 == q2` 即均布，与 `addFrame*` 的 `udl_*` 路径**逐位一致**。
+    ///   `q1 == q2` 即均布，与 `addFrame*` 的 `udl_*` 路径**逐位一致**（`x` 只走本入口；
+    ///   `addFrame3D` 没有轴向分布荷载参数）。
     ///
     /// 一致节点荷载闭式（剪力 + 端弯矩）与符号约定见内核 `frame3d` 模块文档
     /// "分布荷载的形函数与符号约定"。重复调用**覆盖**该方向此前的设置
@@ -2567,11 +2569,12 @@ impl FemModel {
         q2: f64,
     ) -> Result<(), wasm_bindgen::JsError> {
         let c = match comp {
+            "x" => 0usize,
             "y" => 1usize,
             "z" => 2usize,
             other => {
                 return Err(wasm_bindgen::JsError::new(&format!(
-                    "[INVALID_MODEL] setFrameLoad 的 comp 只能是 \"y\" 或 \"z\"，实际 \"{other}\""
+                    "[INVALID_MODEL] setFrameLoad 的 comp 只能是 \"x\"、\"y\" 或 \"z\"，实际 \"{other}\""
                 )))
             }
         };

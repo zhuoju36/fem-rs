@@ -843,7 +843,8 @@ struct SetElementOrthotropic3DArgs {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SetFrameLoadArgs {
     id: u32,
-    /// `"y"` 或 `"z"`（与 `FemrsModel.setFrameLoad` 的字符串一致；staged 版用数字 1/2）。
+    /// `"x"`、`"y"` 或 `"z"`（与 `FemrsModel.setFrameLoad` 的字符串一致；
+    /// staged 版用数字 0/1/2）。
     comp: String,
     q1: f64,
     q2: f64,
@@ -1592,11 +1593,12 @@ pub fn apply_model_op(m: &mut ModelState, op: &str, args: &Value) -> Result<(), 
         "setFrameLoad" => {
             let a: SetFrameLoadArgs = parse_args(op, args)?;
             let comp = match a.comp.as_str() {
+                "x" => 0usize,
                 "y" => 1usize,
                 "z" => 2usize,
                 other => {
                     return Err(OpError::invalid_model(format!(
-                        "setFrameLoad: comp must be \"y\" or \"z\", got \"{other}\""
+                        "setFrameLoad: comp must be \"x\", \"y\" or \"z\", got \"{other}\""
                     )))
                 }
             };
