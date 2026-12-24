@@ -280,6 +280,7 @@ fn inclined_plate4_hash() -> (u64, u64) {
         subspace_extra: 6,
         tol: 1e-10,
         max_iter: 300,
+        force_max_scalars: None,
         compute_participation: false,
     };
     let m = solve_modal(&model, &opts).unwrap();

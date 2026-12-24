@@ -365,6 +365,11 @@ struct ModalOptionsDto {
     max_iter: Option<usize>,
     #[serde(default)]
     tol: Option<f64>,
+    /// 逐模端力 / 反力单表标量上限；缺省用内核默认（20,000,000）。
+    ///
+    /// 内存敏感调用方可显式收紧；超限仍整表省略、不截断（B-08）。
+    #[serde(default)]
+    max_force_scalars: Option<usize>,
     /// 是否同时恢复逐模态单元端力 / 支座反力（缺省 `false` = 既有结果不变）。
     ///
     /// 见 [`solve_modal_entry`] 的 `modeElementForces` / `modeReactions` 列与
@@ -691,6 +696,9 @@ fn solve_modal_entry(
     }
     if let Some(t) = opts.tol {
         mo.tol = t;
+    }
+    if let Some(n) = opts.max_force_scalars {
+        mo.force_max_scalars = Some(n);
     }
     let (r, mode_forces) = if opts.include_mode_forces {
         // F-05：与模态分析共用同一次悬链线预加载参考构形，避免二次预加载污染

@@ -835,6 +835,47 @@ fn modal_mode_forces_are_opt_in_and_expose_per_mode_tables() {
     assert!(!omitted.iter().any(|o| o["quantity"] == "spring-reactions"));
 }
 
+/// B-08：`maxForceScalars` 可收紧单表上限；超限仍整表省略且不截断。
+#[test]
+fn modal_mode_forces_honor_max_force_scalars_option() {
+    let (mut session, model_id) = cantilever_model();
+    let open = solve(
+        &mut session,
+        &model_id,
+        "modal",
+        Some(json!({
+            "numModes": 2,
+            "includeModeForces": true,
+            "maxForceScalars": 1
+        })),
+    );
+    assert_eq!(open["type"], "result.open", "{open}");
+    assert_eq!(open["meta"]["modeForces"]["included"], true);
+    assert_eq!(
+        open["meta"]["modeForces"]["elementForcesAvailable"], false,
+        "显式上限 1 应让端力表整表省略"
+    );
+    assert_eq!(
+        open["meta"]["modeForces"]["reactionsAvailable"], false,
+        "显式上限 1 应让反力表整表省略"
+    );
+    assert!(
+        open["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["name"] != "modeElementForces" && c["name"] != "modeReactions"),
+        "整表省略时不得输出残留列或半张表"
+    );
+    let omitted = open["meta"]["modeForces"]["omitted"]
+        .as_array()
+        .expect("omitted 应为数组");
+    assert!(omitted
+        .iter()
+        .any(|o| o["quantity"] == "mode-element-forces"));
+    assert!(omitted.iter().any(|o| o["quantity"] == "mode-reactions"));
+}
+
 /// 弹簧支座反力在 sidecar 中同样显式省略（列出自由度与原因，不补零冒充）。
 #[test]
 fn modal_mode_forces_list_omitted_spring_reaction_dofs() {

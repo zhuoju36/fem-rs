@@ -193,7 +193,8 @@ v2 是**破坏性协议**：`hello.protocolVersion` 必须等于 `2`，否则回
     范围内，在 `omitted` 中显式列出（不补零）。弹簧支座反力有效自由度只含
     显式约束（`reactionDofs`），弹簧自由度列入 `omittedReactionDofs`；
     倾斜纯板/纯膜自动局部基的约束分量按局部基定义，本轮整张反力表省略并说明。
-  - 单表标量上限 2,000,000（端力表与反力表分别计）；超限时整表省略、不截断，
+  - 单表标量上限默认 20,000,000（B-08 后由 2,000,000 提高；端力表与反力表分别计；
+    选项 `maxForceScalars` 可在单次调用显式收紧）；超限时整表省略、不截断，
     对应列不输出、`modeForces` 里 `*Available=false` 并带 `omitted` 原因，
     模态位移 / 振型 / 参与系数仍完整返回。
 - `buckling`：`factors`、`modes`、`referenceDisplacements`；`meta`：
