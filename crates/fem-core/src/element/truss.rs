@@ -383,6 +383,10 @@ impl Element for Truss {
         Ok(())
     }
 
+    fn precheck_clear_loads(&self) -> Result<()> {
+        Ok(())
+    }
+
     fn geometric_stiffness(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
         self.validate()?;
         // 轴力 N = E·A·(ε − ε0)（拉正）；K_g = (N/L)·(I − n⊗n) 作用在两个节点上

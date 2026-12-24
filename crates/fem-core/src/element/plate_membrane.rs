@@ -156,6 +156,10 @@ impl Element for Plate4 {
     fn clear_loads(&mut self) -> Result<()> {
         self.inner.clear_loads()
     }
+
+    fn precheck_clear_loads(&self) -> Result<()> {
+        Ok(())
+    }
     fn set_membrane_load(&mut self, q1: f64, q2: f64) -> Result<()> {
         // 内层按 behavior=Plate 拒绝；显式写在这里让错误消息点名 plate4。
         let _ = (q1, q2);
@@ -306,6 +310,10 @@ impl Element for Membrane4 {
     fn clear_loads(&mut self) -> Result<()> {
         self.inner.clear_loads()
     }
+
+    fn precheck_clear_loads(&self) -> Result<()> {
+        Ok(())
+    }
     fn set_membrane_load(&mut self, q1: f64, q2: f64) -> Result<()> {
         Element::set_membrane_load(&mut self.inner, q1, q2)
     }
@@ -451,6 +459,10 @@ impl Element for Plate3 {
     }
     fn clear_loads(&mut self) -> Result<()> {
         self.inner.clear_loads()
+    }
+
+    fn precheck_clear_loads(&self) -> Result<()> {
+        Ok(())
     }
     fn set_membrane_load(&mut self, _q1: f64, _q2: f64) -> Result<()> {
         Err(FemError::Invalid(format!(
@@ -612,6 +624,10 @@ impl Element for Membrane3 {
     }
     fn clear_loads(&mut self) -> Result<()> {
         self.inner.clear_loads()
+    }
+
+    fn precheck_clear_loads(&self) -> Result<()> {
+        Ok(())
     }
     fn set_membrane_load(&mut self, q1: f64, q2: f64) -> Result<()> {
         Element::set_membrane_load(&mut self.inner, q1, q2)

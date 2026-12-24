@@ -459,6 +459,10 @@ impl Element for Cable {
         Ok(())
     }
 
+    fn precheck_clear_loads(&self) -> Result<()> {
+        Ok(())
+    }
+
     fn geometric_stiffness(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
         // 线性特征值屈曲用：几何刚度 (N/l)(I − n⊗n)。索只能受拉，
         // 受压（松弛）时 N 取 0 —— 不提供"压杆"的几何软化。

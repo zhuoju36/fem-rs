@@ -580,6 +580,10 @@ impl Element for Hex8TL {
         Ok(())
     }
 
+    fn precheck_clear_loads(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// 自重按**初始构形**体积 `ρV₀g` 均分到 8 个结点的 `−z` 分量
     /// （与线性 `Hex8` 同口径）。
     fn self_weight(&self, ctx: &ElemCtx, g: f64) -> Result<Vec<f64>> {

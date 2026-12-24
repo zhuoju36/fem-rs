@@ -143,6 +143,10 @@ impl Element for Plate4Corotational {
     fn clear_loads(&mut self) -> Result<()> {
         self.inner.clear_loads()
     }
+
+    fn precheck_clear_loads(&self) -> Result<()> {
+        Ok(())
+    }
     fn set_thermal_expansion(&mut self, _alpha: f64) -> Result<()> {
         Err(FemError::NotImplementedOwned(format!(
             "{} {} 不支持温度荷载：共旋框架下温度自由应变的客观性（随刚体转动不变的\
@@ -258,6 +262,10 @@ impl Element for Membrane4Corotational {
     }
     fn clear_loads(&mut self) -> Result<()> {
         self.inner.clear_loads()
+    }
+
+    fn precheck_clear_loads(&self) -> Result<()> {
+        Ok(())
     }
     fn set_thermal_expansion(&mut self, _alpha: f64) -> Result<()> {
         Err(FemError::NotImplementedOwned(format!(
@@ -395,6 +403,10 @@ impl Element for Plate3Corotational {
     fn clear_loads(&mut self) -> Result<()> {
         self.inner.clear_loads()
     }
+
+    fn precheck_clear_loads(&self) -> Result<()> {
+        Ok(())
+    }
     fn set_thermal_expansion(&mut self, _alpha: f64) -> Result<()> {
         Err(FemError::NotImplementedOwned(format!(
             "{} {} 不支持温度荷载：共旋框架下温度自由应变的客观性尚未实现，内核不静默\
@@ -509,6 +521,10 @@ impl Element for Membrane3Corotational {
     }
     fn clear_loads(&mut self) -> Result<()> {
         self.inner.clear_loads()
+    }
+
+    fn precheck_clear_loads(&self) -> Result<()> {
+        Ok(())
     }
     fn set_thermal_expansion(&mut self, _alpha: f64) -> Result<()> {
         Err(FemError::NotImplementedOwned(format!(

@@ -998,6 +998,10 @@ impl Element for Frame2D {
         self.self_weight_applied.borrow_mut().clear();
         Ok(())
     }
+
+    fn precheck_clear_loads(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
