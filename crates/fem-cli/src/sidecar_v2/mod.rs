@@ -107,6 +107,7 @@ pub const FEATURES: &[&str] = &[
     "model.load-update",
     "modal.participation",
     "modal.mode-forces",
+    "modal.solver-options",
     "staged",
     // 结果字段
     "result.chunked-read",

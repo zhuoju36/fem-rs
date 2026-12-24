@@ -55,6 +55,34 @@ use helpers::{
 };
 use results::nonlinear_to_js;
 
+/// 模态求解的可配置收敛参数（B-06）。
+///
+/// 只给**显式请求参数**的调用方使用（`solveModalWithOptions` /
+/// `solveModalWithForcesWithOptions`）；既有 `solveModal` /
+/// `solveModalWithForces` 仍走 `ModalOptions::default()`，逐位不变。
+fn modal_options_with(
+    num_modes: u32,
+    tolerance: f64,
+    max_iter: u32,
+    subspace_extra: u32,
+) -> Result<ModalOptions, wasm_bindgen::JsError> {
+    if !tolerance.is_finite() || tolerance <= 0.0 {
+        return Err(wasm_bindgen::JsError::new(&format!(
+            "modal tolerance must be a positive finite number, got {tolerance}"
+        )));
+    }
+    if max_iter < 1 {
+        return Err(wasm_bindgen::JsError::new("modal maxIter must be >= 1"));
+    }
+    Ok(ModalOptions {
+        num_modes: num_modes as usize,
+        tol: tolerance,
+        max_iter: max_iter as usize,
+        subspace_extra: subspace_extra as usize,
+        ..Default::default()
+    })
+}
+
 /// 把内核线性静力结果转成 JS 侧 `StaticResult`。
 ///
 /// `solveStatic` / `solveStaticWithGravity` 与批量路径 `solveStaticFactored`
@@ -3565,6 +3593,48 @@ impl FemModel {
         };
         // F-05：与 solve_modal 共用同一次悬链线预加载参考构形，避免二次预加载
         // 在 `CatenaryCable + 塑性单元` 模型上污染塑性状态。
+        let (r, forces) = solve_modal_with_forces(&self.inner, &opts).map_err(to_js_error)?;
+        Ok(modal_result_to_js(&r, Some(&forces)))
+    }
+
+    /// **可配置收敛参数的模态分析**（B-06）。
+    ///
+    /// 语义与 [`Self::solve_modal_js`] 完全相同，只是显式接收子空间迭代的
+    /// `tolerance`（特征值相对容差，正的有限数）、`maxIter`（≥ 1）与
+    /// `subspaceExtra`（≥ 0）：调用方可以放宽默认的 `1e-10` 容差，
+    /// 让密集模态的大模型在可接受时间内收敛。
+    ///
+    /// 与既有 `solveModal(numModes)` 的关系：本入口**不改变** `solveModal`
+    /// 的默认行为（后者仍用内核 `ModalOptions::default()`）。需要自定义
+    /// 参数时才走本入口；参数非法（容差非正 / 非有限、`maxIter < 1`）
+    /// 显式报错，不静默退回默认值。
+    #[wasm_bindgen(js_name = solveModalWithOptions)]
+    pub fn solve_modal_with_options_js(
+        &self,
+        num_modes: u32,
+        tolerance: f64,
+        max_iter: u32,
+        subspace_extra: u32,
+    ) -> Result<ModalResultJs, wasm_bindgen::JsError> {
+        let opts = modal_options_with(num_modes, tolerance, max_iter, subspace_extra)?;
+        let r = solve_modal(&self.inner, &opts).map_err(to_js_error)?;
+        Ok(modal_result_to_js(&r, None))
+    }
+
+    /// **可配置收敛参数 + 逐模端力 / 反力**（B-06）。
+    ///
+    /// 与 [`Self::solve_modal_with_options_js`] 同一组参数；逐模端力语义与
+    /// [`Self::solve_modal_with_forces_js`] 完全相同（ADR-0075 决策 3）。
+    /// 两者共用同一次悬链线预加载参考构形，避免二次预加载污染塑性状态。
+    #[wasm_bindgen(js_name = solveModalWithForcesWithOptions)]
+    pub fn solve_modal_with_forces_with_options_js(
+        &self,
+        num_modes: u32,
+        tolerance: f64,
+        max_iter: u32,
+        subspace_extra: u32,
+    ) -> Result<ModalResultJs, wasm_bindgen::JsError> {
+        let opts = modal_options_with(num_modes, tolerance, max_iter, subspace_extra)?;
         let (r, forces) = solve_modal_with_forces(&self.inner, &opts).map_err(to_js_error)?;
         Ok(modal_result_to_js(&r, Some(&forces)))
     }

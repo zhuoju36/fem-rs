@@ -1870,6 +1870,49 @@ fn pack_modal_forces_omitted_table_has_empty_offsets_and_num_modes() {
     assert_eq!(packed.mode_reactions.len(), 6);
 }
 
+/// B-06：可配置模态收敛参数的 wasm 入口（`solveModalWithOptions` /
+/// `solveModalWithForcesWithOptions`）必须把参数真正交给内核，而不是只做签名。
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen_test]
+fn modal_options_bindings_forward_parameters_to_kernel() {
+    let (e, a, l, m) = (200e9, 0.01, 5.0, 1000.0);
+    let mut model = FemModel::new(1);
+    model.add_node(1, 0.0, 0.0, 0.0).unwrap();
+    model.add_node(2, l, 0.0, 0.0).unwrap();
+    model.add_truss(1, 1, 2, e, a, None).unwrap();
+    model.fix_node(1, &[0]).unwrap();
+    model.add_nodal_mass(2, 0, m).unwrap();
+
+    // maxIter=1：内核至少需要两轮才判收敛，结果必须 converged=false。
+    let one_iteration = model.solve_modal_with_options_js(1, 1e-10, 1, 8).unwrap();
+    assert!(
+        !one_iteration.converged(),
+        "maxIter=1 必须到达内核并阻止收敛"
+    );
+
+    // 放宽迭代上限 / 容差、改子空间额外维数后同一模型仍应正常收敛。
+    // （频率等 Float64Array getter 只能在 wasm32 构造，这里只断言与 JS 无关的
+    // 标量字段；数值对拍由 sidecar / 内核测试覆盖。）
+    let configured = model.solve_modal_with_options_js(1, 1e-8, 200, 12).unwrap();
+    assert!(configured.converged());
+    let default = model.solve_modal_js(1).unwrap();
+    assert!(default.converged());
+
+    // 带逐模力的版本同样接受并转发参数。
+    let forced = model
+        .solve_modal_with_forces_with_options_js(1, 1e-8, 200, 12)
+        .unwrap();
+    assert!(forced.mode_forces().included());
+    assert_eq!(forced.mode_forces().num_modes(), 1);
+
+    // 参数非法必须显式报错，不能静默退回默认值。
+    assert!(model.solve_modal_with_options_js(1, 0.0, 100, 8).is_err());
+    assert!(model
+        .solve_modal_with_options_js(1, f64::NAN, 100, 8)
+        .is_err());
+    assert!(model.solve_modal_with_options_js(1, 1e-10, 0, 8).is_err());
+}
+
 /// **wasm32 侧逐模端力 / 反力 API 冒烟**：
 /// `solveModalWithForces` 的 getter 布局、`solveModal` 默认不包含逐模力、
 /// 以及 `omitted` 显式说明。
