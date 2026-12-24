@@ -985,6 +985,19 @@ impl Element for Frame2D {
         self.eps0 = eps0;
         Ok(())
     }
+
+    /// 清除框架的全部荷载状态：局部 y 向分布荷载、温度（`dt_uniform` /
+    /// `dt_gradient`）、初始应变 `eps0`，以及最近一次自重装配的缓存。
+    ///
+    /// 保留截面高度、`alpha`、释放、剪切参数、密度等结构/材料属性。
+    fn clear_loads(&mut self) -> Result<()> {
+        self.udl = None;
+        self.dt_uniform = 0.0;
+        self.dt_gradient = 0.0;
+        self.eps0 = 0.0;
+        self.self_weight_applied.borrow_mut().clear();
+        Ok(())
+    }
 }
 
 #[cfg(test)]

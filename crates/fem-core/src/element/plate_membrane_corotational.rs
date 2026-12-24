@@ -137,6 +137,12 @@ impl Element for Plate4Corotational {
     fn set_membrane_load(&mut self, q1: f64, q2: f64) -> Result<()> {
         self.inner.set_membrane_load(q1, q2)
     }
+    fn set_pressure(&mut self, q: f64) -> Result<()> {
+        self.inner.set_pressure(q)
+    }
+    fn clear_loads(&mut self) -> Result<()> {
+        self.inner.clear_loads()
+    }
     fn set_thermal_expansion(&mut self, _alpha: f64) -> Result<()> {
         Err(FemError::NotImplementedOwned(format!(
             "{} {} 不支持温度荷载：共旋框架下温度自由应变的客观性（随刚体转动不变的\
@@ -246,6 +252,12 @@ impl Element for Membrane4Corotational {
     }
     fn set_membrane_load(&mut self, q1: f64, q2: f64) -> Result<()> {
         self.inner.set_membrane_load(q1, q2)
+    }
+    fn set_pressure(&mut self, q: f64) -> Result<()> {
+        self.inner.set_pressure(q)
+    }
+    fn clear_loads(&mut self) -> Result<()> {
+        self.inner.clear_loads()
     }
     fn set_thermal_expansion(&mut self, _alpha: f64) -> Result<()> {
         Err(FemError::NotImplementedOwned(format!(
@@ -377,6 +389,12 @@ impl Element for Plate3Corotational {
     fn set_membrane_load(&mut self, q1: f64, q2: f64) -> Result<()> {
         self.inner.set_membrane_load(q1, q2)
     }
+    fn set_pressure(&mut self, q: f64) -> Result<()> {
+        self.inner.set_pressure(q)
+    }
+    fn clear_loads(&mut self) -> Result<()> {
+        self.inner.clear_loads()
+    }
     fn set_thermal_expansion(&mut self, _alpha: f64) -> Result<()> {
         Err(FemError::NotImplementedOwned(format!(
             "{} {} 不支持温度荷载：共旋框架下温度自由应变的客观性尚未实现，内核不静默\
@@ -485,6 +503,12 @@ impl Element for Membrane3Corotational {
     }
     fn set_membrane_load(&mut self, q1: f64, q2: f64) -> Result<()> {
         self.inner.set_membrane_load(q1, q2)
+    }
+    fn set_pressure(&mut self, q: f64) -> Result<()> {
+        self.inner.set_pressure(q)
+    }
+    fn clear_loads(&mut self) -> Result<()> {
+        self.inner.clear_loads()
     }
     fn set_thermal_expansion(&mut self, _alpha: f64) -> Result<()> {
         Err(FemError::NotImplementedOwned(format!(

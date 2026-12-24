@@ -464,6 +464,81 @@ pub trait Element: std::fmt::Debug {
         ))
     }
 
+    /// 设置/覆盖单元的**法向均布压力** `q`（力/面积，正沿单元局部 `+n`）。
+    ///
+    /// 语义与各壳/板单元的 builder `with_pressure(q)` **完全相同**：结果是
+    /// `pressure = Some(q)`，因此对同一有限 `q`，先构造再调用本方法与构造时
+    /// 直接传 `pressure` 逐位一致（`q = 0` 也一样，`Some(0.0)` 仍等价于无荷载）。
+    /// 重复调用**覆盖**（不是叠加）。压力必须**有限**；非有限值显式报
+    /// `INVALID_MODEL`，且不修改现有状态。
+    ///
+    /// 支持：`Shell4` / `Shell3` / `Plate4` / `Plate3` 以及共旋版本的壳/板
+    /// （`Shell4Corotational` / `Shell3Corotational` / `Plate4Corotational` /
+    /// `Plate3Corotational`）。`TensionMembrane4` 也支持（只用于非线性张拉膜
+    /// 路径）。**纯膜**（`Membrane3` / `Membrane4` 及共旋版）没有弯曲/横向刚度，
+    /// 法向压力没有传力路径 → 显式 `INVALID_MODEL`，请改用
+    /// [`Element::set_membrane_load`]。
+    ///
+    /// **实体**（`Hex8` / `Tet4` / `Hex8TL`）的面压力按面编号给出，请用
+    /// [`Element::set_face_pressure`]（wasm `setHex8FacePressure` /
+    /// `setTet4FacePressure`）。
+    ///
+    /// 默认实现显式返回 `NOT_IMPLEMENTED`（不静默忽略）。
+    fn set_pressure(&mut self, _pressure: f64) -> Result<()> {
+        Err(FemError::NotImplemented(
+            "该单元不支持法向均布压力：只有壳/板（shell3 / shell4 / plate3 / \
+             plate4 及共旋版本）有法向压力入口。纯膜没有弯曲刚度，膜荷载请用 \
+             set_membrane_load（wasm setShellMembraneLoad）；实体面压请用 \
+             set_face_pressure（wasm setHex8FacePressure / setTet4FacePressure）",
+        ))
+    }
+
+    /// 清除本单元的**全部荷载状态**（保留结构/材料属性）。
+    ///
+    /// 清除范围（各单元按自身支持的荷载状态实现）：
+    ///
+    /// * 框架：局部线性分布荷载（`udl_x/y/z` 或 `udl`）、温度（`dt_uniform` /
+    ///   `dt_gradient`）、初始应变 `eps0`；
+    /// * 壳/板/膜：法向压力 `pressure`、面内牵引 `membrane`、面内初始应变
+    ///   `initial_strain`、温度（`dt_uniform` / `dt_gradient`）；
+    /// * 杆/索：初始应变 `eps0`；
+    /// * 张拉膜：预应变 `prestrain`、压力 `pressure`、面内牵引 `membrane_load`；
+    /// * 实体：面压力 `face_pressure`、均匀温度 `dt_uniform`；
+    /// * 悬链线索：比例/恒定分布荷载、梯形线荷载、索内集中荷载、温度变化、
+    ///   独立初始应变荷载，以及施工阶段注入的恒定荷载覆盖；**保留**无应力原长、
+    ///   截面积、弹性模量、密度、`thermal_expansion` 等结构与材料属性。
+    ///
+    /// **保留**的属性：截面面积/惯性矩、截面高度、线膨胀系数 `alpha`、释放、
+    /// MPC、节点/局部坐标、密度、正交各向异性材料、施工阶段安装原长等。
+    /// `alpha` 是材料属性，清温度只把温差/梯度置 0，不会把 `alpha` 抹掉。
+    ///
+    /// ## 默认实现与错误约定
+    ///
+    /// 默认返回 `Ok(())`（**无荷载单元**，如 `Link`、平面实体 `Quad4` / `Tri3`、
+    /// 共旋框架、集中塑性铰单元等）。当前仓库里**所有持有荷载状态的内置单元都覆盖本方法**，
+    /// 因此内置单元的清除是 total 的、不会失败。若未来新增带荷载状态但未覆盖
+    /// 本方法的单元，应覆盖并返回明确的 `NOT_IMPLEMENTED`（不能静默留着旧荷载）。
+    ///
+    /// 实现约定：`clear_loads` 的失败必须是**全有或全无**——返回 `Err` 时不得
+    /// 修改本单元的任何荷载状态。模型级批量清除会用
+    /// [`Element::precheck_clear_loads`] 先对所有单元预检，再逐个清除。
+    fn clear_loads(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// 清除荷载前的**只读预检**（默认 `Ok(())`）。
+    ///
+    /// 供模型级批量清除在**不修改任何单元**的前提下先确认所有单元都能清除，
+    /// 保证任一单元失败时不会留下"前面的单元已清、后面的没清"的半状态。
+    ///
+    /// 若某单元的 [`Element::clear_loads`] 可能失败（例如显式拒绝某类无法清除
+    /// 的注入荷载），必须同时覆盖本方法，并按与 `clear_loads` **相同的条件**
+    /// 返回错误、且不产生任何副作用。当前内置单元的 `clear_loads` 都是 total
+    /// 的，故没有内置单元需要覆盖本方法。
+    fn precheck_clear_loads(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// 设置单元温度梯度换算用的**截面高度** `h`（m，沿温度梯度方向）。
     ///
     /// 温度梯度 `ΔT_g` 要通过自由曲率 `κ0 = α·ΔT_g/h` 换成约束应变，所以需要

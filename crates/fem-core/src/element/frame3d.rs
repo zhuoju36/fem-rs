@@ -2161,6 +2161,22 @@ impl Element for Frame3D {
         Ok(())
     }
 
+    /// 清除框架的全部荷载状态：局部三向分布荷载、温度（`dt_uniform` /
+    /// `dt_gradient`）、初始应变 `eps0`，以及最近一次自重装配的缓存。
+    ///
+    /// 保留截面高度、`alpha`、释放、正交各向异性剪切/剪切模量、密度、
+    /// 端部刚域偏移等结构/材料属性。
+    fn clear_loads(&mut self) -> Result<()> {
+        self.udl_x = None;
+        self.udl_y = None;
+        self.udl_z = None;
+        self.dt_uniform = 0.0;
+        self.dt_gradient = 0.0;
+        self.eps0 = 0.0;
+        self.self_weight_applied.borrow_mut().clear();
+        Ok(())
+    }
+
     fn set_shear_modulus(&mut self, g: f64) -> Result<()> {
         super::validate_positive("frame3d", self.id, "G", g)?;
         self.g_override = Some(g);

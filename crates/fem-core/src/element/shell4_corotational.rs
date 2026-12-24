@@ -1155,6 +1155,40 @@ impl Element for Shell4Corotational {
         Ok(())
     }
 
+    /// 设置/覆盖法向均布压力 `q`（正沿初始局部 `+n`，死荷载）。
+    ///
+    /// 共旋壳/板的压力与线性 [`Shell4`](super::shell4::Shell4) 同口径：`Some(q)`，
+    /// 与构造 builder `with_pressure(q)` 逐位一致。纯膜行为没有横向刚度，
+    /// 显式拒绝。
+    fn set_pressure(&mut self, q: f64) -> Result<()> {
+        if !q.is_finite() {
+            return Err(FemError::Invalid(format!(
+                "{} {} 的法向压力必须是有限值（N/m²），实际 {q}",
+                self.behavior.label(),
+                self.id
+            )));
+        }
+        if self.behavior == ShellBehavior::Membrane {
+            return Err(FemError::Invalid(format!(
+                "{} {} 不支持法向压力 q3：纯膜没有弯曲/横向刚度，法向压力没有\
+                 传力路径。纯膜只接受面内牵引 q1/q2（setShellMembraneLoad）",
+                self.behavior.label(),
+                self.id
+            )));
+        }
+        self.pressure = Some(q);
+        Ok(())
+    }
+
+    /// 清除共旋壳/板的全部荷载状态（法向压力、膜荷载）。
+    ///
+    /// 共旋壳不支持温度/初始应变，故只需清这两个字段；保留材料/密度/板厚等。
+    fn clear_loads(&mut self) -> Result<()> {
+        self.pressure = None;
+        self.membrane = None;
+        Ok(())
+    }
+
     fn set_orthotropic_2d(
         &mut self,
         ortho: Orthotropic2D,

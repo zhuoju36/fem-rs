@@ -150,6 +150,12 @@ impl Element for Plate4 {
         }
         self.inner.set_temperature(dt_uniform, dt_gradient)
     }
+    fn set_pressure(&mut self, q: f64) -> Result<()> {
+        self.inner.set_pressure(q)
+    }
+    fn clear_loads(&mut self) -> Result<()> {
+        self.inner.clear_loads()
+    }
     fn set_membrane_load(&mut self, q1: f64, q2: f64) -> Result<()> {
         // 内层按 behavior=Plate 拒绝；显式写在这里让错误消息点名 plate4。
         let _ = (q1, q2);
@@ -294,6 +300,12 @@ impl Element for Membrane4 {
         }
         self.inner.set_temperature(dt_uniform, dt_gradient)
     }
+    fn set_pressure(&mut self, q: f64) -> Result<()> {
+        self.inner.set_pressure(q)
+    }
+    fn clear_loads(&mut self) -> Result<()> {
+        self.inner.clear_loads()
+    }
     fn set_membrane_load(&mut self, q1: f64, q2: f64) -> Result<()> {
         Element::set_membrane_load(&mut self.inner, q1, q2)
     }
@@ -433,6 +445,12 @@ impl Element for Plate3 {
             )));
         }
         self.inner.set_temperature(dt_uniform, dt_gradient)
+    }
+    fn set_pressure(&mut self, q: f64) -> Result<()> {
+        self.inner.set_pressure(q)
+    }
+    fn clear_loads(&mut self) -> Result<()> {
+        self.inner.clear_loads()
     }
     fn set_membrane_load(&mut self, _q1: f64, _q2: f64) -> Result<()> {
         Err(FemError::Invalid(format!(
@@ -588,6 +606,12 @@ impl Element for Membrane3 {
             )));
         }
         self.inner.set_temperature(dt_uniform, dt_gradient)
+    }
+    fn set_pressure(&mut self, q: f64) -> Result<()> {
+        self.inner.set_pressure(q)
+    }
+    fn clear_loads(&mut self) -> Result<()> {
+        self.inner.clear_loads()
     }
     fn set_membrane_load(&mut self, q1: f64, q2: f64) -> Result<()> {
         Element::set_membrane_load(&mut self.inner, q1, q2)
