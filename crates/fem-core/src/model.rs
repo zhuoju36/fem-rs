@@ -868,6 +868,9 @@ impl Model {
 
     /// 清除指定单元的**全部荷载状态**（见 [`Element::clear_loads`]）。
     ///
+    /// 与批量清除同一协议：先 [`Element::precheck_clear_loads`] 预检，再调用
+    /// [`Element::clear_loads`]；预检失败时**不修改**该单元（不留半状态）。
+    ///
     /// 保留结构/材料属性；单元不存在 → `UNKNOWN_ELEMENT`。
     pub fn clear_element_loads(&mut self, id: u32) -> Result<()> {
         let el = self
@@ -875,17 +878,25 @@ impl Model {
             .iter_mut()
             .find(|e| e.id() == id)
             .ok_or(FemError::UnknownElement(id))?;
+        el.precheck_clear_loads()?;
         el.clear_loads()
     }
 
     /// 清除**所有单元**的荷载状态（节点荷载由建模层/装配层另行清空）。
     ///
+    /// **这不是 `reset_state`**：不清求解历史/内变量，也不清自重（
+    /// [`crate::analysis::solve_linear_with`] 的 `gravity` 参数仍会按密度产生
+    /// 自重）、不清 `last_displacements`、塑性/损伤状态、施工阶段状态或悬链线
+    /// 的 `committed_a`/`trial_a`/`staged_born`/安装原长。需要重置这些请用
+    /// [`Model::reset_state`] / 阶段入口。
+    ///
     /// 先在**不修改任何单元**的前提下用 [`Element::precheck_clear_loads`] 预检
     /// 全部单元；只有全部通过才逐个调用 [`Element::clear_loads`]。因此任一单元
     /// 拒绝清除时，本方法返回错误且**没有任何单元被改动**（不留半状态）。
     ///
-    /// 当前内置单元的 `clear_loads` 都是 total 的，预检不会失败；该协议为未来
-    /// 无法清除的注入荷载保留显式失败路径。
+    /// 默认 `clear_loads` / `precheck_clear_loads` 都是 fail-closed（`NOT_IMPLEMENTED`），
+    /// 因此漏实现预检的单元也会在修改任何状态前被拒绝；当前内置单元均显式
+    /// 覆盖并声明为 total。
     pub fn clear_all_element_loads(&mut self) -> Result<()> {
         for el in &self.elements {
             el.precheck_clear_loads()?;

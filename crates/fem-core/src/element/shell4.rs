@@ -1925,6 +1925,10 @@ impl Element for Shell4 {
         Ok(())
     }
 
+    fn precheck_clear_loads(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// 设置/覆盖**膜荷载** `(q1, q2)`（wasm `setShellMembraneLoad`）。
     ///
     /// 非有限值显式报 `INVALID_MODEL`（不把可疑数值带进单元状态）；重复调用

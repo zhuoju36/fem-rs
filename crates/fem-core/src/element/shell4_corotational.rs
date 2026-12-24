@@ -1204,6 +1204,10 @@ impl Element for Shell4Corotational {
         Ok(())
     }
 
+    fn precheck_clear_loads(&self) -> Result<()> {
+        Ok(())
+    }
+
     fn set_orthotropic_2d(
         &mut self,
         ortho: Orthotropic2D,

@@ -315,6 +315,10 @@ op 帧只允许 `{"op": "...", "args": {...}}` 两个键；`args` 的未知字�
   不使用；用 `addMPC` 可等价表达刚性楼板）、`addQuad4`/`addTri3`（不在 Bio
   22 类词表与 `FemrsModel` 适配面里）、`solveNonlinearIncremental`（暖启动增量；
   Bio 当前不使用，续算链走 `staged`）、影响线/移动荷载导出。
+  **逐工况清荷载/壳板压力**（wasm 新接口 `setElementPressure` / `clearLoads` /
+  `clearElementLoad`）本版**未**接入 sidecar v2；T5 逐工况复用请走 wasm/native
+  绑定，不要走 sidecar。若后续需要 sidecar 支持，需新增对应 op 并同步协议版本
+  与 `FemrsModel` 适配面。
 
 **阶段程序（`program:"staged"`）**
 

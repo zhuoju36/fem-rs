@@ -2618,6 +2618,31 @@ impl FemModel {
     /// * 只清荷载，不清模型结构/材料属性（截面、释放、MPC、密度、节点约束、
     ///   荷载模式 `patterns`、地面运动等均保留）。
     ///
+    /// ## 这不是 `resetState`（重要边界）
+    ///
+    /// `clearLoads` **只清荷载**，不是求解状态重置：
+    ///
+    /// * **不清自重**：`solveStaticWithGravity(g)` 仍会按单元密度产生自重；
+    ///   `g` 是求解参数，不是荷载状态，要清掉重力请传 `g = 0`；
+    /// * 不清 `lastDisplacements` / 非线性求解历史、塑性/损伤内变量、施工阶段
+    ///   状态（这些由 `reset_state` / `clear_staged_state` 或阶段入口处理）；
+    /// * 不清悬链线的 `committed_a` / `trial_a` / `staged_born` / 安装原长
+    ///   `staged_l_s`（安装原长属于结构状态；阶段入口会重置临时状态）；
+    /// * 不清荷载模式 `patterns`、地面运动 `ground_motion`。
+    ///
+    /// ## 当前支持清除的单元
+    ///
+    /// `addFrame2D` / `addFrame3D` / `addShell3` / `addShell4` / `addPlate3` /
+    /// `addPlate4` / `addMembrane3` / `addMembrane4` 及共旋版本
+    /// （`addShell3Corotational` / `addShell4Corotational` /
+    /// `addPlate3Corotational` / `addPlate4Corotational` /
+    /// `addMembrane3Corotational` / `addMembrane4Corotational`）、
+    /// `addTensionMembrane4`、`addTruss` / `addCable`、`addHex8` / `addTet4` /
+    /// `addHex8TL`、`addCatenaryCable`。显式无荷载（no-op）的单元：
+    /// `addLink`、`addQuad4` / `addTri3`、共旋框架、塑性铰单元、`addHex8J2`。
+    /// 其它新增单元若漏实现清零，内核默认 fail-closed 会显式报
+    /// `NOT_IMPLEMENTED`，不会静默保留旧荷载。
+    ///
     /// 典型用途：BiO 逐工况复用同一次刚度分解时，在每个新工况前安全清掉上一
     /// 工况的全部荷载，再施加本工况荷载；比"手工把每个 setter 置 0"更不易漏项。
     ///
@@ -2626,9 +2651,7 @@ impl FemModel {
     pub fn clear_loads(&mut self) -> Result<(), wasm_bindgen::JsError> {
         // 先让内核做"全有或全无"的单元级清除（内部先预检、再清除）。若失败，
         // 节点荷载也保持不动。
-        self.inner.clear_all_element_loads().map_err(to_js_error)?;
-        self.loads.clear();
-        Ok(())
+        self.clear_loads_inner().map_err(to_js_error)
     }
 
     /// 设置/覆盖**壳/板单元的法向均布压力**（N/m²，正沿单元局部 `+n`）。
@@ -2648,32 +2671,48 @@ impl FemModel {
     /// [`Self::set_hex8_face_pressure`] / [`Self::set_tet4_face_pressure`]。
     ///
     /// 错误：单元不存在 → `UNKNOWN_ELEMENT`；`pressure` 非有限 → `INVALID_MODEL`
-    /// （且不修改既有压力）。
+    /// （且不修改既有压力）。**错误优先级与内核一致：先判断单元是否存在**
+    /// （未知 `id` + 非有限压力 → `UNKNOWN_ELEMENT`），再校验压力值/类型。
     #[wasm_bindgen(js_name = setElementPressure)]
     pub fn set_element_pressure(
         &mut self,
         id: u32,
         pressure: f64,
     ) -> Result<(), wasm_bindgen::JsError> {
-        if !pressure.is_finite() {
-            return Err(wasm_bindgen::JsError::new(&format!(
-                "[INVALID_MODEL] setElementPressure: 法向压力必须是有限值（N/m²），\
-                 实际 {pressure}"
-            )));
-        }
-        self.inner
-            .set_element_pressure(id, pressure)
+        self.set_element_pressure_inner(id, pressure)
             .map_err(to_js_error)
     }
 
     /// 清除**单个单元**的全部单元级荷载状态（见 [`Self::clear_loads`]）；
     /// 不影响节点集中荷载 `loads`、其它单元或结构/材料属性。
     ///
-    /// 错误：单元不存在 → `UNKNOWN_ELEMENT`；任一单元拒绝清除 →
+    /// 与 [`Self::clear_loads`] 相同协议：先只读预检再清除；预检失败时该单元
+    /// 不被修改。未知/未实现清除的单元在修改任何状态前被拒绝。
+    ///
+    /// 错误：单元不存在 → `UNKNOWN_ELEMENT`；单元拒绝清除 →
     /// `NOT_IMPLEMENTED`（当前内置单元均可清除）。
     #[wasm_bindgen(js_name = clearElementLoad)]
     pub fn clear_element_load(&mut self, id: u32) -> Result<(), wasm_bindgen::JsError> {
-        self.inner.clear_element_loads(id).map_err(to_js_error)
+        self.clear_element_load_inner(id).map_err(to_js_error)
+    }
+
+    /// `clearLoads` 的内核主体（与 JsError 解耦，native 测试可直接验证
+    /// “单元清除失败时节点 loads 不变”）。先单元、后节点荷载，保证原子性。
+    fn clear_loads_inner(&mut self) -> fem_core::Result<()> {
+        self.inner.clear_all_element_loads()?;
+        self.loads.clear();
+        Ok(())
+    }
+
+    /// `clearElementLoad` 的内核主体（先预检、后清除）。
+    fn clear_element_load_inner(&mut self, id: u32) -> fem_core::Result<()> {
+        self.inner.clear_element_loads(id)
+    }
+
+    /// `setElementPressure` 的内核主体：先由内核定位单元（未知单元优先），
+    /// 再由单元校验压力有限性/类型。
+    fn set_element_pressure_inner(&mut self, id: u32, pressure: f64) -> fem_core::Result<()> {
+        self.inner.set_element_pressure(id, pressure)
     }
 
     /// 设置框架单元的**局部线性分布荷载**（三角形 / 梯形）。

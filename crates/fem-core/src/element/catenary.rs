@@ -1631,6 +1631,10 @@ impl Element for CatenaryCable {
         Ok(())
     }
 
+    fn precheck_clear_loads(&self) -> Result<()> {
+        Ok(())
+    }
+
     fn load_factor_derivative(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
         self.validate()?;
         let nc = self.comps.len();

@@ -975,6 +975,10 @@ impl Element for TensionMembrane4 {
         Ok(())
     }
 
+    fn precheck_clear_loads(&self) -> Result<()> {
+        Ok(())
+    }
+
     fn set_initial_strain_2d(&mut self, ex: f64, ey: f64, gxy: f64) -> Result<()> {
         if !ex.is_finite() || !ey.is_finite() || !gxy.is_finite() {
             return Err(FemError::Invalid(format!(

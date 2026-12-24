@@ -2209,6 +2209,10 @@ impl Element for Frame3D {
         Ok(())
     }
 
+    fn precheck_clear_loads(&self) -> Result<()> {
+        Ok(())
+    }
+
     fn set_shear_modulus(&mut self, g: f64) -> Result<()> {
         super::validate_positive("frame3d", self.id, "G", g)?;
         self.g_override = Some(g);

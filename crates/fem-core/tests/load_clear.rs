@@ -5,12 +5,18 @@
 //!    shell3 / plate4 / plate3 及共旋版本）；
 //! 2. `Element::clear_loads` 清除**全部**荷载状态，清完后同一模型求解结果与
 //!    未施加荷载的模型逐位一致（frame3d / shell4 / plate4 / membrane4 /
-//!    hex8 / tet4 / catenary）；
+//!    hex8 / tet4）；悬链线（仅非线性路径）与张拉膜（仅非线性、清除会去掉
+//!    提供横向刚度的预应变）用**端力/切线/等效节点荷载**逐位对拍，见文件内
+//!    各测试说明；
 //! 3. 清除不是"只清节点荷载"：分布荷载、压力、膜荷载、温度、初始应变、
 //!    实体面压、悬链线索荷载全部被清掉；
 //! 4. 清除保留结构/材料属性（截面高度、释放、密度、α、局部转角等）；
 //! 5. 非法值 / 不支持类型显式报错；
-//! 6. 模型级批量清除先预检，任一单元拒绝时**不留下半状态**。
+//! 6. 模型级批量/单元素清除先预检，任一单元拒绝时**不留下半状态**；
+//! 7. `clear_loads` / `precheck_clear_loads` 默认 **fail-closed**：只覆盖
+//!    `clear_loads` 而漏覆盖预检的探针，在任何修改前就被拒绝。
+//!
+//! 更完整的“各单元设置→清除→求解”矩阵见 `tests/load_clear_matrix.rs`。
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -633,6 +639,8 @@ fn tet4_clear_loads_removes_face_pressure_and_temperature() {
 
 #[test]
 fn catenary_clear_loads_removes_every_load_and_staged_dead_load() {
+    // 悬链线索只接入非线性静力（无线性求解路径），因此本测试用切线/端力
+    // 逐位对拍；`clear_loads` 后 `tangent()` 必须与“从未加载”的新单元完全一致。
     let coords = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]];
     let u = [0.0f64; 4];
     let dofs = [0usize, 1, 2, 3];
@@ -688,6 +696,39 @@ fn catenary_clear_loads_removes_every_load_and_staged_dead_load() {
         staged_after[1..4].iter().all(|v| *v == 0.0),
         "阶段注入的恒定荷载未清除：{:?}",
         &staged_after[1..4]
+    );
+}
+
+#[test]
+fn catenary_clear_loads_preserves_scaled_staged_installation_length() {
+    // 构造安装弦长 ≠ 参考弦长（u 使节点 2 移到 x=11），让 staged_prepare_birth
+    // 真正**缩放**安装无应力原长 L_s，而不是 u=0 时的恒等情形。
+    let coords = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]];
+    let u = [0.0, 0.0, 1.0, 0.0];
+    let dofs = [0usize, 1, 2, 3];
+    let ctx = zero_ctx(&coords, &u, &dofs);
+    let mut cat = CatenaryCable::new(1, [1, 2], E, 1e-3, 10.5, 2).with_density(7850.0);
+    cat.staged_prepare_birth(&ctx, 9.81).unwrap();
+
+    let before = cat.export_stage_state().unwrap();
+    let expected = 10.5 * (11.0 / 10.0);
+    assert!(
+        (before[0] - expected).abs() < 1e-12,
+        "安装原长应被缩放到 {expected}，实际 {}",
+        before[0]
+    );
+    assert!(before[2].abs() > 0.0, "阶段自重应已注入");
+
+    cat.clear_loads().unwrap();
+    let after = cat.export_stage_state().unwrap();
+    assert_eq!(
+        after[0], before[0],
+        "clear_loads 必须保留已缩放的安装无应力原长 staged_l_s"
+    );
+    assert!(
+        after[1..4].iter().all(|v| *v == 0.0),
+        "阶段注入的 dead load 仍应被清除：{:?}",
+        &after[1..4]
     );
 }
 
@@ -778,6 +819,9 @@ fn corotational_shell_and_tension_membrane_clear_all_loads() {
         .iter()
         .all(|v| *v == 0.0));
 
+    // 张拉膜只接入非线性静力；且 `prestrain` 同时是它唯一的横向刚度来源，
+    // clear 会把它也清掉，因此“有载/无载求解对拍”不适合用线性求解。
+    // 这里验证等效节点荷载（压力/膜荷载/预应变荷载）在 clear 后全为零。
     let mut tm = TensionMembrane4::new(1, [1, 2, 3, 4], E, NU, 0.01)
         .with_density(1200.0)
         .with_prestrain(2e-4, -1e-4, 5e-5)
@@ -944,4 +988,88 @@ fn model_clear_all_is_atomic_when_an_element_rejects_clearing() {
     }));
     ok.clear_all_element_loads().unwrap();
     assert_eq!(third.get(), 0.0);
+}
+
+/// **只覆盖 `clear_loads`、不覆盖 `precheck_clear_loads`** 的探针：
+/// `clear_loads` 故意先改状态再失败。由于默认预检 fail-closed，批量/单元素
+/// 清除必须在调用 `clear_loads` **之前**拒绝，不能留下半状态。
+#[derive(Debug)]
+struct OnlyClearProbe {
+    id: u32,
+    load: Rc<Cell<f64>>,
+}
+
+impl Element for OnlyClearProbe {
+    fn id(&self) -> u32 {
+        self.id
+    }
+    fn node_ids(&self, _out: &mut Vec<u32>) {}
+    fn comps(&self) -> &[usize] {
+        &[]
+    }
+    /// 该探针没有刚度；签名固定即可（测试只关心清除预检的 fail-closed）。
+    fn stiffness_signature(&self) -> u64 {
+        0
+    }
+    fn tangent(&self, _ctx: &ElemCtx) -> FemResult<(Vec<f64>, Vec<f64>)> {
+        Ok((Vec::new(), Vec::new()))
+    }
+    fn clear_loads(&mut self) -> FemResult<()> {
+        self.load.set(0.0);
+        Err(FemError::NotImplemented("只覆盖 clear_loads 的探针"))
+    }
+    // 故意不覆盖 precheck_clear_loads：默认必须 fail-closed。
+}
+
+#[test]
+fn default_fail_closed_blocks_clear_before_any_mutation() {
+    let first = Rc::new(Cell::new(5.0));
+    let second = Rc::new(Cell::new(7.0));
+    let mut m = Model::new(1);
+    m.elements.push(Box::new(LoadProbe {
+        id: 1,
+        load: first.clone(),
+        fail: false,
+    }));
+    m.elements.push(Box::new(OnlyClearProbe {
+        id: 2,
+        load: second.clone(),
+    }));
+
+    // 批量：预检在第 2 个单元（默认 Err）就拒绝，第 1 个可清除单元也不能被动。
+    let err = m.clear_all_element_loads().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            FemError::NotImplementedOwned(_) | FemError::NotImplemented(_)
+        ),
+        "漏覆盖预检应以 NOT_IMPLEMENTED 拒绝：{err:?}"
+    );
+    assert_eq!(first.get(), 5.0, "批量清除不得留下半状态");
+    assert_eq!(second.get(), 7.0, "只覆盖 clear_loads 的单元不得被调用");
+
+    // 单元素：同样先预检，clear_loads 的“先改后失败”不得发生。
+    let err = m.clear_element_loads(2).unwrap_err();
+    assert!(matches!(
+        err,
+        FemError::NotImplementedOwned(_) | FemError::NotImplemented(_)
+    ));
+    assert_eq!(second.get(), 7.0, "单元素清除也必须在修改前拒绝");
+}
+
+#[test]
+fn model_set_element_pressure_unknown_id_wins_over_non_finite() {
+    let mut m = Model::new(6);
+    shell_nodes(&mut m);
+    m.add_element(Box::new(Shell4::new(1, [1, 2, 3, 4], E, NU, 0.01)))
+        .unwrap();
+    assert_eq!(
+        m.set_element_pressure(999, f64::NAN).unwrap_err(),
+        FemError::UnknownElement(999),
+        "未知单元优先于压力值校验"
+    );
+    assert!(matches!(
+        m.set_element_pressure(1, f64::NAN).unwrap_err(),
+        FemError::Invalid(_)
+    ));
 }

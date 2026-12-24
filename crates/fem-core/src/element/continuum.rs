@@ -628,6 +628,15 @@ impl Element for Quad4 {
             });
         crate::element::signature::ortho2d(h, self.ortho).finish()
     }
+    /// 本单元**无荷载状态**；显式实现为 no-op（`clear_loads` 默认 fail-closed）。
+    fn clear_loads(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn precheck_clear_loads(&self) -> Result<()> {
+        Ok(())
+    }
+
     fn id(&self) -> u32 {
         self.id
     }
@@ -832,6 +841,15 @@ impl Element for Tri3 {
             });
         crate::element::signature::ortho2d(h, self.ortho).finish()
     }
+    /// 本单元**无荷载状态**；显式实现为 no-op（`clear_loads` 默认 fail-closed）。
+    fn clear_loads(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn precheck_clear_loads(&self) -> Result<()> {
+        Ok(())
+    }
+
     fn id(&self) -> u32 {
         self.id
     }
@@ -1412,6 +1430,10 @@ impl Element for Hex8 {
         Ok(())
     }
 
+    fn precheck_clear_loads(&self) -> Result<()> {
+        Ok(())
+    }
+
     fn self_weight(&self, ctx: &ElemCtx, g: f64) -> Result<Vec<f64>> {
         let mut f = vec![0.0; 24];
         if self.density <= 0.0 || g == 0.0 {
@@ -1861,6 +1883,10 @@ impl Element for Tet4 {
     fn clear_loads(&mut self) -> Result<()> {
         self.face_pressure = [0.0; 4];
         self.dt_uniform = 0.0;
+        Ok(())
+    }
+
+    fn precheck_clear_loads(&self) -> Result<()> {
         Ok(())
     }
 

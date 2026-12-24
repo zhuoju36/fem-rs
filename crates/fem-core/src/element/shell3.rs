@@ -1601,6 +1601,10 @@ impl Element for Shell3 {
         Ok(())
     }
 
+    fn precheck_clear_loads(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// 设置**面内（膜）初始应变** `(εx0, εy0, γxy0)`（局部坐标，无量纲）。
     ///
     /// 非有限值 → `INVALID_MODEL`；纯板行为（`Plate`）没有膜自由度 → 显式

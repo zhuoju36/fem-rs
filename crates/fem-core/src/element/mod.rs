@@ -510,6 +510,20 @@ pub trait Element: std::fmt::Debug {
 
     /// 清除本单元的**全部荷载状态**（保留结构/材料属性）。
     ///
+    /// ## 这不是 `reset_state`
+    ///
+    /// `clear_loads` 只清**荷载**，不重置求解历史/内变量：
+    ///
+    /// * **不清自重**：`solveStaticWithGravity(g)` 按密度产生的自重仍会在求解
+    ///   时继续施加（`g` 是求解参数，不是单元荷载状态）；需要去掉自重请把
+    ///   该参数传 `0`；
+    /// * 不清模型层的 `last_displacements`、塑性/损伤内变量、施工阶段状态；
+    ///   这些请用 `Model::reset_state()`（必要时 `clear_staged_state()`）；
+    /// * 不清悬链线的 `committed_a` / `trial_a` / `staged_born` / `staged_l_s`
+    ///   （安装原长是结构状态）；阶段入口会按阶段需要重置临时状态；
+    /// * 不清节点荷载（`Loads`）与荷载模式；模型级入口
+    ///   `FemModel::clearLoads` 会同时清 `loads`。
+    ///
     /// 清除范围（各单元按自身支持的荷载状态实现）：
     ///
     /// * 框架：局部线性分布荷载（`udl_x/y/z` 或 `udl`）、温度（`dt_uniform` /
@@ -529,29 +543,55 @@ pub trait Element: std::fmt::Debug {
     ///
     /// ## 默认实现与错误约定
     ///
-    /// 默认返回 `Ok(())`（**无荷载单元**，如 `Link`、平面实体 `Quad4` / `Tri3`、
-    /// 共旋框架、集中塑性铰单元等）。当前仓库里**所有持有荷载状态的内置单元都覆盖本方法**，
-    /// 因此内置单元的清除是 total 的、不会失败。若未来新增带荷载状态但未覆盖
-    /// 本方法的单元，应覆盖并返回明确的 `NOT_IMPLEMENTED`（不能静默留着旧荷载）。
+    /// **默认 fail-closed**：默认实现返回 `NOT_IMPLEMENTED`，避免未来新增的
+    /// 带荷载单元漏覆盖时静默保留旧荷载。
+    ///
+    /// 当前支持清除的内置单元：`Frame2D`、`Frame3D`、`Shell3`、`Shell4`、
+    /// `Plate3`、`Plate4`、`Membrane3`、`Membrane4`、`Shell3Corotational`、
+    /// `Shell4Corotational`、`Plate3Corotational`、`Plate4Corotational`、
+    /// `Membrane3Corotational`、`Membrane4Corotational`、`TensionMembrane4`、
+    /// `Truss`、`Cable`、`Hex8`、`Tet4`、`Hex8TL`、`CatenaryCable`。
+    ///
+    /// 显式无荷载（no-op，返回 `Ok(())`）的内置单元：`Link`、`Quad4`、`Tri3`、
+    /// `Frame2DCorotational`、`Frame3DCorotational`、`Frame3DPlastic`、`Hex8J2`、
+    /// `TrussCorotational`、`TrussPlastic`。
+    ///
+    /// 新增单元：无荷载状态也必须**显式**实现本方法返回 `Ok(())`；有荷载状态
+    /// 必须正确清除（或返回明确错误），并同步覆盖
+    /// [`Element::precheck_clear_loads`]。
     ///
     /// 实现约定：`clear_loads` 的失败必须是**全有或全无**——返回 `Err` 时不得
     /// 修改本单元的任何荷载状态。模型级批量清除会用
     /// [`Element::precheck_clear_loads`] 先对所有单元预检，再逐个清除。
     fn clear_loads(&mut self) -> Result<()> {
-        Ok(())
+        Err(FemError::NotImplementedOwned(format!(
+            "单元 {} 未实现 clear_loads：该接口默认 fail-closed（防止带荷载单元漏覆盖时\
+             静默保留旧荷载）。无荷载单元请显式实现 clear_loads 返回 Ok(())；带荷载单元\
+             请正确清除全部荷载，无法清除时返回明确错误",
+            self.id()
+        )))
     }
 
-    /// 清除荷载前的**只读预检**（默认 `Ok(())`）。
+    /// 清除荷载前的**只读预检**（**默认 fail-closed**：返回 `NOT_IMPLEMENTED`）。
     ///
     /// 供模型级批量清除在**不修改任何单元**的前提下先确认所有单元都能清除，
     /// 保证任一单元失败时不会留下"前面的单元已清、后面的没清"的半状态。
     ///
-    /// 若某单元的 [`Element::clear_loads`] 可能失败（例如显式拒绝某类无法清除
-    /// 的注入荷载），必须同时覆盖本方法，并按与 `clear_loads` **相同的条件**
-    /// 返回错误、且不产生任何副作用。当前内置单元的 `clear_loads` 都是 total
-    /// 的，故没有内置单元需要覆盖本方法。
+    /// 每个实现 [`Element::clear_loads`] 的单元都必须**同时**覆盖本方法：
+    ///
+    /// * 清除是 total 的（当前全部内置实现）→ 返回 `Ok(())`；
+    /// * 清除可能失败（例如显式拒绝某类无法清除的注入荷载）→ 按与
+    ///   `clear_loads` **相同的条件**返回错误，且不得产生任何副作用。
+    ///
+    /// 默认返回 `NOT_IMPLEMENTED`，因此“只覆盖 `clear_loads`、忘记覆盖预检”的
+    /// 单元会在**任何修改之前**被模型级批量/单元素清除拒绝（拒绝半状态）。
     fn precheck_clear_loads(&self) -> Result<()> {
-        Ok(())
+        Err(FemError::NotImplementedOwned(format!(
+            "单元 {} 未实现 precheck_clear_loads：clear_loads 默认 fail-closed。\
+             实现 clear_loads 的单元必须同时覆盖本方法（清除为 total 时返回 Ok(())），\
+             否则批量/单元素清除会在修改任何状态之前拒绝",
+            self.id()
+        )))
     }
 
     /// 设置单元温度梯度换算用的**截面高度** `h`（m，沿温度梯度方向）。
