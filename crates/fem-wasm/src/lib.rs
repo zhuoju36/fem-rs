@@ -63,16 +63,35 @@ use results::nonlinear_to_js;
 fn modal_options_with(
     num_modes: u32,
     tolerance: f64,
-    max_iter: u32,
-    subspace_extra: u32,
+    max_iter: f64,
+    subspace_extra: f64,
 ) -> Result<ModalOptions, wasm_bindgen::JsError> {
     if !tolerance.is_finite() || tolerance <= 0.0 {
         return Err(wasm_bindgen::JsError::new(&format!(
             "modal tolerance must be a positive finite number, got {tolerance}"
         )));
     }
-    if max_iter < 1 {
-        return Err(wasm_bindgen::JsError::new("modal maxIter must be >= 1"));
+    // 用 f64 接收而不是 u32：JS 传 -1 时若先按 u32 转换会卷成 4294967295，
+    // 变成巨型循环 / 子空间回绕。这里显式校验有限、整数、范围。
+    if !max_iter.is_finite()
+        || max_iter.trunc() != max_iter
+        || max_iter < 1.0
+        || max_iter > u32::MAX as f64
+    {
+        return Err(wasm_bindgen::JsError::new(&format!(
+            "modal maxIter must be an integer in [1, {}], got {max_iter}",
+            u32::MAX
+        )));
+    }
+    if !subspace_extra.is_finite()
+        || subspace_extra.trunc() != subspace_extra
+        || subspace_extra < 0.0
+        || subspace_extra > u32::MAX as f64
+    {
+        return Err(wasm_bindgen::JsError::new(&format!(
+            "modal subspaceExtra must be an integer in [0, {}], got {subspace_extra}",
+            u32::MAX
+        )));
     }
     Ok(ModalOptions {
         num_modes: num_modes as usize,
@@ -3613,8 +3632,8 @@ impl FemModel {
         &self,
         num_modes: u32,
         tolerance: f64,
-        max_iter: u32,
-        subspace_extra: u32,
+        max_iter: f64,
+        subspace_extra: f64,
     ) -> Result<ModalResultJs, wasm_bindgen::JsError> {
         let opts = modal_options_with(num_modes, tolerance, max_iter, subspace_extra)?;
         let r = solve_modal(&self.inner, &opts).map_err(to_js_error)?;
@@ -3631,8 +3650,8 @@ impl FemModel {
         &self,
         num_modes: u32,
         tolerance: f64,
-        max_iter: u32,
-        subspace_extra: u32,
+        max_iter: f64,
+        subspace_extra: f64,
     ) -> Result<ModalResultJs, wasm_bindgen::JsError> {
         let opts = modal_options_with(num_modes, tolerance, max_iter, subspace_extra)?;
         let (r, forces) = solve_modal_with_forces(&self.inner, &opts).map_err(to_js_error)?;
