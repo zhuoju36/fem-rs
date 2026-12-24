@@ -498,3 +498,77 @@ fn solve_modal_with_forces_handles_catenary_preload() {
         }
     }
 }
+
+/// ADR-0079 A-07：模态参数校验在内核入口统一拦截非法值与无有效质量模型。
+#[test]
+fn modal_rejects_invalid_options_and_zero_mass_model() {
+    use fem_core::FemError;
+
+    let mut model = Model::new(1);
+    model.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    model.add_node(2, [5.0, 0.0, 0.0]).unwrap();
+    model
+        .add_element(Box::new(Truss::new(1, [1, 2], 200e9, 0.01, 1)))
+        .unwrap();
+    model.fix(1, &[0]).unwrap();
+
+    // 无有效质量模型应报错而非静默返回 0 Hz
+    let zero_mass = solve_modal(&model, &ModalOptions::default()).unwrap_err();
+    assert!(
+        matches!(zero_mass, FemError::Invalid(_)),
+        "expected Invalid for zero-mass model, got {zero_mass:?}"
+    );
+
+    model.add_nodal_mass(2, 0, 1000.0).unwrap();
+
+    for (label, opts) in [
+        (
+            "num_modes=0",
+            ModalOptions {
+                num_modes: 0,
+                ..Default::default()
+            },
+        ),
+        (
+            "max_iter=0",
+            ModalOptions {
+                max_iter: 0,
+                ..Default::default()
+            },
+        ),
+        (
+            "tol=0",
+            ModalOptions {
+                tol: 0.0,
+                ..Default::default()
+            },
+        ),
+        (
+            "tol=-1e-6",
+            ModalOptions {
+                tol: -1e-6,
+                ..Default::default()
+            },
+        ),
+        (
+            "tol=NaN",
+            ModalOptions {
+                tol: f64::NAN,
+                ..Default::default()
+            },
+        ),
+        (
+            "tol=Inf",
+            ModalOptions {
+                tol: f64::INFINITY,
+                ..Default::default()
+            },
+        ),
+    ] {
+        let err = solve_modal(&model, &opts).unwrap_err();
+        assert!(
+            matches!(err, FemError::InvalidOptions(_)),
+            "{label} should return InvalidOptions, got {err:?}"
+        );
+    }
+}

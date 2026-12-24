@@ -3916,3 +3916,80 @@ fn mpc_insert_after_commit_for_test(session: &mut Session, model_id: &str) {
         }
     }
 }
+
+#[test]
+fn sidecar_v2_rejects_invalid_modal_options_and_stale_query_after_model_update() {
+    // 1) A-07 / A-09：能力位包含 modal.mode-forces.max-scalars，且非法模态选项返 invalid_options。
+    let caps = capabilities();
+    let features = caps["features"].as_array().unwrap();
+    assert!(features
+        .iter()
+        .any(|f| f.as_str() == Some("modal.mode-forces.max-scalars")));
+
+    let (mut session, model_id) = cantilever_model();
+    for bad_opts in [
+        json!({"numModes": 0}),
+        json!({"maxIter": 0}),
+        json!({"tol": 0.0}),
+        json!({"tol": -1e-6}),
+    ] {
+        let resp = solve(&mut session, &model_id, "modal", Some(bad_opts.clone()));
+        assert_eq!(resp["type"], "error", "opts={bad_opts} resp={resp}");
+        assert_eq!(resp["code"], "invalid_options", "opts={bad_opts} resp={resp}");
+    }
+
+    // 2) A-08：model.update 修改荷载后，旧 resultId 不可再用于派生 query（防混算新温度/新荷载）。
+    let hex_ops = vec![
+        json!({"op":"addNode","args":{"id":1,"x":0.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":2,"x":1.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":3,"x":1.0,"y":1.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":4,"x":0.0,"y":1.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":5,"x":0.0,"y":0.0,"z":1.0}}),
+        json!({"op":"addNode","args":{"id":6,"x":1.0,"y":0.0,"z":1.0}}),
+        json!({"op":"addNode","args":{"id":7,"x":1.0,"y":1.0,"z":1.0}}),
+        json!({"op":"addNode","args":{"id":8,"x":0.0,"y":1.0,"z":1.0}}),
+        json!({"op":"addHex8","args":{"id":1,"nodes":[1,2,3,4,5,6,7,8],"e":30e9,"nu":0.2,"density":0.0}}),
+        json!({"op":"fixNode","args":{"node":1,"comps":[0,1,2]}}),
+        json!({"op":"fixNode","args":{"node":2,"comps":[1,2]}}),
+        json!({"op":"fixNode","args":{"node":4,"comps":[0,2]}}),
+        json!({"op":"fixNode","args":{"node":5,"comps":[0,1]}}),
+        json!({"op":"setSolidTemperature","args":{"id":1,"dtUniform":100.0,"alpha":1e-5}}),
+    ];
+    let (mut session, solid_model_id, _) = build_model(3, None, "model", hex_ops);
+    let res1 = solve(
+        &mut session,
+        &solid_model_id,
+        "linear",
+        Some(json!({"reuseFactor": true})),
+    );
+    assert_eq!(res1["type"], "result.open", "{res1}");
+    let res1_id = res1["resultId"].as_str().unwrap().to_string();
+
+    // 切换荷载前查询正常
+    let (q_ok, _) = session.handle_line(
+        &json!({"type":"query","modelId":solid_model_id,"fromResultId":res1_id,"kind":"solid-stresses"})
+            .to_string(),
+    );
+    assert_eq!(q_ok["type"], "result.open", "{q_ok}");
+
+    // 执行 model.update 清荷载后，对旧 res1_id 执行派生 query 必须被拒绝
+    let (upd, _) = session.handle_line(
+        &json!({"type":"model.update","modelId":solid_model_id,"ops":[{"op":"clearLoads","args":{}}]})
+            .to_string(),
+    );
+    assert_eq!(upd["type"], "model.updated", "{upd}");
+
+    let (q_stale, _) = session.handle_line(
+        &json!({"type":"query","modelId":solid_model_id,"fromResultId":res1_id,"kind":"solid-stresses"})
+            .to_string(),
+    );
+    assert_eq!(q_stale["type"], "error", "{q_stale}");
+    assert_eq!(q_stale["code"], "invalid_query", "{q_stale}");
+
+    // 现有结果列（result.read）仍可正常读取
+    let (rd, _) = session.handle_line(
+        &json!({"type":"result.read","resultId":res1_id,"column":"displacements","offset":0,"count":3})
+            .to_string(),
+    );
+    assert_eq!(rd["type"], "result.data", "{rd}");
+}

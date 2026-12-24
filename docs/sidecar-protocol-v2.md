@@ -103,11 +103,11 @@ v2 是**破坏性协议**：`hello.protocolVersion` 必须等于 `2`，否则回
   `kernel-element.frame2d` / `kernel-element.truss-bimodular` 标注。
 - `features` 是跨分析/跨单元特性的**稳定字符串标签**（非位掩码）。未声明 = 不可用。
   完整清单见 `crates/fem-cli/src/sidecar_v2/mod.rs` 的 `FEATURES`。
-  **求解选项 / 结果能力**：`modal.participation`（模态参与系数与逐阶累计参与比）、
+  **求解选项 / 批量与结果能力**：`linear.reuse-factor`（`solve` 的 `linear.reuseFactor`，一次分解逐工况复用）、`model.load-update`（已提交模型通过 `model.update` 原地清/加荷载，注意每次修改会推进模型荷载代次，使旧 `resultId` 不可再用于派生 `query`）、`modal.participation`（模态参与系数与逐阶累计参与比）、
   `modal.mode-forces`（`includeModeForces` + 逐模端力/反力，ADR-0075）、
+  `modal.mode-forces.max-scalars`（`maxForceScalars` 逐模端力/反力单表上限选项，B-08）、
   `modal.solver-options`（`subspaceExtra` 等模态收敛选项，B-06）。
   **正交各向异性相关标签（Stage 1–5）**：
-  - `linear.reuse-factor`：`solve` 的 `linear.reuseFactor`（一次分解、逐工况复用）
   - `orthotropic-2d`：`add*` 的 `ortho` 字段 + `setElementOrthotropic2D`
     （Shell3/Shell4/Plate/Membrane/TensionMembrane4 及其共旋版）；
   - `orthotropic-3d`：`add*` 的 `ortho` 字段 + `setElementOrthotropic3D`
@@ -204,7 +204,7 @@ v2 是**破坏性协议**：`hello.protocolVersion` 必须等于 `2`，否则回
     显式约束（`reactionDofs`），弹簧自由度列入 `omittedReactionDofs`；
     倾斜纯板/纯膜自动局部基的约束分量按局部基定义，本轮整张反力表省略并说明。
   - 单表标量上限默认 20,000,000（B-08 后由 2,000,000 提高；端力表与反力表分别计；
-    选项 `maxForceScalars` 可在单次调用显式设置（收紧或提高））；超限时整表省略、不截断，
+    选项 `maxForceScalars` 需在握手 `features` 声明 **`modal.mode-forces.max-scalars`** 时下发，上限不超过 `u32::MAX`）；超限时整表省略、不截断，
     对应列不输出、`modeForces` 里 `*Available=false` 并带 `omitted` 原因，
     模态位移 / 振型 / 参与系数仍完整返回。
 - `buckling`：`factors`、`modes`、`referenceDisplacements`；`meta`：

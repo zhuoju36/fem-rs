@@ -107,6 +107,7 @@ pub const FEATURES: &[&str] = &[
     "model.load-update",
     "modal.participation",
     "modal.mode-forces",
+    "modal.mode-forces.max-scalars",
     "modal.solver-options",
     "staged",
     // 结果字段
@@ -284,12 +285,17 @@ struct ModelEntry {
     failed: Option<String>,
     /// 下一个 `model.extend` 期望的 `index`（从 0 递增）。
     next_index: u64,
+    /// 每次 `model.update` 实际改写荷载状态时递增，用于防止派生 `query`
+    /// 拿旧 `resultId` 位移混算新荷载/温度/预应变状态（ADR-0079 A-08）。
+    load_epoch: u64,
 }
 
 struct ResultEntry {
     columns: Vec<(String, Column)>,
     analysis: String,
     model_id: Option<String>,
+    /// 产出本结果时模型所处的 `load_epoch`。
+    load_epoch: Option<u64>,
 }
 
 /// 一个 sidecar 会话（一个进程 = 一个会话）。
@@ -650,6 +656,7 @@ impl Session {
                         committed: false,
                         failed: None,
                         next_index: 0,
+                        load_epoch: 0,
                     },
                 );
                 (
@@ -914,6 +921,9 @@ impl Session {
             let (name, args) = match split_op(op) {
                 Ok(v) => v,
                 Err(msg) => {
+                    if applied > 0 {
+                        entry.load_epoch = entry.load_epoch.saturating_add(1);
+                    }
                     entry.state.drop_stale_prepared();
                     let mut frame = Self::error_frame(
                         id,
@@ -930,6 +940,9 @@ impl Session {
             match entry.state.apply(&name, &args) {
                 Ok(()) => applied += 1,
                 Err(e) => {
+                    if applied > 0 {
+                        entry.load_epoch = entry.load_epoch.saturating_add(1);
+                    }
                     // 前序 op 可能已顺带改了刚度（如 Cable.eps0）：失败返回前先
                     // 检查一次结构签名，避免留下失效缓存。
                     entry.state.drop_stale_prepared();
@@ -949,6 +962,9 @@ impl Session {
                     return (frame, false);
                 }
             }
+        }
+        if applied > 0 {
+            entry.load_epoch = entry.load_epoch.saturating_add(1);
         }
         entry.state.drop_stale_prepared();
         (
@@ -1173,6 +1189,7 @@ impl Session {
             );
         }
         let t0 = Instant::now();
+        let model_load_epoch = entry.load_epoch;
         let outcome = results::solve(&mut entry.state, &req.analysis, req.options.as_ref());
         let timing_ms = t0.elapsed().as_secs_f64() * 1e3;
         match outcome {
@@ -1206,6 +1223,7 @@ impl Session {
                         columns: built.columns,
                         analysis: built.analysis,
                         model_id: Some(req.model_id),
+                        load_epoch: Some(model_load_epoch),
                     },
                 );
                 (open, false)
@@ -1391,6 +1409,20 @@ impl Session {
                 false,
             );
         }
+        if source.load_epoch != Some(model.load_epoch) {
+            return (
+                Self::error_frame(
+                    id,
+                    "invalid_query",
+                    format!(
+                        "result '{}' was solved at an earlier load state of model '{}' and cannot be queried after model.update; run derived queries before switching load cases",
+                        req.from_result_id, req.model_id
+                    ),
+                    None,
+                ),
+                false,
+            );
+        }
         if self.results.len() >= MAX_RESULTS {
             return (
                 Self::error_frame(
@@ -1404,6 +1436,7 @@ impl Session {
                 false,
             );
         }
+        let model_load_epoch = model.load_epoch;
         let t0 = Instant::now();
         let outcome = results::query(
             &model.state,
@@ -1446,6 +1479,7 @@ impl Session {
                         columns: built.columns,
                         analysis: built.analysis,
                         model_id: Some(req.model_id),
+                        load_epoch: Some(model_load_epoch),
                     },
                 );
                 (open, false)

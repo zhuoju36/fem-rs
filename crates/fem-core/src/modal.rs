@@ -317,6 +317,22 @@ fn solve_modal_inner(
     opts: &ModalOptions,
 ) -> Result<(ModalResult, Option<Vec<f64>>)> {
     let t0 = Instant::now();
+    if opts.num_modes == 0 {
+        return Err(FemError::InvalidOptions(
+            "modal num_modes must be at least 1, got 0".into(),
+        ));
+    }
+    if !opts.tol.is_finite() || opts.tol <= 0.0 {
+        return Err(FemError::InvalidOptions(format!(
+            "modal tol must be a positive finite number, got {}",
+            opts.tol
+        )));
+    }
+    if opts.max_iter == 0 {
+        return Err(FemError::InvalidOptions(
+            "modal max_iter must be at least 1, got 0".into(),
+        ));
+    }
     ensure_modal_supported(model, "模态分析")?;
     // 悬链线：先求预加载参考平衡，再在参考构形的切线刚度上做模态
     // （参考平衡只含悬链线单元自身荷载；比例 / 恒定 / 温度 / 初应变均已计入）。
@@ -330,6 +346,11 @@ fn solve_modal_inner(
     // 广义特征问题只有 rank(M) 个有限模态，请求更多阶没有意义，也会让
     // M-正交化在零空间里退化。故把 q、p 都限制在 rank(M) 以内。
     let n_massed = asm.mass.iter().filter(|&&m| m > 0.0).count();
+    if n_massed == 0 {
+        return Err(FemError::Invalid(
+            "模态分析：自由自由度上无有效质量".into(),
+        ));
+    }
     let q = opts.num_modes.min(nf).min(n_massed).max(1);
     // `subspace_extra` 可能由外部配置给出极大值；用饱和加法避免 `q + extra`
     // 在 usize 上回绕成小数字（那会把子空间维度算错）。
@@ -837,33 +858,42 @@ pub fn recover_modal_forces_with_reference(
 
     // ---- 端力表尺寸预检
     let mut element_data = Vec::with_capacity(model.elements.len());
-    let mut scalars_per_mode = 0usize;
+    let mut scalars_per_mode: Option<usize> = Some(0);
     for element in &model.elements {
         let coords = model.element_coords(element.as_ref())?;
         let dof_index = model.element_dof_indices(element.as_ref())?;
-        scalars_per_mode = scalars_per_mode.saturating_add(dof_index.len());
+        scalars_per_mode = scalars_per_mode.and_then(|acc| acc.checked_add(dof_index.len()));
         element_data.push((coords, dof_index));
     }
-    let force_scalars = num_modes.saturating_mul(scalars_per_mode);
-    let force_supported = force_scalars <= max_scalars;
+    let force_scalars = scalars_per_mode.and_then(|s| num_modes.checked_mul(s));
+    let force_supported = force_scalars.is_some_and(|total| total <= max_scalars);
     if !force_supported {
+        let count_desc = match force_scalars {
+            Some(total) => format!("{total} 个标量"),
+            None => "标量数溢出 usize 上界".to_string(),
+        };
         omitted.push(ModalForceOmission {
             quantity: "mode-element-forces",
             reason: format!(
-                "逐模端力共 {force_scalars} 个标量，超过单表上限 {max_scalars}；整表省略，不截断。\
+                "逐模端力共 {count_desc}，超过单表上限 {max_scalars}；整表省略，不截断。\
                  可减小 numModes；支持该选项的调用可显式设置 maxForceScalars，不能靠原样重新求解改变此上限"
             ),
         });
     }
 
     // ---- 反力表尺寸预检
-    let reaction_scalars = num_modes.saturating_mul(n);
-    let reactions_supported = reactions_supported && reaction_scalars <= max_scalars;
+    let reaction_scalars = num_modes.checked_mul(n);
+    let reactions_supported =
+        reactions_supported && reaction_scalars.is_some_and(|total| total <= max_scalars);
     if auto_local_axes.is_empty() && !reactions_supported {
+        let count_desc = match reaction_scalars {
+            Some(total) => format!("{total} 个标量"),
+            None => "标量数溢出 usize 上界".to_string(),
+        };
         omitted.push(ModalForceOmission {
             quantity: "mode-reactions",
             reason: format!(
-                "逐模反力共 {reaction_scalars} 个标量，超过单表上限 {max_scalars}；整表省略，不截断。\
+                "逐模反力共 {count_desc}，超过单表上限 {max_scalars}；整表省略，不截断。\
                  可减小 numModes；支持该选项的调用可显式设置 maxForceScalars，不能靠原样重新求解改变此上限"
             ),
         });

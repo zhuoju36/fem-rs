@@ -706,6 +706,15 @@ fn solve_modal_entry(
         mo.subspace_extra = n;
     }
     if let Some(n) = opts.max_force_scalars {
+        if n > u32::MAX as usize {
+            return Err(SolveError::new(
+                "invalid_options",
+                format!(
+                    "modal maxForceScalars must be <= {} (u32 CSR offset limit), got {n}",
+                    u32::MAX
+                ),
+            ));
+        }
         mo.force_max_scalars = Some(n);
     }
     let (r, mode_forces) = if opts.include_mode_forces {
