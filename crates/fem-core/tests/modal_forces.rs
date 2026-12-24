@@ -294,7 +294,7 @@ fn solve_modal_with_forces_matches_solve_then_recover() {
 #[test]
 fn modal_force_cap_option_is_honored_and_default_covers_reported_size() {
     assert!(
-        std::hint::black_box(fem_core::modal::MODAL_FORCE_MAX_SCALARS) > 2_206_560,
+        std::hint::black_box(fem_core::modal::MODAL_FORCE_MAX_SCALARS) >= 2_206_560,
         "B-08 复现的 40 阶 × 4,085 根杆件端力表为 2,206,560 个标量，默认上限不得低于它"
     );
 

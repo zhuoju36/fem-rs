@@ -845,7 +845,7 @@ pub fn recover_modal_forces_with_reference(
             quantity: "mode-element-forces",
             reason: format!(
                 "逐模端力共 {force_scalars} 个标量，超过单表上限 {max_scalars}；整表省略，不截断。\
-                 可减小 numModes；支持该选项的调用可显式提高 maxForceScalars，不能靠原样重新求解改变此上限"
+                 可减小 numModes；支持该选项的调用可显式设置 maxForceScalars，不能靠原样重新求解改变此上限"
             ),
         });
     }
@@ -858,7 +858,7 @@ pub fn recover_modal_forces_with_reference(
             quantity: "mode-reactions",
             reason: format!(
                 "逐模反力共 {reaction_scalars} 个标量，超过单表上限 {max_scalars}；整表省略，不截断。\
-                 可减小 numModes；支持该选项的调用可显式提高 maxForceScalars，不能靠原样重新求解改变此上限"
+                 可减小 numModes；支持该选项的调用可显式设置 maxForceScalars，不能靠原样重新求解改变此上限"
             ),
         });
     }
