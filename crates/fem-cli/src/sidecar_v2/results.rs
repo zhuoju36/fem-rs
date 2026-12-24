@@ -365,6 +365,11 @@ struct ModalOptionsDto {
     max_iter: Option<usize>,
     #[serde(default)]
     tol: Option<f64>,
+    /// 子空间额外维数（`p = q + extra`）；缺省用内核默认（8）。
+    ///
+    /// 与 `tol` / `maxIter` 一起构成模态求解的收敛参数（B-06）。
+    #[serde(default)]
+    subspace_extra: Option<usize>,
     /// 逐模端力 / 反力单表标量上限；缺省用内核默认（20,000,000）。
     ///
     /// 内存敏感调用方可显式收紧；超限仍整表省略、不截断（B-08）。
@@ -696,6 +701,9 @@ fn solve_modal_entry(
     }
     if let Some(t) = opts.tol {
         mo.tol = t;
+    }
+    if let Some(n) = opts.subspace_extra {
+        mo.subspace_extra = n;
     }
     if let Some(n) = opts.max_force_scalars {
         mo.force_max_scalars = Some(n);

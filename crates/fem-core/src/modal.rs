@@ -331,7 +331,13 @@ fn solve_modal_inner(
     // M-正交化在零空间里退化。故把 q、p 都限制在 rank(M) 以内。
     let n_massed = asm.mass.iter().filter(|&&m| m > 0.0).count();
     let q = opts.num_modes.min(nf).min(n_massed).max(1);
-    let p = (q + opts.subspace_extra).min(nf).min(n_massed).max(q);
+    // `subspace_extra` 可能由外部配置给出极大值；用饱和加法避免 `q + extra`
+    // 在 usize 上回绕成小数字（那会把子空间维度算错）。
+    let p = q
+        .saturating_add(opts.subspace_extra)
+        .min(nf)
+        .min(n_massed)
+        .max(q);
 
     // K 的 LDL^T（符号分解一次，迭代中反复回代）
     let order_perm = asm.perm.clone();

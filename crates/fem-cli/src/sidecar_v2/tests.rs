@@ -765,6 +765,99 @@ fn modal_reports_frequencies_participation_and_auto_fields() {
     assert!(auto.is_empty());
 }
 
+/// B-06：`tol` / `maxIter` / `subspaceExtra` 进入 modal 求解（并真正改变内核行为）。
+/// `maxIter=1` 时内核不可能满足"至少两轮迭代"的收敛判据，`converged` 必须为 false；
+/// 同一模型放宽迭代上限后仍应收敛，证明迭代参数到达内核而不是被 DTO 丢弃。
+#[test]
+fn modal_solver_options_reach_the_kernel() {
+    let (mut session, model_id) = cantilever_model();
+    let one_iteration = solve(
+        &mut session,
+        &model_id,
+        "modal",
+        Some(json!({
+            "numModes": 2,
+            "maxIter": 1,
+            "tol": 1e-3,
+            "subspaceExtra": 0
+        })),
+    );
+    assert_eq!(one_iteration["type"], "result.open", "{one_iteration}");
+    assert_eq!(one_iteration["meta"]["numModes"], 2);
+    assert_eq!(
+        one_iteration["meta"]["converged"], false,
+        "maxIter=1 必须被真正传给内核：迭代上限 1 不可能收敛"
+    );
+
+    let converged = solve(
+        &mut session,
+        &model_id,
+        "modal",
+        Some(json!({
+            "numModes": 2,
+            "maxIter": 100,
+            "tol": 1e-10,
+            "subspaceExtra": 8
+        })),
+    );
+    assert_eq!(converged["type"], "result.open", "{converged}");
+    assert_eq!(converged["meta"]["converged"], true);
+
+    // 子空间维数与容差也必须真正到达内核：把 extra 设为 0（p = q）后，
+    // 同一模型在 100 轮内无法收敛；恢复默认 extra=8 后 2 轮即收敛。
+    let extra0 = solve(
+        &mut session,
+        &model_id,
+        "modal",
+        Some(json!({
+            "numModes": 2,
+            "maxIter": 100,
+            "tol": 1.0e-30,
+            "subspaceExtra": 0
+        })),
+    );
+    assert_eq!(extra0["type"], "result.open", "{extra0}");
+    assert_eq!(
+        extra0["meta"]["converged"], false,
+        "subspaceExtra=0 必须被传给内核：p=q 时该模型 100 轮内不收敛"
+    );
+    assert_eq!(extra0["meta"]["iterations"], 100);
+    let extra8 = solve(
+        &mut session,
+        &model_id,
+        "modal",
+        Some(json!({
+            "numModes": 2,
+            "maxIter": 100,
+            "tol": 1.0e-30,
+            "subspaceExtra": 8
+        })),
+    );
+    assert_eq!(extra8["type"], "result.open", "{extra8}");
+    assert_eq!(extra8["meta"]["converged"], true);
+    assert_eq!(extra8["meta"]["iterations"], 2);
+
+    // 相同迭代上限与子空间维数（extra=0）下，极松的容差第 2 轮即判收敛，
+    // 极紧的容差跑满 100 轮仍不收敛——证明 tol 也进入了内核，而不是被丢弃。
+    let loose = solve(
+        &mut session,
+        &model_id,
+        "modal",
+        Some(json!({
+            "numModes": 2,
+            "maxIter": 100,
+            "tol": 1.0e9,
+            "subspaceExtra": 0
+        })),
+    );
+    assert_eq!(loose["type"], "result.open", "{loose}");
+    assert_eq!(
+        loose["meta"]["converged"], true,
+        "极松容差应在第 2 轮判收敛"
+    );
+    assert_eq!(loose["meta"]["iterations"], 2);
+}
+
 /// 逐模端力 / 反力：默认 modal 结果不变；`includeModeForces` 打开后新增列与
 /// `modeForces` 元数据，布局与 wasm `solveModalWithForces` 同一语义。
 #[test]
@@ -2113,6 +2206,7 @@ fn capabilities_cover_bio_analysis_and_result_features() {
     for tag in [
         "gravity",
         "modal.participation",
+        "modal.solver-options",
         "frame3d.releases",
         "frame3d.udl",
         "frame3d.ramp",

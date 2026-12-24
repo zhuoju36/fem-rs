@@ -103,6 +103,9 @@ v2 是**破坏性协议**：`hello.protocolVersion` 必须等于 `2`，否则回
   `kernel-element.frame2d` / `kernel-element.truss-bimodular` 标注。
 - `features` 是跨分析/跨单元特性的**稳定字符串标签**（非位掩码）。未声明 = 不可用。
   完整清单见 `crates/fem-cli/src/sidecar_v2/mod.rs` 的 `FEATURES`。
+  **求解选项 / 结果能力**：`modal.participation`（模态参与系数与逐阶累计参与比）、
+  `modal.mode-forces`（`includeModeForces` + 逐模端力/反力，ADR-0075）、
+  `modal.solver-options`（`subspaceExtra` 等模态收敛选项，B-06）。
   **正交各向异性相关标签（Stage 1–5）**：
   - `linear.reuse-factor`：`solve` 的 `linear.reuseFactor`（一次分解、逐工况复用）
   - `orthotropic-2d`：`add*` 的 `ortho` 字段 + `setElementOrthotropic2D`
@@ -130,7 +133,7 @@ v2 是**破坏性协议**：`hello.protocolVersion` 必须等于 `2`，否则回
 | 传入 `analysis` | 内核入口 | options（camelCase，未知字段失败） |
 |---|---|---|
 | `linear` | `solve_linear_with` / `_ldlt` / `_iterative`；`reuseFactor:true` 时走 `assemble_and_factor_for_cases` + `solve_case` | `gravity?`, `solver?` (`direct`/`lu`/`ldlt`/`amg-pcg`/`amg`/`iterative`), `reuseFactor?` |
-| `modal` | `solve_modal` | `numModes?`, `maxIter?`, `tol?`, `includeModeForces?`, `maxForceScalars?` |
+| `modal` | `solve_modal` | `numModes?`, `maxIter?`, `tol?`, `subspaceExtra?`, `includeModeForces?`, `maxForceScalars?` |
 | `buckling` | `solve_buckling` | `numModes?`, `maxIter?`, `tol?` |
 | `pdelta` / `p-delta` | `solve_p_delta` | `maxIter?`, `tol?` / `tolerance?` |
 | `nonlinear` / `nonlinear-static` | `solve_static_nonlinear` | `loadSteps?`, `maxIter?`, `tol?` / `tolerance?` |
@@ -139,6 +142,13 @@ v2 是**破坏性协议**：`hello.protocolVersion` 必须等于 `2`，否则回
 | `staged-nonlinear`（别名 `staged`） | `solve_staged_nonlinear` | `maxIter?`, `tol?`/`tolerance?`, `substeps?` |
 | `response-spectrum` | — | `unsupported_analysis`，文案提示用 `modal` + `participation.*` |
 
+- **`modal` 的收敛参数（B-06）**：`tol`（缺省 `1e-10`）、`maxIter`（缺省
+  `100`）、`subspaceExtra`（缺省 `8`，子空间 `p = q + extra`）与内核
+  `ModalOptions::default()` 一致。`tol` / `maxIter` 自协议 v2 起就有；
+  `subspaceExtra` 是新增字段，握手 `features` 声明 **`modal.solver-options`**
+  时才可下发（旧 sidecar 的 `ModalOptionsDto` 是 `deny_unknown_fields`，盲发会
+  报 `invalid_options`）。Bio 只在用户显式请求 `subspaceExtra` 时要求该能力，
+  并在旧能力下显式失败；`tol` / `maxIter` 沿用旧字段，不需要新能力位。
 - 缺省值逐项对齐 `fem-wasm` 构造函数：`pdelta` 0→20/1e-6；`nonlinear`
   0→50/1e-8/10（且 `energy_tol = 0`、`max_cutbacks = 8`）；`arc-length`
   0→100/50/1e-8/0.1；`staged-nonlinear` 0→50/1e-8/4。
