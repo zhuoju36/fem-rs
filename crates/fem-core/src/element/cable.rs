@@ -363,6 +363,15 @@ impl Cable {
 }
 
 impl Element for Cable {
+    fn stiffness_signature(&self) -> u64 {
+        crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .f64(self.e)
+            .f64(self.a)
+            .f64(self.eps0)
+            .f64(self.residual_stiffness_ratio)
+            .finish()
+    }
     fn id(&self) -> u32 {
         self.id
     }

@@ -126,6 +126,13 @@ impl Link {
 }
 
 impl Element for Link {
+    fn stiffness_signature(&self) -> u64 {
+        crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .array_f64(&self.k)
+            .f64(self.beta)
+            .finish()
+    }
     fn id(&self) -> u32 {
         self.id
     }

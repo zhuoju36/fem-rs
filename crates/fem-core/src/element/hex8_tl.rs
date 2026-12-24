@@ -326,6 +326,15 @@ fn inv3(j: &[f64; 9]) -> [f64; 9] {
 }
 
 impl Element for Hex8TL {
+    fn stiffness_signature(&self) -> u64 {
+        let h = crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .f64(self.e)
+            .f64(self.nu)
+            .array_f64(&self.local_angles);
+        let h = crate::element::signature::ortho3d(h, self.ortho);
+        crate::element::signature::opt_mat3(h, self.mat_axes).finish()
+    }
     fn id(&self) -> u32 {
         self.id
     }

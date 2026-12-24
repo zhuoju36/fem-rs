@@ -660,6 +660,19 @@ pub(crate) fn check_plane_frame_ndf(unit: &str, id: u32, model: &Model) -> Resul
 }
 
 impl Element for Frame2D {
+    fn stiffness_signature(&self) -> u64 {
+        crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .f64(self.e)
+            .f64(self.a)
+            .f64(self.i)
+            .opt_pair_f64(self.shear)
+            .bool(self.releases[0].axial)
+            .bool(self.releases[0].bending)
+            .bool(self.releases[1].axial)
+            .bool(self.releases[1].bending)
+            .finish()
+    }
     fn id(&self) -> u32 {
         self.id
     }

@@ -1768,6 +1768,38 @@ impl Frame3D {
 }
 
 impl Element for Frame3D {
+    fn stiffness_signature(&self) -> u64 {
+        crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .f64(self.e)
+            .f64(self.nu)
+            .f64(self.a)
+            .f64(self.iy)
+            .f64(self.iz)
+            .f64(self.j)
+            .f64(self.iyz)
+            .array_f64(&self.offset_i)
+            .array_f64(&self.offset_j)
+            .f64(self.as_y)
+            .f64(self.as_z)
+            .opt_f64(self.g_override)
+            .opt_f64(self.g_y_override)
+            .opt_f64(self.g_z_override)
+            .bool(self.releases[0].axial)
+            .bool(self.releases[0].shear_y)
+            .bool(self.releases[0].shear_z)
+            .bool(self.releases[0].torsion)
+            .bool(self.releases[0].bend_y)
+            .bool(self.releases[0].bend_z)
+            .bool(self.releases[1].axial)
+            .bool(self.releases[1].shear_y)
+            .bool(self.releases[1].shear_z)
+            .bool(self.releases[1].torsion)
+            .bool(self.releases[1].bend_y)
+            .bool(self.releases[1].bend_z)
+            .f64(self.beta)
+            .finish()
+    }
     fn id(&self) -> u32 {
         self.id
     }

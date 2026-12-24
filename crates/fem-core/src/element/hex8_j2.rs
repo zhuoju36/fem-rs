@@ -292,6 +292,20 @@ fn inv3(j: &[f64; 9]) -> [f64; 9] {
 }
 
 impl Element for Hex8J2 {
+    fn stiffness_signature(&self) -> u64 {
+        crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .f64(self.material.e)
+            .f64(self.material.nu)
+            .f64(self.material.fy)
+            .f64(self.material.h)
+            .str(&format!("{:?}", *self.committed.borrow()))
+            .str(&format!("{:?}", *self.trial.borrow()))
+            .str(&format!("{:?}", *self.stress.borrow()))
+            .str(&format!("{:?}", *self.tangent_cache.borrow()))
+            .str(&format!("{:?}", *self.strain_cache.borrow()))
+            .finish()
+    }
     fn id(&self) -> u32 {
         self.id
     }

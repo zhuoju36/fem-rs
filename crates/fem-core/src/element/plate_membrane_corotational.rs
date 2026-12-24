@@ -95,6 +95,12 @@ impl Plate4Corotational {
 }
 
 impl Element for Plate4Corotational {
+    fn stiffness_signature(&self) -> u64 {
+        crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .u64(<crate::element::shell4_corotational::Shell4Corotational as crate::element::Element>::stiffness_signature(&self.inner))
+            .finish()
+    }
     fn id(&self) -> u32 {
         self.inner.id()
     }
@@ -205,6 +211,12 @@ impl Membrane4Corotational {
 }
 
 impl Element for Membrane4Corotational {
+    fn stiffness_signature(&self) -> u64 {
+        crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .u64(<crate::element::shell4_corotational::Shell4Corotational as crate::element::Element>::stiffness_signature(&self.inner))
+            .finish()
+    }
     fn id(&self) -> u32 {
         self.inner.id()
     }
@@ -335,6 +347,12 @@ impl Plate3Corotational {
 }
 
 impl Element for Plate3Corotational {
+    fn stiffness_signature(&self) -> u64 {
+        crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .u64(<crate::element::shell3_corotational::Shell3Corotational as crate::element::Element>::stiffness_signature(&self.inner))
+            .finish()
+    }
     fn id(&self) -> u32 {
         self.inner.id()
     }
@@ -444,6 +462,12 @@ impl Membrane3Corotational {
 }
 
 impl Element for Membrane3Corotational {
+    fn stiffness_signature(&self) -> u64 {
+        crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .u64(<crate::element::shell3_corotational::Shell3Corotational as crate::element::Element>::stiffness_signature(&self.inner))
+            .finish()
+    }
     fn id(&self) -> u32 {
         self.inner.id()
     }

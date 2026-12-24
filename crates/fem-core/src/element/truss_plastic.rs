@@ -157,6 +157,16 @@ impl TrussPlastic {
 }
 
 impl Element for TrussPlastic {
+    fn stiffness_signature(&self) -> u64 {
+        crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .f64(self.area)
+            .usize(self.ndim)
+            .str(&format!("{:?}", *self.material.borrow()))
+            .str(&format!("{:?}", *self.state.borrow()))
+            .str(&format!("{:?}", *self.strain.borrow()))
+            .finish()
+    }
     fn id(&self) -> u32 {
         self.id
     }

@@ -752,6 +752,9 @@ struct Assembly {
     /// 局部基解释（`auto_constrained` 仍是 `pos*ndf+comp`；局部 `0/1/2` = 面内
     /// `e1/e2`/法向）。轴对齐模型恒为空 ⇒ 结果与 P4.1 逐位一致。
     auto_local_axes: Vec<AutoLocalAxis>,
+    /// 被纯板/纯膜或实体单元声明为"无刚度"的分量及声明它的单元号（`d` → owners）。
+    /// 装配时用于零刚度自动约束，逐工况复现同口径错误消息（点名单元 / 类型 / hint）。
+    suppressed: Option<Vec<Vec<u32>>>,
     /// **局部系**下的真实外荷载（`f_applied` 的逐结点旋转版）。
     ///
     /// 全局版仍在 `f_applied`（反力口径要全局分量）；本向量只用于**局部系方程组**
@@ -2500,6 +2503,7 @@ fn assemble_with_reference(
         rot,
         has_axes,
         auto_local_axes,
+        suppressed,
         f_applied_local,
         f_equiv_local,
         rhs_offset,
@@ -2982,7 +2986,9 @@ pub struct LinearCase<'a> {
 /// 约束后刚度矩阵的已分解因子（两种可复用分解路径）。
 enum Factors {
     Ldlt(fem_linalg::ldlt::Ldlt),
-    Direct(fem_linalg::SparseSolver),
+    /// 稀疏 LU 的符号/数值因子较大（clippy::large_enum_variant）；装箱保持
+    /// `Factors` 枚举紧凑，不影响逐工况求解路径。
+    Direct(Box<fem_linalg::SparseSolver>),
 }
 
 impl Factors {
@@ -3002,14 +3008,19 @@ struct ElementSnapshot {
     /// 单元大类掩码（板/膜、张拉膜、共旋、实体、几何/材料非线性、悬链线）。
     /// 同 id/节点/分量但换成另一类单元（例如 plate4 → shell4）也会被拒绝。
     kind: u32,
+    /// **刚度参数签名**（材料常数 / 截面 / 厚度 / 剪切 / 刚臂 / 释放配置 /
+    /// 单元类型 / 状态相关内变量）。由 [`Element::stiffness_signature`] 提供，
+    /// 逐元素比较，任何改变 K 的参数变化都会被拒绝。
+    stiffness: u64,
 }
 
 /// 与刚度/约束相关、但在分解后**不允许改变**的模型结构指纹。
 ///
 /// 单元荷载状态（分布荷载 / 壳压 / 温度 / 初应变 / 密度）与约束**数值**不进入
 /// 指纹：它们正是逐工况允许变化、由 [`FactoredSystem::solve_case`] 重算的部分。
-/// 拓扑 / 几何 / 弹簧 / 结点局部轴进入指纹；固定自由度集合单独存于
-/// `explicit_fixed`，以给出更明确的错误。
+/// 拓扑 / 几何 / 弹簧 / 结点局部轴 / 逐元素刚度签名（材料常数、截面、厚度、
+/// 剪切、刚臂、释放配置、单元类型、状态相关内变量）进入指纹；固定自由度集合
+/// 单独存于 `explicit_fixed`，以给出更明确的错误。
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StructureSnapshot {
     ndf: usize,
@@ -3017,15 +3028,12 @@ struct StructureSnapshot {
     n_nodes: usize,
     nodes: Vec<(u32, [u64; 3])>,
     elements: Vec<ElementSnapshot>,
-    /// 自由度状态（端部释放 / 无人使用 / 混合）。单元释放配置变化会改变它，
-    /// 从而改变方程组自由度集合与刚度。
-    dof_states: Vec<Vec<DofState>>,
     springs: Vec<u64>,
     axes: Vec<Option<[[u64; 3]; 3]>>,
 }
 
 impl StructureSnapshot {
-    fn capture(model: &Model) -> Result<Self> {
+    fn capture(model: &Model) -> Self {
         let nodes = (0..model.n_nodes())
             .map(|pos| {
                 let node = model.node(pos);
@@ -3065,6 +3073,7 @@ impl StructureSnapshot {
                     node_ids,
                     comps: el.comps().to_vec(),
                     kind,
+                    stiffness: el.stiffness_signature(),
                 }
             })
             .collect();
@@ -3081,16 +3090,15 @@ impl StructureSnapshot {
                     .map(|a| a.map(|row| row.map(f64::to_bits)))
             })
             .collect();
-        Ok(Self {
+        Self {
             ndf: model.ndf,
             dim: model.dim(),
             n_nodes: model.n_nodes(),
             nodes,
             elements,
-            dof_states: model.dof_states()?,
             springs,
             axes,
-        })
+        }
     }
 }
 
@@ -3136,7 +3144,8 @@ fn explicit_fixed_snapshot(model: &Model) -> Vec<bool> {
 /// * 不支持 MPC 与悬链线索（构造与求解均显式 `NOT_IMPLEMENTED`，回退到逐工况
 ///   [`solve_linear_with`]）；
 /// * 固定自由度集合（含显式约束）必须与分解时一致，只有指定位移的**数值**可以
-///   变；新增/减少支座、弹簧、结点局部轴、节点/单元拓扑/几何改变都会显式报错；
+///   变；新增/减少支座、弹簧、结点局部轴、节点/单元拓扑/几何、单元刚度参数
+///   或释放配置改变都会显式报错；
 /// * 单元荷载状态（分布荷载 / 壳压 / 温度 / 初应变 / 密度）与集中质量可以逐工况
 ///   变化：它们由 `solve_case` 从当前 `model` 重新计算。
 pub struct FactoredSystem {
@@ -3162,6 +3171,9 @@ pub struct FactoredSystem {
     case_mode: bool,
     /// 已完成的回代次数（性能 / 测试证据）
     solves: std::cell::Cell<usize>,
+    /// 实际完成的数值分解次数（构造时由 `factorize_assembly` 在实际分解处记录；
+    /// 多工况 `solve_case` 不会递增）
+    factorizations: std::cell::Cell<usize>,
 }
 
 impl std::fmt::Debug for FactoredSystem {
@@ -3171,6 +3183,7 @@ impl std::fmt::Debug for FactoredSystem {
             .field("ns", &self.ns)
             .field("case_mode", &self.case_mode)
             .field("n_solves", &self.solves.get())
+            .field("n_factorizations", &self.factorizations.get())
             .finish()
     }
 }
@@ -3186,9 +3199,10 @@ impl FactoredSystem {
         self.ns
     }
 
-    /// 刚度矩阵的**数值分解次数**（恒为 1；测试与性能证据用）。
+    /// 刚度矩阵的**数值分解次数**（真实计数；构造时实际分解一次后为 1，
+    /// 后续 `solve` / `solve_case` 不重新分解）。
     pub fn n_factorizations(&self) -> usize {
-        1
+        self.factorizations.get()
     }
 
     /// 已完成的**前代/回代次数**（每个荷载工况一次）。
@@ -3281,10 +3295,19 @@ impl FactoredSystem {
     /// * `gravity_elements` 同时过滤自重与单元集中质量；集中的结点质量始终计入；
     /// * 自动约束自由度（基 flags）上若本工况有荷载，会复现旧路径的
     ///   `INVALID_MODEL`（荷载没有传力路径）；
-    /// * 无论系统由哪个构造入口建立，`case` 都是本工况的**完整荷载状态**：
-    ///   旧 [`assemble_and_factor`] 在构造时固化的基准荷载不会叠加（多工况
-    ///   请使用 [`assemble_and_factor_for_cases`]）。
+    /// * 只适用于 [`assemble_and_factor_for_cases`] 构造的纯刚度基系统；
+    ///   旧 [`assemble_and_factor`] 可能固化了 `gravity` 基准荷载，调用本方法
+    ///   会显式 `NOT_IMPLEMENTED`（避免静默丢掉基准荷载）。
     pub fn solve_case(&self, model: &Model, case: &LinearCase<'_>) -> Result<LinearResult> {
+        if !self.case_mode {
+            return Err(FemError::NotImplementedOwned(
+                "本 FactoredSystem 由旧 assemble_and_factor 构造：它可能在装配时固化了\
+                 gravity 基准荷载，solve_case 不会叠加该基准荷载，继续求解会静默算错。\
+                 请改用 assemble_and_factor_for_cases 重新构造纯刚度基系统，\
+                 或继续使用旧 solve 接口"
+                    .into(),
+            ));
+        }
         let t_total = Instant::now();
         // ---- 0. 不支持的结构状态：显式拒绝，调用方回退逐工况 solve_linear_with
         self.ensure_case_supported(model)?;
@@ -3391,12 +3414,12 @@ impl FactoredSystem {
                 }
             }
         }
-        let now = StructureSnapshot::capture(model)?;
+        let now = StructureSnapshot::capture(model);
         if now != self.structure {
             return Err(FemError::Invalid(
-                "模型的结构状态（节点坐标 / 单元拓扑 / 弹簧 / 结点局部坐标轴）在分解后发生变化：\
-                 FactoredSystem 的刚度矩阵已冻结，不能静默复用旧分解；请重新调用 \
-                 assemble_and_factor_for_cases 分解"
+                "模型的结构状态（节点坐标 / 单元拓扑 / 单元刚度参数或释放配置 / 弹簧 / \
+                 结点局部坐标轴）在分解后发生变化：FactoredSystem 的刚度矩阵已冻结，\
+                 不能静默复用旧分解；请重新调用 assemble_and_factor_for_cases 分解"
                     .into(),
             ));
         }
@@ -3490,16 +3513,57 @@ impl FactoredSystem {
             };
             if !is_zero {
                 let comp = d % ndf;
+                let node = model.node(pos).id;
+                let auto_local = self.assembly.rot[pos].is_some();
+                let basis_note = if auto_local {
+                    "（分量为该结点**自动局部基**下的方向；局部 0/1/2 = 面内 e1/e2/法向）"
+                } else {
+                    ""
+                };
                 let kind = match (fa != 0.0, fe != 0.0) {
                     (true, true) => "外荷载 + 等效节点荷载",
                     (true, false) => "外荷载（集中荷载/自重）",
                     _ => "等效节点荷载（分布荷载/温度/初应变）",
                 };
+                // 与装配层 `assemble_with_reference` 的自动约束荷载报错同一口径：
+                // 点名声明"无刚度"的单元、单元类型与处置 hint，不静默甩给隐式约束。
+                let sup = self
+                    .assembly
+                    .suppressed
+                    .as_ref()
+                    .map(|s| s[d].as_slice())
+                    .unwrap_or(&[]);
+                let owners = if sup.is_empty() {
+                    "（未知单元）".to_string()
+                } else {
+                    sup.iter()
+                        .map(|id| id.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let solid_owner = sup.iter().any(|id| {
+                    model.elements.iter().any(|e| {
+                        e.id() == *id
+                            && (e.is_solid() || e.is_geometric_solid() || e.is_material_solid())
+                    })
+                });
+                let (owner_kind, why, hint) = if solid_owner {
+                    (
+                        "实体单元",
+                        "实体单元没有转动自由度（ndf=6 中的 θx/θy/θz 对本单元精确无刚度）",
+                        "请移走该转动荷载、改用能传递转动的单元（框架/壳），或显式约束该自由度",
+                    )
+                } else {
+                    (
+                        "纯板/纯膜单元",
+                        "纯板无膜刚度 / 纯膜无弯曲刚度",
+                        "请移走该荷载、改用能传递该分量的单元（如 shell4），或显式约束该自由度",
+                    )
+                };
                 return Err(FemError::Invalid(format!(
-                    "节点 {} 的 {}（全局分量 {comp}）是零刚度自动约束自由度：\
-                     本工况有{kind} {load:.6e} 没有传力路径，不能静默甩给隐式约束。\
-                     请移走该荷载、改用能传递该分量的单元，或显式约束该自由度",
-                    model.node(pos).id,
+                    "节点 {node} 的 {}（分量 {comp}{basis_note}）被{owner_kind} [{owners}] 声明为\
+                     无刚度（{why}），但该自由度上有{kind} {load}：荷载没有传力路径。\
+                     {hint} —— 内核不会为它补伪刚度",
                     model.dof_name(comp)
                 )));
             }
@@ -3585,7 +3649,7 @@ fn factorize_assembly(
                 mechanism_from_factor_failure(model, &assembly, &format!("稀疏 LU 分解失败：{e}"))
             })?;
             let fill_ratio = solver.fill_ratio().unwrap_or(0.0);
-            (Factors::Direct(solver), nnz_a, fill_ratio)
+            (Factors::Direct(Box::new(solver)), nnz_a, fill_ratio)
         }
     };
     // 与逐工况直接法/LDLT 同一口径：分解成功不代表没有零能模式（舍入伪主元）。
@@ -3593,7 +3657,7 @@ fn factorize_assembly(
     let n = assembly.n;
     let dof_in_system = assembly.dof_in_system.clone();
     let explicit_fixed = explicit_fixed_snapshot(model);
-    let structure = StructureSnapshot::capture(model)?;
+    let structure = StructureSnapshot::capture(model);
     Ok(FactoredSystem {
         assembly,
         factors,
@@ -3606,6 +3670,8 @@ fn factorize_assembly(
         structure,
         case_mode,
         solves: std::cell::Cell::new(0),
+        // 实际分解已经在上面的 match 中完成；这里记录真实次数。
+        factorizations: std::cell::Cell::new(1),
     })
 }
 

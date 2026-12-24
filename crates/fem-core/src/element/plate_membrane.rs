@@ -100,6 +100,16 @@ impl Plate4 {
 }
 
 impl Element for Plate4 {
+    fn stiffness_signature(&self) -> u64 {
+        crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .u64(
+                <crate::element::shell4::Shell4 as crate::element::Element>::stiffness_signature(
+                    &self.inner,
+                ),
+            )
+            .finish()
+    }
     fn id(&self) -> u32 {
         self.inner.id()
     }
@@ -245,6 +255,16 @@ impl Membrane4 {
 }
 
 impl Element for Membrane4 {
+    fn stiffness_signature(&self) -> u64 {
+        crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .u64(
+                <crate::element::shell4::Shell4 as crate::element::Element>::stiffness_signature(
+                    &self.inner,
+                ),
+            )
+            .finish()
+    }
     fn id(&self) -> u32 {
         self.inner.id()
     }
@@ -381,6 +401,16 @@ impl Plate3 {
 }
 
 impl Element for Plate3 {
+    fn stiffness_signature(&self) -> u64 {
+        crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .u64(
+                <crate::element::shell3::Shell3 as crate::element::Element>::stiffness_signature(
+                    &self.inner,
+                ),
+            )
+            .finish()
+    }
     fn id(&self) -> u32 {
         self.inner.id()
     }
@@ -536,6 +566,16 @@ impl Membrane3 {
 }
 
 impl Element for Membrane3 {
+    fn stiffness_signature(&self) -> u64 {
+        crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .u64(
+                <crate::element::shell3::Shell3 as crate::element::Element>::stiffness_signature(
+                    &self.inner,
+                ),
+            )
+            .finish()
+    }
     fn id(&self) -> u32 {
         self.inner.id()
     }

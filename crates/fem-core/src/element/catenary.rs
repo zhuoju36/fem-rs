@@ -1535,6 +1535,12 @@ impl CatenaryCable {
 }
 
 impl Element for CatenaryCable {
+    fn stiffness_signature(&self) -> u64 {
+        crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .str(&format!("{:?}", self))
+            .finish()
+    }
     fn id(&self) -> u32 {
         self.id
     }

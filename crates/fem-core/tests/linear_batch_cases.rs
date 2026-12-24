@@ -15,11 +15,11 @@ use fem_core::analysis::{
     solve_linear_with, FactorSolver, LinearCase, LinearResult, Loads,
 };
 use fem_core::element::catenary::CatenaryCable;
-use fem_core::element::frame2d::Frame2D;
-use fem_core::element::plate_membrane::Plate4;
+use fem_core::element::frame2d::{Frame2D, Releases2D};
+use fem_core::element::plate_membrane::{Membrane4, Plate4};
 use fem_core::element::shell4::Shell4;
 use fem_core::element::truss::Truss;
-use fem_core::model::{DofRef, Model};
+use fem_core::model::{DofRef, DofState, Model};
 
 const E: f64 = 200e9;
 const A: f64 = 0.01;
@@ -138,8 +138,8 @@ fn frame_model() -> Model {
 }
 
 fn set_frame_state(model: &mut Model, state: &FrameState) {
-    for i in 0..2 {
-        model.elements[i] = Box::new(frame_element(i, state));
+    for (i, slot) in model.elements.iter_mut().enumerate().take(2) {
+        *slot = Box::new(frame_element(i, state));
     }
 }
 
@@ -190,9 +190,11 @@ fn direct_batch_matches_linear_with_for_all_case_kinds() {
     assert_eq!(system.n_solves(), solves);
 
     // ---- 工况 2：杆件分布荷载（UDL + 梯形）
-    let mut distribute = FrameState::default();
-    distribute.udl[0] = -2000.0;
-    distribute.trap[1] = Some((-1000.0, -3000.0));
+    let distribute = FrameState {
+        udl: [-2000.0, 0.0],
+        trap: [None, Some((-1000.0, -3000.0))],
+        ..FrameState::default()
+    };
     set_frame_state(&mut model, &distribute);
     let loads = Loads::new();
     let expected = solve_linear_with(&model, &loads, 0.0).unwrap();
@@ -201,9 +203,10 @@ fn direct_batch_matches_linear_with_for_all_case_kinds() {
     assert_eq!(system.n_solves(), solves);
 
     // ---- 工况 3：温度荷载（均匀升温 + 梯度）
-    let mut thermal = FrameState::default();
-    thermal.temp[0] = Some((60.0, 0.0));
-    thermal.temp[1] = Some((20.0, 35.0));
+    let thermal = FrameState {
+        temp: [Some((60.0, 0.0)), Some((20.0, 35.0))],
+        ..FrameState::default()
+    };
     set_frame_state(&mut model, &thermal);
     let loads = Loads::new();
     let expected = solve_linear_with(&model, &loads, 0.0).unwrap();
@@ -212,9 +215,10 @@ fn direct_batch_matches_linear_with_for_all_case_kinds() {
     assert_eq!(system.n_solves(), solves);
 
     // ---- 工况 4：初始应变（预应力）
-    let mut prestress = FrameState::default();
-    prestress.eps[0] = -0.001;
-    prestress.eps[1] = 0.0005;
+    let prestress = FrameState {
+        eps: [-0.001, 0.0005],
+        ..FrameState::default()
+    };
     set_frame_state(&mut model, &prestress);
     let loads = Loads::new();
     let expected = solve_linear_with(&model, &loads, 0.0).unwrap();
@@ -223,8 +227,10 @@ fn direct_batch_matches_linear_with_for_all_case_kinds() {
     assert_eq!(system.n_solves(), solves);
 
     // ---- 工况 5：自重
-    let mut weight = FrameState::default();
-    weight.density = [RHO, RHO];
+    let weight = FrameState {
+        density: [RHO, RHO],
+        ..FrameState::default()
+    };
     set_frame_state(&mut model, &weight);
     let loads = loads_with(&[(2, 1, -300.0)]);
     let expected = solve_linear_with(&model, &loads, 9.81).unwrap();
@@ -235,15 +241,20 @@ fn direct_batch_matches_linear_with_for_all_case_kinds() {
 
     // ---- 工况 6：gravity_elements 只选单元 2（同时过滤自重与集中质量）
     // 旧路径没有 gravity_elements：用"未选单元密度=0"的等价模型对拍。
+    // 注意未选中的单元 1 仍保留**基本单元荷载**（UDL），只过滤自重/质量。
+    let filtered_base = FrameState {
+        udl: [-1200.0, 400.0],
+        ..FrameState::default()
+    };
     let filtered_expected = FrameState {
         density: [0.0, RHO],
-        ..FrameState::default()
+        ..filtered_base
     };
     set_frame_state(&mut model, &filtered_expected);
     let expected = solve_linear_with(&model, &loads, 9.81).unwrap();
     let actual_state = FrameState {
         density: [RHO, RHO],
-        ..FrameState::default()
+        ..filtered_base
     };
     set_frame_state(&mut model, &actual_state);
     let ids = [2u32];
@@ -273,7 +284,7 @@ fn direct_batch_matches_linear_with_for_all_case_kinds() {
     // ---- 工况 7：gravity_elements 为空列表（无自重、无单元质量）
     let empty_expected = FrameState {
         density: [0.0, 0.0],
-        ..FrameState::default()
+        ..filtered_base
     };
     set_frame_state(&mut model, &empty_expected);
     let expected = solve_linear_with(&model, &loads, 9.81).unwrap();
@@ -313,11 +324,13 @@ fn direct_batch_matches_linear_with_for_all_case_kinds() {
 fn ldlt_batch_matches_solve_linear_ldlt() {
     let mut model = frame_model();
     // 单元荷载状态 + 节点荷载；gravity = 0（LDLT 线性入口无 gravity 参数）。
-    let mut state = FrameState::default();
-    state.udl[0] = -1500.0;
-    state.trap[1] = Some((-800.0, -1200.0));
-    state.temp[0] = Some((30.0, 20.0));
-    state.eps[1] = -0.0008;
+    let state = FrameState {
+        udl: [-1500.0, 0.0],
+        trap: [None, Some((-800.0, -1200.0))],
+        temp: [Some((30.0, 20.0)), None],
+        eps: [0.0, -0.0008],
+        density: [0.0, 0.0],
+    };
     set_frame_state(&mut model, &state);
 
     let system = assemble_and_factor_for_cases(&model, FactorSolver::Ldlt).unwrap();
@@ -529,10 +542,20 @@ fn auto_constrained_case_load_reproduces_old_error() {
     };
     let err = system.solve_case(&model, &case).unwrap_err();
     assert_eq!(err.code(), "INVALID_MODEL", "批量路径应报同一错误码");
+    assert_eq!(
+        err.to_string(),
+        old.to_string(),
+        "批量路径的自动约束错误应与旧装配路径逐字一致"
+    );
     let msg = err.to_string();
     assert!(
-        msg.contains("自动约束") && msg.contains("没有传力路径"),
-        "错误消息应明确是自动约束自由度上的荷载：{msg}"
+        msg.contains("纯板/纯膜单元")
+            && msg.contains("节点 5")
+            && msg.contains("分量 0")
+            && msg.contains("123")
+            && msg.contains("荷载没有传力路径")
+            && msg.contains("内核不会为它补伪刚度"),
+        "错误消息应与旧装配口径一致（owner/分量/荷载/hint）：{msg}"
     );
     assert_eq!(system.n_solves(), 0, "被拒绝的工况不应计一次回代");
 
@@ -667,18 +690,6 @@ fn mpc_is_explicitly_rejected() {
     };
     assert_eq!(err.code(), "NOT_IMPLEMENTED");
     assert!(err.to_string().contains("MPC"), "应点名 MPC：{err}");
-
-    // 旧的 LDL^T 复用系统（支持 MPC 的基准）也不能误用批量接口静默重算。
-    let system = assemble_and_factor(&model, 0.0).unwrap();
-    let loads = empty_case_loads();
-    let case = LinearCase {
-        loads: &loads,
-        gravity: 0.0,
-        gravity_elements: None,
-    };
-    let err = system.solve_case(&model, &case).unwrap_err();
-    assert_eq!(err.code(), "NOT_IMPLEMENTED");
-    assert!(err.to_string().contains("MPC"), "应点名 MPC：{err}");
 }
 
 fn catenary_model() -> Model {
@@ -724,5 +735,471 @@ fn case_mode_system_rejects_legacy_solve() {
     assert!(
         err.to_string().contains("solve_case"),
         "应提示改用 solve_case：{err}"
+    );
+}
+
+// ======================================================================
+// 8. 刚度参数 / 逐元素释放 / 元素配置变化（结构指纹）
+// ======================================================================
+
+#[track_caller]
+fn assert_rel(actual: f64, expected: f64, tol: f64, what: &str) {
+    let err = (actual - expected).abs() / expected.abs().max(f64::MIN_POSITIVE);
+    assert!(
+        err < tol,
+        "{what}: 实际 {actual:.15e}，期望 {expected:.15e}，相对误差 {err:.3e} > {tol:.1e}"
+    );
+}
+
+#[test]
+fn stiffness_parameter_changes_are_rejected() {
+    let parameters = [
+        ("E", E * 2.0, A, I),
+        ("A", E, A * 2.0, I),
+        ("I", E, A, I * 2.0),
+    ];
+    let loads = empty_case_loads();
+    let case = LinearCase {
+        loads: &loads,
+        gravity: 0.0,
+        gravity_elements: None,
+    };
+    for (name, e, a, i) in parameters {
+        let mut model = frame_model();
+        let system = assemble_and_factor_for_cases(&model, FactorSolver::Direct).unwrap();
+        // 同 id / 节点 / 分量 / 单元类型，仅改刚度参数。
+        model.elements[0] = Box::new(
+            Frame2D::new(1, [1, 2], e, a, i)
+                .with_thermal_expansion(ALPHA)
+                .with_section_depth(H),
+        );
+        let err = system.solve_case(&model, &case).unwrap_err();
+        assert_eq!(err.code(), "INVALID_MODEL", "改 {name} 应被拒绝");
+        assert!(
+            err.to_string().contains("结构状态"),
+            "改 {name} 应点名结构状态：{err}"
+        );
+        assert_eq!(system.n_solves(), 0);
+    }
+}
+
+#[test]
+fn moved_hinge_is_rejected_even_when_dof_state_stays_conflict() {
+    let loads = empty_case_loads();
+    let case = LinearCase {
+        loads: &loads,
+        gravity: 0.0,
+        gravity_elements: None,
+    };
+    let mut model = frame_model();
+    // 左单元右端铰接：节点 2 的转角由右单元提供刚度 ⇒ DofState::Conflict。
+    model.elements[0] = Box::new(
+        Frame2D::new(1, [1, 2], E, A, I)
+            .with_releases(Releases2D::fixed(), Releases2D::hinge())
+            .with_thermal_expansion(ALPHA)
+            .with_section_depth(H),
+    );
+    assert_eq!(
+        model.dof_states().unwrap()[1][2],
+        DofState::Conflict,
+        "初始模型节点 2 转角应为 Conflict"
+    );
+    let system = assemble_and_factor_for_cases(&model, FactorSolver::Direct).unwrap();
+
+    // 把铰从左单元右端移到右单元左端：DofState 仍是 Conflict，但逐元素释放
+    // 配置改变 ⇒ K 改变，必须拒绝。
+    model.elements[0] = Box::new(
+        Frame2D::new(1, [1, 2], E, A, I)
+            .with_thermal_expansion(ALPHA)
+            .with_section_depth(H),
+    );
+    model.elements[1] = Box::new(
+        Frame2D::new(2, [2, 3], E, A, I)
+            .with_releases(Releases2D::hinge(), Releases2D::fixed())
+            .with_thermal_expansion(ALPHA)
+            .with_section_depth(H),
+    );
+    assert_eq!(
+        model.dof_states().unwrap()[1][2],
+        DofState::Conflict,
+        "移动铰后节点 2 转角仍应为 Conflict"
+    );
+    let err = system.solve_case(&model, &case).unwrap_err();
+    assert_eq!(err.code(), "INVALID_MODEL");
+    assert!(
+        err.to_string().contains("结构状态"),
+        "铰移动应点名结构状态：{err}"
+    );
+    assert_eq!(system.n_solves(), 0);
+}
+
+#[test]
+fn element_removal_reordering_and_same_kind_replacement_are_rejected() {
+    let loads = empty_case_loads();
+    let case = LinearCase {
+        loads: &loads,
+        gravity: 0.0,
+        gravity_elements: None,
+    };
+
+    // 删除单元
+    let mut model = frame_model();
+    let system = assemble_and_factor_for_cases(&model, FactorSolver::Direct).unwrap();
+    model.elements.pop();
+    let err = system.solve_case(&model, &case).unwrap_err();
+    assert_eq!(err.code(), "INVALID_MODEL");
+    assert!(err.to_string().contains("结构状态"), "删除单元：{err}");
+    assert_eq!(system.n_solves(), 0);
+
+    // 重排单元
+    let mut model = frame_model();
+    let system = assemble_and_factor_for_cases(&model, FactorSolver::Direct).unwrap();
+    model.elements.swap(0, 1);
+    let err = system.solve_case(&model, &case).unwrap_err();
+    assert_eq!(err.code(), "INVALID_MODEL");
+    assert!(err.to_string().contains("结构状态"), "重排单元：{err}");
+    assert_eq!(system.n_solves(), 0);
+
+    // 同 kind / 同 id / 同节点 / 同分量替换：plate4 → membrane4
+    let mut model = plate_model();
+    let system = assemble_and_factor_for_cases(&model, FactorSolver::Direct).unwrap();
+    model.elements[0] = Box::new(Membrane4::new(1, [1, 2, 5, 4], E, 0.3, 0.1));
+    let err = system.solve_case(&model, &case).unwrap_err();
+    assert_eq!(err.code(), "INVALID_MODEL");
+    assert!(
+        err.to_string().contains("结构状态"),
+        "同 kind 替换应点名结构状态：{err}"
+    );
+    assert_eq!(system.n_solves(), 0);
+
+    // 结点局部轴变化
+    let mut model = frame_model();
+    let system = assemble_and_factor_for_cases(&model, FactorSolver::Direct).unwrap();
+    model.set_node_axes(2, axes_45()).unwrap();
+    let err = system.solve_case(&model, &case).unwrap_err();
+    assert_eq!(err.code(), "INVALID_MODEL");
+    assert!(
+        err.to_string().contains("结构状态"),
+        "局部轴变化应点名结构状态：{err}"
+    );
+    assert_eq!(system.n_solves(), 0);
+}
+
+#[test]
+fn gravity_elements_unknown_id_is_rejected() {
+    let model = frame_model();
+    let system = assemble_and_factor_for_cases(&model, FactorSolver::Direct).unwrap();
+    let loads = empty_case_loads();
+    let unknown = [99u32];
+    let case = LinearCase {
+        loads: &loads,
+        gravity: 9.81,
+        gravity_elements: Some(&unknown),
+    };
+    let err = system.solve_case(&model, &case).unwrap_err();
+    assert_eq!(err.code(), "INVALID_MODEL");
+    assert!(
+        err.to_string().contains("gravity_elements") && err.to_string().contains("99"),
+        "未知单元号应点名 gravity_elements 与 id：{err}"
+    );
+    assert_eq!(system.n_solves(), 0);
+}
+
+// ======================================================================
+// 9. 非零弹簧的批量对拍
+// ======================================================================
+
+#[test]
+fn spring_batch_matches_linear_with() {
+    let mut model = frame_model();
+    model.add_spring(2, 1, 2.0e6).unwrap();
+    let system = assemble_and_factor_for_cases(&model, FactorSolver::Direct).unwrap();
+    let loads = loads_with(&[(2, 1, -1000.0), (3, 0, 100.0)]);
+    let expected = solve_linear_with(&model, &loads, 0.0).unwrap();
+    assert!(
+        expected.spring_forces.iter().any(|v| *v != 0.0),
+        "测试模型应产生非零弹簧力"
+    );
+    let case = LinearCase {
+        loads: &loads,
+        gravity: 0.0,
+        gravity_elements: None,
+    };
+    let actual = system.solve_case(&model, &case).unwrap();
+    assert_case_bits_eq(&actual, &expected, "非零弹簧批量工况");
+    assert_eq!(system.n_solves(), 1);
+    assert_eq!(system.n_factorizations(), 1);
+}
+
+// ======================================================================
+// 10. 倾斜纯板/纯膜：自动局部基路径
+// ======================================================================
+
+/// 2×2 倾斜面（绕 X 转 45°）的纯板/纯膜网格：局部 `(x,y,0)` →
+/// 全局 `(x, y/√2, y/√2)`。纯板简支边固定局部法向 w；纯膜左边界固定局部
+/// 面内 0/1。其余被抑制分量由装配层自动局部基下的零刚度约束处理。
+fn inclined_model(membrane: bool) -> Model {
+    let n = 2usize;
+    let id = |i: usize, j: usize| (j * (n + 1) + i + 1) as u32;
+    let mut m = Model::new(6);
+    for j in 0..=n {
+        for i in 0..=n {
+            m.add_node(id(i, j), [i as f64, j as f64 * C45, j as f64 * C45])
+                .unwrap();
+        }
+    }
+    if membrane {
+        for j in 0..=n {
+            m.fix(id(0, j), &[0, 1]).unwrap();
+        }
+    } else {
+        for j in 0..=n {
+            for i in 0..=n {
+                if i == 0 || j == 0 || i == n || j == n {
+                    m.fix(id(i, j), &[2]).unwrap();
+                }
+            }
+        }
+    }
+    for j in 0..n {
+        for i in 0..n {
+            let nodes = [id(i, j), id(i + 1, j), id(i + 1, j + 1), id(i, j + 1)];
+            let eid = (j * n + i + 1) as u32;
+            if membrane {
+                m.add_element(Box::new(Membrane4::new(eid, nodes, E, 0.3, 0.1)))
+                    .unwrap();
+            } else {
+                m.add_element(Box::new(Plate4::new(eid, nodes, E, 0.3, 0.1)))
+                    .unwrap();
+            }
+        }
+    }
+    m
+}
+
+fn set_inclined_loads(model: &mut Model, membrane: bool, pressure: f64, membrane_load: (f64, f64)) {
+    let n = 2usize;
+    let id = |i: usize, j: usize| (j * (n + 1) + i + 1) as u32;
+    for j in 0..n {
+        for i in 0..n {
+            let nodes = [id(i, j), id(i + 1, j), id(i + 1, j + 1), id(i, j + 1)];
+            let eid = (j * n + i + 1) as u32;
+            model.elements[j * n + i] = if membrane {
+                Box::new(
+                    Membrane4::new(eid, nodes, E, 0.3, 0.1)
+                        .with_membrane_load(membrane_load.0, membrane_load.1),
+                )
+            } else {
+                Box::new(Plate4::new(eid, nodes, E, 0.3, 0.1).with_pressure(pressure))
+            };
+        }
+    }
+}
+
+#[test]
+fn inclined_plate_and_membrane_auto_basis_batch_matches_linear_with() {
+    let loads = Loads::new();
+    let case = LinearCase {
+        loads: &loads,
+        gravity: 0.0,
+        gravity_elements: None,
+    };
+
+    // 倾斜纯板：压力工况
+    let mut model = inclined_model(false);
+    let system = assemble_and_factor_for_cases(&model, FactorSolver::Direct).unwrap();
+    set_inclined_loads(&mut model, false, -1000.0, (0.0, 0.0));
+    let expected = solve_linear_with(&model, &loads, 0.0).unwrap();
+    assert!(!expected.auto_constrained.is_empty());
+    assert!(!expected.auto_local_axes.is_empty());
+    let actual = system.solve_case(&model, &case).unwrap();
+    assert_case_bits_eq(&actual, &expected, "倾斜纯板自动局部基 + 压力");
+    assert_eq!(system.n_solves(), 1);
+    assert_eq!(system.n_factorizations(), 1);
+
+    // 倾斜纯膜：面内牵引工况
+    let mut model = inclined_model(true);
+    let system = assemble_and_factor_for_cases(&model, FactorSolver::Direct).unwrap();
+    set_inclined_loads(&mut model, true, 0.0, (1000.0, 300.0));
+    let expected = solve_linear_with(&model, &loads, 0.0).unwrap();
+    assert!(!expected.auto_constrained.is_empty());
+    assert!(!expected.auto_local_axes.is_empty());
+    let actual = system.solve_case(&model, &case).unwrap();
+    assert_case_bits_eq(&actual, &expected, "倾斜纯膜自动局部基 + 面内牵引");
+    assert_eq!(system.n_solves(), 1);
+    assert_eq!(system.n_factorizations(), 1);
+}
+
+#[test]
+fn inclined_auto_constraint_error_uses_local_basis_message() {
+    // 绕 X 转 45° 的倾斜纯板：局部 e1 仍是全局 X。给中心节点加全局 X 力
+    // 落在自动约束的局部分量 0 上，必须与旧路径同口径报错并点名自动局部基。
+    let model = inclined_model(false);
+    let system = assemble_and_factor_for_cases(&model, FactorSolver::Direct).unwrap();
+    let loads = loads_with(&[(5, 0, 123.0)]);
+    let old = solve_linear(&model, &loads).unwrap_err();
+    assert_eq!(old.code(), "INVALID_MODEL");
+    let case = LinearCase {
+        loads: &loads,
+        gravity: 0.0,
+        gravity_elements: None,
+    };
+    let err = system.solve_case(&model, &case).unwrap_err();
+    assert_eq!(err.code(), "INVALID_MODEL");
+    assert_eq!(
+        err.to_string(),
+        old.to_string(),
+        "倾斜自动局部基错误应与旧装配路径逐字一致"
+    );
+    let msg = err.to_string();
+    assert!(
+        msg.contains("自动局部基")
+            && msg.contains("纯板/纯膜单元")
+            && msg.contains("节点 5")
+            && msg.contains("分量 0")
+            && msg.contains("荷载没有传力路径")
+            && msg.contains("内核不会为它补伪刚度"),
+        "倾斜自动局部基错误应点名 owner/局部基/hint：{msg}"
+    );
+    assert_eq!(system.n_solves(), 0);
+}
+
+// ======================================================================
+// 11. 旧 assemble_and_factor(gravity) 关系：solve 保持兼容，solve_case 显式拒绝
+// ======================================================================
+
+#[test]
+fn legacy_gravity_factor_keeps_solve_and_rejects_solve_case() {
+    let mut model = Model::new(3);
+    model.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    model.add_node(2, [5.0, 0.0, 0.0]).unwrap();
+    model
+        .add_element(Box::new(Frame2D::new(1, [1, 2], E, A, I).with_density(RHO)))
+        .unwrap();
+    model.fix(1, &[0, 1, 2]).unwrap();
+
+    let loads = loads_with(&[(2, 1, -4000.0)]);
+    let system = assemble_and_factor(&model, 9.81).unwrap();
+    let expected = solve_linear_with(&model, &loads, 9.81).unwrap();
+    let actual = system.solve(&model, &loads).unwrap();
+    assert_case_bits_eq(
+        &actual,
+        &expected,
+        "旧 assemble_and_factor(gravity) + solve",
+    );
+    assert_eq!(system.n_solves(), 1);
+    assert_eq!(system.n_factorizations(), 1);
+
+    let case = LinearCase {
+        loads: &loads,
+        gravity: 9.81,
+        gravity_elements: None,
+    };
+    let err = system.solve_case(&model, &case).unwrap_err();
+    assert_eq!(err.code(), "NOT_IMPLEMENTED");
+    assert!(
+        err.to_string().contains("assemble_and_factor") && err.to_string().contains("基准荷载"),
+        "旧系统应显式提示不能 solve_case 以免丢基准荷载：{err}"
+    );
+    assert_eq!(system.n_solves(), 1, "被拒绝的 solve_case 不应计回代");
+    assert_eq!(system.n_factorizations(), 1);
+}
+
+// ======================================================================
+// 12. 独立解析 oracle（不经过旧 solve_linear_with / add_element_loads 对拍）
+// ======================================================================
+
+#[test]
+fn batch_cases_match_independent_analytic_oracles() {
+    // (a) 简支梁均布荷载：δ_mid = 5wL⁴/(384EI)，支座反力 wL/2
+    let (l, w) = (10.0, 10.0e3);
+    let mut model = Model::new(3);
+    model.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    model.add_node(2, [l / 2.0, 0.0, 0.0]).unwrap();
+    model.add_node(3, [l, 0.0, 0.0]).unwrap();
+    model
+        .add_element(Box::new(
+            Frame2D::new(1, [1, 2], E, A, I)
+                .with_releases(Releases2D::hinge(), Releases2D::fixed())
+                .with_udl(-w),
+        ))
+        .unwrap();
+    model
+        .add_element(Box::new(
+            Frame2D::new(2, [2, 3], E, A, I)
+                .with_releases(Releases2D::fixed(), Releases2D::hinge())
+                .with_udl(-w),
+        ))
+        .unwrap();
+    model.fix(1, &[0, 1]).unwrap();
+    model.fix(3, &[0, 1]).unwrap();
+    let system = assemble_and_factor_for_cases(&model, FactorSolver::Direct).unwrap();
+    let loads = Loads::new();
+    let case = LinearCase {
+        loads: &loads,
+        gravity: 0.0,
+        gravity_elements: None,
+    };
+    let r = system.solve_case(&model, &case).unwrap();
+    let expected_mid = -5.0 * w * l.powi(4) / (384.0 * E * I);
+    assert_rel(r.displacements[4], expected_mid, 1e-10, "简支梁跨中挠度");
+    assert_rel(r.reactions[1], w * l / 2.0, 1e-10, "简支梁左反力");
+    assert_rel(r.reactions[7], w * l / 2.0, 1e-10, "简支梁右反力");
+
+    // (b) 两端固定杆均匀升温：N = −EAαΔt，端力/反力解析对拍
+    let (alpha, dt, tl) = (ALPHA, 50.0, 4.0);
+    let n0 = E * A * alpha * dt;
+    let mut model = Model::new(3);
+    model.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    model.add_node(2, [tl, 0.0, 0.0]).unwrap();
+    model
+        .add_element(Box::new(
+            Frame2D::new(1, [1, 2], E, A, I)
+                .with_thermal_expansion(alpha)
+                .with_temperature(dt, 0.0),
+        ))
+        .unwrap();
+    model.fix(1, &[0, 1, 2]).unwrap();
+    model.fix(2, &[0, 1, 2]).unwrap();
+    let system = assemble_and_factor_for_cases(&model, FactorSolver::Direct).unwrap();
+    let r = system.solve_case(&model, &case).unwrap();
+    assert_rel(r.element_forces[0].local[0], n0, 1e-12, "温度端力 local[0]");
+    assert_rel(
+        r.element_forces[0].local[3],
+        -n0,
+        1e-12,
+        "温度端力 local[3]",
+    );
+    assert_rel(r.reactions[0], n0, 1e-12, "温度左反力");
+    assert_rel(r.reactions[3], -n0, 1e-12, "温度右反力");
+
+    // (c) 悬臂自重：总竖向反力 = ρALg；Frame2D 集中质量总和 = 2ρAL
+    let gl = 5.0;
+    let mut model = Model::new(3);
+    model.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    model.add_node(2, [gl, 0.0, 0.0]).unwrap();
+    model
+        .add_element(Box::new(Frame2D::new(1, [1, 2], E, A, I).with_density(RHO)))
+        .unwrap();
+    model.fix(1, &[0, 1, 2]).unwrap();
+    let system = assemble_and_factor_for_cases(&model, FactorSolver::Direct).unwrap();
+    let r = system
+        .solve_case(
+            &model,
+            &LinearCase {
+                loads: &loads,
+                gravity: 9.81,
+                gravity_elements: None,
+            },
+        )
+        .unwrap();
+    let total_weight = RHO * A * gl * 9.81;
+    assert_rel(r.reactions[1], total_weight, 1e-12, "悬臂自重力总反力");
+    let total_mass: f64 = r.mass.iter().sum();
+    assert_rel(
+        total_mass,
+        2.0 * RHO * A * gl,
+        1e-12,
+        "Frame2D 集中质量总和",
     );
 }

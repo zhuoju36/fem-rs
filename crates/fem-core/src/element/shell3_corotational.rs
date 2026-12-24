@@ -537,6 +537,20 @@ fn transform18(k: &[f64], r: &[[f64; 3]; 3], forward: bool) -> Vec<f64> {
 }
 
 impl Element for Shell3Corotational {
+    fn stiffness_signature(&self) -> u64 {
+        let h = crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .f64(self.e)
+            .f64(self.nu)
+            .f64(self.thickness)
+            .u64(match self.behavior {
+                Shell3Behavior::Shell => 0,
+                Shell3Behavior::Plate => 1,
+                Shell3Behavior::Membrane => 2,
+            })
+            .f64(self.drilling_factor);
+        crate::element::signature::ortho2d(h, self.ortho).finish()
+    }
     fn id(&self) -> u32 {
         self.id
     }

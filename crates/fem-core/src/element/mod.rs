@@ -22,6 +22,7 @@ pub mod shell3;
 pub mod shell3_corotational;
 pub mod shell4;
 pub mod shell4_corotational;
+pub(crate) mod signature;
 pub mod tension_membrane;
 pub mod truss;
 pub mod truss_corotational;
@@ -66,6 +67,20 @@ pub trait Element: std::fmt::Debug {
     /// 例如：2D 框架 `[0, 1, 2]`（u, v, θz）；2D 斜杆 `[0, 1]`；3D 框架 `[0..5]`。
     /// 允许不同单元在同一模型里使用不同的自由度集合（模型级 `ndf` 取最大值）。
     fn comps(&self) -> &[usize];
+
+    /// **影响刚度的单元参数**的确定性签名（用于多工况复用分解的结构校验）。
+    ///
+    /// 必须覆盖所有会改变 [`Element::tangent`] 返回刚度矩阵的参数：材料常数
+    /// （`E` / `ν` / 正交各向异性常数等）、截面 `A` / `I` / `J`、厚度、剪切
+    /// 开关与剪切面积、刚臂偏移、局部转角 / 材料主轴、**两端释放配置**、单元
+    /// 类型、以及状态相关单元的当前内变量。**不要**把荷载状态（分布荷载 /
+    /// 压力 / 温度 / 初应变 / 密度）混入：荷载状态正是逐工况允许变化、由
+    /// `FactoredSystem::solve_case` 重算的部分（例外：刚度本身确实依赖该状态
+    /// 的单元，例如 `Cable` 的 `eps0`，应如实纳入签名）。
+    ///
+    /// 这是**必需方法**（不是默认实现）：新增单元类型必须显式实现，不能靠
+    /// 默认值漏检刚度变化。
+    fn stiffness_signature(&self) -> u64;
 
     /// **被该单元声明为"无刚度"的全局自由度分量**（P4.1 纯板/纯膜 + P5.1 实体）。
     ///

@@ -63,6 +63,14 @@ impl Frame2DCorotational {
 }
 
 impl Element for Frame2DCorotational {
+    fn stiffness_signature(&self) -> u64 {
+        crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .f64(self.e)
+            .f64(self.a)
+            .f64(self.i)
+            .finish()
+    }
     fn id(&self) -> u32 {
         self.id
     }

@@ -170,6 +170,14 @@ impl TrussCorotational {
 }
 
 impl Element for TrussCorotational {
+    fn stiffness_signature(&self) -> u64 {
+        crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .f64(self.e)
+            .f64(self.area)
+            .usize(self.ndim)
+            .finish()
+    }
     fn id(&self) -> u32 {
         self.id
     }
