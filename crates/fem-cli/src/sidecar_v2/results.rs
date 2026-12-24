@@ -1493,3 +1493,32 @@ fn catenary_result(results: &[fem_core::element::catenary::CatenaryElementResult
     out.shape("endForce2", vec![count, 3]);
     out
 }
+
+#[cfg(test)]
+mod kernel_error_tests {
+    use super::kernel_error;
+    use fem_core::FemError;
+
+    /// 既有分析入口的 `INVALID_MODEL` 必须保持旧协议的 `solve_failed`；
+    /// 只有批量结构失配由 `solve_linear_entry` 的 reuse 分支单独映射为
+    /// `invalid_model`（见 sidecar_v2 集成测试）。
+    #[test]
+    fn kernel_error_keeps_existing_analysis_error_codes() {
+        let e = kernel_error(FemError::Invalid("nonlinear/iterative/arc/buckling".into()));
+        assert_eq!(e.code, "solve_failed");
+        assert!(
+            e.message.starts_with("[INVALID_MODEL]"),
+            "message 必须保留内核原文：{}",
+            e.message
+        );
+
+        let e = kernel_error(FemError::NotImplemented("unsupported"));
+        assert_eq!(e.code, "unsupported_feature");
+        let e = kernel_error(FemError::NotImplementedOwned("unsupported".into()));
+        assert_eq!(e.code, "unsupported_feature");
+        let e = kernel_error(FemError::InvalidOptions("bad option".into()));
+        assert_eq!(e.code, "invalid_options");
+        let e = kernel_error(FemError::SingularMatrix("singular".into()));
+        assert_eq!(e.code, "solve_failed");
+    }
+}

@@ -581,7 +581,8 @@ sidecar 侧用 `linear` 的 `reuseFactor:true` 表达同一能力，首次带
   结果分块边界、释放；T5 线性多工况复用：旧 solve 对拍、`model.update` 逐工况
   换节点/框架/壳压/自重、结构 op 拒绝、MPC/悬链线回退、性能选项校验；
   审计修订：Cable.eps0 清荷载/初应变后缓存自愈、逐工况指定位移在 sidecar 被拒、
-  部分失败 `applied`、非批量分析错误码回归）。
+  部分失败 `applied`、非批量分析错误码回归）；`results.rs` 另有 1 项 `kernel_error`
+  映射单测（旧分析 `INVALID_MODEL` → `solve_failed`）。
 - WASM 线性批量：`crates/fem-wasm/src/tests/linear_batch.rs`（原生 7 项 + wasm32
   3 项；`prepareStatic` / `solveStaticFactored` 全字段逐位对拍、逐工况荷载、
   自重、结构失效与重新准备、MPC/悬链线、Cable.eps0 失效/重新准备、指定位移
