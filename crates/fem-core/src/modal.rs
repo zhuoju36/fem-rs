@@ -98,6 +98,12 @@ pub struct ModalOptions {
     pub tol: f64,
     /// 最大迭代次数
     pub max_iter: usize,
+    /// 逐模端力 / 反力单表的标量上限；`None` 使用 [`MODAL_FORCE_MAX_SCALARS`]。
+    ///
+    /// 默认上限已提高到 20,000,000（B-08：2,000,000 会把 40 阶 × 4,085 根杆件
+    /// 的中型高层模型整表省略，导致组合 `omissions` 非空、CSV 无法导出）。
+    /// 内存敏感调用方可用 `Some(n)` 显式收紧；整表超限时仍整表省略、绝不截断。
+    pub force_max_scalars: Option<usize>,
     /// 是否计算参与系数 / 有效模态质量（缺省 `true`）。
     ///
     /// 关闭时 [`ModalResult::participation`] 为 `None`，频率/振型逐位不变。
@@ -111,6 +117,7 @@ impl Default for ModalOptions {
             subspace_extra: 8,
             tol: 1e-10,
             max_iter: 100,
+            force_max_scalars: None,
             compute_participation: true,
         }
     }
@@ -299,7 +306,7 @@ pub fn solve_modal_with_forces(
         &result.modes,
         &result.auto_local_axes,
         reference.as_deref(),
-        MODAL_FORCE_MAX_SCALARS,
+        opts.force_max_scalars.unwrap_or(MODAL_FORCE_MAX_SCALARS),
     )?;
     Ok((result, forces))
 }
@@ -615,7 +622,7 @@ impl ModalAssembly {
 // 逐模态单元端力 / 支座反力恢复（ADR-0075 决策 3）
 // ===========================================================================
 
-/// 逐模态端力 / 反力**单张表**允许的最大标量数（ADR-0075 第 3 条）。
+/// 逐模态端力 / 反力**单张表**的默认标量上限（ADR-0075 第 3 条）。
 ///
 /// 上限按每张表分别计算：
 /// * 端力表：`模态数 × Σ_单元(该单元局部自由度数)`；
@@ -623,7 +630,11 @@ impl ModalAssembly {
 ///
 /// 超过上限时**整张表省略**并写入 [`ModalForces::omitted`]，绝不截断成"半个结果"；
 /// 模态分析本身的频率 / 振型 / 参与系数结果不受影响。
-pub const MODAL_FORCE_MAX_SCALARS: usize = 2_000_000;
+///
+/// B-08：原值 2,000,000 会把 40 阶 × 4,085 根杆件（2,206,560 个标量）的中型
+/// 高层模型整表省略。现提高到 20,000,000；需要更紧的保护时在
+/// [`ModalOptions::force_max_scalars`] 显式给出。
+pub const MODAL_FORCE_MAX_SCALARS: usize = 20_000_000;
 
 /// 逐模恢复结果中**显式没有提供**的结果量。
 ///
@@ -833,7 +844,8 @@ pub fn recover_modal_forces_with_reference(
         omitted.push(ModalForceOmission {
             quantity: "mode-element-forces",
             reason: format!(
-                "逐模端力共 {force_scalars} 个标量，超过单表上限 {max_scalars}；整表省略，不截断"
+                "逐模端力共 {force_scalars} 个标量，超过单表上限 {max_scalars}；整表省略，不截断。\
+                 可减小 numModes；支持该选项的调用可显式设置 maxForceScalars，不能靠原样重新求解改变此上限"
             ),
         });
     }
@@ -845,7 +857,8 @@ pub fn recover_modal_forces_with_reference(
         omitted.push(ModalForceOmission {
             quantity: "mode-reactions",
             reason: format!(
-                "逐模反力共 {reaction_scalars} 个标量，超过单表上限 {max_scalars}；整表省略，不截断"
+                "逐模反力共 {reaction_scalars} 个标量，超过单表上限 {max_scalars}；整表省略，不截断。\
+                 可减小 numModes；支持该选项的调用可显式设置 maxForceScalars，不能靠原样重新求解改变此上限"
             ),
         });
     }

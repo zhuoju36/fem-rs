@@ -3552,8 +3552,8 @@ impl FemModel {
     ///
     /// 单位 / 符号与 `solveStatic().elementForces` 相同；2D/3D 框架为局部坐标，
     /// 桁架 / 共旋 / 壳 / 实体为全局节点分量（与静力结果 `bases` 同口径）。
-    /// 单张表（端力或反力）超过 2,000,000 个标量时整表省略并说明原因，模态位移
-    /// 结果仍完整返回。
+    /// 单张表（端力或反力）超过内核默认上限（20,000,000 个标量，B-08 后）
+    /// 时整表省略并说明原因，模态位移结果仍完整返回。
     #[wasm_bindgen(js_name = solveModalWithForces)]
     pub fn solve_modal_with_forces_js(
         &self,

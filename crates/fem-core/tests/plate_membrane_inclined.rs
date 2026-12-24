@@ -151,6 +151,7 @@ fn modal_opts(num_modes: usize) -> ModalOptions {
         subspace_extra: 6,
         tol: 1e-10,
         max_iter: 300,
+        force_max_scalars: None,
         compute_participation: false,
     }
 }

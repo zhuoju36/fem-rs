@@ -289,6 +289,46 @@ fn solve_modal_with_forces_matches_solve_then_recover() {
     }
 }
 
+/// B-08：默认上限必须覆盖问题复现中的 2,206,560 个标量；显式
+/// `ModalOptions::force_max_scalars` 仍可收紧并触发整表省略。
+#[test]
+fn modal_force_cap_option_is_honored_and_default_covers_reported_size() {
+    assert!(
+        std::hint::black_box(fem_core::modal::MODAL_FORCE_MAX_SCALARS) >= 2_206_560,
+        "B-08 复现的 40 阶 × 4,085 根杆件端力表为 2,206,560 个标量，默认上限不得低于它"
+    );
+
+    let (e, a, l, m) = (200e9, 0.01, 5.0, 1000.0);
+    let mut model = Model::new(1);
+    model.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    model.add_node(2, [l, 0.0, 0.0]).unwrap();
+    model
+        .add_element(Box::new(Truss::new(1, [1, 2], e, a, 1)))
+        .unwrap();
+    model.fix(1, &[0]).unwrap();
+    model.add_nodal_mass(2, 0, m).unwrap();
+
+    let (_modal, forces) = solve_modal_with_forces(
+        &model,
+        &ModalOptions {
+            num_modes: 1,
+            force_max_scalars: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        forces.element_forces.is_none(),
+        "显式上限 1 必须让整张端力表省略"
+    );
+    assert!(has_omission(&forces, "mode-element-forces"));
+    assert!(
+        forces.reactions.is_none(),
+        "显式上限 1 也必须让整张反力表省略"
+    );
+    assert!(has_omission(&forces, "mode-reactions"));
+}
+
 /// F-17：恢复入口必须复用 `solve_modal` 的全部 6 项能力守卫。
 #[test]
 fn modal_force_recovery_rejects_every_unsupported_modal_feature() {

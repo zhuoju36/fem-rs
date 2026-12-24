@@ -873,6 +873,7 @@ fn inclined_tri_plate_static_and_modal_match_horizontal() {
         subspace_extra: 6,
         tol: 1e-10,
         max_iter: 300,
+        force_max_scalars: None,
         compute_participation: false,
     };
     let mf = solve_modal(&flat, &opts).unwrap();
