@@ -853,10 +853,7 @@ impl Session {
                         Self::error_frame(
                             id,
                             "invalid_op_args",
-                            format!(
-                                "model '{}' update op {} failed: {msg}",
-                                req.model_id, i
-                            ),
+                            format!("model '{}' update op {} failed: {msg}", req.model_id, i),
                             Some(("opIndex", json!(i))),
                         ),
                         false,
@@ -890,10 +887,7 @@ impl Session {
                         Self::error_frame(
                             id,
                             "invalid_op_args",
-                            format!(
-                                "model '{}' update op {} failed: {msg}",
-                                req.model_id, i
-                            ),
+                            format!("model '{}' update op {} failed: {msg}", req.model_id, i),
                             Some(("opIndex", json!(i))),
                         ),
                         false,

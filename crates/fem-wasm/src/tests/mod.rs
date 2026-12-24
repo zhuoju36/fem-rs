@@ -1,7 +1,7 @@
 #![allow(unused_imports)]
 
-mod load_clear;
 mod linear_batch;
+mod load_clear;
 mod shell_initial_strain;
 mod wasm_coverage;
 

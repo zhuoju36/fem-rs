@@ -14,7 +14,6 @@
 //! 的说明——BiO 词表只声明 22 种）。
 
 use fem_core::analysis::{FactoredSystem, Loads};
-use fem_core::FemError;
 use fem_core::element::cable::Cable;
 use fem_core::element::catenary::{
     CatenaryCable, CatenaryLineLoad, CatenaryLoadFrame, CatenaryPointLoad,
@@ -43,6 +42,7 @@ use fem_core::element::Element;
 use fem_core::material::{BimodularElastic1D, Orthotropic2D, Orthotropic3D};
 use fem_core::model::{DofRef, Model};
 use fem_core::transient::{GroundMotion, LoadPattern, TimeSeries};
+use fem_core::FemError;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::Value;

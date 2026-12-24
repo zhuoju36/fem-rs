@@ -50,7 +50,12 @@ fn assert_same_linear(a: &LinearResult, b: &LinearResult, ctx: &str) {
         b.element_forces.len(),
         "{ctx}: elementForces len"
     );
-    for (i, (x, y)) in a.element_forces.iter().zip(b.element_forces.iter()).enumerate() {
+    for (i, (x, y)) in a
+        .element_forces
+        .iter()
+        .zip(b.element_forces.iter())
+        .enumerate()
+    {
         assert_eq!(x.element_id, y.element_id, "{ctx}: elementForces[{i}] id");
         assert_eq!(
             float_bits(&x.local),
@@ -158,7 +163,6 @@ fn cantilever_frame() -> FemModel {
     m.fix_node(1, &[0, 1, 2, 3, 4, 5]).unwrap();
     m
 }
-
 
 /// 含 MPC 的 3D 框架模型（节点 3 的 x 自由度从属于节点 2）。
 fn mpc_frame() -> FemModel {
@@ -534,10 +538,7 @@ mod wasm_js {
     fn solve_static_factored_js_errors_before_prepare() {
         let mut m = cantilever_frame();
         m.add_load(2, 1, -1000.0).unwrap();
-        let err = m
-            .solve_static_factored(0.0)
-            .err()
-            .expect("未准备必须失败");
+        let err = m.solve_static_factored(0.0).err().expect("未准备必须失败");
         let msg = format!("{err:?}");
         assert!(
             msg.contains("INVALID_MODEL") && msg.contains("prepareStatic"),
@@ -587,5 +588,4 @@ mod wasm_js {
             "准备失败后应要求重新 prepareStatic：{msg}"
         );
     }
-
 }

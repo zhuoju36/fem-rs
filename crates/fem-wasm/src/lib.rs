@@ -3674,9 +3674,7 @@ impl FemModel {
             gravity,
             gravity_elements: None,
         };
-        let r = system
-            .solve_case(&self.inner, &case)
-            .map_err(to_js_error)?;
+        let r = system.solve_case(&self.inner, &case).map_err(to_js_error)?;
         Ok(static_result_to_js(r))
     }
 

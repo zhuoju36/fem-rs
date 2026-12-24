@@ -3387,9 +3387,7 @@ fn model_update_load_ops_validate_arguments_and_error_codes() {
 #[test]
 fn capabilities_advertise_linear_reuse_and_load_update() {
     let (resps, _) = drive(&[hello()]);
-    let features = resps[0]["capabilities"]["features"]
-        .as_array()
-        .unwrap();
+    let features = resps[0]["capabilities"]["features"].as_array().unwrap();
     for tag in ["linear.reuse-factor", "model.load-update"] {
         assert!(
             features.iter().any(|f| f == tag),
