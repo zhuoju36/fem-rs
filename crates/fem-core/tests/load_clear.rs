@@ -885,6 +885,10 @@ impl Element for LoadProbe {
     fn comps(&self) -> &[usize] {
         &[]
     }
+    /// 该探针没有刚度；签名固定即可（测试只关心荷载清除的原子性）。
+    fn stiffness_signature(&self) -> u64 {
+        0
+    }
     fn tangent(&self, _ctx: &ElemCtx) -> FemResult<(Vec<f64>, Vec<f64>)> {
         Ok((Vec::new(), Vec::new()))
     }

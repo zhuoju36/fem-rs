@@ -13,7 +13,8 @@
 use std::collections::HashMap;
 
 use fem_core::analysis::{
-    solve_linear_iterative, solve_linear_ldlt, solve_linear_with, IterativeOptions,
+    assemble_and_factor_for_cases, solve_linear_iterative, solve_linear_ldlt, solve_linear_with,
+    FactorSolver, IterativeOptions, LinearCase,
 };
 use fem_core::arclength::{solve_arc_length, ArcLengthOptions};
 use fem_core::buckling::{solve_buckling, BucklingOptions};
@@ -52,6 +53,9 @@ fn kernel_error(e: FemError) -> SolveError {
     let code = match &e {
         FemError::NotImplemented(_) | FemError::NotImplementedOwned(_) => "unsupported_feature",
         FemError::InvalidOptions(_) => "invalid_options",
+        // 建模/结构错误（含"分解后结构变化"的签名校验失败）保留稳定码，
+        // 供 Bio 明确回退/重建，而不是含糊的 solve_failed。
+        FemError::Invalid(_) => "invalid_model",
         _ => "solve_failed",
     };
     SolveError::new(code, format!("[{}] {e}", e.code()))
@@ -345,6 +349,10 @@ struct LinearOptions {
     gravity: Option<f64>,
     #[serde(default)]
     solver: Option<String>,
+    /// 为 `true` 时复用（首次自动准备）一次刚度分解逐工况求解。
+    /// 只支持 `solver: direct/lu`；见 `solve_linear_entry`。
+    #[serde(default)]
+    reuse_factor: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -447,7 +455,7 @@ struct StagedOptionsDto {
 /// 的分析类型别名 `nonlinear-static` / `p-delta` / `time-history`；
 /// `response-spectrum` 显式拒绝并提示用 `modal` + `participation`。
 pub fn solve(
-    state: &ProgramState,
+    state: &mut ProgramState,
     analysis: &str,
     options: Option<&Value>,
 ) -> Result<BuiltResult, SolveError> {
@@ -537,7 +545,7 @@ pub fn solve(
 }
 
 fn solve_linear_entry(
-    state: &super::ops::ModelState,
+    state: &mut super::ops::ModelState,
     opts: &LinearOptions,
 ) -> Result<BuiltResult, SolveError> {
     let gravity = opts.gravity.unwrap_or(0.0);
@@ -547,31 +555,61 @@ fn solve_linear_entry(
         )));
     }
     let solver = opts.solver.as_deref().unwrap_or("direct");
-    let result = match solver {
-        "direct" | "lu" => solve_linear_with(&state.model, &state.loads, gravity),
-        "ldlt" => {
-            if gravity != 0.0 {
-                return Err(SolveError::options(
-                    "linear.solver 'ldlt' does not support gravity; use 'direct'",
-                ));
-            }
-            solve_linear_ldlt(&state.model, &state.loads)
-        }
-        "amg" | "amg-pcg" | "iterative" => {
-            if gravity != 0.0 {
-                return Err(SolveError::options(
-                    "linear.solver 'amg-pcg' does not support gravity; use 'direct'",
-                ));
-            }
-            solve_linear_iterative(&state.model, &state.loads, &IterativeOptions::default())
-        }
-        other => {
+    let reuse_factor = opts.reuse_factor.unwrap_or(false);
+    let result = if reuse_factor {
+        // 一次分解、逐工况复用：准备只做一次，之后每个工况只重建 RHS。
+        // 数值路径固定为稀疏 LU（`FactorSolver::Direct`），与旧 `solver: direct/lu`
+        // 逐位一致；ldlt / 迭代法的分解/预条件无法这样拆分。
+        if !matches!(solver, "direct" | "lu") {
             return Err(SolveError::options(format!(
-                "unknown linear solver '{other}'; expected direct|lu|ldlt|amg-pcg"
-            )))
+                "linear.reuseFactor requires solver 'direct' (or 'lu'); got '{solver}'"
+            )));
         }
-    }
-    .map_err(kernel_error)?;
+        if state.prepared_static.is_none() {
+            let system = assemble_and_factor_for_cases(&state.model, FactorSolver::Direct)
+                .map_err(kernel_error)?;
+            state.prepared_static = Some(system);
+        }
+        let system = state
+            .prepared_static
+            .as_ref()
+            .expect("prepared_static was just populated");
+        let case = LinearCase {
+            loads: &state.loads,
+            gravity,
+            // Phase 1 不支持按单元过滤自重（与 wasm 侧一致）。
+            gravity_elements: None,
+        };
+        system
+            .solve_case(&state.model, &case)
+            .map_err(kernel_error)?
+    } else {
+        match solver {
+            "direct" | "lu" => solve_linear_with(&state.model, &state.loads, gravity),
+            "ldlt" => {
+                if gravity != 0.0 {
+                    return Err(SolveError::options(
+                        "linear.solver 'ldlt' does not support gravity; use 'direct'",
+                    ));
+                }
+                solve_linear_ldlt(&state.model, &state.loads)
+            }
+            "amg" | "amg-pcg" | "iterative" => {
+                if gravity != 0.0 {
+                    return Err(SolveError::options(
+                        "linear.solver 'amg-pcg' does not support gravity; use 'direct'",
+                    ));
+                }
+                solve_linear_iterative(&state.model, &state.loads, &IterativeOptions::default())
+            }
+            other => {
+                return Err(SolveError::options(format!(
+                    "unknown linear solver '{other}'; expected direct|lu|ldlt|amg-pcg"
+                )))
+            }
+        }
+        .map_err(kernel_error)?
+    };
 
     let mut out = BuiltResult::new("linear");
     let r = result;

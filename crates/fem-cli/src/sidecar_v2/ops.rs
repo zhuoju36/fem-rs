@@ -13,7 +13,8 @@
 //! `FemrsModel` 有这两个入口；本模块同时支持它们（见 `capabilities.elements`
 //! 的说明——BiO 词表只声明 22 种）。
 
-use fem_core::analysis::Loads;
+use fem_core::analysis::{FactoredSystem, Loads};
+use fem_core::FemError;
 use fem_core::element::cable::Cable;
 use fem_core::element::catenary::{
     CatenaryCable, CatenaryLineLoad, CatenaryLoadFrame, CatenaryPointLoad,
@@ -273,6 +274,65 @@ impl OpError {
     }
 }
 
+/// 把单元级荷载 setter / 清除的内核错误映射为稳定协议错误码。
+///
+/// `NOT_IMPLEMENTED` 保留为 `unsupported_feature`（Bio 据此回退逐工况），
+/// 其余（类型不支持、未知单元、参数非法等）按建模错误 `invalid_model`。
+fn element_load_error(op: &str, id: u32, e: FemError) -> OpError {
+    match &e {
+        FemError::NotImplemented(_) | FemError::NotImplementedOwned(_) => {
+            OpError::unsupported(format!("{op}({id}): {e}"))
+        }
+        _ => OpError::invalid_model(format!("{op}({id}): {e}")),
+    }
+}
+
+/// `model.update` 允许在 `model.commit` 之后施加的**只改荷载/质量、不改刚度**
+/// 的 op 白名单。
+///
+/// 准备一次分解后逐工况改荷载必须保留因子；任何会改变刚度矩阵的 op
+/// （增删节点/单元、修改材料/截面/厚度/释放/弹簧/固定集合/局部轴/MPC）
+/// 都不在名单里，`model.update` 会显式拒绝，结构变更仍只能重建模型。
+pub fn is_load_only_op(op: &str) -> bool {
+    matches!(
+        op,
+        // 节点集中荷载 / 逐工况清荷载 / 单元荷载
+        "addLoad"
+            | "setLoad"
+            | "clearLoads"
+            | "clearElementLoad"
+            | "setFrameLoad"
+            | "setShellMembraneLoad"
+            | "setElementPressure"
+            | "setHex8FacePressure"
+            | "setTet4FacePressure"
+            | "setElementTemperature"
+            | "setFrameTemperature"
+            | "setShellTemperature"
+            | "setSolidTemperature"
+            | "setElementInitialStrain"
+            | "setElementInitialStrain2D"
+            // 集中质量（只影响质量与自重，不改变刚度）
+            | "addNodalMass"
+            // 荷载模式 / 地面运动（线性静力不使用，但同属荷载状态）
+            | "addPattern"
+            | "addPatternTable"
+            | "setGroundMotion"
+            | "setGroundMotionTable"
+            | "clearGroundMotion"
+            // 悬链线索荷载（模型含悬链线时批量路径本身显式拒绝）
+            | "setCatenaryDistributedLoad"
+            | "clearCatenaryLineLoads"
+            | "addCatenaryLineLoad"
+            | "setCatenaryLineLoads"
+            | "clearCatenaryPointLoads"
+            | "addCatenaryPointLoad"
+            | "setCatenaryPointLoads"
+            | "setCatenaryTemperature"
+            | "setCatenaryInitialStrainLoad"
+    )
+}
+
 /// 逐单元类型 / 端力口径记录（结果里随 `elementIds` 一起下发 `elementTypes` / `elementBases`）。
 #[derive(Debug, Clone)]
 pub struct ElemRecord {
@@ -289,6 +349,9 @@ pub struct ModelState {
     pub loads: Loads,
     pub patterns: Vec<LoadPattern>,
     pub ground_motion: Option<GroundMotion>,
+    /// 由批量求解（`solve` 的 `reuseFactor`）准备的纯刚度基分解。
+    /// 结构是否仍匹配由内核 `FactoredSystem::solve_case` 的签名校验兜底。
+    pub prepared_static: Option<FactoredSystem>,
     pub records: Vec<ElemRecord>,
     pub ops: usize,
 }
@@ -311,6 +374,7 @@ impl ModelState {
             loads: Loads::new(),
             patterns: Vec::new(),
             ground_motion: None,
+            prepared_static: None,
             records: Vec::new(),
             ops: 0,
         })
@@ -1990,6 +2054,48 @@ pub fn apply_model_op(m: &mut ModelState, op: &str, args: &Value) -> Result<(), 
                 )));
             }
             m.loads.insert((a.node, a.comp as usize), a.value);
+        }
+        "clearLoads" => {
+            // 不接受任何参数（未知字段显式失败）。
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct Args {}
+            let _: Args = parse_args(op, args)?;
+            // 与 wasm `clearLoads` 同一语义：先全量预检/清除单元荷载，成功后再
+            // 清节点荷载；单元清除失败时节点荷载保持不动（不留半状态）。
+            m.model
+                .clear_all_element_loads()
+                .map_err(|e| element_load_error(op, 0, e))?;
+            m.loads.clear();
+        }
+        "setElementPressure" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct Args {
+                id: u32,
+                pressure: f64,
+            }
+            let a: Args = parse_args(op, args)?;
+            if !a.pressure.is_finite() {
+                return Err(OpError::invalid_model(format!(
+                    "setElementPressure({}): pressure must be finite, got {}",
+                    a.id, a.pressure
+                )));
+            }
+            m.model
+                .set_element_pressure(a.id, a.pressure)
+                .map_err(|e| element_load_error(op, a.id, e))?;
+        }
+        "clearElementLoad" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct Args {
+                id: u32,
+            }
+            let a: Args = parse_args(op, args)?;
+            m.model
+                .clear_element_loads(a.id)
+                .map_err(|e| element_load_error(op, a.id, e))?;
         }
         "addPattern" => {
             let a: AddPatternArgs = parse_args(op, args)?;

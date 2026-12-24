@@ -23,8 +23,13 @@
 //!   `batch_solve` 有意义；单次求解内核为单线程）；
 //! * 阶段化（`program: "staged"`）用分析名 `staged`，是设计 §3.5 之外的补充命令面，
 //!   能力位里声明（`features` 含 `staged`）；
-//! * 求解失败时内核 `NOT_IMPLEMENTED` 映射为 `unsupported_feature`，其余为
-//!   `solve_failed`（内核原文保留在 `message` 开头 `[KERNEL_CODE]`）。
+//! * 求解失败时内核 `NOT_IMPLEMENTED` 映射为 `unsupported_feature`、
+//!   `INVALID_MODEL` 映射为 `invalid_model`、`INVALID_OPTIONS` 映射为
+//!   `invalid_options`，其余为 `solve_failed`（内核原文保留在 `message`
+//!   开头 `[KERNEL_CODE]`）；
+//! * 线性静力支持 `reuseFactor`（一次分解、逐工况改荷载复用）与
+//!   `model.update`（commit 后只改荷载的白名单 op）；能力位 `linear.reuse-factor`
+//!   与 `model.load-update` 声明。
 
 mod base64;
 mod ops;
@@ -41,7 +46,7 @@ use serde_json::{json, Value};
 #[allow(unused_imports)]
 pub use base64::{decode_f64, decode_u32, encode_f64, encode_u32};
 
-use ops::ProgramState;
+use ops::{is_load_only_op, ProgramState};
 use results::Column;
 
 /// 协议主版本。
@@ -97,6 +102,8 @@ pub const KERNEL_ANALYSES: &[&str] = &[
 pub const FEATURES: &[&str] = &[
     // 分析 / 求解选项
     "gravity",
+    "linear.reuse-factor",
+    "model.load-update",
     "modal.participation",
     "modal.mode-forces",
     "staged",
@@ -218,6 +225,13 @@ struct ModelBeginReq {
 struct ModelExtendReq {
     model_id: String,
     index: u64,
+    ops: Vec<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ModelUpdateReq {
+    model_id: String,
     ops: Vec<Value>,
 }
 
@@ -464,6 +478,7 @@ impl Session {
             },
             "model.begin" => self.handle_model_begin(id, rest),
             "model.extend" => self.handle_model_extend(id, rest),
+            "model.update" => self.handle_model_update(id, rest),
             "model.commit" => self.handle_model_commit(id, rest),
             "model.release" => self.handle_model_release(id, rest),
             "solve" => self.handle_solve(id, rest),
@@ -753,6 +768,168 @@ impl Session {
         )
     }
 
+    /// `model.update`：`model.commit` 之后**逐工况改荷载**的通道。
+    ///
+    /// 只接受 [`is_load_only_op`] 白名单里的 op（节点荷载、单元荷载、温度/初应变、
+    /// 集中质量、荷载模式/地面运动、悬链线索荷载）；这些 op 不改变刚度矩阵，
+    /// 因此 `reuseFactor` 准备的分解保持有效。任何可能改变刚度的 op 都在施加前
+    /// 被显式拒绝（`unsupported_feature`，带 `op`/`opIndex`），不会半途改动模型。
+    ///
+    /// 白名单 op 自身失败时返回对应错误（带 `op`/`opIndex`）；模型**不作废**
+    /// （`modelId` 仍可用，已成功施加的前序 op 不回滚，已准备的分解仍有效），
+    /// 客户端可用 `clearLoads` 重置荷载后重试。`model.update` 只允许已提交模型。
+    fn handle_model_update(&mut self, id: Option<String>, rest: Value) -> (Value, bool) {
+        let req: ModelUpdateReq = match serde_json::from_value(rest) {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    Self::error_frame(
+                        id,
+                        "invalid_op_args",
+                        format!("invalid model.update frame: {e}"),
+                        None,
+                    ),
+                    false,
+                )
+            }
+        };
+        if req.ops.len() > MAX_OPS_PER_CHUNK {
+            return (
+                Self::error_frame(
+                    id,
+                    "invalid_op_args",
+                    format!(
+                        "model.update chunk has {} ops; maxOpsPerChunk = {MAX_OPS_PER_CHUNK}",
+                        req.ops.len()
+                    ),
+                    None,
+                ),
+                false,
+            );
+        }
+        let Some(entry) = self.models.get_mut(&req.model_id) else {
+            return (
+                Self::error_frame(
+                    id,
+                    "unknown_model",
+                    format!("unknown modelId '{}'", req.model_id),
+                    None,
+                ),
+                false,
+            );
+        };
+        if let Some(reason) = &entry.failed {
+            return (
+                Self::error_frame(
+                    id,
+                    "invalid_model",
+                    format!("model build failed: {reason}; release the model and rebuild"),
+                    None,
+                ),
+                false,
+            );
+        }
+        if !entry.committed {
+            return (
+                Self::error_frame(
+                    id,
+                    "model_not_committed",
+                    format!(
+                        "model '{}' is not committed; model.update is only valid after model.commit",
+                        req.model_id
+                    ),
+                    None,
+                ),
+                false,
+            );
+        }
+        // 先整体校验 op 名：任何改变刚度的 op 都必须在施加前拒绝，避免"半个
+        // 模型"被改掉后才发现。
+        for (i, op) in req.ops.iter().enumerate() {
+            let (name, _) = match split_op(op) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return (
+                        Self::error_frame(
+                            id,
+                            "invalid_op_args",
+                            format!(
+                                "model '{}' update op {} failed: {msg}",
+                                req.model_id, i
+                            ),
+                            Some(("opIndex", json!(i))),
+                        ),
+                        false,
+                    )
+                }
+            };
+            if !is_load_only_op(&name) {
+                let mut frame = Self::error_frame(
+                    id,
+                    "unsupported_feature",
+                    format!(
+                        "model '{}' update op {} ('{name}') is not a load-only op: it may \
+                         change the stiffness matrix, which invalidates the prepared factor. \
+                         Structural changes require rebuilding and recommitting the model",
+                        req.model_id, i
+                    ),
+                    Some(("opIndex", json!(i))),
+                );
+                if let Some(map) = frame.as_object_mut() {
+                    map.insert("op".to_string(), json!(name));
+                }
+                return (frame, false);
+            }
+        }
+        let mut applied = 0usize;
+        for (i, op) in req.ops.iter().enumerate() {
+            let (name, args) = match split_op(op) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return (
+                        Self::error_frame(
+                            id,
+                            "invalid_op_args",
+                            format!(
+                                "model '{}' update op {} failed: {msg}",
+                                req.model_id, i
+                            ),
+                            Some(("opIndex", json!(i))),
+                        ),
+                        false,
+                    )
+                }
+            };
+            match entry.state.apply(&name, &args) {
+                Ok(()) => applied += 1,
+                Err(e) => {
+                    let mut frame = Self::error_frame(
+                        id,
+                        e.code,
+                        format!(
+                            "model '{}' update op {} ('{name}') failed: {}",
+                            req.model_id, i, e.message
+                        ),
+                        Some(("opIndex", json!(i))),
+                    );
+                    if let Some(map) = frame.as_object_mut() {
+                        map.insert("op".to_string(), json!(name));
+                    }
+                    return (frame, false);
+                }
+            }
+        }
+        (
+            json!({
+                "type": "model.updated",
+                "id": id,
+                "modelId": req.model_id,
+                "applied": applied,
+            }),
+            false,
+        )
+    }
+
     /// 记录一次失败的 extend：模型作废，并回带 `op` / `opIndex`。
     fn fail_extend(
         &mut self,
@@ -914,7 +1091,7 @@ impl Session {
                 )
             }
         };
-        let Some(entry) = self.models.get(&req.model_id) else {
+        let Some(entry) = self.models.get_mut(&req.model_id) else {
             return (
                 Self::error_frame(
                     id,
@@ -964,7 +1141,7 @@ impl Session {
             );
         }
         let t0 = Instant::now();
-        let outcome = results::solve(&entry.state, &req.analysis, req.options.as_ref());
+        let outcome = results::solve(&mut entry.state, &req.analysis, req.options.as_ref());
         let timing_ms = t0.elapsed().as_secs_f64() * 1e3;
         match outcome {
             Ok(built) => {
