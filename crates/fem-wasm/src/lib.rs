@@ -2541,6 +2541,80 @@ impl FemModel {
         Ok(())
     }
 
+    /// **清除全部荷载**：清空节点集中荷载 `self.loads`，并清除所有单元的
+    /// 单元级荷载状态（分布荷载、壳/板压力、膜荷载、温度、初始应变、实体面压、
+    /// 悬链线索荷载等，见内核 [`fem_core::element::Element::clear_loads`]）。
+    ///
+    /// ## 语义与安全性
+    ///
+    /// * 节点荷载：与 [`Self::add_load`] / [`Self::set_load`] 写入的 `loads`
+    ///   是同一份集合，清空后等价于从未施加；
+    /// * 单元荷载：对每个单元调用 `clear_loads`，**不是**只清节点荷载；
+    /// * **不留半状态**：先对全部单元做只读预检，再执行清除；任一单元拒绝
+    ///   清除（`NOT_IMPLEMENTED` 等）时返回错误，且节点荷载与任何单元的荷载
+    ///   都保持调用前状态。当前内核所有带荷载的内置单元都能清除，因此正常
+    ///   模型不会失败；
+    /// * 只清荷载，不清模型结构/材料属性（截面、释放、MPC、密度、节点约束、
+    ///   荷载模式 `patterns`、地面运动等均保留）。
+    ///
+    /// 典型用途：BiO 逐工况复用同一次刚度分解时，在每个新工况前安全清掉上一
+    /// 工况的全部荷载，再施加本工况荷载；比"手工把每个 setter 置 0"更不易漏项。
+    ///
+    /// 错误：任一元件的清除预检/清除失败 → 带稳定错误码的异常。
+    #[wasm_bindgen(js_name = clearLoads)]
+    pub fn clear_loads(&mut self) -> Result<(), wasm_bindgen::JsError> {
+        // 先让内核做"全有或全无"的单元级清除（内部先预检、再清除）。若失败，
+        // 节点荷载也保持不动。
+        self.inner.clear_all_element_loads().map_err(to_js_error)?;
+        self.loads.clear();
+        Ok(())
+    }
+
+    /// 设置/覆盖**壳/板单元的法向均布压力**（N/m²，正沿单元局部 `+n`）。
+    ///
+    /// 等价于内核 [`fem_core::element::Element::set_pressure`]：与建模时
+    /// `addShell4(... pressure)` / `addPlate4(... pressure)` / `addShell3` /
+    /// `addPlate3` 及共旋版本的 `pressure` 参数**逐位一致**；重复调用**覆盖**
+    /// （不是累加）。`pressure = 0` 等价于无压力（`Some(0.0)`）。
+    ///
+    /// 支持：`addShell4` / `addShell3` / `addPlate4` / `addPlate3` 以及
+    /// `addShell4Corotational` / `addShell3Corotational` /
+    /// `addPlate4Corotational` / `addPlate3Corotational` 和
+    /// `addTensionMembrane4`（后者只用于非线性张拉膜路径）。
+    /// 纯膜（`addMembrane4` / `addMembrane3` 及共旋版）没有横向刚度 → 显式
+    /// `INVALID_MODEL`，面内荷载请用 [`Self::set_shell_membrane_load`]。
+    /// 实体、框架、杆索等不支持 → `NOT_IMPLEMENTED`；实体面压请用
+    /// [`Self::set_hex8_face_pressure`] / [`Self::set_tet4_face_pressure`]。
+    ///
+    /// 错误：单元不存在 → `UNKNOWN_ELEMENT`；`pressure` 非有限 → `INVALID_MODEL`
+    /// （且不修改既有压力）。
+    #[wasm_bindgen(js_name = setElementPressure)]
+    pub fn set_element_pressure(
+        &mut self,
+        id: u32,
+        pressure: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        if !pressure.is_finite() {
+            return Err(wasm_bindgen::JsError::new(&format!(
+                "[INVALID_MODEL] setElementPressure: 法向压力必须是有限值（N/m²），\
+                 实际 {pressure}"
+            )));
+        }
+        self.inner
+            .set_element_pressure(id, pressure)
+            .map_err(to_js_error)
+    }
+
+    /// 清除**单个单元**的全部单元级荷载状态（见 [`Self::clear_loads`]）；
+    /// 不影响节点集中荷载 `loads`、其它单元或结构/材料属性。
+    ///
+    /// 错误：单元不存在 → `UNKNOWN_ELEMENT`；任一单元拒绝清除 →
+    /// `NOT_IMPLEMENTED`（当前内置单元均可清除）。
+    #[wasm_bindgen(js_name = clearElementLoad)]
+    pub fn clear_element_load(&mut self, id: u32) -> Result<(), wasm_bindgen::JsError> {
+        self.inner.clear_element_loads(id).map_err(to_js_error)
+    }
+
     /// 设置框架单元的**局部线性分布荷载**（三角形 / 梯形）。
     ///
     /// 与 [`Self::add_load`]（节点集中荷载）平行：本接口把分布荷载直接设在

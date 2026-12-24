@@ -1404,6 +1404,14 @@ impl Element for Hex8 {
         Ok(())
     }
 
+    /// 清除实体的全部荷载状态：6 个面的压力与均匀升温（保留 `alpha`、密度、
+    /// 正交各向异性材料等）。
+    fn clear_loads(&mut self) -> Result<()> {
+        self.face_pressure = [0.0; 6];
+        self.dt_uniform = 0.0;
+        Ok(())
+    }
+
     fn self_weight(&self, ctx: &ElemCtx, g: f64) -> Result<Vec<f64>> {
         let mut f = vec![0.0; 24];
         if self.density <= 0.0 || g == 0.0 {
@@ -1845,6 +1853,14 @@ impl Element for Tet4 {
             )));
         }
         self.dt_uniform = dt_uniform;
+        Ok(())
+    }
+
+    /// 清除实体的全部荷载状态：4 个面的压力与均匀升温（保留 `alpha`、密度、
+    /// 正交各向异性材料等）。
+    fn clear_loads(&mut self) -> Result<()> {
+        self.face_pressure = [0.0; 4];
+        self.dt_uniform = 0.0;
         Ok(())
     }
 

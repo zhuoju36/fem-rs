@@ -1887,6 +1887,44 @@ impl Element for Shell4 {
         Ok(())
     }
 
+    /// 设置/覆盖**法向均布压力** `q`（力/面积，正沿单元法向 `+n`）。
+    ///
+    /// 与构造 builder [`Shell4::with_pressure`] 逐位一致：都是 `Some(q)`；
+    /// `q` 必须有限，否则 `INVALID_MODEL` 且不改状态。纯膜行为
+    /// （[`ShellBehavior::Membrane`]，即 `Membrane4` 的内层）没有横向刚度，
+    /// 法向压力没有传力路径，显式拒绝。
+    fn set_pressure(&mut self, q: f64) -> Result<()> {
+        if !q.is_finite() {
+            return Err(FemError::Invalid(format!(
+                "{} {} 的法向压力必须是有限值（N/m²），实际 {q}",
+                self.behavior.label(),
+                self.id
+            )));
+        }
+        if self.behavior == ShellBehavior::Membrane {
+            return Err(FemError::Invalid(format!(
+                "{} {} 不支持法向压力 q3：纯膜没有弯曲/横向刚度，法向压力没有\
+                 传力路径。纯膜只接受面内牵引 q1/q2（setShellMembraneLoad）",
+                self.behavior.label(),
+                self.id
+            )));
+        }
+        self.pressure = Some(q);
+        Ok(())
+    }
+
+    /// 清除壳/板/膜的全部荷载状态（压力、膜荷载、面内初应变、温度）。
+    ///
+    /// 保留 `alpha`（材料属性）、密度、厚度、局部转角、正交各向异性材料等。
+    fn clear_loads(&mut self) -> Result<()> {
+        self.pressure = None;
+        self.membrane = None;
+        self.initial_strain = None;
+        self.dt_uniform = 0.0;
+        self.dt_gradient = 0.0;
+        Ok(())
+    }
+
     /// 设置/覆盖**膜荷载** `(q1, q2)`（wasm `setShellMembraneLoad`）。
     ///
     /// 非有限值显式报 `INVALID_MODEL`（不把可疑数值带进单元状态）；重复调用
