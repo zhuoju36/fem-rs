@@ -53,9 +53,10 @@ fn kernel_error(e: FemError) -> SolveError {
     let code = match &e {
         FemError::NotImplemented(_) | FemError::NotImplementedOwned(_) => "unsupported_feature",
         FemError::InvalidOptions(_) => "invalid_options",
-        // 建模/结构错误（含"分解后结构变化"的签名校验失败）保留稳定码，
-        // 供 Bio 明确回退/重建，而不是含糊的 solve_failed。
-        FemError::Invalid(_) => "invalid_model",
+        // 既有分析入口（非线性不收敛 / 迭代未收敛 / 弧长 / 屈曲等）的
+        // `INVALID_MODEL` 保持旧协议的 `solve_failed`，不改既有错误码。
+        // 只有批量复用路径的结构失配才显式映射为 `invalid_model`（见
+        // `solve_linear_entry` 的 reuse 分支）。
         _ => "solve_failed",
     };
     SolveError::new(code, format!("[{}] {e}", e.code()))
@@ -570,19 +571,42 @@ fn solve_linear_entry(
                 .map_err(kernel_error)?;
             state.prepared_static = Some(system);
         }
-        let system = state
-            .prepared_static
-            .as_ref()
-            .expect("prepared_static was just populated");
         let case = LinearCase {
             loads: &state.loads,
             gravity,
             // Phase 1 不支持按单元过滤自重（与 wasm 侧一致）。
             gravity_elements: None,
         };
-        system
-            .solve_case(&state.model, &case)
-            .map_err(kernel_error)?
+        let outcome = {
+            let system = state
+                .prepared_static
+                .as_ref()
+                .expect("prepared_static was just populated");
+            system.solve_case(&state.model, &case)
+        };
+        match outcome {
+            Ok(result) => result,
+            Err(e) => {
+                // 结构失配（例如合法荷载 op 顺带改了 `Cable.eps0`，而 sidecar
+                // 在这次 solve 之前没来得及清缓存）时丢弃缓存，下一次
+                // `reuseFactor:true` 会自动重新准备，不会永久锁死。
+                let stale = state
+                    .prepared_static
+                    .as_ref()
+                    .map(|system| system.structure_matches(&state.model));
+                if let Some(Err(structure_err)) = stale {
+                    state.prepared_static = None;
+                    return Err(match &structure_err {
+                        FemError::Invalid(_) => SolveError::new(
+                            "invalid_model",
+                            format!("[{}] {structure_err}", structure_err.code()),
+                        ),
+                        _ => kernel_error(structure_err),
+                    });
+                }
+                return Err(kernel_error(e));
+            }
+        }
     } else {
         match solver {
             "direct" | "lu" => solve_linear_with(&state.model, &state.loads, gravity),

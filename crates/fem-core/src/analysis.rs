@@ -3361,6 +3361,32 @@ impl FactoredSystem {
         )
     }
 
+    /// 检查 `model` 是否仍与本次分解的**结构**一致（不重新装配、不求解）。
+    ///
+    /// 判定口径与 [`FactoredSystem::solve_case`] 的结构校验相同：批量模式、
+    /// 仍不支持 MPC / 悬链线、固定自由度集合、拓扑 / 坐标 / 刚度参数 / 弹簧 /
+    /// 结点局部轴均未改变。荷载状态（分布荷载 / 压力 / 温度 / 初应变 / 密度等）
+    /// 不在检查范围内。
+    ///
+    /// 这是给"持有分解、允许模型在两次求解之间被修改"的调用方（例如 sidecar
+    /// 的 `model.update`）用的：检测到结构失配时丢弃缓存并重新准备，避免一次
+    /// 合法的荷载 op（其副作用可能修改刚度，如 `Cable::eps0`）把缓存永久污染。
+    ///
+    /// 与 [`FactoredSystem::solve_case`] 的契约一致：结构失配返回 `INVALID_MODEL`，
+    /// MPC / 悬链线返回 `NOT_IMPLEMENTED`，非批量模式（旧 `assemble_and_factor`）
+    /// 返回 `NOT_IMPLEMENTED`。
+    pub fn structure_matches(&self, model: &Model) -> Result<()> {
+        if !self.case_mode {
+            return Err(FemError::NotImplementedOwned(
+                "本 FactoredSystem 由旧 assemble_and_factor 构造，不支持逐工况复用；\
+                 请用 assemble_and_factor_for_cases 构造纯刚度基系统"
+                    .into(),
+            ));
+        }
+        self.ensure_case_supported(model)?;
+        self.verify_case_structure(model)
+    }
+
     /// 拒绝 MPC / 悬链线索等不支持一次性分解的模型状态。
     fn ensure_case_supported(&self, model: &Model) -> Result<()> {
         if self.assembly.mpc.is_some() || !model.mpcs.is_empty() {

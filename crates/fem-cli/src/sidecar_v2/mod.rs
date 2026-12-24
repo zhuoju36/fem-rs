@@ -24,9 +24,10 @@
 //! * 阶段化（`program: "staged"`）用分析名 `staged`，是设计 §3.5 之外的补充命令面，
 //!   能力位里声明（`features` 含 `staged`）；
 //! * 求解失败时内核 `NOT_IMPLEMENTED` 映射为 `unsupported_feature`、
-//!   `INVALID_MODEL` 映射为 `invalid_model`、`INVALID_OPTIONS` 映射为
-//!   `invalid_options`，其余为 `solve_failed`（内核原文保留在 `message`
-//!   开头 `[KERNEL_CODE]`）；
+//!   `INVALID_OPTIONS` 映射为 `invalid_options`，其余为 `solve_failed`（内核
+//!   原文保留在 `message` 开头 `[KERNEL_CODE]`）；**例外**：`linear` 批量
+//!   复用（`reuseFactor`）的结构/固定集合失配返回 `invalid_model`，其余分析
+//!   与旧 `solve` 的 `INVALID_MODEL` 保持 `solve_failed`；
 //! * 线性静力支持 `reuseFactor`（一次分解、逐工况改荷载复用）与
 //!   `model.update`（commit 后只改荷载的白名单 op）；能力位 `linear.reuse-factor`
 //!   与 `model.load-update` 声明。
@@ -768,16 +769,22 @@ impl Session {
         )
     }
 
-    /// `model.update`：`model.commit` 之后**逐工况改荷载**的通道。
+    /// `model.update`：`model.commit` 之后**逐工况改荷载**的通道（仅 `program:"model"`）。
     ///
     /// 只接受 [`is_load_only_op`] 白名单里的 op（节点荷载、单元荷载、温度/初应变、
-    /// 集中质量、荷载模式/地面运动、悬链线索荷载）；这些 op 不改变刚度矩阵，
-    /// 因此 `reuseFactor` 准备的分解保持有效。任何可能改变刚度的 op 都在施加前
-    /// 被显式拒绝（`unsupported_feature`，带 `op`/`opIndex`），不会半途改动模型。
+    /// 集中质量、荷载模式/地面运动、悬链线索荷载）；这些 op 通常不改变刚度矩阵。
+    /// 任何可能改变刚度的 op 都在施加前被显式拒绝（`unsupported_feature`，带
+    /// `op`/`opIndex`/`applied:0`），不会半途改动模型。
     ///
-    /// 白名单 op 自身失败时返回对应错误（带 `op`/`opIndex`）；模型**不作废**
-    /// （`modelId` 仍可用，已成功施加的前序 op 不回滚，已准备的分解仍有效），
-    /// 客户端可用 `clearLoads` 重置荷载后重试。`model.update` 只允许已提交模型。
+    /// **个别荷载 op 会顺带改刚度**（例如 `Cable.eps0` 参与刚度签名：
+    /// `clearLoads` / `clearElementLoad` / `setElementInitialStrain` 会改它）。
+    /// 每次 update 结束（含部分失败）都会用内核 `FactoredSystem::structure_matches`
+    /// 检查；若结构不再匹配则丢弃缓存，下一次 `reuseFactor:true` 自动重新准备，
+    /// 不会永久锁死。
+    ///
+    /// 白名单 op 自身失败时返回对应错误（带 `op`/`opIndex`/`applied`）；模型
+    /// **不作废**（`modelId` 仍可用，已成功施加的前序 op **不回滚**），客户端可用
+    /// `clearLoads` 重置荷载后重试。`model.update` 只允许已提交的 `model` 程序。
     fn handle_model_update(&mut self, id: Option<String>, rest: Value) -> (Value, bool) {
         let req: ModelUpdateReq = match serde_json::from_value(rest) {
             Ok(r) => r,
@@ -843,6 +850,22 @@ impl Session {
                 false,
             );
         }
+        if entry.state.kind() != "model" {
+            return (
+                Self::error_frame(
+                    id,
+                    "unsupported_feature",
+                    format!(
+                        "model '{}' is a '{}' program; model.update is only supported for \
+                         program 'model' (staged load updates are not part of this protocol)",
+                        req.model_id,
+                        entry.state.kind()
+                    ),
+                    None,
+                ),
+                false,
+            );
+        }
         // 先整体校验 op 名：任何改变刚度的 op 都必须在施加前拒绝，避免"半个
         // 模型"被改掉后才发现。
         for (i, op) in req.ops.iter().enumerate() {
@@ -850,12 +873,18 @@ impl Session {
                 Ok(v) => v,
                 Err(msg) => {
                     return (
-                        Self::error_frame(
-                            id,
-                            "invalid_op_args",
-                            format!("model '{}' update op {} failed: {msg}", req.model_id, i),
-                            Some(("opIndex", json!(i))),
-                        ),
+                        {
+                            let mut frame = Self::error_frame(
+                                id,
+                                "invalid_op_args",
+                                format!("model '{}' update op {} failed: {msg}", req.model_id, i),
+                                Some(("opIndex", json!(i))),
+                            );
+                            if let Some(map) = frame.as_object_mut() {
+                                map.insert("applied".to_string(), json!(0));
+                            }
+                            frame
+                        },
                         false,
                     )
                 }
@@ -874,6 +903,7 @@ impl Session {
                 );
                 if let Some(map) = frame.as_object_mut() {
                     map.insert("op".to_string(), json!(name));
+                    map.insert("applied".to_string(), json!(0));
                 }
                 return (frame, false);
             }
@@ -883,20 +913,25 @@ impl Session {
             let (name, args) = match split_op(op) {
                 Ok(v) => v,
                 Err(msg) => {
-                    return (
-                        Self::error_frame(
-                            id,
-                            "invalid_op_args",
-                            format!("model '{}' update op {} failed: {msg}", req.model_id, i),
-                            Some(("opIndex", json!(i))),
-                        ),
-                        false,
-                    )
+                    entry.state.drop_stale_prepared();
+                    let mut frame = Self::error_frame(
+                        id,
+                        "invalid_op_args",
+                        format!("model '{}' update op {} failed: {msg}", req.model_id, i),
+                        Some(("opIndex", json!(i))),
+                    );
+                    if let Some(map) = frame.as_object_mut() {
+                        map.insert("applied".to_string(), json!(applied));
+                    }
+                    return (frame, false);
                 }
             };
             match entry.state.apply(&name, &args) {
                 Ok(()) => applied += 1,
                 Err(e) => {
+                    // 前序 op 可能已顺带改了刚度（如 Cable.eps0）：失败返回前先
+                    // 检查一次结构签名，避免留下失效缓存。
+                    entry.state.drop_stale_prepared();
                     let mut frame = Self::error_frame(
                         id,
                         e.code,
@@ -908,11 +943,13 @@ impl Session {
                     );
                     if let Some(map) = frame.as_object_mut() {
                         map.insert("op".to_string(), json!(name));
+                        map.insert("applied".to_string(), json!(applied));
                     }
                     return (frame, false);
                 }
             }
         }
+        entry.state.drop_stale_prepared();
         (
             json!({
                 "type": "model.updated",

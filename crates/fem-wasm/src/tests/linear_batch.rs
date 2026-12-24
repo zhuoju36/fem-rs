@@ -112,7 +112,7 @@ fn legacy_solve(m: &FemModel, gravity: f64) -> LinearResult {
     solve_linear_with(&m.inner, &m.loads, gravity).unwrap()
 }
 
-fn factored_solve(m: &FemModel, gravity: f64) -> LinearResult {
+fn factored_solve_raw(m: &FemModel, gravity: f64) -> fem_core::Result<LinearResult> {
     m.prepared_static
         .as_ref()
         .expect("应已完成 prepareStatic")
@@ -124,7 +124,10 @@ fn factored_solve(m: &FemModel, gravity: f64) -> LinearResult {
                 gravity_elements: None,
             },
         )
-        .unwrap()
+}
+
+fn factored_solve(m: &FemModel, gravity: f64) -> LinearResult {
+    factored_solve_raw(m, gravity).unwrap()
 }
 
 /// 3D 悬臂梁：节点 1 固定，节点 2 自由；带密度供自重工况。
@@ -412,6 +415,94 @@ fn prepared_static_supports_shell_pressure_changes_and_clear_element_load() {
         1,
         "壳压/节点荷载逐工况变化不重新分解"
     );
+}
+
+#[test]
+fn prepared_static_cable_eps0_change_requires_re_prepare() {
+    // Cable.eps0 参与刚度签名：clearLoads / setElementInitialStrain 会改刚度。
+    // 旧分解必须显式失败，重新 prepareStatic 后恢复（WASM 不自动清缓存）。
+    let mut m = FemModel::new(2);
+    m.add_node(1, 0.0, 0.0, 0.0).unwrap();
+    m.add_node(2, 2.0, 0.0, 0.0).unwrap();
+    m.add_cable(1, 1, 2, 200e9, 0.01, Some(-0.001), None)
+        .unwrap();
+    m.fix_node(1, &[0, 1]).unwrap();
+    m.fix_node(2, &[1]).unwrap();
+    m.add_load(2, 0, 1000.0).unwrap();
+
+    m.prepare_static().unwrap();
+    let legacy = legacy_solve(&m, 0.0);
+    let prepared = factored_solve(&m, 0.0);
+    assert_same_linear(&legacy, &prepared, "Cable eps0=-0.001 准备后");
+
+    // clearLoads 把 eps0 清零（同时清节点荷载），恢复节点荷载。
+    m.clear_loads().unwrap();
+    m.add_load(2, 0, 1000.0).unwrap();
+    let err = factored_solve_raw(&m, 0.0).expect_err("Cable.eps0 被清后旧分解必须失效");
+    assert!(
+        matches!(err, FemError::Invalid(_)),
+        "应报 INVALID_MODEL：{err:?}"
+    );
+    // 重新 prepareStatic 后与旧路径逐位一致。
+    m.prepare_static().unwrap();
+    let legacy_after_clear = legacy_solve(&m, 0.0);
+    let prepared_after_clear = factored_solve(&m, 0.0);
+    assert_same_linear(
+        &legacy_after_clear,
+        &prepared_after_clear,
+        "Cable clearLoads 后重新准备",
+    );
+
+    // setElementInitialStrain 改 Cable.eps0：同样需要重新准备。
+    m.set_element_initial_strain(1, -0.002).unwrap();
+    let err = factored_solve_raw(&m, 0.0).expect_err("Cable.eps0 被改后旧分解必须失效");
+    assert!(
+        matches!(err, FemError::Invalid(_)),
+        "应报 INVALID_MODEL：{err:?}"
+    );
+    m.prepare_static().unwrap();
+    let legacy_after_strain = legacy_solve(&m, 0.0);
+    let prepared_after_strain = factored_solve(&m, 0.0);
+    assert_same_linear(
+        &legacy_after_strain,
+        &prepared_after_strain,
+        "Cable setElementInitialStrain 后重新准备",
+    );
+}
+
+#[test]
+fn prepared_static_allows_prescribed_value_changes_but_not_fixed_set_changes() {
+    let mut m = cantilever_frame();
+    m.add_load(2, 1, -1000.0).unwrap();
+    m.set_constraint(2, 1, 0.01).unwrap();
+    m.prepare_static().unwrap();
+
+    let legacy_a = legacy_solve(&m, 0.0);
+    let prepared_a = factored_solve(&m, 0.0);
+    assert_same_linear(&legacy_a, &prepared_a, "指定位移值 0.01");
+
+    // 只改指定位移的数值（固定集合不变）→ 继续复用。
+    m.set_constraint(2, 1, 0.02).unwrap();
+    let legacy_b = legacy_solve(&m, 0.0);
+    let prepared_b = factored_solve(&m, 0.0);
+    assert_same_linear(&legacy_b, &prepared_b, "指定位移值改为 0.02");
+    assert_eq!(
+        m.prepared_static.as_ref().unwrap().n_factorizations(),
+        1,
+        "只改指定位移数值不重新分解"
+    );
+
+    // 新增约束（固定集合变化）→ 旧分解失效，重新准备后恢复。
+    m.set_constraint(2, 0, 0.0).unwrap();
+    let err = factored_solve_raw(&m, 0.0).expect_err("新增约束后旧分解必须失效");
+    assert!(
+        matches!(err, FemError::Invalid(_)),
+        "应报 INVALID_MODEL：{err:?}"
+    );
+    m.prepare_static().unwrap();
+    let legacy_c = legacy_solve(&m, 0.0);
+    let prepared_c = factored_solve(&m, 0.0);
+    assert_same_linear(&legacy_c, &prepared_c, "新增约束后重新准备");
 }
 
 // ===========================================================================

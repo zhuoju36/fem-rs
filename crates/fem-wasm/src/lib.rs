@@ -3611,7 +3611,13 @@ impl FemModel {
     /// 只支持**同一刚度基**的多个线性静力工况：拓扑、节点坐标、材料/截面/
     /// 厚度、释放、弹簧、结点局部轴、固定自由度集合必须与准备时一致；
     /// 可以逐工况变化的是节点荷载、分布荷载、壳/板压力、膜荷载、温度、初应变、
-    /// 密度（自重）、集中质量与 `gravity`。
+    /// 密度（自重）、集中质量、`gravity` 与**指定位移的数值**（固定集合不变）。
+    ///
+    /// 注意：初应变/清荷载对绝大多数单元只是荷载，但 `Cable` 的 `eps0` 参与
+    /// 刚度（T2 `stiffness_signature` 约定）。对 Cable 调用 `clearLoads()` /
+    /// `clearElementLoad()` / `setElementInitialStrain()` 后旧分解失效，需要重新
+    /// 调用本方法；[`Self::solve_static_factored`] 会报 `INVALID_MODEL` 而不是
+    /// 静默复用旧刚度。
     ///
     /// ## 明确拒绝（`NOT_IMPLEMENTED`）
     ///
@@ -3622,10 +3628,12 @@ impl FemModel {
     ///
     /// ## 失效与重新准备
     ///
-    /// 准备后若改变结构（例如 `fixNode` / `setConstraint` / 改单元刚度参数 /
-    /// 增删节点或单元 / 改释放或局部轴），[`Self::solve_static_factored`]
-    /// 会显式报 `INVALID_MODEL`，**不会**静默复用旧刚度；此时重新调用本方法
-    /// 即可（旧分解被替换，不会复用）。
+    /// 准备后若改变结构（例如新增/减少约束（`fixNode` / `setConstraint` 改变
+    /// 固定集合）/ 改单元刚度参数 / 增删节点或单元 / 改释放或局部轴 /
+    /// 改 `Cable.eps0`），[`Self::solve_static_factored`] 会显式报
+    /// `INVALID_MODEL`，**不会**静默复用旧刚度；此时重新调用本方法即可
+    /// （旧分解被替换，不会复用）。仅修改指定位移的**数值**（固定集合不变）
+    /// 仍可继续复用。
     #[wasm_bindgen(js_name = prepareStatic)]
     pub fn prepare_static(&mut self) -> Result<(), wasm_bindgen::JsError> {
         // 先丢弃旧因子：准备失败时不能留下一个"看起来可用"的旧分解。
@@ -3646,13 +3654,20 @@ impl FemModel {
     /// 返回字段与 `solveStatic()` **完全一致**（位移 / 反力 / 弹簧力 / MPC 力 /
     /// 质量 / 端力 / 端位移 / 自动约束 / 自动局部轴）。
     ///
-    /// ## 错误
+    /// ## 错误（优先级从上到下）
     ///
     /// * 未调用 [`Self::prepare_static`] 或上次准备失败 → `INVALID_MODEL`
-    ///   （消息要求先准备）；
-    /// * 准备后结构/固定集合发生变化 → `INVALID_MODEL`（绝不静默复用旧 K）；
-    /// * 当前模型含 MPC / 悬链线索 → `NOT_IMPLEMENTED`；
+    ///   （消息要求先准备）；此分支先于模型状态检查，因此"未准备 + MPC/悬链线"
+    ///   也会先报 `INVALID_MODEL`；
+    /// * 已准备后，模型变为含 MPC / 悬链线索 → `NOT_IMPLEMENTED`（准备阶段本身
+    ///   就会拒绝这类模型；只有准备后结构又被改才可能走到这里）；
+    /// * 准备后结构/固定集合发生变化（含 Cable 的 `eps0` 被 `clearLoads` /
+    ///   `clearElementLoad` / `setElementInitialStrain` 改变）→ `INVALID_MODEL`
+    ///   （绝不静默复用旧 K；重新 `prepareStatic()` 可恢复）；
     /// * `gravity` 非有限、荷载落在无效自由度等 → `INVALID_MODEL`。
+    ///
+    /// 注意：WASM 侧不会自动丢弃旧分解（`solveStaticFactored` 是 `&self`）；
+    /// 结构/`Cable.eps0` 变化后请重新调用 [`Self::prepare_static`]。
     ///
     /// Phase 1 不支持按单元过滤自重（内核 `LinearCase::gravity_elements`）：
     /// 自重始终作用于全部单元。需要按单元过滤时请回退到逐工况求解。

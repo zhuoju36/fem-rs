@@ -412,6 +412,23 @@ impl ModelState {
     pub fn node_count(&self) -> usize {
         self.model.n_nodes()
     }
+
+    /// 若已准备的批量分解与当前模型结构不再匹配，丢弃它。
+    ///
+    /// `model.update` 的合法荷载 op 里存在**会顺带改刚度**的个例（`Cable.eps0`
+    /// 参与 `stiffness_signature`，`clearLoads` / `clearElementLoad` /
+    /// `setElementInitialStrain` 都会改它）。因此每次 update 后都要检查；
+    /// 缓存失效后下一次 `solve` 的 `reuseFactor:true` 会重新准备，不会永久锁死。
+    pub fn drop_stale_prepared(&mut self) {
+        let stale = self
+            .prepared_static
+            .as_ref()
+            .map(|system| system.structure_matches(&self.model).is_err())
+            .unwrap_or(false);
+        if stale {
+            self.prepared_static = None;
+        }
+    }
 }
 
 /// op 参数反序列化（严格：未知字段 / 缺失必填都失败）。
@@ -3565,6 +3582,13 @@ impl ProgramState {
         match self {
             ProgramState::Model(_) => "model",
             ProgramState::Staged(_) => "staged",
+        }
+    }
+
+    /// 仅 `model` 程序持有批量分解缓存；`staged` 无操作。
+    pub fn drop_stale_prepared(&mut self) {
+        if let ProgramState::Model(m) = self {
+            m.drop_stale_prepared();
         }
     }
 }
