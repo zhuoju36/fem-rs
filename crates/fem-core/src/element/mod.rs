@@ -22,6 +22,7 @@ pub mod shell3;
 pub mod shell3_corotational;
 pub mod shell4;
 pub mod shell4_corotational;
+pub(crate) mod signature;
 pub mod tension_membrane;
 pub mod truss;
 pub mod truss_corotational;
@@ -66,6 +67,20 @@ pub trait Element: std::fmt::Debug {
     /// 例如：2D 框架 `[0, 1, 2]`（u, v, θz）；2D 斜杆 `[0, 1]`；3D 框架 `[0..5]`。
     /// 允许不同单元在同一模型里使用不同的自由度集合（模型级 `ndf` 取最大值）。
     fn comps(&self) -> &[usize];
+
+    /// **影响刚度的单元参数**的确定性签名（用于多工况复用分解的结构校验）。
+    ///
+    /// 必须覆盖所有会改变 [`Element::tangent`] 返回刚度矩阵的参数：材料常数
+    /// （`E` / `ν` / 正交各向异性常数等）、截面 `A` / `I` / `J`、厚度、剪切
+    /// 开关与剪切面积、刚臂偏移、局部转角 / 材料主轴、**两端释放配置**、单元
+    /// 类型、以及状态相关单元的当前内变量。**不要**把荷载状态（分布荷载 /
+    /// 压力 / 温度 / 初应变 / 密度）混入：荷载状态正是逐工况允许变化、由
+    /// `FactoredSystem::solve_case` 重算的部分（例外：刚度本身确实依赖该状态
+    /// 的单元，例如 `Cable` 的 `eps0`，应如实纳入签名）。
+    ///
+    /// 这是**必需方法**（不是默认实现）：新增单元类型必须显式实现，不能靠
+    /// 默认值漏检刚度变化。
+    fn stiffness_signature(&self) -> u64;
 
     /// **被该单元声明为"无刚度"的全局自由度分量**（P4.1 纯板/纯膜 + P5.1 实体）。
     ///
@@ -462,6 +477,121 @@ pub trait Element: std::fmt::Debug {
         Err(FemError::NotImplemented(
             "该单元不支持面内（膜）分布荷载：只有 Shell4 有面内牵引入口",
         ))
+    }
+
+    /// 设置/覆盖单元的**法向均布压力** `q`（力/面积，正沿单元局部 `+n`）。
+    ///
+    /// 语义与各壳/板单元的 builder `with_pressure(q)` **完全相同**：结果是
+    /// `pressure = Some(q)`，因此对同一有限 `q`，先构造再调用本方法与构造时
+    /// 直接传 `pressure` 逐位一致（`q = 0` 也一样，`Some(0.0)` 仍等价于无荷载）。
+    /// 重复调用**覆盖**（不是叠加）。压力必须**有限**；非有限值显式报
+    /// `INVALID_MODEL`，且不修改现有状态。
+    ///
+    /// 支持：`Shell4` / `Shell3` / `Plate4` / `Plate3` 以及共旋版本的壳/板
+    /// （`Shell4Corotational` / `Shell3Corotational` / `Plate4Corotational` /
+    /// `Plate3Corotational`）。`TensionMembrane4` 也支持（只用于非线性张拉膜
+    /// 路径）。**纯膜**（`Membrane3` / `Membrane4` 及共旋版）没有弯曲/横向刚度，
+    /// 法向压力没有传力路径 → 显式 `INVALID_MODEL`，请改用
+    /// [`Element::set_membrane_load`]。
+    ///
+    /// **实体**（`Hex8` / `Tet4` / `Hex8TL`）的面压力按面编号给出，请用
+    /// [`Element::set_face_pressure`]（wasm `setHex8FacePressure` /
+    /// `setTet4FacePressure`）。
+    ///
+    /// 默认实现显式返回 `NOT_IMPLEMENTED`（不静默忽略）。
+    fn set_pressure(&mut self, _pressure: f64) -> Result<()> {
+        Err(FemError::NotImplemented(
+            "该单元不支持法向均布压力：只有壳/板（shell3 / shell4 / plate3 / \
+             plate4 及共旋版本）有法向压力入口。纯膜没有弯曲刚度，膜荷载请用 \
+             set_membrane_load（wasm setShellMembraneLoad）；实体面压请用 \
+             set_face_pressure（wasm setHex8FacePressure / setTet4FacePressure）",
+        ))
+    }
+
+    /// 清除本单元的**全部荷载状态**（保留结构/材料属性）。
+    ///
+    /// ## 这不是 `reset_state`
+    ///
+    /// `clear_loads` 只清**荷载**，不重置求解历史/内变量：
+    ///
+    /// * **不清自重**：`solveStaticWithGravity(g)` 按密度产生的自重仍会在求解
+    ///   时继续施加（`g` 是求解参数，不是单元荷载状态）；需要去掉自重请把
+    ///   该参数传 `0`；
+    /// * 不清模型层的 `last_displacements`、塑性/损伤内变量、施工阶段状态；
+    ///   这些请用 `Model::reset_state()`（必要时 `clear_staged_state()`）；
+    /// * 不清悬链线的 `committed_a` / `trial_a` / `staged_born` / `staged_l_s`
+    ///   （安装原长是结构状态）；阶段入口会按阶段需要重置临时状态；
+    /// * 不清节点荷载（`Loads`）与荷载模式；模型级入口
+    ///   `FemModel::clearLoads` 会同时清 `loads`。
+    ///
+    /// 清除范围（各单元按自身支持的荷载状态实现）：
+    ///
+    /// * 框架：局部线性分布荷载（`udl_x/y/z` 或 `udl`）、温度（`dt_uniform` /
+    ///   `dt_gradient`）、初始应变 `eps0`；
+    /// * 壳/板/膜：法向压力 `pressure`、面内牵引 `membrane`、面内初始应变
+    ///   `initial_strain`、温度（`dt_uniform` / `dt_gradient`）；
+    /// * 杆/索：初始应变 `eps0`；
+    /// * 张拉膜：预应变 `prestrain`、压力 `pressure`、面内牵引 `membrane_load`；
+    /// * 实体：面压力 `face_pressure`、均匀温度 `dt_uniform`；
+    /// * 悬链线索：比例/恒定分布荷载、梯形线荷载、索内集中荷载、温度变化、
+    ///   独立初始应变荷载，以及施工阶段注入的恒定荷载覆盖；**保留**无应力原长、
+    ///   截面积、弹性模量、密度、`thermal_expansion` 等结构与材料属性。
+    ///
+    /// **保留**的属性：截面面积/惯性矩、截面高度、线膨胀系数 `alpha`、释放、
+    /// MPC、节点/局部坐标、密度、正交各向异性材料、施工阶段安装原长等。
+    /// `alpha` 是材料属性，清温度只把温差/梯度置 0，不会把 `alpha` 抹掉。
+    ///
+    /// ## 默认实现与错误约定
+    ///
+    /// **默认 fail-closed**：默认实现返回 `NOT_IMPLEMENTED`，避免未来新增的
+    /// 带荷载单元漏覆盖时静默保留旧荷载。
+    ///
+    /// 当前支持清除的内置单元：`Frame2D`、`Frame3D`、`Shell3`、`Shell4`、
+    /// `Plate3`、`Plate4`、`Membrane3`、`Membrane4`、`Shell3Corotational`、
+    /// `Shell4Corotational`、`Plate3Corotational`、`Plate4Corotational`、
+    /// `Membrane3Corotational`、`Membrane4Corotational`、`TensionMembrane4`、
+    /// `Truss`、`Cable`、`Hex8`、`Tet4`、`Hex8TL`、`CatenaryCable`。
+    ///
+    /// 显式无荷载（no-op，返回 `Ok(())`）的内置单元：`Link`、`Quad4`、`Tri3`、
+    /// `Frame2DCorotational`、`Frame3DCorotational`、`Frame3DPlastic`、`Hex8J2`、
+    /// `TrussCorotational`、`TrussPlastic`。
+    ///
+    /// 新增单元：无荷载状态也必须**显式**实现本方法返回 `Ok(())`；有荷载状态
+    /// 必须正确清除（或返回明确错误），并同步覆盖
+    /// [`Element::precheck_clear_loads`]。
+    ///
+    /// 实现约定：`clear_loads` 的失败必须是**全有或全无**——返回 `Err` 时不得
+    /// 修改本单元的任何荷载状态。模型级批量清除会用
+    /// [`Element::precheck_clear_loads`] 先对所有单元预检，再逐个清除。
+    fn clear_loads(&mut self) -> Result<()> {
+        Err(FemError::NotImplementedOwned(format!(
+            "单元 {} 未实现 clear_loads：该接口默认 fail-closed（防止带荷载单元漏覆盖时\
+             静默保留旧荷载）。无荷载单元请显式实现 clear_loads 返回 Ok(())；带荷载单元\
+             请正确清除全部荷载，无法清除时返回明确错误",
+            self.id()
+        )))
+    }
+
+    /// 清除荷载前的**只读预检**（**默认 fail-closed**：返回 `NOT_IMPLEMENTED`）。
+    ///
+    /// 供模型级批量清除在**不修改任何单元**的前提下先确认所有单元都能清除，
+    /// 保证任一单元失败时不会留下"前面的单元已清、后面的没清"的半状态。
+    ///
+    /// 每个实现 [`Element::clear_loads`] 的单元都必须**同时**覆盖本方法：
+    ///
+    /// * 清除是 total 的（当前全部内置实现）→ 返回 `Ok(())`；
+    /// * 清除可能失败（例如显式拒绝某类无法清除的注入荷载）→ 按与
+    ///   `clear_loads` **相同的条件**返回错误，且不得产生任何副作用。
+    ///
+    /// 默认返回 `NOT_IMPLEMENTED`，因此“只覆盖 `clear_loads`、忘记覆盖预检”的
+    /// 单元会在**任何修改之前**被模型级批量/单元素清除拒绝（拒绝半状态）。
+    fn precheck_clear_loads(&self) -> Result<()> {
+        Err(FemError::NotImplementedOwned(format!(
+            "单元 {} 未实现 precheck_clear_loads：clear_loads 默认 fail-closed。\
+             实现 clear_loads 的单元必须同时覆盖本方法（清除为 total 时返回 Ok(())），\
+             否则批量/单元素清除会在修改任何状态之前拒绝",
+            self.id()
+        )))
     }
 
     /// 设置单元温度梯度换算用的**截面高度** `h`（m，沿温度梯度方向）。

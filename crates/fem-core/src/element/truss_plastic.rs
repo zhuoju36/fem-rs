@@ -157,6 +157,25 @@ impl TrussPlastic {
 }
 
 impl Element for TrussPlastic {
+    fn stiffness_signature(&self) -> u64 {
+        crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .f64(self.area)
+            .usize(self.ndim)
+            .str(&format!("{:?}", *self.material.borrow()))
+            .str(&format!("{:?}", *self.state.borrow()))
+            .str(&format!("{:?}", *self.strain.borrow()))
+            .finish()
+    }
+    /// 本单元**无荷载状态**；显式实现为 no-op（`clear_loads` 默认 fail-closed）。
+    fn clear_loads(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn precheck_clear_loads(&self) -> Result<()> {
+        Ok(())
+    }
+
     fn id(&self) -> u32 {
         self.id
     }

@@ -95,6 +95,12 @@ impl Plate4Corotational {
 }
 
 impl Element for Plate4Corotational {
+    fn stiffness_signature(&self) -> u64 {
+        crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .u64(<crate::element::shell4_corotational::Shell4Corotational as crate::element::Element>::stiffness_signature(&self.inner))
+            .finish()
+    }
     fn id(&self) -> u32 {
         self.inner.id()
     }
@@ -136,6 +142,16 @@ impl Element for Plate4Corotational {
     }
     fn set_membrane_load(&mut self, q1: f64, q2: f64) -> Result<()> {
         self.inner.set_membrane_load(q1, q2)
+    }
+    fn set_pressure(&mut self, q: f64) -> Result<()> {
+        self.inner.set_pressure(q)
+    }
+    fn clear_loads(&mut self) -> Result<()> {
+        self.inner.clear_loads()
+    }
+
+    fn precheck_clear_loads(&self) -> Result<()> {
+        Ok(())
     }
     fn set_thermal_expansion(&mut self, _alpha: f64) -> Result<()> {
         Err(FemError::NotImplementedOwned(format!(
@@ -205,6 +221,12 @@ impl Membrane4Corotational {
 }
 
 impl Element for Membrane4Corotational {
+    fn stiffness_signature(&self) -> u64 {
+        crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .u64(<crate::element::shell4_corotational::Shell4Corotational as crate::element::Element>::stiffness_signature(&self.inner))
+            .finish()
+    }
     fn id(&self) -> u32 {
         self.inner.id()
     }
@@ -246,6 +268,16 @@ impl Element for Membrane4Corotational {
     }
     fn set_membrane_load(&mut self, q1: f64, q2: f64) -> Result<()> {
         self.inner.set_membrane_load(q1, q2)
+    }
+    fn set_pressure(&mut self, q: f64) -> Result<()> {
+        self.inner.set_pressure(q)
+    }
+    fn clear_loads(&mut self) -> Result<()> {
+        self.inner.clear_loads()
+    }
+
+    fn precheck_clear_loads(&self) -> Result<()> {
+        Ok(())
     }
     fn set_thermal_expansion(&mut self, _alpha: f64) -> Result<()> {
         Err(FemError::NotImplementedOwned(format!(
@@ -335,6 +367,12 @@ impl Plate3Corotational {
 }
 
 impl Element for Plate3Corotational {
+    fn stiffness_signature(&self) -> u64 {
+        crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .u64(<crate::element::shell3_corotational::Shell3Corotational as crate::element::Element>::stiffness_signature(&self.inner))
+            .finish()
+    }
     fn id(&self) -> u32 {
         self.inner.id()
     }
@@ -376,6 +414,16 @@ impl Element for Plate3Corotational {
     }
     fn set_membrane_load(&mut self, q1: f64, q2: f64) -> Result<()> {
         self.inner.set_membrane_load(q1, q2)
+    }
+    fn set_pressure(&mut self, q: f64) -> Result<()> {
+        self.inner.set_pressure(q)
+    }
+    fn clear_loads(&mut self) -> Result<()> {
+        self.inner.clear_loads()
+    }
+
+    fn precheck_clear_loads(&self) -> Result<()> {
+        Ok(())
     }
     fn set_thermal_expansion(&mut self, _alpha: f64) -> Result<()> {
         Err(FemError::NotImplementedOwned(format!(
@@ -444,6 +492,12 @@ impl Membrane3Corotational {
 }
 
 impl Element for Membrane3Corotational {
+    fn stiffness_signature(&self) -> u64 {
+        crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .u64(<crate::element::shell3_corotational::Shell3Corotational as crate::element::Element>::stiffness_signature(&self.inner))
+            .finish()
+    }
     fn id(&self) -> u32 {
         self.inner.id()
     }
@@ -485,6 +539,16 @@ impl Element for Membrane3Corotational {
     }
     fn set_membrane_load(&mut self, q1: f64, q2: f64) -> Result<()> {
         self.inner.set_membrane_load(q1, q2)
+    }
+    fn set_pressure(&mut self, q: f64) -> Result<()> {
+        self.inner.set_pressure(q)
+    }
+    fn clear_loads(&mut self) -> Result<()> {
+        self.inner.clear_loads()
+    }
+
+    fn precheck_clear_loads(&self) -> Result<()> {
+        Ok(())
     }
     fn set_thermal_expansion(&mut self, _alpha: f64) -> Result<()> {
         Err(FemError::NotImplementedOwned(format!(

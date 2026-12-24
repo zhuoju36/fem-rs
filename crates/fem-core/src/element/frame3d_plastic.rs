@@ -1016,6 +1016,43 @@ fn apply_transform(t: &[[f64; 12]; 12], v: &[f64]) -> Vec<f64> {
 }
 
 impl Element for Frame3DPlastic {
+    fn stiffness_signature(&self) -> u64 {
+        crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .array_f64(&self.capacities)
+            .f64(self.alpha)
+            .f64(self.iyz)
+            .array_f64(&self.offset_i)
+            .array_f64(&self.offset_j)
+            .bool(self.releases[0].axial)
+            .bool(self.releases[0].shear_y)
+            .bool(self.releases[0].shear_z)
+            .bool(self.releases[0].torsion)
+            .bool(self.releases[0].bend_y)
+            .bool(self.releases[0].bend_z)
+            .bool(self.releases[1].axial)
+            .bool(self.releases[1].shear_y)
+            .bool(self.releases[1].shear_z)
+            .bool(self.releases[1].torsion)
+            .bool(self.releases[1].bend_y)
+            .bool(self.releases[1].bend_z)
+            .u64(
+                <crate::element::frame3d::Frame3D as crate::element::Element>::stiffness_signature(
+                    &self.elastic,
+                ),
+            )
+            .str(&format!("{:?}", *self.state.borrow()))
+            .finish()
+    }
+    /// 本单元**无荷载状态**；显式实现为 no-op（`clear_loads` 默认 fail-closed）。
+    fn clear_loads(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn precheck_clear_loads(&self) -> Result<()> {
+        Ok(())
+    }
+
     fn id(&self) -> u32 {
         self.id
     }

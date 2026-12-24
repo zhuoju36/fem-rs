@@ -363,6 +363,15 @@ impl Cable {
 }
 
 impl Element for Cable {
+    fn stiffness_signature(&self) -> u64 {
+        crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .f64(self.e)
+            .f64(self.a)
+            .f64(self.eps0)
+            .f64(self.residual_stiffness_ratio)
+            .finish()
+    }
     fn id(&self) -> u32 {
         self.id
     }
@@ -450,6 +459,16 @@ impl Element for Cable {
             )));
         }
         self.eps0 = eps0;
+        Ok(())
+    }
+
+    /// 清除索的全部荷载状态（均匀初始应变 `eps0`）。
+    fn clear_loads(&mut self) -> Result<()> {
+        self.eps0 = 0.0;
+        Ok(())
+    }
+
+    fn precheck_clear_loads(&self) -> Result<()> {
         Ok(())
     }
 

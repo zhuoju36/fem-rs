@@ -134,9 +134,7 @@ fn internal_hinge_with_free_support_rotations_is_mechanism() {
             &format!("{what} LDLᵀ（均布）"),
         );
         assert_mechanism(
-            assemble_and_factor(&m, 0.0)
-                .err()
-                .expect("FactoredSystem 应拒绝机构"),
+            assemble_and_factor(&m, 0.0).expect_err("FactoredSystem 应拒绝机构"),
             &format!("{what} FactoredSystem（均布）"),
         );
 

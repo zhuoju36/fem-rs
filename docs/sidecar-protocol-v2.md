@@ -54,6 +54,7 @@ v2 是**破坏性协议**：`hello.protocolVersion` 必须等于 `2`，否则回
 | `status` | `status {sessionId, kernelVersion, models, results}` | 诊断 |
 | `model.begin {ndf, dim?, program?}` | `model {modelId, program, ndf, dim}` | `program` 缺省 `"model"`；`"staged"` 为施工阶段/续算链程序 |
 | `model.extend {modelId, index, ops}` | `model.ack {modelId, index, applied}` | `index` 从 0 严格递增；每块 ≤ `maxOpsPerChunk` |
+| `model.update {modelId, ops}` | `model.updated {modelId, applied}` | **仅 `program:"model"`**、commit 之后逐工况改荷载；只接受荷载 op 白名单（§4.3）；结构 op 在施加前整体拒绝；部分失败错误帧带 `applied` |
 | `model.commit {modelId}` | `model.committed {counts:{ops,nodes,elements,stages}}` | 成功后模型才可求解 |
 | `model.release {modelId}` | `model.released` | 同时释放该模型上的全部结果（含查询结果） |
 | `solve {modelId, analysis, options?}` | `result.open` | 见 §4 |
@@ -103,6 +104,7 @@ v2 是**破坏性协议**：`hello.protocolVersion` 必须等于 `2`，否则回
 - `features` 是跨分析/跨单元特性的**稳定字符串标签**（非位掩码）。未声明 = 不可用。
   完整清单见 `crates/fem-cli/src/sidecar_v2/mod.rs` 的 `FEATURES`。
   **正交各向异性相关标签（Stage 1–5）**：
+  - `linear.reuse-factor`：`solve` 的 `linear.reuseFactor`（一次分解、逐工况复用）
   - `orthotropic-2d`：`add*` 的 `ortho` 字段 + `setElementOrthotropic2D`
     （Shell3/Shell4/Plate/Membrane/TensionMembrane4 及其共旋版）；
   - `orthotropic-3d`：`add*` 的 `ortho` 字段 + `setElementOrthotropic3D`
@@ -127,7 +129,7 @@ v2 是**破坏性协议**：`hello.protocolVersion` 必须等于 `2`，否则回
 
 | 传入 `analysis` | 内核入口 | options（camelCase，未知字段失败） |
 |---|---|---|
-| `linear` | `solve_linear_with` / `_ldlt` / `_iterative` | `gravity?`, `solver?` (`direct`/`lu`/`ldlt`/`amg-pcg`/`amg`/`iterative`) |
+| `linear` | `solve_linear_with` / `_ldlt` / `_iterative`；`reuseFactor:true` 时走 `assemble_and_factor_for_cases` + `solve_case` | `gravity?`, `solver?` (`direct`/`lu`/`ldlt`/`amg-pcg`/`amg`/`iterative`), `reuseFactor?` |
 | `modal` | `solve_modal` | `numModes?`, `maxIter?`, `tol?`, `includeModeForces?` |
 | `buckling` | `solve_buckling` | `numModes?`, `maxIter?`, `tol?` |
 | `pdelta` / `p-delta` | `solve_p_delta` | `maxIter?`, `tol?` / `tolerance?` |
@@ -154,9 +156,13 @@ v2 是**破坏性协议**：`hello.protocolVersion` 必须等于 `2`，否则回
 - **数组字段是列**（f64 / u32）；**标量字段**（`iterations`、`converged`、
   `loadFactor`、`warning`…）在 `meta`。缺省 = 内核未导出，不补 0/空数组。
 - 内核 `NOT_IMPLEMENTED` → `unsupported_feature`；`INVALID_OPTIONS` →
-  `invalid_options`；其余求解错误 → `solve_failed`。`message` 以
-  `[KERNEL_CODE] ` 开头并保留内核原文。**不静默降级**（例如模型含
-  `hex8-j2` 走线性静力 → `unsupported_feature`）。
+  `invalid_options`；其余求解错误 → `solve_failed`（包含非线性不收敛、
+  迭代未收敛、弧长/屈曲失败等既有分析入口的 `INVALID_MODEL`）。
+  **例外**：`linear` 的 `reuseFactor` 批量路径在结构/固定集合失配时返回
+  `invalid_model`（message 仍以 `[INVALID_MODEL]` 开头），供 Bio 明确丢弃/重建；
+  非批量 `linear` 与其它分析仍为 `solve_failed`。`message` 以 `[KERNEL_CODE] `
+  开头并保留内核原文。**不静默降级**（例如模型含 `hex8-j2` 走线性静力 →
+  `unsupported_feature`）。
 
 ### 4.1 列名（与 `Femrs*Result` 字段同名）
 
@@ -308,13 +314,24 @@ op 帧只允许 `{"op": "...", "args": {...}}` 两个键；`args` 的未知字�
   `addRigidLink{master,slave}`、
   `setNodeAxes{node,axes:[9]}`、`clearNodeAxes{node}`。
 - 荷载/时程：`addLoad{node,comp,value}`（累加）、`setLoad{...}`（覆盖）、
+  `clearLoads{}`（清空节点荷载与全部单元荷载，原子：先预检后清除）、
+  `clearElementLoad{id}`（清单个单元的全部单元级荷载）、
+  `setElementPressure{id,pressure}`（壳/板法向压力，与 wasm 同名同语义）、
   `addPattern{node,comp,kind,a?,b?,c?}`、`addPatternTable{node,comp,times,values}`、
   `setGroundMotion{comp,kind,a?,b?,c?}`、`setGroundMotionTable{comp,times,values}`、
   `clearGroundMotion`。
+  `clearLoads` / `clearElementLoad` / `setElementPressure` 的错误码：内核
+  `NOT_IMPLEMENTED` → `unsupported_feature`（例如对框架调用 `setElementPressure`），
+  其余（类型不匹配、未知单元、非有限压力）→ `invalid_model`；参数未知/类型错 →
+  `invalid_op_args`。
 - **不支持（本版）**：`addRigidDiaphragm`（会新建控制节点并返回节点号，Bio 当前
   不使用；用 `addMPC` 可等价表达刚性楼板）、`addQuad4`/`addTri3`（不在 Bio
   22 类词表与 `FemrsModel` 适配面里）、`solveNonlinearIncremental`（暖启动增量；
   Bio 当前不使用，续算链走 `staged`）、影响线/移动荷载导出。
+  **逐工况清荷载/壳板压力**已接入 sidecar v2（T5）：`clearLoads` /
+  `setElementPressure` / `clearElementLoad` 既可在 `model.extend` 构建期使用，
+  也可在 `model.update` 里逐工况使用；配合 `solve.linear.reuseFactor` 复用同一
+  次分解。详见 §4.3。
 
 **阶段程序（`program:"staged"`）**
 
@@ -327,6 +344,80 @@ op 帧只允许 `{"op": "...", "args": {...}}` 两个键；`args` 的未知字�
 （如 `addShell4`）返回 `invalid_op`。阶段单元可带可选 `density`（内核
 `StagedFemModel` 已支持，Bio 当前未传）；共旋/塑性铰带 `density>0` 且
 `gravity≠0` 时内核在求解时显式 `NOT_IMPLEMENTED`。
+
+### 4.3 线性静力多工况复用（一次分解、逐工况荷载）
+
+WASM 侧接口是 `FemModel.prepareStatic()` + `solveStaticFactored(gravity)`（T4）；
+sidecar 侧用 `linear` 的 `reuseFactor:true` 表达同一能力，首次带
+`reuseFactor:true` 的 `solve` 自动准备一次分解并求解，后续 `solve` 复用该因子。
+
+```json
+{"type":"solve","modelId":"m-1","analysis":"linear",
+ "options":{"reuseFactor":true,"gravity":9.81}}
+{"type":"model.update","modelId":"m-1","ops":[
+  {"op":"clearLoads","args":{}},
+  {"op":"setElementPressure","args":{"id":1,"pressure":-1000.0}},
+  {"op":"addLoad","args":{"node":2,"comp":2,"value":-500.0}}
+]}
+{"type":"solve","modelId":"m-1","analysis":"linear",
+ "options":{"reuseFactor":true,"gravity":9.81}}
+```
+
+**可复用范围（同一刚度基）**
+
+- 支持：同一模型的多个线性静力工况，只有荷载（含逐工况 `gravity` 与集中质量
+  变化）不同；
+- 允许逐工况变化：节点荷载、分布荷载、壳/板压力、膜荷载、温度、初应变、密度
+  （自重）、集中质量；
+- 必须与准备时一致：节点/单元拓扑、节点坐标、材料/截面/厚度、释放、弹簧、
+  节点局部轴、固定自由度集合、MPC / 悬链线状态；
+- **不支持**（显式失败，供 Bio 回退逐工况 `solve`）：含 MPC（多点约束）或
+  悬链线索的模型 → `unsupported_feature`；`solver` 不是 `direct`/`lu` →
+  `invalid_options`；
+- **sidecar Phase 1 不支持逐工况改约束**：`model.update` 不接受 `setConstraint` /
+  `prescribeNode` / `fixNode`（均 `unsupported_feature`）。逐工况指定位移变化
+  请用 WASM（`solveStaticFactored` 路径，固定集合不变时内核允许改数值）或
+  重建模型后回退逐工况 `solve`；新增/减少支座需要重建模型。
+
+**模型如何改荷载**：`model.commit` 之后用 `model.update {modelId, ops}`（仅
+`program:"model"`；staged 程序返回 `unsupported_feature`）。
+它只接受白名单 op：`addLoad`、`setLoad`、`clearLoads`、
+`clearElementLoad`、`setFrameLoad`、`setShellMembraneLoad`、
+`setElementPressure`、`setHex8FacePressure`、`setTet4FacePressure`、
+`setElementTemperature` / `setFrameTemperature` / `setShellTemperature`、
+`setSolidTemperature`、`setElementInitialStrain`、`setElementInitialStrain2D`、
+`addNodalMass`，以及荷载模式/地面运动与悬链线索荷载 op。其它 op（`fixNode`、
+`setConstraint`/`prescribeNode`、`addSpring`、`addMPC`、`setFrame3DReleases`、
+`setElementShearModulus`、`setElementOrthotropic*`、增删节点/单元等）会在
+**施加前**整体拒绝：`unsupported_feature`，带 `op`、`opIndex` 与
+`applied:0`，模型与已准备因子保持不变。
+>
+> **部分失败**：白名单 op 运行期失败（例如对框架调 `setElementPressure`）时，
+> 错误帧带 `op`、`opIndex` 与**已成功施加的 `applied` 计数**；前序 op
+> **不回滚**，模型不作废，因子按下面的签名检查保留或丢弃。客户端据此决定
+> 是否 `clearLoads` 重试或重建。
+>
+> **Cable 例外**：`Cable` 的 `eps0` 参与刚度签名（T2 `stiffness_signature`
+> 约定）；`clearLoads` / `clearElementLoad` / `setElementInitialStrain` 是
+> 白名单 op，但会改 `Cable.eps0`（即改刚度）。sidecar 在每次 `model.update`
+> 成功或部分失败后调用内核 `FactoredSystem::structure_matches` 检查签名，
+> 失配就丢弃已准备因子；下一次 `reuseFactor:true` 自动重新准备，**不会**
+> 永久锁死。WASM 侧同样推荐重新调用 `prepareStatic()`。
+
+**失效策略**：准备后若结构（拓扑、几何、刚度参数、固定集合、释放、弹簧、
+局部轴、MPC/悬链线）与准备时不同，复用 `solve` 返回 `invalid_model`（消息
+`[INVALID_MODEL] ...`），不会静默使用旧刚度。sidecar 协议不允许 commit 后的
+结构 op，因此正常流程不会进入该状态；内核签名校验是兜底（例如模型被内部修改
+或未来放宽 op 白名单）。MPC / 悬链线在准备阶段就返回 `unsupported_feature`。
+准备失败不会把旧因子留下/替换为"看起来可用"的状态：缓存只在成功准备后写入；
+若缓存为空，下一次 `reuseFactor:true` 会重新尝试准备。若在两次 `update`
+之外发生了结构变化（仅协议外改结构才可能出现），复用会先返回 `invalid_model`
+并丢弃缓存；下一次 `reuseFactor:true` 自动重新准备（若新结构仍可准备）。
+
+**与 WASM 的对应**：`reuseFactor:true` ↔ `prepareStatic()` +
+`solveStaticFactored(gravity)`；`model.update` 中的 `clearLoads` /
+`setElementPressure` / `clearElementLoad` ↔ 同名 WASM 方法。Phase 1 两侧都
+不支持 `gravityElements`（按单元过滤自重），需要时回退逐工况求解。
 
 ## 5. 结果分块读取
 
@@ -484,10 +575,18 @@ op 帧只允许 `{"op": "...", "args": {...}}` 两个键；`args` 的未知字�
 
 ## 10. 测试
 
-- 协议/模型/结果单测：`crates/fem-cli/src/sidecar_v2/tests.rs`（48 项，含握手、
+- 协议/模型/结果单测：`crates/fem-cli/src/sidecar_v2/tests.rs`（62 项，含握手、
   版本失败关闭、能力清单、分块构建与错误定位、7 类分析 + 阶段、22 类元素 op、
   温度/初应变/面压/时程/地面运动、MPC/刚性连接/节点局部轴、派生查询、
-  结果分块边界、释放）。
+  结果分块边界、释放；T5 线性多工况复用：旧 solve 对拍、`model.update` 逐工况
+  换节点/框架/壳压/自重、结构 op 拒绝、MPC/悬链线回退、性能选项校验；
+  审计修订：Cable.eps0 清荷载/初应变后缓存自愈、逐工况指定位移在 sidecar 被拒、
+  部分失败 `applied`、非批量分析错误码回归）；`results.rs` 另有 1 项 `kernel_error`
+  映射单测（旧分析 `INVALID_MODEL` → `solve_failed`）。
+- WASM 线性批量：`crates/fem-wasm/src/tests/linear_batch.rs`（原生 7 项 + wasm32
+  3 项；`prepareStatic` / `solveStaticFactored` 全字段逐位对拍、逐工况荷载、
+  自重、结构失效与重新准备、MPC/悬链线、Cable.eps0 失效/重新准备、指定位移
+  数值可变但固定集合不可变）。
 - 真实二进制冒烟：`crates/fem-cli/tests/sidecar_v2.rs`（v2 hello→solve→read→
   shutdown、`--sidecar` 双协议对 Bio v2 客户端、v1 保持、`--sidecar-v1`、
   `--protocol 2` 入口、版本不匹配退出、stdin EOF 退出；另含真实 v2 的

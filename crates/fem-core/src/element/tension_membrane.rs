@@ -685,6 +685,16 @@ struct Evaluation {
 }
 
 impl Element for TensionMembrane4 {
+    fn stiffness_signature(&self) -> u64 {
+        let h = crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .f64(self.e)
+            .f64(self.nu)
+            .f64(self.thickness)
+            .array_f64(&self.prestrain)
+            .f64(self.residual_stiffness_ratio);
+        crate::element::signature::ortho2d(h, self.ortho).finish()
+    }
     fn id(&self) -> u32 {
         self.id
     }
@@ -936,6 +946,36 @@ impl Element for TensionMembrane4 {
             )));
         }
         self.membrane_load = Some([q1, q2]);
+        Ok(())
+    }
+
+    /// 设置/覆盖法向压力（力/面积，正沿参考法向；与构造 `with_pressure` 逐位
+    /// 一致）。张拉膜的法向压力只在非线性张拉膜路径中有效，且需要预张力提供
+    /// 横向刚度；本入口只写状态、校验有限性。
+    fn set_pressure(&mut self, q: f64) -> Result<()> {
+        if !q.is_finite() {
+            return Err(FemError::Invalid(format!(
+                "tension_membrane4 {} 的法向压力必须是有限值（N/m²），实际 {q}",
+                self.id
+            )));
+        }
+        self.pressure = Some(q);
+        Ok(())
+    }
+
+    /// 清除张拉膜的全部荷载状态：预应变、法向压力、面内牵引。
+    ///
+    /// 注意：预应变同时是张拉膜提供横向（几何）刚度的来源，清除后若仍有横向
+    /// 荷载，切向刚度可能退化；这是"清除全部荷载"的预期语义。保留材料、厚度、
+    /// 密度、正则刚度比等属性。
+    fn clear_loads(&mut self) -> Result<()> {
+        self.prestrain = [0.0; 3];
+        self.pressure = None;
+        self.membrane_load = None;
+        Ok(())
+    }
+
+    fn precheck_clear_loads(&self) -> Result<()> {
         Ok(())
     }
 

@@ -849,6 +849,64 @@ impl Model {
         el.set_face_pressure(face, q)
     }
 
+    /// 设置指定**壳/板单元**的法向均布压力 `q`（力/面积，正沿单元局部 `+n`）。
+    ///
+    /// 语义见 [`Element::set_pressure`]：与构造时传 `pressure` 逐位一致，重复
+    /// 调用**覆盖**。纯膜（`Membrane3`/`Membrane4` 等）、实体、框架等不支持的类型
+    /// 显式返回错误；非有限值 → `INVALID_MODEL`。
+    ///
+    /// 错误：单元不存在 → `UNKNOWN_ELEMENT`；不支持 → `NOT_IMPLEMENTED` 或
+    /// `INVALID_MODEL`（纯膜没有横向刚度）。
+    pub fn set_element_pressure(&mut self, id: u32, pressure: f64) -> Result<()> {
+        let el = self
+            .elements
+            .iter_mut()
+            .find(|e| e.id() == id)
+            .ok_or(FemError::UnknownElement(id))?;
+        el.set_pressure(pressure)
+    }
+
+    /// 清除指定单元的**全部荷载状态**（见 [`Element::clear_loads`]）。
+    ///
+    /// 与批量清除同一协议：先 [`Element::precheck_clear_loads`] 预检，再调用
+    /// [`Element::clear_loads`]；预检失败时**不修改**该单元（不留半状态）。
+    ///
+    /// 保留结构/材料属性；单元不存在 → `UNKNOWN_ELEMENT`。
+    pub fn clear_element_loads(&mut self, id: u32) -> Result<()> {
+        let el = self
+            .elements
+            .iter_mut()
+            .find(|e| e.id() == id)
+            .ok_or(FemError::UnknownElement(id))?;
+        el.precheck_clear_loads()?;
+        el.clear_loads()
+    }
+
+    /// 清除**所有单元**的荷载状态（节点荷载由建模层/装配层另行清空）。
+    ///
+    /// **这不是 `reset_state`**：不清求解历史/内变量，也不清自重（
+    /// [`crate::analysis::solve_linear_with`] 的 `gravity` 参数仍会按密度产生
+    /// 自重）、不清 `last_displacements`、塑性/损伤状态、施工阶段状态或悬链线
+    /// 的 `committed_a`/`trial_a`/`staged_born`/安装原长。需要重置这些请用
+    /// [`Model::reset_state`] / 阶段入口。
+    ///
+    /// 先在**不修改任何单元**的前提下用 [`Element::precheck_clear_loads`] 预检
+    /// 全部单元；只有全部通过才逐个调用 [`Element::clear_loads`]。因此任一单元
+    /// 拒绝清除时，本方法返回错误且**没有任何单元被改动**（不留半状态）。
+    ///
+    /// 默认 `clear_loads` / `precheck_clear_loads` 都是 fail-closed（`NOT_IMPLEMENTED`），
+    /// 因此漏实现预检的单元也会在修改任何状态前被拒绝；当前内置单元均显式
+    /// 覆盖并声明为 total。
+    pub fn clear_all_element_loads(&mut self) -> Result<()> {
+        for el in &self.elements {
+            el.precheck_clear_loads()?;
+        }
+        for el in &mut self.elements {
+            el.clear_loads()?;
+        }
+        Ok(())
+    }
+
     /// 施加位移约束（约束值为 0）。`comps` 为该节点要约束的自由度分量。
     ///
     /// 等价于对每个分量调用 [`Model::set_constraint`]`(node, c, 0.0)`。

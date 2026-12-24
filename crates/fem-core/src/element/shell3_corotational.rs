@@ -537,6 +537,20 @@ fn transform18(k: &[f64], r: &[[f64; 3]; 3], forward: bool) -> Vec<f64> {
 }
 
 impl Element for Shell3Corotational {
+    fn stiffness_signature(&self) -> u64 {
+        let h = crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .f64(self.e)
+            .f64(self.nu)
+            .f64(self.thickness)
+            .u64(match self.behavior {
+                Shell3Behavior::Shell => 0,
+                Shell3Behavior::Plate => 1,
+                Shell3Behavior::Membrane => 2,
+            })
+            .f64(self.drilling_factor);
+        crate::element::signature::ortho2d(h, self.ortho).finish()
+    }
     fn id(&self) -> u32 {
         self.id
     }
@@ -726,6 +740,41 @@ impl Element for Shell3Corotational {
             self.behavior.label(),
             self.id
         )))
+    }
+
+    /// 设置/覆盖法向均布压力 `q`（正沿初始局部 `+n`，死荷载）。
+    ///
+    /// 与构造 builder `with_pressure(q)` 逐位一致（都是 `Some(q)`）。纯膜
+    /// 行为没有横向刚度，法向压力没有传力路径，显式拒绝。
+    fn set_pressure(&mut self, q: f64) -> Result<()> {
+        if !q.is_finite() {
+            return Err(FemError::Invalid(format!(
+                "{} {} 的法向压力必须是有限值（N/m²），实际 {q}",
+                self.behavior.label(),
+                self.id
+            )));
+        }
+        if self.behavior == Shell3Behavior::Membrane {
+            return Err(FemError::Invalid(format!(
+                "{} {} 不支持法向压力 q3：纯膜没有弯曲/横向刚度，法向压力没有\
+                 传力路径。纯膜只接受面内牵引 q1/q2（setShellMembraneLoad）",
+                self.behavior.label(),
+                self.id
+            )));
+        }
+        self.pressure = Some(q);
+        Ok(())
+    }
+
+    /// 清除共旋三角壳/板的全部荷载状态（法向压力、膜荷载）。
+    fn clear_loads(&mut self) -> Result<()> {
+        self.pressure = None;
+        self.membrane = None;
+        Ok(())
+    }
+
+    fn precheck_clear_loads(&self) -> Result<()> {
+        Ok(())
     }
 
     fn set_thermal_expansion(&mut self, _alpha: f64) -> Result<()> {

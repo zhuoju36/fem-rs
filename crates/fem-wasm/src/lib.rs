@@ -5,7 +5,10 @@
 //! * 结果以**拷贝**方式返回（wasm 内存增长会让 JS 侧视图失效，拷贝最安全）；
 //! * 错误映射为带**稳定错误码**的 JS 异常，便于前端分支处理。
 
-use fem_core::analysis::{solve_linear_with, Loads};
+use fem_core::analysis::{
+    assemble_and_factor_for_cases, solve_linear_with, FactorSolver, FactoredSystem, LinearCase,
+    Loads,
+};
 use fem_core::buckling::{solve_buckling, BucklingOptions};
 use fem_core::element::continuum::{Hex8, Quad4, Tet4, Tri3};
 use fem_core::element::frame2d::{Frame2D, Releases2D};
@@ -51,6 +54,59 @@ use helpers::{
     solid_stress_point_to_js, to_js_error, unsupported,
 };
 use results::nonlinear_to_js;
+
+/// 把内核线性静力结果转成 JS 侧 `StaticResult`。
+///
+/// `solveStatic` / `solveStaticWithGravity` 与批量路径 `solveStaticFactored`
+/// 共用本函数：字段、顺序与数值路径完全一致，只是分解是否复用不同。
+fn static_result_to_js(r: fem_core::analysis::LinearResult) -> StaticResult {
+    // 端力按单元顺序拼接成扁平数组，配套 offsets（长度 = 单元数+1）与 ids，
+    // 跨 wasm 边界只做 3 次 TypedArray 拷贝（单元数量级远小于自由度）。
+    let mut flat: Vec<f64> = Vec::new();
+    let mut offsets: Vec<u32> = Vec::with_capacity(r.element_forces.len() + 1);
+    let mut ids: Vec<u32> = Vec::with_capacity(r.element_forces.len());
+    offsets.push(0);
+    for ef in &r.element_forces {
+        flat.extend_from_slice(&ef.local);
+        offsets.push(flat.len() as u32);
+        ids.push(ef.element_id);
+    }
+    // 端部位移（含释放端回代 u_b）同样扁平化，offsets 与端力一一对应
+    let mut ed_flat: Vec<f64> = Vec::new();
+    let mut ed_offsets: Vec<u32> = Vec::with_capacity(r.element_end_displacements.len() + 1);
+    ed_offsets.push(0);
+    for ed in &r.element_end_displacements {
+        ed_flat.extend_from_slice(&ed.local);
+        ed_offsets.push(ed_flat.len() as u32);
+    }
+    StaticResult {
+        displacements: Float64Array::from(&r.displacements[..]),
+        reactions: Float64Array::from(&r.reactions[..]),
+        spring_forces: Float64Array::from(&r.spring_forces[..]),
+        mpc_forces: Float64Array::from(&r.mpc_forces[..]),
+        element_forces: Float64Array::from(&flat[..]),
+        element_force_offsets: Uint32Array::from(&offsets[..]),
+        element_end_displacements: Float64Array::from(&ed_flat[..]),
+        element_end_displacement_offsets: Uint32Array::from(&ed_offsets[..]),
+        element_ids: Uint32Array::from(&ids[..]),
+        mass: Float64Array::from(&r.mass[..]),
+        auto_constrained: Uint32Array::from(
+            &r.auto_constrained
+                .iter()
+                .map(|&d| d as u32)
+                .collect::<Vec<u32>>()[..],
+        ),
+        auto_local_axis_nodes: Uint32Array::from(
+            &r.auto_local_axes
+                .iter()
+                .map(|a| a.node)
+                .collect::<Vec<u32>>()[..],
+        ),
+        auto_local_axes: Float64Array::from(&auto_axes_flat(&r.auto_local_axes)[..]),
+        n_dofs: r.n_dofs as u32,
+        n_system_dofs: r.n_system_dofs as u32,
+    }
+}
 
 /// 把内核模态结果（以及可选的逐模端力 / 反力）转成 JS 结果对象。
 ///
@@ -205,6 +261,9 @@ pub struct FemModel {
     pub(crate) inner: Model,
     pub(crate) loads: Loads,
     pub(crate) patterns: Vec<LoadPattern>,
+    /// 由 [`Self::prepare_static`] 构造的纯刚度基分解；逐工况
+    /// [`Self::solve_static_factored`] 复用它（结构签名由内核校验）。
+    pub(crate) prepared_static: Option<FactoredSystem>,
     /// 地面运动（基底加速度，一致激励）；`None` = 无地面运动。
     pub(crate) ground_motion: Option<GroundMotion>,
     /// 上一次 `solveNonlinear` / `solveNonlinearIncremental` 收敛构形的**完整
@@ -235,6 +294,7 @@ impl FemModel {
             inner: Model::new(ndf as usize),
             loads: Loads::new(),
             patterns: Vec::new(),
+            prepared_static: None,
             ground_motion: None,
             last_displacements: Vec::new(),
         }
@@ -267,6 +327,7 @@ impl FemModel {
             inner,
             loads: Loads::new(),
             patterns: Vec::new(),
+            prepared_static: None,
             ground_motion: None,
             last_displacements: Vec::new(),
         })
@@ -2541,6 +2602,119 @@ impl FemModel {
         Ok(())
     }
 
+    /// **清除全部荷载**：清空节点集中荷载 `self.loads`，并清除所有单元的
+    /// 单元级荷载状态（分布荷载、壳/板压力、膜荷载、温度、初始应变、实体面压、
+    /// 悬链线索荷载等，见内核 [`fem_core::element::Element::clear_loads`]）。
+    ///
+    /// ## 语义与安全性
+    ///
+    /// * 节点荷载：与 [`Self::add_load`] / [`Self::set_load`] 写入的 `loads`
+    ///   是同一份集合，清空后等价于从未施加；
+    /// * 单元荷载：对每个单元调用 `clear_loads`，**不是**只清节点荷载；
+    /// * **不留半状态**：先对全部单元做只读预检，再执行清除；任一单元拒绝
+    ///   清除（`NOT_IMPLEMENTED` 等）时返回错误，且节点荷载与任何单元的荷载
+    ///   都保持调用前状态。当前内核所有带荷载的内置单元都能清除，因此正常
+    ///   模型不会失败；
+    /// * 只清荷载，不清模型结构/材料属性（截面、释放、MPC、密度、节点约束、
+    ///   荷载模式 `patterns`、地面运动等均保留）。
+    ///
+    /// ## 这不是 `resetState`（重要边界）
+    ///
+    /// `clearLoads` **只清荷载**，不是求解状态重置：
+    ///
+    /// * **不清自重**：`solveStaticWithGravity(g)` 仍会按单元密度产生自重；
+    ///   `g` 是求解参数，不是荷载状态，要清掉重力请传 `g = 0`；
+    /// * 不清 `lastDisplacements` / 非线性求解历史、塑性/损伤内变量、施工阶段
+    ///   状态（这些由 `reset_state` / `clear_staged_state` 或阶段入口处理）；
+    /// * 不清悬链线的 `committed_a` / `trial_a` / `staged_born` / 安装原长
+    ///   `staged_l_s`（安装原长属于结构状态；阶段入口会重置临时状态）；
+    /// * 不清荷载模式 `patterns`、地面运动 `ground_motion`。
+    ///
+    /// ## 当前支持清除的单元
+    ///
+    /// `addFrame2D` / `addFrame3D` / `addShell3` / `addShell4` / `addPlate3` /
+    /// `addPlate4` / `addMembrane3` / `addMembrane4` 及共旋版本
+    /// （`addShell3Corotational` / `addShell4Corotational` /
+    /// `addPlate3Corotational` / `addPlate4Corotational` /
+    /// `addMembrane3Corotational` / `addMembrane4Corotational`）、
+    /// `addTensionMembrane4`、`addTruss` / `addCable`、`addHex8` / `addTet4` /
+    /// `addHex8TL`、`addCatenaryCable`。显式无荷载（no-op）的单元：
+    /// `addLink`、`addQuad4` / `addTri3`、共旋框架、塑性铰单元、`addHex8J2`。
+    /// 其它新增单元若漏实现清零，内核默认 fail-closed 会显式报
+    /// `NOT_IMPLEMENTED`，不会静默保留旧荷载。
+    ///
+    /// 典型用途：BiO 逐工况复用同一次刚度分解时，在每个新工况前安全清掉上一
+    /// 工况的全部荷载，再施加本工况荷载；比"手工把每个 setter 置 0"更不易漏项。
+    ///
+    /// 错误：任一元件的清除预检/清除失败 → 带稳定错误码的异常。
+    #[wasm_bindgen(js_name = clearLoads)]
+    pub fn clear_loads(&mut self) -> Result<(), wasm_bindgen::JsError> {
+        // 先让内核做"全有或全无"的单元级清除（内部先预检、再清除）。若失败，
+        // 节点荷载也保持不动。
+        self.clear_loads_inner().map_err(to_js_error)
+    }
+
+    /// 设置/覆盖**壳/板单元的法向均布压力**（N/m²，正沿单元局部 `+n`）。
+    ///
+    /// 等价于内核 [`fem_core::element::Element::set_pressure`]：与建模时
+    /// `addShell4(... pressure)` / `addPlate4(... pressure)` / `addShell3` /
+    /// `addPlate3` 及共旋版本的 `pressure` 参数**逐位一致**；重复调用**覆盖**
+    /// （不是累加）。`pressure = 0` 等价于无压力（`Some(0.0)`）。
+    ///
+    /// 支持：`addShell4` / `addShell3` / `addPlate4` / `addPlate3` 以及
+    /// `addShell4Corotational` / `addShell3Corotational` /
+    /// `addPlate4Corotational` / `addPlate3Corotational` 和
+    /// `addTensionMembrane4`（后者只用于非线性张拉膜路径）。
+    /// 纯膜（`addMembrane4` / `addMembrane3` 及共旋版）没有横向刚度 → 显式
+    /// `INVALID_MODEL`，面内荷载请用 [`Self::set_shell_membrane_load`]。
+    /// 实体、框架、杆索等不支持 → `NOT_IMPLEMENTED`；实体面压请用
+    /// [`Self::set_hex8_face_pressure`] / [`Self::set_tet4_face_pressure`]。
+    ///
+    /// 错误：单元不存在 → `UNKNOWN_ELEMENT`；`pressure` 非有限 → `INVALID_MODEL`
+    /// （且不修改既有压力）。**错误优先级与内核一致：先判断单元是否存在**
+    /// （未知 `id` + 非有限压力 → `UNKNOWN_ELEMENT`），再校验压力值/类型。
+    #[wasm_bindgen(js_name = setElementPressure)]
+    pub fn set_element_pressure(
+        &mut self,
+        id: u32,
+        pressure: f64,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        self.set_element_pressure_inner(id, pressure)
+            .map_err(to_js_error)
+    }
+
+    /// 清除**单个单元**的全部单元级荷载状态（见 [`Self::clear_loads`]）；
+    /// 不影响节点集中荷载 `loads`、其它单元或结构/材料属性。
+    ///
+    /// 与 [`Self::clear_loads`] 相同协议：先只读预检再清除；预检失败时该单元
+    /// 不被修改。未知/未实现清除的单元在修改任何状态前被拒绝。
+    ///
+    /// 错误：单元不存在 → `UNKNOWN_ELEMENT`；单元拒绝清除 →
+    /// `NOT_IMPLEMENTED`（当前内置单元均可清除）。
+    #[wasm_bindgen(js_name = clearElementLoad)]
+    pub fn clear_element_load(&mut self, id: u32) -> Result<(), wasm_bindgen::JsError> {
+        self.clear_element_load_inner(id).map_err(to_js_error)
+    }
+
+    /// `clearLoads` 的内核主体（与 JsError 解耦，native 测试可直接验证
+    /// “单元清除失败时节点 loads 不变”）。先单元、后节点荷载，保证原子性。
+    fn clear_loads_inner(&mut self) -> fem_core::Result<()> {
+        self.inner.clear_all_element_loads()?;
+        self.loads.clear();
+        Ok(())
+    }
+
+    /// `clearElementLoad` 的内核主体（先预检、后清除）。
+    fn clear_element_load_inner(&mut self, id: u32) -> fem_core::Result<()> {
+        self.inner.clear_element_loads(id)
+    }
+
+    /// `setElementPressure` 的内核主体：先由内核定位单元（未知单元优先），
+    /// 再由单元校验压力有限性/类型。
+    fn set_element_pressure_inner(&mut self, id: u32, pressure: f64) -> fem_core::Result<()> {
+        self.inner.set_element_pressure(id, pressure)
+    }
+
     /// 设置框架单元的**局部线性分布荷载**（三角形 / 梯形）。
     ///
     /// 与 [`Self::add_load`]（节点集中荷载）平行：本接口把分布荷载直接设在
@@ -3421,52 +3595,102 @@ impl FemModel {
         gravity: f64,
     ) -> Result<StaticResult, wasm_bindgen::JsError> {
         let r = solve_linear_with(&self.inner, &self.loads, gravity).map_err(to_js_error)?;
-        // 端力按单元顺序拼接成扁平数组，配套 offsets（长度 = 单元数+1）与 ids，
-        // 跨 wasm 边界只做 3 次 TypedArray 拷贝（单元数量级远小于自由度）。
-        let mut flat: Vec<f64> = Vec::new();
-        let mut offsets: Vec<u32> = Vec::with_capacity(r.element_forces.len() + 1);
-        let mut ids: Vec<u32> = Vec::with_capacity(r.element_forces.len());
-        offsets.push(0);
-        for ef in &r.element_forces {
-            flat.extend_from_slice(&ef.local);
-            offsets.push(flat.len() as u32);
-            ids.push(ef.element_id);
-        }
-        // 端部位移（含释放端回代 u_b）同样扁平化，offsets 与端力一一对应
-        let mut ed_flat: Vec<f64> = Vec::new();
-        let mut ed_offsets: Vec<u32> = Vec::with_capacity(r.element_end_displacements.len() + 1);
-        ed_offsets.push(0);
-        for ed in &r.element_end_displacements {
-            ed_flat.extend_from_slice(&ed.local);
-            ed_offsets.push(ed_flat.len() as u32);
-        }
-        Ok(StaticResult {
-            displacements: Float64Array::from(&r.displacements[..]),
-            reactions: Float64Array::from(&r.reactions[..]),
-            spring_forces: Float64Array::from(&r.spring_forces[..]),
-            mpc_forces: Float64Array::from(&r.mpc_forces[..]),
-            element_forces: Float64Array::from(&flat[..]),
-            element_force_offsets: Uint32Array::from(&offsets[..]),
-            element_end_displacements: Float64Array::from(&ed_flat[..]),
-            element_end_displacement_offsets: Uint32Array::from(&ed_offsets[..]),
-            element_ids: Uint32Array::from(&ids[..]),
-            mass: Float64Array::from(&r.mass[..]),
-            auto_constrained: Uint32Array::from(
-                &r.auto_constrained
-                    .iter()
-                    .map(|&d| d as u32)
-                    .collect::<Vec<u32>>()[..],
-            ),
-            auto_local_axis_nodes: Uint32Array::from(
-                &r.auto_local_axes
-                    .iter()
-                    .map(|a| a.node)
-                    .collect::<Vec<u32>>()[..],
-            ),
-            auto_local_axes: Float64Array::from(&auto_axes_flat(&r.auto_local_axes)[..]),
-            n_dofs: r.n_dofs as u32,
-            n_system_dofs: r.n_system_dofs as u32,
-        })
+        Ok(static_result_to_js(r))
+    }
+
+    /// **准备一次线性静力分解**（批量荷载工况复用）。
+    ///
+    /// 用当前模型只装配刚度 / 约束（**不含**节点荷载、单元荷载、自重）并对
+    /// 约束后刚度矩阵做一次稀疏 LU 分解，结果保存在本对象中。随后可用
+    /// [`Self::solve_static_factored`] 逐工况求解：每个工况先
+    /// `clearLoads()` 再 `addLoad` / `setLoad` / `setElementPressure` /
+    /// `setFrameLoad` 等改荷载，再调用求解；分解不会重做。
+    ///
+    /// ## 可复用条件
+    ///
+    /// 只支持**同一刚度基**的多个线性静力工况：拓扑、节点坐标、材料/截面/
+    /// 厚度、释放、弹簧、结点局部轴、固定自由度集合必须与准备时一致；
+    /// 可以逐工况变化的是节点荷载、分布荷载、壳/板压力、膜荷载、温度、初应变、
+    /// 密度（自重）、集中质量、`gravity` 与**指定位移的数值**（固定集合不变）。
+    ///
+    /// 注意：初应变/清荷载对绝大多数单元只是荷载，但 `Cable` 的 `eps0` 参与
+    /// 刚度（T2 `stiffness_signature` 约定）。对 Cable 调用 `clearLoads()` /
+    /// `clearElementLoad()` / `setElementInitialStrain()` 后旧分解失效，需要重新
+    /// 调用本方法；[`Self::solve_static_factored`] 会报 `INVALID_MODEL` 而不是
+    /// 静默复用旧刚度。
+    ///
+    /// ## 明确拒绝（`NOT_IMPLEMENTED`）
+    ///
+    /// * 模型含 **MPC**（多点约束）或**悬链线索**：其刚度/约束随荷载变化，
+    ///   不能固定分解；请回退到逐工况 `solveStatic` / `solveStaticWithGravity`。
+    ///
+    /// 准备失败（含上述拒绝）时本对象**不保留**上一次分解，避免误用旧因子。
+    ///
+    /// ## 失效与重新准备
+    ///
+    /// 准备后若改变结构（例如新增/减少约束（`fixNode` / `setConstraint` 改变
+    /// 固定集合）/ 改单元刚度参数 / 增删节点或单元 / 改释放或局部轴 /
+    /// 改 `Cable.eps0`），[`Self::solve_static_factored`] 会显式报
+    /// `INVALID_MODEL`，**不会**静默复用旧刚度；此时重新调用本方法即可
+    /// （旧分解被替换，不会复用）。仅修改指定位移的**数值**（固定集合不变）
+    /// 仍可继续复用。
+    #[wasm_bindgen(js_name = prepareStatic)]
+    pub fn prepare_static(&mut self) -> Result<(), wasm_bindgen::JsError> {
+        // 先丢弃旧因子：准备失败时不能留下一个"看起来可用"的旧分解。
+        self.prepared_static = None;
+        let system = assemble_and_factor_for_cases(&self.inner, FactorSolver::Direct)
+            .map_err(to_js_error)?;
+        self.prepared_static = Some(system);
+        Ok(())
+    }
+
+    /// 用 [`Self::prepare_static`] 的分解求解**当前荷载工况**。
+    ///
+    /// * 当前节点荷载 `loads` 与模型上全部单元荷载状态作为本工况的荷载；
+    /// * `gravity` 为本工况自重加速度（m/s²，`0` = 无自重）；
+    /// * 分解在首次 [`Self::prepare_static`] 时完成，本方法每工况只重建
+    ///   RHS 并做一次前代/回代；数值路径与 `solveStaticWithGravity` 相同。
+    ///
+    /// 返回字段与 `solveStatic()` **完全一致**（位移 / 反力 / 弹簧力 / MPC 力 /
+    /// 质量 / 端力 / 端位移 / 自动约束 / 自动局部轴）。
+    ///
+    /// ## 错误（优先级从上到下）
+    ///
+    /// * 未调用 [`Self::prepare_static`] 或上次准备失败 → `INVALID_MODEL`
+    ///   （消息要求先准备）；此分支先于模型状态检查，因此"未准备 + MPC/悬链线"
+    ///   也会先报 `INVALID_MODEL`；
+    /// * 已准备后，模型变为含 MPC / 悬链线索 → `NOT_IMPLEMENTED`（准备阶段本身
+    ///   就会拒绝这类模型；只有准备后结构又被改才可能走到这里）；
+    /// * 准备后结构/固定集合发生变化（含 Cable 的 `eps0` 被 `clearLoads` /
+    ///   `clearElementLoad` / `setElementInitialStrain` 改变）→ `INVALID_MODEL`
+    ///   （绝不静默复用旧 K；重新 `prepareStatic()` 可恢复）；
+    /// * `gravity` 非有限、荷载落在无效自由度等 → `INVALID_MODEL`。
+    ///
+    /// 注意：WASM 侧不会自动丢弃旧分解（`solveStaticFactored` 是 `&self`）；
+    /// 结构/`Cable.eps0` 变化后请重新调用 [`Self::prepare_static`]。
+    ///
+    /// Phase 1 不支持按单元过滤自重（内核 `LinearCase::gravity_elements`）：
+    /// 自重始终作用于全部单元。需要按单元过滤时请回退到逐工况求解。
+    #[wasm_bindgen(js_name = solveStaticFactored)]
+    pub fn solve_static_factored(
+        &self,
+        gravity: f64,
+    ) -> Result<StaticResult, wasm_bindgen::JsError> {
+        let Some(system) = self.prepared_static.as_ref() else {
+            return Err(to_js_error(fem_core::FemError::Invalid(
+                "solveStaticFactored：尚未准备刚度分解。请先调用 prepareStatic()，\
+                 再逐工况修改荷载并调用 solveStaticFactored(gravity)；\
+                 若模型结构已变化需重新 prepareStatic()"
+                    .into(),
+            )));
+        };
+        let case = LinearCase {
+            loads: &self.loads,
+            gravity,
+            gravity_elements: None,
+        };
+        let r = system.solve_case(&self.inner, &case).map_err(to_js_error)?;
+        Ok(static_result_to_js(r))
     }
 
     /// **P-Δ 二阶分析**（几何刚度迭代；线性单元 + `K_g(u)`，非大位移 Newton）。

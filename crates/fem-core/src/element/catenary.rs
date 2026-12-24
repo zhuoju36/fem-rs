@@ -1535,6 +1535,12 @@ impl CatenaryCable {
 }
 
 impl Element for CatenaryCable {
+    fn stiffness_signature(&self) -> u64 {
+        crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .str(&format!("{:?}", self))
+            .finish()
+    }
     fn id(&self) -> u32 {
         self.id
     }
@@ -1600,6 +1606,33 @@ impl Element for CatenaryCable {
     /// `prestrain`。两者在有限应变下严格表达式不同（见字段文档），不应混用。
     fn set_initial_strain(&mut self, eps0: f64) -> Result<()> {
         CatenaryCable::set_initial_strain_load(self, eps0)
+    }
+
+    /// 清除悬链线索的全部荷载状态。
+    ///
+    /// 清除：比例均布荷载 `distributed_load`、恒定均布/自重荷载 `dead_load`、
+    /// 梯形/局部线荷载、索内集中荷载、温度变化 `temperature_change` 与独立初始
+    /// 应变荷载 `initial_strain_load`，以及**施工阶段注入的恒定荷载覆盖**
+    /// `staged_dead_load`（否则旧阶段的自重会盖住已清零的 `dead_load`）。
+    /// 同时把当前荷载因子 `load_factor` 归 1。
+    ///
+    /// 保留：无应力原长（含施工阶段安装原长 `staged_l_s`）、截面积、弹性模量、
+    /// 密度、线膨胀系数 `thermal_expansion`（材料属性）、正则刚度比、节点与
+    /// 自由度分量等结构属性。
+    fn clear_loads(&mut self) -> Result<()> {
+        self.distributed_load = [0.0; 3];
+        self.dead_load = [0.0; 3];
+        self.line_loads.clear();
+        self.point_loads.clear();
+        self.temperature_change = 0.0;
+        self.initial_strain_load = 0.0;
+        self.staged_dead_load.set(None);
+        self.load_factor.set(1.0);
+        Ok(())
+    }
+
+    fn precheck_clear_loads(&self) -> Result<()> {
+        Ok(())
     }
 
     fn load_factor_derivative(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {

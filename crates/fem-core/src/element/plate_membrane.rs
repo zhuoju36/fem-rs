@@ -100,6 +100,16 @@ impl Plate4 {
 }
 
 impl Element for Plate4 {
+    fn stiffness_signature(&self) -> u64 {
+        crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .u64(
+                <crate::element::shell4::Shell4 as crate::element::Element>::stiffness_signature(
+                    &self.inner,
+                ),
+            )
+            .finish()
+    }
     fn id(&self) -> u32 {
         self.inner.id()
     }
@@ -149,6 +159,16 @@ impl Element for Plate4 {
             )));
         }
         self.inner.set_temperature(dt_uniform, dt_gradient)
+    }
+    fn set_pressure(&mut self, q: f64) -> Result<()> {
+        self.inner.set_pressure(q)
+    }
+    fn clear_loads(&mut self) -> Result<()> {
+        self.inner.clear_loads()
+    }
+
+    fn precheck_clear_loads(&self) -> Result<()> {
+        Ok(())
     }
     fn set_membrane_load(&mut self, q1: f64, q2: f64) -> Result<()> {
         // 内层按 behavior=Plate 拒绝；显式写在这里让错误消息点名 plate4。
@@ -245,6 +265,16 @@ impl Membrane4 {
 }
 
 impl Element for Membrane4 {
+    fn stiffness_signature(&self) -> u64 {
+        crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .u64(
+                <crate::element::shell4::Shell4 as crate::element::Element>::stiffness_signature(
+                    &self.inner,
+                ),
+            )
+            .finish()
+    }
     fn id(&self) -> u32 {
         self.inner.id()
     }
@@ -293,6 +323,16 @@ impl Element for Membrane4 {
             )));
         }
         self.inner.set_temperature(dt_uniform, dt_gradient)
+    }
+    fn set_pressure(&mut self, q: f64) -> Result<()> {
+        self.inner.set_pressure(q)
+    }
+    fn clear_loads(&mut self) -> Result<()> {
+        self.inner.clear_loads()
+    }
+
+    fn precheck_clear_loads(&self) -> Result<()> {
+        Ok(())
     }
     fn set_membrane_load(&mut self, q1: f64, q2: f64) -> Result<()> {
         Element::set_membrane_load(&mut self.inner, q1, q2)
@@ -381,6 +421,16 @@ impl Plate3 {
 }
 
 impl Element for Plate3 {
+    fn stiffness_signature(&self) -> u64 {
+        crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .u64(
+                <crate::element::shell3::Shell3 as crate::element::Element>::stiffness_signature(
+                    &self.inner,
+                ),
+            )
+            .finish()
+    }
     fn id(&self) -> u32 {
         self.inner.id()
     }
@@ -433,6 +483,16 @@ impl Element for Plate3 {
             )));
         }
         self.inner.set_temperature(dt_uniform, dt_gradient)
+    }
+    fn set_pressure(&mut self, q: f64) -> Result<()> {
+        self.inner.set_pressure(q)
+    }
+    fn clear_loads(&mut self) -> Result<()> {
+        self.inner.clear_loads()
+    }
+
+    fn precheck_clear_loads(&self) -> Result<()> {
+        Ok(())
     }
     fn set_membrane_load(&mut self, _q1: f64, _q2: f64) -> Result<()> {
         Err(FemError::Invalid(format!(
@@ -536,6 +596,16 @@ impl Membrane3 {
 }
 
 impl Element for Membrane3 {
+    fn stiffness_signature(&self) -> u64 {
+        crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .u64(
+                <crate::element::shell3::Shell3 as crate::element::Element>::stiffness_signature(
+                    &self.inner,
+                ),
+            )
+            .finish()
+    }
     fn id(&self) -> u32 {
         self.inner.id()
     }
@@ -588,6 +658,16 @@ impl Element for Membrane3 {
             )));
         }
         self.inner.set_temperature(dt_uniform, dt_gradient)
+    }
+    fn set_pressure(&mut self, q: f64) -> Result<()> {
+        self.inner.set_pressure(q)
+    }
+    fn clear_loads(&mut self) -> Result<()> {
+        self.inner.clear_loads()
+    }
+
+    fn precheck_clear_loads(&self) -> Result<()> {
+        Ok(())
     }
     fn set_membrane_load(&mut self, q1: f64, q2: f64) -> Result<()> {
         Element::set_membrane_load(&mut self.inner, q1, q2)

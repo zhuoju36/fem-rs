@@ -2893,3 +2893,891 @@ fn set_frame_load_axial_component_is_applied() {
         "axial distributed load: actual={actual}, expected={expected}"
     );
 }
+
+// ===========================================================================
+// 线性静力批量复用（reuseFactor + model.update）T5
+// ===========================================================================
+
+fn f64_bits(v: &[f64]) -> Vec<u64> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+/// 线性结果的全部数值列逐位对拍（列名与 `FemrsStaticResult` 字段同名）。
+fn assert_same_linear_columns(session: &mut Session, a: &Value, b: &Value, ctx: &str) {
+    for name in [
+        "displacements",
+        "reactions",
+        "springForces",
+        "mpcForces",
+        "mass",
+        "elementForces",
+        "elementEndDisplacements",
+        "autoLocalAxes",
+    ] {
+        let va = read_f64(session, a, name);
+        let vb = read_f64(session, b, name);
+        assert_eq!(f64_bits(&va), f64_bits(&vb), "{ctx}: column {name}");
+    }
+    for name in [
+        "elementForceOffsets",
+        "elementEndDisplacementOffsets",
+        "elementIds",
+        "autoConstrained",
+        "autoLocalAxisNodes",
+    ] {
+        assert_eq!(
+            read_u32(session, a, name),
+            read_u32(session, b, name),
+            "{ctx}: column {name}"
+        );
+    }
+    for key in ["ndf", "nDofs", "nSystemDofs"] {
+        assert_eq!(a["meta"][key], b["meta"][key], "{ctx}: meta {key}");
+    }
+}
+
+fn update_model(session: &mut Session, model_id: &str, ops: Vec<Value>) -> Value {
+    let (resp, _) = session.handle_line(
+        &json!({"type":"model.update","id":"u","modelId":model_id,"ops":ops}).to_string(),
+    );
+    resp
+}
+
+/// 当前模型是否还有已准备的批量分解（仅 model 程序）。
+fn prepared_static_present(session: &Session, model_id: &str) -> bool {
+    match &session.models.get(model_id).expect("model exists").state {
+        ProgramState::Model(m) => m.prepared_static.is_some(),
+        _ => panic!("test model should be a model program"),
+    }
+}
+
+#[test]
+fn linear_reuse_factor_matches_legacy_across_load_updates() {
+    let (mut session, model_id) = cantilever_model();
+
+    // 旧路径与 prepared 路径：首次 reuseFactor 触发准备并求解。
+    let legacy_a = solve(&mut session, &model_id, "linear", None);
+    assert_eq!(legacy_a["type"], "result.open", "{legacy_a}");
+    let prepared_a = solve(
+        &mut session,
+        &model_id,
+        "linear",
+        Some(json!({"reuseFactor": true})),
+    );
+    assert_eq!(prepared_a["type"], "result.open", "{prepared_a}");
+    assert_same_linear_columns(&mut session, &legacy_a, &prepared_a, "工况 A");
+
+    // 逐工况清荷载 / 改节点荷载 / 改框架分布荷载；分解必须保留。
+    let updated = update_model(
+        &mut session,
+        &model_id,
+        vec![
+            json!({"op":"clearLoads","args":{}}),
+            json!({"op":"addLoad","args":{"node":2,"comp":1,"value":-2500.0}}),
+            json!({"op":"setFrameLoad","args":{"id":1,"comp":"y","q1":-100.0,"q2":-200.0}}),
+        ],
+    );
+    assert_eq!(updated["type"], "model.updated", "{updated}");
+    assert_eq!(updated["applied"], 3);
+    assert!(
+        prepared_static_present(&session, &model_id),
+        "只改节点/框架荷载后已准备因子应保留"
+    );
+
+    let legacy_b = solve(&mut session, &model_id, "linear", None);
+    let prepared_b = solve(
+        &mut session,
+        &model_id,
+        "linear",
+        Some(json!({"reuseFactor": true})),
+    );
+    assert_eq!(prepared_b["type"], "result.open", "{prepared_b}");
+    assert_same_linear_columns(&mut session, &legacy_b, &prepared_b, "工况 B");
+
+    let disp_a = read_f64(&mut session, &prepared_a, "displacements");
+    let disp_b = read_f64(&mut session, &prepared_b, "displacements");
+    assert_ne!(
+        f64_bits(&disp_a),
+        f64_bits(&disp_b),
+        "不同荷载工况的位移不应相同"
+    );
+
+    // setLoad 覆盖 + clearElementLoad 后继续复用。
+    let updated = update_model(
+        &mut session,
+        &model_id,
+        vec![
+            json!({"op":"setLoad","args":{"node":2,"comp":1,"value":-750.0}}),
+            json!({"op":"setLoad","args":{"node":2,"comp":2,"value":0.0}}),
+            json!({"op":"clearElementLoad","args":{"id":1}}),
+        ],
+    );
+    assert_eq!(updated["type"], "model.updated", "{updated}");
+    assert_eq!(updated["applied"], 3);
+
+    let legacy_c = solve(&mut session, &model_id, "linear", None);
+    let prepared_c = solve(
+        &mut session,
+        &model_id,
+        "linear",
+        Some(json!({"reuseFactor": true})),
+    );
+    assert_eq!(prepared_c["type"], "result.open", "{prepared_c}");
+    assert_same_linear_columns(&mut session, &legacy_c, &prepared_c, "工况 C");
+
+    // 非 Cable 单元的初应变只是荷载：不改变刚度签名，因子必须保留。
+    let updated = update_model(
+        &mut session,
+        &model_id,
+        vec![json!({"op":"setElementInitialStrain","args":{"id":1,"eps0":0.0}})],
+    );
+    assert_eq!(updated["type"], "model.updated", "{updated}");
+    assert!(
+        prepared_static_present(&session, &model_id),
+        "框架初应变（荷载）不应丢弃因子"
+    );
+    let legacy_d = solve(&mut session, &model_id, "linear", None);
+    let prepared_d = solve(
+        &mut session,
+        &model_id,
+        "linear",
+        Some(json!({"reuseFactor": true})),
+    );
+    assert_eq!(prepared_d["type"], "result.open", "{prepared_d}");
+    assert_same_linear_columns(&mut session, &legacy_d, &prepared_d, "工况 D 初应变");
+}
+
+#[test]
+fn linear_reuse_factor_gravity_and_shell_pressure_cases() {
+    let mut ops = shell4_nodes();
+    ops.push(json!({"op":"addShell4","args":{
+        "id":1,"nodes":[1,2,3,4],"e":30e9,"nu":0.2,
+        "thickness":0.2,"density":2500.0,"pressure":0.0
+    }}));
+    ops.extend([
+        json!({"op":"fixNode","args":{"node":1,"comps":[0,1,2,3,4,5]}}),
+        json!({"op":"fixNode","args":{"node":4,"comps":[0,1,2,3,4,5]}}),
+    ]);
+    let (mut session, model_id, _) = build_model(6, None, "model", ops);
+
+    // 工况 1：仅自重。
+    let legacy_g = solve(
+        &mut session,
+        &model_id,
+        "linear",
+        Some(json!({"gravity": 9.81})),
+    );
+    assert_eq!(legacy_g["type"], "result.open", "{legacy_g}");
+    let prepared_g = solve(
+        &mut session,
+        &model_id,
+        "linear",
+        Some(json!({"gravity": 9.81, "reuseFactor": true})),
+    );
+    assert_eq!(prepared_g["type"], "result.open", "{prepared_g}");
+    assert_same_linear_columns(&mut session, &legacy_g, &prepared_g, "自重工况");
+
+    // 工况 2：自重 + 壳压。
+    let updated = update_model(
+        &mut session,
+        &model_id,
+        vec![json!({"op":"setElementPressure","args":{"id":1,"pressure":-1000.0}})],
+    );
+    assert_eq!(updated["type"], "model.updated", "{updated}");
+    let legacy_gp = solve(
+        &mut session,
+        &model_id,
+        "linear",
+        Some(json!({"gravity": 9.81})),
+    );
+    let prepared_gp = solve(
+        &mut session,
+        &model_id,
+        "linear",
+        Some(json!({"gravity": 9.81, "reuseFactor": true})),
+    );
+    assert_eq!(prepared_gp["type"], "result.open", "{prepared_gp}");
+    assert_same_linear_columns(&mut session, &legacy_gp, &prepared_gp, "自重+壳压工况");
+    assert_ne!(
+        f64_bits(&read_f64(&mut session, &prepared_g, "reactions")),
+        f64_bits(&read_f64(&mut session, &prepared_gp, "reactions")),
+        "壳压应改变反力"
+    );
+
+    // 工况 3：clearLoads 后改成节点荷载（无自重）。
+    let updated = update_model(
+        &mut session,
+        &model_id,
+        vec![
+            json!({"op":"clearLoads","args":{}}),
+            json!({"op":"addLoad","args":{"node":2,"comp":2,"value":-500.0}}),
+            json!({"op":"addLoad","args":{"node":3,"comp":2,"value":-500.0}}),
+        ],
+    );
+    assert_eq!(updated["type"], "model.updated", "{updated}");
+    let legacy_c = solve(&mut session, &model_id, "linear", None);
+    let prepared_c = solve(
+        &mut session,
+        &model_id,
+        "linear",
+        Some(json!({"reuseFactor": true})),
+    );
+    assert_eq!(prepared_c["type"], "result.open", "{prepared_c}");
+    assert_same_linear_columns(&mut session, &legacy_c, &prepared_c, "节点荷载工况");
+    assert_ne!(
+        f64_bits(&read_f64(&mut session, &prepared_c, "displacements")),
+        f64_bits(&read_f64(&mut session, &prepared_g, "displacements")),
+        "节点荷载工况与自重工况结果应不同"
+    );
+
+    // 工况 4：clearLoads 后只留新壳压；clearElementLoad 单单元清荷载。
+    let updated = update_model(
+        &mut session,
+        &model_id,
+        vec![
+            json!({"op":"clearLoads","args":{}}),
+            json!({"op":"setElementPressure","args":{"id":1,"pressure":-2500.0}}),
+        ],
+    );
+    assert_eq!(updated["type"], "model.updated", "{updated}");
+    let legacy_d = solve(&mut session, &model_id, "linear", None);
+    let prepared_d = solve(
+        &mut session,
+        &model_id,
+        "linear",
+        Some(json!({"reuseFactor": true})),
+    );
+    assert_eq!(prepared_d["type"], "result.open", "{prepared_d}");
+    assert_same_linear_columns(&mut session, &legacy_d, &prepared_d, "新壳压工况");
+
+    let updated = update_model(
+        &mut session,
+        &model_id,
+        vec![
+            json!({"op":"clearElementLoad","args":{"id":1}}),
+            json!({"op":"setLoad","args":{"node":2,"comp":2,"value":-250.0}}),
+        ],
+    );
+    assert_eq!(updated["type"], "model.updated", "{updated}");
+    let legacy_e = solve(&mut session, &model_id, "linear", None);
+    let prepared_e = solve(
+        &mut session,
+        &model_id,
+        "linear",
+        Some(json!({"reuseFactor": true})),
+    );
+    assert_eq!(prepared_e["type"], "result.open", "{prepared_e}");
+    assert_same_linear_columns(&mut session, &legacy_e, &prepared_e, "清单元荷载后");
+}
+
+#[test]
+fn linear_reuse_factor_rejects_structure_updates_and_stale_structure() {
+    let (mut session, model_id) = cantilever_model();
+    let prepared = solve(
+        &mut session,
+        &model_id,
+        "linear",
+        Some(json!({"reuseFactor": true})),
+    );
+    assert_eq!(prepared["type"], "result.open", "{prepared}");
+
+    // 结构 op 必须在施加前拒绝（带 op/opIndex），不得改模型或丢弃已准备因子。
+    let rejected = update_model(
+        &mut session,
+        &model_id,
+        vec![
+            json!({"op":"clearLoads","args":{}}),
+            json!({"op":"fixNode","args":{"node":2,"comps":[1]}}),
+        ],
+    );
+    assert_eq!(rejected["type"], "error", "{rejected}");
+    assert_eq!(rejected["code"], "unsupported_feature", "{rejected}");
+    assert_eq!(rejected["op"], "fixNode", "{rejected}");
+    assert_eq!(rejected["opIndex"], 1, "{rejected}");
+    assert_eq!(rejected["applied"], 0, "{rejected}");
+
+    // 拒绝是"整体不施加"：前序 clearLoads 也不应生效（模型仍未变）。
+    let prepared_again = solve(
+        &mut session,
+        &model_id,
+        "linear",
+        Some(json!({"reuseFactor": true})),
+    );
+    assert_eq!(prepared_again["type"], "result.open", "{prepared_again}");
+    assert_same_linear_columns(
+        &mut session,
+        &prepared,
+        &prepared_again,
+        "结构 op 被拒绝后因子仍有效",
+    );
+
+    // 允许的荷载 op 失败（框架没有壳压）：非致命，模型与因子仍可用。
+    let failed = update_model(
+        &mut session,
+        &model_id,
+        vec![json!({"op":"setElementPressure","args":{"id":1,"pressure":100.0}})],
+    );
+    assert_eq!(failed["type"], "error", "{failed}");
+    assert_eq!(failed["code"], "unsupported_feature", "{failed}");
+    assert_eq!(failed["op"], "setElementPressure", "{failed}");
+    assert_eq!(failed["opIndex"], 0, "{failed}");
+    assert_eq!(failed["applied"], 0, "{failed}");
+
+    // 若结构在协议之外被改动（例如内核签名变化），下次复用必须报 invalid_model，
+    // 不能静默用旧 K。
+    if let Some(entry) = session.models.get_mut(&model_id) {
+        match &mut entry.state {
+            ProgramState::Model(m) => {
+                m.model
+                    .set_constraint(2, 1, 0.0)
+                    .expect("模型内核上新增支座");
+            }
+            _ => panic!("测试模型应为 model program"),
+        }
+    }
+    let stale = solve(
+        &mut session,
+        &model_id,
+        "linear",
+        Some(json!({"reuseFactor": true})),
+    );
+    assert_eq!(stale["type"], "error", "{stale}");
+    assert_eq!(stale["code"], "invalid_model", "{stale}");
+    assert!(
+        stale["message"]
+            .as_str()
+            .unwrap()
+            .contains("[INVALID_MODEL]"),
+        "{stale}"
+    );
+    // 旧路径（每次重新装配/分解）仍可用。
+    let legacy_after = solve(&mut session, &model_id, "linear", None);
+    assert_eq!(legacy_after["type"], "result.open", "{legacy_after}");
+    // 复用路径在失配后已丢弃缓存；下一次 reuseFactor 自动重新准备并成功。
+    assert!(
+        !prepared_static_present(&session, &model_id),
+        "结构失配的 solve 失败后应丢弃旧因子"
+    );
+    let recovered = solve(
+        &mut session,
+        &model_id,
+        "linear",
+        Some(json!({"reuseFactor": true})),
+    );
+    assert_eq!(recovered["type"], "result.open", "{recovered}");
+    assert_same_linear_columns(&mut session, &legacy_after, &recovered, "失配后重新准备");
+}
+
+#[test]
+fn linear_reuse_factor_rejects_mpc_and_catenary_but_legacy_still_works() {
+    // MPC 模型：从自由度 3x 跟随 2x；旧线性路径支持 MPC。
+    let mpc_ops = vec![
+        json!({"op":"addNode","args":{"id":1,"x":0.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":2,"x":1.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":3,"x":1.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addFrame3D","args":{"id":1,"n1":1,"n2":2,"e":210e9,"a":0.01,"iy":1e-4,"iz":2e-4,"j":1e-4,"nu":0.3}}),
+        json!({"op":"fixNode","args":{"node":1,"comps":[0,1,2,3,4,5]}}),
+        json!({"op":"addMPC","args":{"slave_node":3,"slave_comp":0,"master_nodes":[2],"master_comps":[0],"coefs":[1.0],"rhs":0.0}}),
+    ];
+    let (mut session, model_id, _) = build_model(6, None, "model", mpc_ops);
+    let legacy = solve(&mut session, &model_id, "linear", None);
+    assert_eq!(legacy["type"], "result.open", "{legacy}");
+    let reused = solve(
+        &mut session,
+        &model_id,
+        "linear",
+        Some(json!({"reuseFactor": true})),
+    );
+    assert_eq!(reused["type"], "error", "{reused}");
+    assert_eq!(reused["code"], "unsupported_feature", "{reused}");
+    assert!(
+        reused["message"].as_str().unwrap().contains("MPC"),
+        "{reused}"
+    );
+
+    // 悬链线索模型：批量同样不支持。
+    let cat_ops = vec![
+        json!({"op":"addNode","args":{"id":1,"x":0.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":2,"x":10.0,"y":0.0,"z":0.0}}),
+        json!({"op":"fixNode","args":{"node":1,"comps":[0,1]}}),
+        json!({"op":"fixNode","args":{"node":2,"comps":[0,1]}}),
+        json!({"op":"addCatenaryCable","args":{"id":1,"n1":1,"n2":2,"e":2.0e11,"a":1.0e-3,"unstressedLength":10.0}}),
+    ];
+    let (mut session, model_id, _) = build_model(2, Some(2), "model", cat_ops);
+    let reused = solve(
+        &mut session,
+        &model_id,
+        "linear",
+        Some(json!({"reuseFactor": true})),
+    );
+    assert_eq!(reused["type"], "error", "{reused}");
+    assert_eq!(reused["code"], "unsupported_feature", "{reused}");
+    assert!(
+        reused["message"].as_str().unwrap().contains("悬链线"),
+        "{reused}"
+    );
+}
+
+#[test]
+fn linear_reuse_factor_rejects_incompatible_solver_options() {
+    let (mut session, model_id) = cantilever_model();
+    for solver in ["ldlt", "amg-pcg", "iterative"] {
+        let resp = solve(
+            &mut session,
+            &model_id,
+            "linear",
+            Some(json!({"reuseFactor": true, "solver": solver})),
+        );
+        assert_eq!(resp["type"], "error", "{resp}");
+        assert_eq!(resp["code"], "invalid_options", "{resp}");
+        assert!(
+            resp["message"].as_str().unwrap().contains("reuseFactor"),
+            "{resp}"
+        );
+    }
+    // 非 bool / 未知选项仍走既有严格选项校验。
+    for options in [
+        json!({"reuseFactor": "yes"}),
+        json!({"reuseFactor": true, "bogus": 1}),
+    ] {
+        let resp = solve(&mut session, &model_id, "linear", Some(options));
+        assert_eq!(resp["type"], "error", "{resp}");
+        assert_eq!(resp["code"], "invalid_options", "{resp}");
+    }
+    // reuseFactor:false 与旧路径完全兼容。
+    let legacy = solve(&mut session, &model_id, "linear", None);
+    let explicit_false = solve(
+        &mut session,
+        &model_id,
+        "linear",
+        Some(json!({"reuseFactor": false})),
+    );
+    assert_eq!(explicit_false["type"], "result.open", "{explicit_false}");
+    assert_same_linear_columns(
+        &mut session,
+        &legacy,
+        &explicit_false,
+        "reuseFactor=false 与旧路径",
+    );
+}
+
+#[test]
+fn model_update_load_ops_validate_arguments_and_error_codes() {
+    let (mut session, model_id) = cantilever_model();
+    let prepared = solve(
+        &mut session,
+        &model_id,
+        "linear",
+        Some(json!({"reuseFactor": true})),
+    );
+    assert_eq!(prepared["type"], "result.open", "{prepared}");
+
+    // 未知 op / 结构 op 都带 opIndex；结构 op 是 unsupported_feature。
+    let resp = update_model(
+        &mut session,
+        &model_id,
+        vec![json!({"op":"teleportNode","args":{}})],
+    );
+    assert_eq!(resp["code"], "unsupported_feature", "{resp}");
+    assert_eq!(resp["opIndex"], 0, "{resp}");
+
+    // clearLoads 不接受未知参数。
+    let resp = update_model(
+        &mut session,
+        &model_id,
+        vec![json!({"op":"clearLoads","args":{"bogus":1}})],
+    );
+    assert_eq!(resp["code"], "invalid_op_args", "{resp}");
+    assert_eq!(resp["op"], "clearLoads", "{resp}");
+    assert_eq!(resp["opIndex"], 0, "{resp}");
+
+    // 参数类型错误 / 未知单元。
+    let resp = update_model(
+        &mut session,
+        &model_id,
+        vec![json!({"op":"setElementPressure","args":{"id":1,"pressure":"NaN"}})],
+    );
+    assert_eq!(resp["code"], "invalid_op_args", "{resp}");
+    let resp = update_model(
+        &mut session,
+        &model_id,
+        vec![json!({"op":"clearElementLoad","args":{"id":999}})],
+    );
+    assert_eq!(resp["code"], "invalid_model", "{resp}");
+    assert_eq!(resp["op"], "clearElementLoad", "{resp}");
+
+    // 失败不使模型作废：因子仍可复用。
+    let again = solve(
+        &mut session,
+        &model_id,
+        "linear",
+        Some(json!({"reuseFactor": true})),
+    );
+    assert_eq!(again["type"], "result.open", "{again}");
+    assert_same_linear_columns(&mut session, &prepared, &again, "op 失败后复用");
+
+    // model.update 只允许已提交模型。
+    let (mut s2, mid2, _) = {
+        let mut s = Session::new();
+        s.handle_line(&hello().to_string());
+        let (resp, _) = s.handle_line(&json!({"type":"model.begin","ndf":1}).to_string());
+        let mid = resp["modelId"].as_str().unwrap().to_string();
+        (s, mid, resp)
+    };
+    let resp = update_model(
+        &mut s2,
+        &mid2,
+        vec![json!({"op":"addLoad","args":{"node":1,"comp":0,"value":1.0}})],
+    );
+    assert_eq!(resp["code"], "model_not_committed", "{resp}");
+}
+
+#[test]
+fn capabilities_advertise_linear_reuse_and_load_update() {
+    let (resps, _) = drive(&[hello()]);
+    let features = resps[0]["capabilities"]["features"].as_array().unwrap();
+    for tag in ["linear.reuse-factor", "model.load-update"] {
+        assert!(
+            features.iter().any(|f| f == tag),
+            "capabilities.features 缺少 {tag}: {features:?}"
+        );
+    }
+}
+
+#[test]
+fn linear_reuse_factor_recovers_after_cable_eps0_changes() {
+    // 2D Cable：eps0 参与刚度签名。clearLoads / clearElementLoad /
+    // setElementInitialStrain 是合法荷载 op，但都会改 Cable.eps0；缓存必须在
+    // update 后被检测并丢弃，下一次 reuseFactor 重新准备，不能永久 invalid_model。
+    let ops = vec![
+        json!({"op":"addNode","args":{"id":1,"x":0.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":2,"x":2.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addCable","args":{"id":1,"n1":1,"n2":2,"e":200e9,"a":0.01,"eps0":-0.001,"density":0.0}}),
+        json!({"op":"fixNode","args":{"node":1,"comps":[0,1]}}),
+        json!({"op":"fixNode","args":{"node":2,"comps":[1]}}),
+        json!({"op":"addLoad","args":{"node":2,"comp":0,"value":1000.0}}),
+    ];
+    let (mut session, model_id, _) = build_model(2, Some(2), "model", ops);
+
+    let first = solve(
+        &mut session,
+        &model_id,
+        "linear",
+        Some(json!({"reuseFactor": true})),
+    );
+    assert_eq!(first["type"], "result.open", "{first}");
+    assert!(prepared_static_present(&session, &model_id));
+
+    // 1) clearLoads 把 Cable.eps0 清零（同时清节点荷载），再恢复节点荷载。
+    let updated = update_model(
+        &mut session,
+        &model_id,
+        vec![
+            json!({"op":"clearLoads","args":{}}),
+            json!({"op":"addLoad","args":{"node":2,"comp":0,"value":1000.0}}),
+        ],
+    );
+    assert_eq!(updated["type"], "model.updated", "{updated}");
+    assert!(
+        !prepared_static_present(&session, &model_id),
+        "Cable.eps0 被 clearLoads 修改后旧因子必须被丢弃"
+    );
+    let legacy_clear = solve(&mut session, &model_id, "linear", None);
+    let reused_clear = solve(
+        &mut session,
+        &model_id,
+        "linear",
+        Some(json!({"reuseFactor": true})),
+    );
+    assert_eq!(legacy_clear["type"], "result.open", "{legacy_clear}");
+    assert_eq!(reused_clear["type"], "result.open", "{reused_clear}");
+    assert_same_linear_columns(&mut session, &legacy_clear, &reused_clear, "clearLoads 后");
+    assert!(prepared_static_present(&session, &model_id));
+
+    // 2) setElementInitialStrain 把 eps0 改回 -0.001。
+    let updated = update_model(
+        &mut session,
+        &model_id,
+        vec![json!({"op":"setElementInitialStrain","args":{"id":1,"eps0":-0.001}})],
+    );
+    assert_eq!(updated["type"], "model.updated", "{updated}");
+    assert!(
+        !prepared_static_present(&session, &model_id),
+        "Cable.eps0 被 setElementInitialStrain 修改后旧因子必须被丢弃"
+    );
+    let legacy_strain = solve(&mut session, &model_id, "linear", None);
+    let reused_strain = solve(
+        &mut session,
+        &model_id,
+        "linear",
+        Some(json!({"reuseFactor": true})),
+    );
+    assert_eq!(legacy_strain["type"], "result.open", "{legacy_strain}");
+    assert_eq!(reused_strain["type"], "result.open", "{reused_strain}");
+    assert_same_linear_columns(
+        &mut session,
+        &legacy_strain,
+        &reused_strain,
+        "setElementInitialStrain 后",
+    );
+
+    // 3) clearElementLoad 再次清 Cable.eps0。
+    let updated = update_model(
+        &mut session,
+        &model_id,
+        vec![json!({"op":"clearElementLoad","args":{"id":1}})],
+    );
+    assert_eq!(updated["type"], "model.updated", "{updated}");
+    assert!(
+        !prepared_static_present(&session, &model_id),
+        "Cable.eps0 被 clearElementLoad 修改后旧因子必须被丢弃"
+    );
+    let legacy_element = solve(&mut session, &model_id, "linear", None);
+    let reused_element = solve(
+        &mut session,
+        &model_id,
+        "linear",
+        Some(json!({"reuseFactor": true})),
+    );
+    assert_eq!(legacy_element["type"], "result.open", "{legacy_element}");
+    assert_eq!(reused_element["type"], "result.open", "{reused_element}");
+    assert_same_linear_columns(
+        &mut session,
+        &legacy_element,
+        &reused_element,
+        "clearElementLoad 后",
+    );
+}
+
+#[test]
+fn model_update_rejects_per_case_prescribed_displacement_and_staged_program() {
+    // sidecar Phase 1 不支持在 model.update 里改约束（setConstraint/prescribeNode）。
+    let (mut session, model_id) = cantilever_model();
+    let prepared = solve(
+        &mut session,
+        &model_id,
+        "linear",
+        Some(json!({"reuseFactor": true})),
+    );
+    assert_eq!(prepared["type"], "result.open", "{prepared}");
+    for op in ["setConstraint", "prescribeNode"] {
+        let rejected = update_model(
+            &mut session,
+            &model_id,
+            vec![json!({"op":op,"args":{"node":2,"comp":1,"value":0.01}})],
+        );
+        assert_eq!(rejected["type"], "error", "{rejected}");
+        assert_eq!(rejected["code"], "unsupported_feature", "{rejected}");
+        assert_eq!(rejected["op"], op, "{rejected}");
+        assert_eq!(rejected["opIndex"], 0, "{rejected}");
+        assert_eq!(rejected["applied"], 0, "{rejected}");
+    }
+    // 结构没变、缓存仍在，下一次复用照常成功。
+    let again = solve(
+        &mut session,
+        &model_id,
+        "linear",
+        Some(json!({"reuseFactor": true})),
+    );
+    assert_eq!(again["type"], "result.open", "{again}");
+    assert_same_linear_columns(&mut session, &prepared, &again, "拒绝约束 op 后");
+    assert!(prepared_static_present(&session, &model_id));
+
+    // staged 程序不能走 model.update。
+    let staged_ops = vec![
+        json!({"op":"addNode","args":{"id":1,"x":0.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":2,"x":0.0,"y":0.0,"z":3.0}}),
+        json!({"op":"fixNode","args":{"node":1,"comps":[0,1,2,3,4,5]}}),
+        json!({"op":"beginStage","args":{"gravity":0.0}}),
+        json!({"op":"addFrame3D","args":{"id":1,"n1":1,"n2":2,"e":210e9,"a":0.01,"iy":1e-4,"iz":2e-4,"j":1e-4,"nu":0.3}}),
+    ];
+    let (mut s2, mid2, _) = build_model(6, None, "staged", staged_ops);
+    let resp = update_model(
+        &mut s2,
+        &mid2,
+        vec![json!({"op":"addLoad","args":{"node":2,"comp":0,"value":1000.0}})],
+    );
+    assert_eq!(resp["type"], "error", "{resp}");
+    assert_eq!(resp["code"], "unsupported_feature", "{resp}");
+    assert!(
+        resp["message"]
+            .as_str()
+            .unwrap()
+            .contains("program 'model'"),
+        "{resp}"
+    );
+}
+
+#[test]
+fn model_update_partial_failure_reports_applied_and_keeps_model_usable() {
+    let (mut session, model_id) = cantilever_model();
+    let prepared = solve(
+        &mut session,
+        &model_id,
+        "linear",
+        Some(json!({"reuseFactor": true})),
+    );
+    assert_eq!(prepared["type"], "result.open", "{prepared}");
+
+    // 第 0 个成功（清节点荷载），第 1 个成功（清单元荷载），第 2 个运行期失败
+    // （框架没有壳压）。错误帧必须回带 applied=2，且前两个 op 不回滚。
+    let failed = update_model(
+        &mut session,
+        &model_id,
+        vec![
+            json!({"op":"clearLoads","args":{}}),
+            json!({"op":"clearElementLoad","args":{"id":1}}),
+            json!({"op":"setElementPressure","args":{"id":1,"pressure":100.0}}),
+        ],
+    );
+    assert_eq!(failed["type"], "error", "{failed}");
+    assert_eq!(failed["code"], "unsupported_feature", "{failed}");
+    assert_eq!(failed["op"], "setElementPressure", "{failed}");
+    assert_eq!(failed["opIndex"], 2, "{failed}");
+    assert_eq!(failed["applied"], 2, "{failed}");
+
+    // 模型未作废；前序 clearLoads 已生效（节点荷载被清），旧路径与复用路径一致。
+    let legacy = solve(&mut session, &model_id, "linear", None);
+    let reused = solve(
+        &mut session,
+        &model_id,
+        "linear",
+        Some(json!({"reuseFactor": true})),
+    );
+    assert_eq!(legacy["type"], "result.open", "{legacy}");
+    assert_eq!(reused["type"], "result.open", "{reused}");
+    assert_same_linear_columns(&mut session, &legacy, &reused, "部分失败后");
+    let disp = read_f64(&mut session, &legacy, "displacements");
+    assert!(
+        disp.iter().all(|v| *v == 0.0),
+        "clearLoads 应已清掉节点荷载（无其它荷载）：{disp:?}"
+    );
+}
+
+#[test]
+fn analysis_invalid_errors_keep_solve_failed_except_batch_structure() {
+    // 审计回归：非批量分析里的 FemError::Invalid 必须保持旧协议的 solve_failed，
+    // 不能因为批量路径需要 invalid_model 就被全局改码。
+    let assert_solve_failed = |resp: &Value, what: &str| {
+        assert_eq!(resp["type"], "error", "{what}: {resp}");
+        assert_eq!(resp["code"], "solve_failed", "{what}: {resp}");
+        assert!(
+            resp["message"]
+                .as_str()
+                .unwrap()
+                .contains("[INVALID_MODEL]"),
+            "{what}: 应保留内核 INVALID_MODEL 文案：{resp}"
+        );
+    };
+
+    // 1) 旧 linear solve：纯板面内自由度（无膜刚度）上加载 → 装配期 INVALID_MODEL。
+    let mut ops = shell4_nodes();
+    ops.push(json!({"op":"addPlate4","args":{
+        "id":1,"nodes":[1,2,3,4],"e":30e9,"nu":0.2,
+        "thickness":0.2,"density":0.0
+    }}));
+    ops.push(json!({"op":"fixNode","args":{"node":1,"comps":[0,1,2,3,4,5]}}));
+    ops.push(json!({"op":"addLoad","args":{"node":2,"comp":0,"value":100.0}}));
+    let (mut session, model_id, _) = build_model(6, None, "model", ops);
+    let direct = solve(&mut session, &model_id, "linear", None);
+    assert_solve_failed(&direct, "旧 linear direct");
+    let iterative = solve(
+        &mut session,
+        &model_id,
+        "linear",
+        Some(json!({"solver": "amg-pcg"})),
+    );
+    assert_solve_failed(&iterative, "linear 迭代求解选项");
+
+    // 2) 非线性不收敛（共旋梁，单步 + maxIter=1 + 极大荷载）。
+    let nl_ops = vec![
+        json!({"op":"addNode","args":{"id":1,"x":0.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":2,"x":3.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addFrame3DCorotational","args":{"id":1,"n1":1,"n2":2,"e":210e9,"a":0.01,"iy":1e-4,"iz":2e-4,"j":1e-4,"nu":0.3}}),
+        json!({"op":"fixNode","args":{"node":1,"comps":[0,1,2,3,4,5]}}),
+        json!({"op":"addLoad","args":{"node":2,"comp":1,"value":-5.0e6}}),
+    ];
+    let (mut session, model_id, _) = build_model(6, None, "model", nl_ops);
+    let nonlinear = solve(
+        &mut session,
+        &model_id,
+        "nonlinear",
+        Some(json!({"loadSteps": 1, "maxIter": 1, "tol": 1e-12})),
+    );
+    assert_solve_failed(&nonlinear, "nonlinear 不收敛");
+
+    // 3) 弧长法拒绝非零指定位移。
+    let arc_ops = vec![
+        json!({"op":"addNode","args":{"id":1,"x":0.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":2,"x":3.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addFrame3D","args":{"id":1,"n1":1,"n2":2,"e":210e9,"a":0.01,"iy":1e-4,"iz":2e-4,"j":1e-4,"nu":0.3}}),
+        json!({"op":"fixNode","args":{"node":1,"comps":[0,1,2,3,4,5]}}),
+        json!({"op":"setConstraint","args":{"node":2,"comp":1,"value":0.01}}),
+        json!({"op":"addLoad","args":{"node":2,"comp":1,"value":-1000.0}}),
+    ];
+    let (mut session, model_id, _) = build_model(6, None, "model", arc_ops);
+    let arc = solve(
+        &mut session,
+        &model_id,
+        "arc-length",
+        Some(json!({"maxSteps": 3, "maxIter": 30, "tol": 1e-8})),
+    );
+    assert_solve_failed(&arc, "arc-length 非零指定位移");
+
+    // 4) 屈曲：纯拉力柱没有正特征值（请求 1 阶）。
+    let buck_ops = vec![
+        json!({"op":"addNode","args":{"id":1,"x":0.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":2,"x":0.0,"y":0.0,"z":3.0}}),
+        json!({"op":"addFrame3D","args":{"id":1,"n1":1,"n2":2,"e":210e9,"a":0.01,"iy":1e-4,"iz":2e-4,"j":1e-4,"nu":0.3}}),
+        json!({"op":"fixNode","args":{"node":1,"comps":[0,1,2,3,4,5]}}),
+        json!({"op":"addLoad","args":{"node":2,"comp":2,"value":2.0e5}}),
+    ];
+    let (mut session, model_id, _) = build_model(6, None, "model", buck_ops);
+    let buck = solve(
+        &mut session,
+        &model_id,
+        "buckling",
+        Some(json!({"numModes": 1})),
+    );
+    assert_solve_failed(&buck, "buckling 正特征值不足");
+
+    // 5) 批量复用路径的结构失配仍必须是 invalid_model（与上面旧分析区分开）。
+    let (mut session, model_id) = cantilever_model();
+    let prepared = solve(
+        &mut session,
+        &model_id,
+        "linear",
+        Some(json!({"reuseFactor": true})),
+    );
+    assert_eq!(prepared["type"], "result.open", "{prepared}");
+    mpc_insert_after_commit_for_test(&mut session, &model_id);
+    let stale = solve(
+        &mut session,
+        &model_id,
+        "linear",
+        Some(json!({"reuseFactor": true})),
+    );
+    assert_eq!(stale["type"], "error", "{stale}");
+    assert_eq!(stale["code"], "invalid_model", "{stale}");
+    assert!(
+        stale["message"]
+            .as_str()
+            .unwrap()
+            .contains("[INVALID_MODEL]"),
+        "{stale}"
+    );
+}
+
+/// 测试辅助：在 commit 后直接改内核模型（模拟协议外结构变化），使批量因子失配。
+fn mpc_insert_after_commit_for_test(session: &mut Session, model_id: &str) {
+    if let Some(entry) = session.models.get_mut(model_id) {
+        match &mut entry.state {
+            ProgramState::Model(m) => {
+                m.model
+                    .set_constraint(2, 1, 0.0)
+                    .expect("测试模型内核上新增支座");
+            }
+            _ => panic!("测试模型应为 model program"),
+        }
+    }
+}

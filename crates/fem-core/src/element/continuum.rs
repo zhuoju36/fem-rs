@@ -616,6 +616,27 @@ impl Quad4 {
 }
 
 impl Element for Quad4 {
+    fn stiffness_signature(&self) -> u64 {
+        let h = crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .f64(self.e)
+            .f64(self.nu)
+            .f64(self.thickness)
+            .u64(match self.plane {
+                crate::material::PlaneKind::Stress => 0,
+                crate::material::PlaneKind::Strain => 1,
+            });
+        crate::element::signature::ortho2d(h, self.ortho).finish()
+    }
+    /// 本单元**无荷载状态**；显式实现为 no-op（`clear_loads` 默认 fail-closed）。
+    fn clear_loads(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn precheck_clear_loads(&self) -> Result<()> {
+        Ok(())
+    }
+
     fn id(&self) -> u32 {
         self.id
     }
@@ -808,6 +829,27 @@ impl Tri3 {
 }
 
 impl Element for Tri3 {
+    fn stiffness_signature(&self) -> u64 {
+        let h = crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .f64(self.e)
+            .f64(self.nu)
+            .f64(self.thickness)
+            .u64(match self.plane {
+                crate::material::PlaneKind::Stress => 0,
+                crate::material::PlaneKind::Strain => 1,
+            });
+        crate::element::signature::ortho2d(h, self.ortho).finish()
+    }
+    /// 本单元**无荷载状态**；显式实现为 no-op（`clear_loads` 默认 fail-closed）。
+    fn clear_loads(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn precheck_clear_loads(&self) -> Result<()> {
+        Ok(())
+    }
+
     fn id(&self) -> u32 {
         self.id
     }
@@ -1215,6 +1257,15 @@ impl Hex8 {
 }
 
 impl Element for Hex8 {
+    fn stiffness_signature(&self) -> u64 {
+        let h = crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .f64(self.e)
+            .f64(self.nu)
+            .array_f64(&self.local_angles);
+        let h = crate::element::signature::ortho3d(h, self.ortho);
+        crate::element::signature::opt_mat3(h, self.mat_axes).finish()
+    }
     fn id(&self) -> u32 {
         self.id
     }
@@ -1368,6 +1419,18 @@ impl Element for Hex8 {
             )));
         }
         self.dt_uniform = dt_uniform;
+        Ok(())
+    }
+
+    /// 清除实体的全部荷载状态：6 个面的压力与均匀升温（保留 `alpha`、密度、
+    /// 正交各向异性材料等）。
+    fn clear_loads(&mut self) -> Result<()> {
+        self.face_pressure = [0.0; 6];
+        self.dt_uniform = 0.0;
+        Ok(())
+    }
+
+    fn precheck_clear_loads(&self) -> Result<()> {
         Ok(())
     }
 
@@ -1666,6 +1729,15 @@ impl Tet4 {
 }
 
 impl Element for Tet4 {
+    fn stiffness_signature(&self) -> u64 {
+        let h = crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .f64(self.e)
+            .f64(self.nu)
+            .array_f64(&self.local_angles);
+        let h = crate::element::signature::ortho3d(h, self.ortho);
+        crate::element::signature::opt_mat3(h, self.mat_axes).finish()
+    }
     fn id(&self) -> u32 {
         self.id
     }
@@ -1803,6 +1875,18 @@ impl Element for Tet4 {
             )));
         }
         self.dt_uniform = dt_uniform;
+        Ok(())
+    }
+
+    /// 清除实体的全部荷载状态：4 个面的压力与均匀升温（保留 `alpha`、密度、
+    /// 正交各向异性材料等）。
+    fn clear_loads(&mut self) -> Result<()> {
+        self.face_pressure = [0.0; 4];
+        self.dt_uniform = 0.0;
+        Ok(())
+    }
+
+    fn precheck_clear_loads(&self) -> Result<()> {
         Ok(())
     }
 

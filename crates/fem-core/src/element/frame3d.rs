@@ -1768,6 +1768,38 @@ impl Frame3D {
 }
 
 impl Element for Frame3D {
+    fn stiffness_signature(&self) -> u64 {
+        crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .f64(self.e)
+            .f64(self.nu)
+            .f64(self.a)
+            .f64(self.iy)
+            .f64(self.iz)
+            .f64(self.j)
+            .f64(self.iyz)
+            .array_f64(&self.offset_i)
+            .array_f64(&self.offset_j)
+            .f64(self.as_y)
+            .f64(self.as_z)
+            .opt_f64(self.g_override)
+            .opt_f64(self.g_y_override)
+            .opt_f64(self.g_z_override)
+            .bool(self.releases[0].axial)
+            .bool(self.releases[0].shear_y)
+            .bool(self.releases[0].shear_z)
+            .bool(self.releases[0].torsion)
+            .bool(self.releases[0].bend_y)
+            .bool(self.releases[0].bend_z)
+            .bool(self.releases[1].axial)
+            .bool(self.releases[1].shear_y)
+            .bool(self.releases[1].shear_z)
+            .bool(self.releases[1].torsion)
+            .bool(self.releases[1].bend_y)
+            .bool(self.releases[1].bend_z)
+            .f64(self.beta)
+            .finish()
+    }
     fn id(&self) -> u32 {
         self.id
     }
@@ -2158,6 +2190,26 @@ impl Element for Frame3D {
             )));
         }
         self.eps0 = eps0;
+        Ok(())
+    }
+
+    /// 清除框架的全部荷载状态：局部三向分布荷载、温度（`dt_uniform` /
+    /// `dt_gradient`）、初始应变 `eps0`，以及最近一次自重装配的缓存。
+    ///
+    /// 保留截面高度、`alpha`、释放、正交各向异性剪切/剪切模量、密度、
+    /// 端部刚域偏移等结构/材料属性。
+    fn clear_loads(&mut self) -> Result<()> {
+        self.udl_x = None;
+        self.udl_y = None;
+        self.udl_z = None;
+        self.dt_uniform = 0.0;
+        self.dt_gradient = 0.0;
+        self.eps0 = 0.0;
+        self.self_weight_applied.borrow_mut().clear();
+        Ok(())
+    }
+
+    fn precheck_clear_loads(&self) -> Result<()> {
         Ok(())
     }
 

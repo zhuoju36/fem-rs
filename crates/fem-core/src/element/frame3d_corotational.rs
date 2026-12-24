@@ -330,6 +330,28 @@ fn mat_t_mul(a: &[f64; 9], b: &[f64; 9]) -> [f64; 9] {
 }
 
 impl Element for Frame3DCorotational {
+    fn stiffness_signature(&self) -> u64 {
+        crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .f64(self.e)
+            .f64(self.nu)
+            .f64(self.a)
+            .f64(self.iy)
+            .f64(self.iz)
+            .f64(self.j)
+            .f64(self.beta)
+            .opt_f64(self.g_override)
+            .finish()
+    }
+    /// 本单元**无荷载状态**；显式实现为 no-op（`clear_loads` 默认 fail-closed）。
+    fn clear_loads(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn precheck_clear_loads(&self) -> Result<()> {
+        Ok(())
+    }
+
     fn id(&self) -> u32 {
         self.id
     }

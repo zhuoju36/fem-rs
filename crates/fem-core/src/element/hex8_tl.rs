@@ -326,6 +326,15 @@ fn inv3(j: &[f64; 9]) -> [f64; 9] {
 }
 
 impl Element for Hex8TL {
+    fn stiffness_signature(&self) -> u64 {
+        let h = crate::element::signature::SigHasher::new()
+            .str(std::any::type_name::<Self>())
+            .f64(self.e)
+            .f64(self.nu)
+            .array_f64(&self.local_angles);
+        let h = crate::element::signature::ortho3d(h, self.ortho);
+        crate::element::signature::opt_mat3(h, self.mat_axes).finish()
+    }
     fn id(&self) -> u32 {
         self.id
     }
@@ -570,6 +579,17 @@ impl Element for Hex8TL {
             )));
         }
         self.face_pressure[face - 1] = q;
+        Ok(())
+    }
+
+    /// 清除 `hex8_tl` 的全部荷载状态：6 个面的压力（保留密度、正交各向异性
+    /// 材料、局部方向等结构属性）。
+    fn clear_loads(&mut self) -> Result<()> {
+        self.face_pressure = [0.0; 6];
+        Ok(())
+    }
+
+    fn precheck_clear_loads(&self) -> Result<()> {
         Ok(())
     }
 
