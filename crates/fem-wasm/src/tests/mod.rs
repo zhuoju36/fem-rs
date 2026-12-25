@@ -1885,7 +1885,7 @@ fn modal_options_bindings_forward_parameters_to_kernel() {
 
     // maxIter=1：内核至少需要两轮才判收敛，结果必须 converged=false。
     let one_iteration = model
-        .solve_modal_with_options_js(1, 1e-10, 1.0, 8.0)
+        .solve_modal_with_options_js(1.0, 1e-10, 1.0, 8.0)
         .unwrap();
     assert!(
         !one_iteration.converged(),
@@ -1896,7 +1896,7 @@ fn modal_options_bindings_forward_parameters_to_kernel() {
     // （频率等 Float64Array getter 只能在 wasm32 构造，这里只断言与 JS 无关的
     // 标量字段；数值对拍由 sidecar / 内核测试覆盖。）
     let configured = model
-        .solve_modal_with_options_js(1, 1e-8, 200.0, 12.0)
+        .solve_modal_with_options_js(1.0, 1e-8, 200.0, 12.0)
         .unwrap();
     assert!(configured.converged());
     let default = model.solve_modal_js(1).unwrap();
@@ -1904,7 +1904,7 @@ fn modal_options_bindings_forward_parameters_to_kernel() {
 
     // 带逐模力的版本同样接受并转发参数；maxIter=1 也必须真正阻止收敛。
     let forced_one = model
-        .solve_modal_with_forces_with_options_js(1, 1e-10, 1.0, 8.0)
+        .solve_modal_with_forces_with_options_js(1.0, 1e-10, 1.0, 8.0)
         .unwrap();
     assert!(
         !forced_one.converged(),
@@ -1912,7 +1912,7 @@ fn modal_options_bindings_forward_parameters_to_kernel() {
     );
     assert!(forced_one.mode_forces().included());
     let forced = model
-        .solve_modal_with_forces_with_options_js(1, 1e-8, 200.0, 12.0)
+        .solve_modal_with_forces_with_options_js(1.0, 1e-8, 200.0, 12.0)
         .unwrap();
     assert!(forced.converged());
     assert!(forced.mode_forces().included());
@@ -1920,25 +1920,28 @@ fn modal_options_bindings_forward_parameters_to_kernel() {
 
     // 参数非法必须显式报错，不能静默退回默认值，也不能把负数卷成 u32 最大值。
     assert!(model
-        .solve_modal_with_options_js(1, 0.0, 100.0, 8.0)
+        .solve_modal_with_options_js(0.0, 1e-10, 100.0, 8.0)
         .is_err());
     assert!(model
-        .solve_modal_with_options_js(1, f64::NAN, 100.0, 8.0)
+        .solve_modal_with_options_js(1.0, 0.0, 100.0, 8.0)
         .is_err());
     assert!(model
-        .solve_modal_with_options_js(1, 1e-10, 0.0, 8.0)
+        .solve_modal_with_options_js(1.0, f64::NAN, 100.0, 8.0)
         .is_err());
     assert!(model
-        .solve_modal_with_options_js(1, 1e-10, -1.0, 8.0)
+        .solve_modal_with_options_js(1.0, 1e-10, 0.0, 8.0)
         .is_err());
     assert!(model
-        .solve_modal_with_options_js(1, 1e-10, 100.0, -1.0)
+        .solve_modal_with_options_js(1.0, 1e-10, -1.0, 8.0)
         .is_err());
     assert!(model
-        .solve_modal_with_options_js(1, 1e-10, 1.5, 8.0)
+        .solve_modal_with_options_js(1.0, 1e-10, 100.0, -1.0)
         .is_err());
     assert!(model
-        .solve_modal_with_options_js(1, 1e-10, 100.0, 1.5)
+        .solve_modal_with_options_js(1.0, 1e-10, 1.5, 8.0)
+        .is_err());
+    assert!(model
+        .solve_modal_with_options_js(1.0, 1e-10, 100.0, 1.5)
         .is_err());
 }
 

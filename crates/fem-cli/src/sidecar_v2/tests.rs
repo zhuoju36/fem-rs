@@ -3935,7 +3935,10 @@ fn sidecar_v2_rejects_invalid_modal_options_and_stale_query_after_model_update()
     ] {
         let resp = solve(&mut session, &model_id, "modal", Some(bad_opts.clone()));
         assert_eq!(resp["type"], "error", "opts={bad_opts} resp={resp}");
-        assert_eq!(resp["code"], "invalid_options", "opts={bad_opts} resp={resp}");
+        assert_eq!(
+            resp["code"], "invalid_options",
+            "opts={bad_opts} resp={resp}"
+        );
     }
 
     // 2) A-08：model.update 修改荷载后，旧 resultId 不可再用于派生 query（防混算新温度/新荷载）。

@@ -347,9 +347,7 @@ fn solve_modal_inner(
     // M-正交化在零空间里退化。故把 q、p 都限制在 rank(M) 以内。
     let n_massed = asm.mass.iter().filter(|&&m| m > 0.0).count();
     if n_massed == 0 {
-        return Err(FemError::Invalid(
-            "模态分析：自由自由度上无有效质量".into(),
-        ));
+        return Err(FemError::Invalid("模态分析：自由自由度上无有效质量".into()));
     }
     let q = opts.num_modes.min(nf).min(n_massed).max(1);
     // `subspace_extra` 可能由外部配置给出极大值；用饱和加法避免 `q + extra`

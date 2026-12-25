@@ -1041,7 +1041,8 @@ fn other_analyses_reject_mpc() {
         );
     }
 
-    // 无 MPC 时这些入口照常工作（回归：拒绝逻辑不能误伤）
-    let (m0, _, _, _) = four_columns(false);
+    // 无 MPC 时这些入口照常工作（回归：拒绝逻辑不能误伤；模态需要自由自由度上有非零质量）
+    let (mut m0, tops0, _, _) = four_columns(false);
+    m0.add_nodal_mass(tops0[0], 0, 1000.0).unwrap();
     assert!(fem_core::modal::solve_modal(&m0, &fem_core::modal::ModalOptions::default()).is_ok());
 }

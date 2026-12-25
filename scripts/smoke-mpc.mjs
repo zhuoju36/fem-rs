@@ -410,7 +410,8 @@ console.log("\n== 6. 其它分析入口显式拒绝 MPC ==");
     failures++;
   }
   try {
-    g.m.solveModal(2);
+    g.m.addNodalMass(g.tops[0], 0, 1000.0);
+    g.m.solveModal(1);
     console.log("ok   无 MPC 时 solveModal 正常");
   } catch (e) {
     console.log(`FAIL 无 MPC 时 solveModal 报错：${String(e.message ?? e).slice(0, 80)}`);
