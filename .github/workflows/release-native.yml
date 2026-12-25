@@ -9,6 +9,18 @@ on:
         description: 'Upload binaries to rolling native-latest prerelease'
         type: boolean
         default: false
+      publish_npm:
+        description: 'Publish @building-in-one/fem-native-* platform packages to npm'
+        type: boolean
+        default: false
+      npm_dist_tag:
+        description: 'npm dist-tag for @building-in-one/fem-native-* (e.g. latest, next)'
+        type: string
+        default: 'latest'
+      npm_version:
+        description: 'Optional npm version override (defaults to tag or Cargo.toml)'
+        type: string
+        default: ''
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -21,7 +33,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             asset_label: linux-x64
             platform: linux
@@ -203,3 +215,80 @@ jobs:
           gh release edit native-latest \
             --target "${{ github.sha }}" \
             --notes "Automated prebuilt native binaries (Win/macOS arm64/Linux) from \`${{ github.sha }}\`."
+
+  publish-npm-native:
+    name: Publish npm (@building-in-one/fem-native-*)
+    needs: build-native
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_npm)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Download all native artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: femrs-native-*
+          merge-multiple: true
+
+      - name: Prepare platform npm packages
+        run: |
+          set -euo pipefail
+          VERSION_ARG=""
+          if [ -n "${{ inputs.npm_version }}" ]; then
+            VERSION_ARG="--version ${{ inputs.npm_version }}"
+          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            VERSION_ARG="--version ${{ github.ref_name }}"
+          fi
+
+          mkdir -p extracted/linux-x64 extracted/win32-x64 extracted/darwin-arm64
+          tar -xzf artifacts/femrs-native-linux-x64.tar.gz -C extracted/linux-x64
+          unzip -q artifacts/femrs-native-win32-x64.zip -d extracted/win32-x64
+          tar -xzf artifacts/femrs-native-darwin-arm64.tar.gz -C extracted/darwin-arm64
+
+          node scripts/prepare-native-npm-pkg.mjs \
+            --platform linux --arch x64 \
+            --binary extracted/linux-x64/femrs \
+            --version-json extracted/linux-x64/VERSION.json \
+            $VERSION_ARG
+          node scripts/prepare-native-npm-pkg.mjs \
+            --platform win32 --arch x64 \
+            --binary extracted/win32-x64/femrs.exe \
+            --version-json extracted/win32-x64/VERSION.json \
+            $VERSION_ARG
+          node scripts/prepare-native-npm-pkg.mjs \
+            --platform darwin --arch arm64 \
+            --binary extracted/darwin-arm64/femrs \
+            --version-json extracted/darwin-arm64/VERSION.json \
+            $VERSION_ARG
+
+          for target in linux-x64 win32-x64 darwin-arm64; do
+            npm pack --dry-run "./dist/npm-native/${target}"
+          done
+
+      - name: Publish platform packages to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "ERROR: secrets.NPM_TOKEN is empty."
+            exit 1
+          fi
+          TAG="${{ inputs.npm_dist_tag || 'latest' }}"
+          for target in linux-x64 win32-x64 darwin-arm64; do
+            npm publish "./dist/npm-native/${target}" \
+              --access public \
+              --tag "$TAG" \
+              --provenance
+          done
