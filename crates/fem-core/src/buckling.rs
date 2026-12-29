@@ -269,16 +269,28 @@ pub fn solve_buckling_with_displacements(
             change = change.max((lam - mu[k]).abs() / lam.max(1e-30));
             mu[k] = lam;
         }
-        // 更新子空间：Z = Z·Y（对应前 q 个）
+        // 更新子空间：先放按临界因子升序排好的正屈曲模态（保证 `modes[k]` 与
+        // `factors[k]` 严格对应），其余 Ritz 向量顺次补齐。
+        let mut used = vec![false; p];
+        let mut order: Vec<usize> = Vec::with_capacity(p);
+        for &(_, idx) in &pairs {
+            used[idx] = true;
+            order.push(idx);
+        }
+        for (idx, &is_used) in used.iter().enumerate() {
+            if !is_used {
+                order.push(idx);
+            }
+        }
         let mut znew: Vec<Vec<f64>> = vec![vec![0.0f64; nf]; p];
-        for a in 0..p {
-            for j in 0..p {
-                let coef = eigvecs[a * p + j];
+        for (dst, &src) in order.iter().enumerate() {
+            for a in 0..p {
+                let coef = eigvecs[a * p + src];
                 if coef == 0.0 {
                     continue;
                 }
                 for k in 0..nf {
-                    znew[j][k] += coef * z[a][k];
+                    znew[dst][k] += coef * z[a][k];
                 }
             }
         }
@@ -338,22 +350,46 @@ fn k_orthonormalize(
     };
     let p = z.len();
     for a in 0..p {
-        for b in 0..a {
-            let kb = matvec(&z[b]);
-            let mut c = 0.0;
-            for i in 0..nf {
-                c += z[a][i] * kb[i];
-            }
-            for i in 0..nf {
-                z[a][i] -= c * z[b][i];
+        let kz0 = matvec(&z[a]);
+        let mut init_nrm2 = 0.0;
+        for i in 0..nf {
+            init_nrm2 += z[a][i] * kz0[i];
+        }
+        if init_nrm2 <= 1e-300 {
+            z[a].fill(0.0);
+            continue;
+        }
+        let init_nrm = init_nrm2.sqrt();
+        // 两次修正 Gram–Schmidt（DGKS 再正交化）：消除单次正交化在近线性相关
+        // 向量上的精度损失。
+        for _ in 0..2 {
+            for b in 0..a {
+                let kb = matvec(&z[b]);
+                let mut c = 0.0;
+                for i in 0..nf {
+                    c += z[a][i] * kb[i];
+                }
+                if c == 0.0 {
+                    continue;
+                }
+                for i in 0..nf {
+                    z[a][i] -= c * z[b][i];
+                }
             }
         }
         let kz = matvec(&z[a]);
-        let mut nrm = 0.0;
+        let mut nrm2 = 0.0;
         for i in 0..nf {
-            nrm += z[a][i] * kz[i];
+            nrm2 += z[a][i] * kz[i];
         }
-        nrm = nrm.max(1e-300).sqrt();
+        let nrm = nrm2.max(0.0).sqrt();
+        // 当 `rank(K_g) < p`（例如含轴向自由度的少自由度体系）时，多余的迭代向量
+        // 落在已张成子空间内，正交化后仅剩舍入噪声；绝不能把噪声放大回单位向量
+        // （否则 Z 中出现重复基向量，导致 B = Zᵀ K_g Z 特征值倍增、临界荷载减半）。
+        if nrm <= 1e-12 * init_nrm || nrm <= 1e-150 {
+            z[a].fill(0.0);
+            continue;
+        }
         for v in z[a].iter_mut().take(nf) {
             *v /= nrm;
         }

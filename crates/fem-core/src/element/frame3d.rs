@@ -771,6 +771,13 @@ pub struct Frame3D {
     /// `self_weight()` 重新装入 —— 所以换工况（包括 `gravity = 0`）重新装配后
     /// 不会残留上一个工况的自重。
     self_weight_applied: std::cell::RefCell<Vec<f64>>,
+    /// **最近一次自重装配**的未凝聚局部一致节点荷载（长度 12；空 = 无自重）。
+    ///
+    /// 与 `self_weight_applied`（已凝聚、全局分量，供 `local_end_forces` 扣除）
+    /// 生命周期完全一致，专供 `local_end_displacements` 回代被释放自由度的内部
+    /// 位移 `u_b = K_bb⁻¹(f_b − K_ba·u_a)`（`self_weight_applied` 的被释放分量
+    /// 已清零，不能作为 `f_b`）。
+    self_weight_local_raw: std::cell::RefCell<Vec<f64>>,
 }
 
 impl Frame3D {
@@ -823,6 +830,7 @@ impl Frame3D {
             eps0: 0.0,
             beta: 0.0,
             self_weight_applied: std::cell::RefCell::new(Vec::new()),
+            self_weight_local_raw: std::cell::RefCell::new(Vec::new()),
         }
     }
 
@@ -1766,17 +1774,13 @@ impl Frame3D {
         if released.is_empty() {
             return Ok(u_local);
         }
-        // 一致节点荷载（释放端回代需要 f_b）；自重是装配层单独施加的，也要算进来。
+        // 一致节点荷载（释放端回代需要未凝聚的 f_b）；自重是装配层单独施加的，
+        // 必须取未凝聚的局部自重（`self_weight_applied` 的释放分量为 0）。
         let mut f = self.local_equivalent_load(l)?;
-        let sw = self.self_weight_applied.borrow();
-        if sw.len() == 12 {
-            let f_member = self.force_to_member(&sw);
-            for (i, row) in t.iter().enumerate() {
-                let mut s = 0.0;
-                for (j, tij) in row.iter().enumerate() {
-                    s += tij * f_member[j];
-                }
-                f[i] += s;
+        let sw_raw = self.self_weight_local_raw.borrow();
+        if sw_raw.len() == 12 {
+            for (fi, si) in f.iter_mut().zip(sw_raw.iter()) {
+                *fi += si;
             }
         }
         let k = self.local_stiffness(l);
@@ -1933,6 +1937,7 @@ impl Element for Frame3D {
         // 装配每单元的第一步：清掉上一个工况残留的自重一致荷载
         //（`gravity = 0` 时 `self_weight` 不会被调用，这里清不掉就会污染端力恢复）。
         self.self_weight_applied.borrow_mut().clear();
+        self.self_weight_local_raw.borrow_mut().clear();
         self.check_iyz()?;
         let l = self.length(ctx)?;
         let f_local = self.local_equivalent_load(l)?;
@@ -2006,23 +2011,26 @@ impl Element for Frame3D {
         ];
         let released = self.released_local_dofs();
         let t = self.transform(ctx)?;
-        // 构件侧位移：q_member = A·q_node，再旋转到构件局部系
-        let u_global = ctx.local_u();
-        let u_member = self.motion_to_member(&u_global);
-        let mut ul = [0.0f64; 12];
-        for i in 0..12 {
-            let mut s = 0.0;
-            for j in 0..12 {
-                s += t[i][j] * u_member[j];
+        // 构件侧位移：q_member = A·q_node，再旋转到构件局部系。
+        // 轴向自由度 [0, 6] 在 `local_stiffness` 中与弯曲/剪切/扭转（含 Iyz）
+        // 严格解耦：只有轴向释放时才需要通过 `local_end_displacements` 回代杆端
+        // 真实轴向位移；仅弯曲/剪切/扭转释放或无释放时直接由节点位移旋转得到，
+        // 既省去冗余求解又保证逐位一致。
+        let ul = if self.releases[0].axial || self.releases[1].axial {
+            self.local_end_displacements(ctx)?
+        } else {
+            let u_global = ctx.local_u();
+            let u_member = self.motion_to_member(&u_global);
+            let mut arr = [0.0f64; 12];
+            for i in 0..12 {
+                let mut s = 0.0;
+                for j in 0..12 {
+                    s += t[i][j] * u_member[j];
+                }
+                arr[i] = s;
             }
-            ul[i] = s;
-        }
-        // 有端部释放时，节点位移不是杆端真实位移：先用同一套静力凝聚回代
-        // 被释放分量的内部值（例如铰接端转角），轴力必须由回代后的杆端位移
-        // 计算。无释放时不走这条分支，保持与旧实现逐位一致。
-        if !released.is_empty() {
-            ul = self.local_end_displacements(ctx)?;
-        }
+            arr
+        };
         let p1 = ctx.coords[0];
         let p2 = ctx.coords[1];
         let l =
@@ -2033,12 +2041,17 @@ impl Element for Frame3D {
                 self.id
             )));
         }
-        // 轴力 N = EA·(ε_mech − ε0)；初始应变参与时屈曲分析的几何刚度必须含
-        // 预应力（否则预张构件的 K_g 会少一项）。ε0 = 0 时与原实现逐位一致。
+        // 轴力 N = EA·(ε_mech − ε0 − α·Δt)；初始应变与均匀温度参与时屈曲分析的
+        // 几何刚度必须含对应预应力/热轴力（否则受约束加热柱漏掉热压应力，轴向释放
+        // 加热杆则产生虚假拉力）。ε0 = 0 且 α·Δt = 0 时与原实现逐位一致。
         let mut force = self.e * self.a * (ul[6] - ul[0]) / l;
         if self.initial_strain_active() {
             self.check_initial_strain()?;
             force -= self.e * self.a * self.eps0;
+        }
+        if self.alpha != 0.0 && self.dt_uniform != 0.0 {
+            self.check_thermal()?;
+            force -= self.e * self.a * self.alpha * self.dt_uniform;
         }
         let f = force / (30.0 * l);
         let idx1 = [1usize, 5, 7, 11]; // xz 平面：v, θz
@@ -2090,6 +2103,7 @@ impl Element for Frame3D {
         let f = vec![0.0; ctx.dof_index.len()];
         if self.density <= 0.0 || g == 0.0 {
             self.self_weight_applied.borrow_mut().clear();
+            self.self_weight_local_raw.borrow_mut().clear();
             return Ok(f);
         }
         self.check_iyz()?;
@@ -2109,8 +2123,10 @@ impl Element for Frame3D {
         // 刚臂：自重的等效荷载同样经 Aᵀ 搬到节点（于是偏心构件得到
         // **附加节点弯矩** r × F —— 分布力合力对节点的矩）
         let f_global = self.equivalent_load_to_node(&f_member);
-        // 记下这份一致荷载：端力恢复要从 `K·u` 里扣掉它（见字段文档）
+        // 记下这份一致荷载：端力恢复要从 `K·u` 里扣掉它（见字段文档）；
+        // 同时保存未凝聚的局部自重，供 `local_end_displacements` 回代释放端位移使用。
         *self.self_weight_applied.borrow_mut() = f_global.clone();
+        *self.self_weight_local_raw.borrow_mut() = f_local;
         Ok(f_global)
     }
 
@@ -2248,6 +2264,7 @@ impl Element for Frame3D {
         self.dt_gradient = 0.0;
         self.eps0 = 0.0;
         self.self_weight_applied.borrow_mut().clear();
+        self.self_weight_local_raw.borrow_mut().clear();
         Ok(())
     }
 

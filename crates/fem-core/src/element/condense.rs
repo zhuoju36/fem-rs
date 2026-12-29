@@ -237,14 +237,28 @@ pub fn condense_matrix(
             mt[a * m_kept + col] = s;
         }
     }
+    let m_symmetric = (0..n).all(|i| ((i + 1)..n).all(|j| m[i * n + j] == m[j * n + i]));
     let mut mc = vec![0.0; m_kept * m_kept];
-    for row in 0..m_kept {
-        for col in 0..m_kept {
-            let mut s = 0.0;
-            for a in 0..n {
-                s += t[a * m_kept + row] * mt[a * m_kept + col];
+    if m_symmetric {
+        for row in 0..m_kept {
+            for col in row..m_kept {
+                let mut s = 0.0;
+                for a in 0..n {
+                    s += t[a * m_kept + row] * mt[a * m_kept + col];
+                }
+                mc[row * m_kept + col] = s;
+                mc[col * m_kept + row] = s;
             }
-            mc[row * m_kept + col] = s;
+        }
+    } else {
+        for row in 0..m_kept {
+            for col in 0..m_kept {
+                let mut s = 0.0;
+                for a in 0..n {
+                    s += t[a * m_kept + row] * mt[a * m_kept + col];
+                }
+                mc[row * m_kept + col] = s;
+            }
         }
     }
     Ok((mc, kept))
@@ -429,7 +443,38 @@ mod tests {
         assert_eq!(kept, vec![0, 2, 3]);
         for i in 0..3 {
             for j in 0..3 {
-                assert!((mc[i * 3 + j] - mc[j * 3 + i]).abs() < 1e-10);
+                assert_eq!(
+                    mc[i * 3 + j].to_bits(),
+                    mc[j * 3 + i].to_bits(),
+                    "对称矩阵凝聚后应逐位对称：({i},{j})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn condense_matrix_preserves_exact_symmetry_under_ill_scaling() {
+        let k = vec![
+            1.2e10, 6.0e9, -1.2e10, 6.0e9, //
+            6.0e9, 4.0e9, -6.0e9, 2.0e9, //
+            -1.2e10, -6.0e9, 1.2e10, -6.0e9, //
+            6.0e9, 2.0e9, -6.0e9, 4.0e9,
+        ];
+        let m = vec![
+            3.6e5, 3.0e4, -3.6e5, 3.0e4, //
+            3.0e4, 4.0e3, -3.0e4, -1.0e3, //
+            -3.6e5, -3.0e4, 3.6e5, -3.0e4, //
+            3.0e4, -1.0e3, -3.0e4, 4.0e3,
+        ];
+        let (mc, kept) = condense_matrix(&k, 4, &m, &[1]).unwrap();
+        assert_eq!(kept, vec![0, 2, 3]);
+        for i in 0..3 {
+            for j in 0..3 {
+                assert_eq!(
+                    mc[i * 3 + j].to_bits(),
+                    mc[j * 3 + i].to_bits(),
+                    "大尺度差对称矩阵凝聚后应逐位对称：({i},{j})"
+                );
             }
         }
     }

@@ -4,7 +4,7 @@
 //! 2. **接续工况**：先对"恒载 + 侧向力"做静力分析，再在该状态的内力上做屈曲；
 //! 3. **固支-自由柱**：`P_cr = π²EI/(4L²)`。
 
-use fem_core::analysis::{solve_linear, Loads};
+use fem_core::analysis::{solve_linear, solve_linear_with, Loads};
 use fem_core::buckling::{solve_buckling, solve_buckling_with_displacements, BucklingOptions};
 use fem_core::element::frame2d::{Frame2D, Releases2D};
 use fem_core::model::{DofState, Model};
@@ -408,4 +408,323 @@ fn simply_supported_plate_buckling() {
     let d = e * t * t * t / (12.0 * (1.0 - nu * nu));
     let sigma_expect = 4.0 * std::f64::consts::PI.powi(2) * d / (l * l * t);
     assert_rel(sigma_cr, sigma_expect, 0.05, "简支方板屈曲应力");
+}
+
+// ---------------------------------------------------------------------------
+// 几何刚度释放凝聚 / 热屈曲 / 自重接续屈曲 解析对拍
+// ---------------------------------------------------------------------------
+
+/// 单单元两端铰接压柱 + 柱顶侧向弹簧 `k_s`：精确解析临界荷载 `P_cr = k_s · L`。
+///
+/// 这是最直接检验 `K_{g,c} = Tᵀ·K_g·T` 的算例：
+/// * 柱身两端均释放弯矩 ⇒ 弹性侧向刚度凝聚为 0，全部侧向刚度仅来自 `k_s`；
+/// * 正确凝聚几何刚度给出 `K_{g,c}(v,v) = −P/L` ⇒ `P_cr = k_s · L`；
+/// * 若退化为“把释放行列简单清零”，会给出 `K_g(v,v) = −6P/(5L)` ⇒ `P_cr = (5/6) k_s·L`
+///   （直接偏差 20%）。
+#[test]
+fn hinged_hinged_sway_column_with_top_spring_exact_p_cr_2d_and_3d() {
+    let l = 5.0;
+    let k_s = 2.0e6;
+    let p_ref = 1.0e5;
+    let expect = k_s * l;
+
+    // ---- 2D ----
+    {
+        let mut m = Model::new(3);
+        m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+        m.add_node(2, [l, 0.0, 0.0]).unwrap();
+        m.add_element(Box::new(
+            Frame2D::new(1, [1, 2], E, A, I)
+                .with_releases(Releases2D::hinge(), Releases2D::hinge()),
+        ))
+        .unwrap();
+        m.fix(1, &[0, 1, 2]).unwrap();
+        m.fix(2, &[2]).unwrap();
+        m.add_spring(2, 1, k_s).unwrap();
+
+        let mut loads = Loads::new();
+        loads.insert((2, 0), -p_ref);
+        let opts = BucklingOptions {
+            num_modes: 1,
+            ..BucklingOptions::default()
+        };
+        let r = solve_buckling(&m, &loads, &opts).unwrap();
+        assert!(r.converged, "2D 铰接摆动柱屈曲未收敛");
+        let p_cr = r.factors[0] * p_ref;
+        assert_rel(p_cr, expect, 1e-10, "2D 两端铰接摆动柱 P_cr = k_s·L");
+    }
+
+    // ---- 3D ----
+    {
+        let mut m = Model::new(6);
+        m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+        m.add_node(2, [l, 0.0, 0.0]).unwrap();
+        m.add_element(Box::new(
+            Frame3D::new(1, [1, 2], E, 0.3, A, I, I, 1.0e-4)
+                .with_euler_bernoulli()
+                .with_releases(Releases3D::hinge(), Releases3D::hinge()),
+        ))
+        .unwrap();
+        m.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+        m.fix(2, &[3, 4, 5]).unwrap();
+        m.add_spring(2, 1, k_s).unwrap();
+        m.add_spring(2, 2, 2.0 * k_s).unwrap();
+
+        let mut loads = Loads::new();
+        loads.insert((2, 0), -p_ref);
+        let opts = BucklingOptions {
+            num_modes: 2,
+            ..BucklingOptions::default()
+        };
+        let r = solve_buckling(&m, &loads, &opts).unwrap();
+        assert!(r.converged, "3D 铰接摆动柱屈曲未收敛");
+        assert_rel(
+            r.factors[0] * p_ref,
+            expect,
+            1e-10,
+            "3D 两端铰接摆动柱一阶 P_cr = k_s·L",
+        );
+        assert_rel(
+            r.factors[1] * p_ref,
+            2.0 * expect,
+            1e-10,
+            "3D 两端铰接摆动柱二阶 P_cr = 2·k_s·L",
+        );
+    }
+}
+
+/// 受压柱顶在**混合释放节点**（`DofState::Conflict`）处与刚接横梁铰接：
+/// 临界荷载应精确等于**固支-铰支 Euler 柱** `P_cr ≈ 2.04575·π²EI/L²`（而非
+/// 未释放时的固支-固支 `4·π²EI/L²`）。与 `mixed_release_node_does_not_block_buckling`
+/// 不同，本算例中释放端所在单元承载 100% 轴压力，真正检验受压释放单元的 `K_{g,c}`。
+#[test]
+fn mixed_release_compressed_column_matches_fixed_pinned_euler_2d_and_3d() {
+    let n = 10usize;
+    let p_ref = 1.0e5;
+    // tan(kL) = kL 的最小正根 kL ≈ 4.493409457909064 ⇒ P_cr = (kL)²·EI/L²
+    let kl_root: f64 = 4.493409457909064;
+    let expect = kl_root * kl_root * E * I / (L * L);
+
+    // ---- 2D ----
+    {
+        let mut m = Model::new(3);
+        for k in 0..=n {
+            m.add_node(k as u32 + 1, [k as f64 * L / n as f64, 0.0, 0.0])
+                .unwrap();
+        }
+        let top = n as u32 + 1;
+        for k in 0..n {
+            let r_j = if k + 1 == n {
+                Releases2D::hinge()
+            } else {
+                Releases2D::fixed()
+            };
+            m.add_element(Box::new(
+                Frame2D::new(k as u32 + 1, [k as u32 + 1, k as u32 + 2], E, A, I)
+                    .with_releases(Releases2D::fixed(), r_j),
+            ))
+            .unwrap();
+        }
+        // 在柱顶接一根刚接短梁（沿 +Y，远端放开 x 自由度，故不抢占轴压力，只制造 Conflict 节点）
+        let stub_node = top + 1;
+        m.add_node(stub_node, [L, 2.0, 0.0]).unwrap();
+        m.add_element(Box::new(Frame2D::new(
+            100,
+            [top, stub_node],
+            E,
+            A,
+            10.0 * I,
+        )))
+        .unwrap();
+
+        m.fix(1, &[0, 1, 2]).unwrap();
+        m.fix(top, &[1]).unwrap();
+        m.fix(stub_node, &[1, 2]).unwrap();
+
+        let states = m.dof_states().unwrap();
+        assert_eq!(
+            states[n][2],
+            DofState::Conflict,
+            "2D 柱顶转动自由度应为 Conflict"
+        );
+
+        let mut loads = Loads::new();
+        loads.insert((top, 0), -p_ref);
+        let r = solve_buckling(&m, &loads, &BucklingOptions::default()).unwrap();
+        assert!(r.converged, "2D 混合释放受压柱屈曲未收敛");
+        let p_cr = r.factors[0] * p_ref;
+        assert_rel(p_cr, expect, 0.01, "2D 混合释放固支-铰支柱 P_cr");
+    }
+
+    // ---- 3D ----
+    {
+        let mut m = Model::new(6);
+        for k in 0..=n {
+            m.add_node(k as u32 + 1, [k as f64 * L / n as f64, 0.0, 0.0])
+                .unwrap();
+        }
+        let top = n as u32 + 1;
+        for k in 0..n {
+            let r_j = if k + 1 == n {
+                Releases3D::hinge()
+            } else {
+                Releases3D::fixed()
+            };
+            m.add_element(Box::new(
+                Frame3D::new(
+                    k as u32 + 1,
+                    [k as u32 + 1, k as u32 + 2],
+                    E,
+                    0.3,
+                    A,
+                    I,
+                    I,
+                    1.0e-4,
+                )
+                .with_euler_bernoulli()
+                .with_releases(Releases3D::fixed(), r_j),
+            ))
+            .unwrap();
+        }
+        let stub_node = top + 1;
+        m.add_node(stub_node, [L, 2.0, 0.0]).unwrap();
+        m.add_element(Box::new(
+            Frame3D::new(100, [top, stub_node], E, 0.3, A, 10.0 * I, 10.0 * I, 1.0e-3)
+                .with_euler_bernoulli(),
+        ))
+        .unwrap();
+
+        m.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+        m.fix(top, &[1, 2]).unwrap();
+        m.fix(stub_node, &[1, 2, 3, 4, 5]).unwrap();
+
+        let states = m.dof_states().unwrap();
+        assert_eq!(
+            states[n][4],
+            DofState::Conflict,
+            "3D 柱顶 θy 应为 Conflict"
+        );
+        assert_eq!(
+            states[n][5],
+            DofState::Conflict,
+            "3D 柱顶 θz 应为 Conflict"
+        );
+
+        let mut loads = Loads::new();
+        loads.insert((top, 0), -p_ref);
+        let r = solve_buckling(&m, &loads, &BucklingOptions::default()).unwrap();
+        assert!(r.converged, "3D 混合释放受压柱屈曲未收敛");
+        let p_cr = r.factors[0] * p_ref;
+        assert_rel(p_cr, expect, 0.01, "3D 混合释放固支-铰支柱 P_cr");
+    }
+}
+
+/// 两端固支柱均匀升温热屈曲（无外部节点荷载）：
+/// 轴压力 `N = −EA·α·Δt_ref`，临界升温倍数 `λ_cr = 4π²I / (α·A·L²·Δt_ref)`。
+#[test]
+fn heated_fixed_column_thermal_buckling_2d_and_3d() {
+    let n = 10usize;
+    let (alpha, dt_ref) = (1.2e-5, 1.0);
+    let expect_lambda = 4.0 * std::f64::consts::PI.powi(2) * I / (alpha * A * L * L * dt_ref);
+
+    // ---- 2D ----
+    {
+        let mut m = Model::new(3);
+        for k in 0..=n {
+            m.add_node(k as u32 + 1, [k as f64 * L / n as f64, 0.0, 0.0])
+                .unwrap();
+        }
+        for k in 0..n {
+            m.add_element(Box::new(
+                Frame2D::new(k as u32 + 1, [k as u32 + 1, k as u32 + 2], E, A, I)
+                    .with_thermal_expansion(alpha)
+                    .with_temperature(dt_ref, 0.0),
+            ))
+            .unwrap();
+        }
+        m.fix(1, &[0, 1, 2]).unwrap();
+        m.fix(n as u32 + 1, &[0, 1, 2]).unwrap();
+
+        let r = solve_buckling(&m, &Loads::new(), &BucklingOptions::default()).unwrap();
+        assert!(r.converged, "2D 热屈曲未收敛");
+        assert_rel(r.factors[0], expect_lambda, 0.01, "2D 固支柱热屈曲因子");
+    }
+
+    // ---- 3D ----
+    {
+        let mut m = Model::new(6);
+        for k in 0..=n {
+            m.add_node(k as u32 + 1, [k as f64 * L / n as f64, 0.0, 0.0])
+                .unwrap();
+        }
+        for k in 0..n {
+            m.add_element(Box::new(
+                Frame3D::new(
+                    k as u32 + 1,
+                    [k as u32 + 1, k as u32 + 2],
+                    E,
+                    0.3,
+                    A,
+                    I,
+                    I,
+                    1.0e-4,
+                )
+                .with_euler_bernoulli()
+                .with_thermal_expansion(alpha)
+                .with_temperature(dt_ref, 0.0),
+            ))
+            .unwrap();
+        }
+        m.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+        m.fix(n as u32 + 1, &[0, 1, 2, 3, 4, 5]).unwrap();
+
+        let r = solve_buckling(&m, &Loads::new(), &BucklingOptions::default()).unwrap();
+        assert!(r.converged, "3D 热屈曲未收敛");
+        assert_rel(r.factors[0], expect_lambda, 0.01, "3D 固支柱热屈曲因子");
+    }
+}
+
+/// 自重静力 → 接续屈曲（`solve_linear_with` + `solve_buckling_with_displacements`）：
+/// 竖向单单元柱，底端固结、两端铰接、顶端轴向释放 + 侧向弹簧 `k_s`。
+///
+/// * 柱身自重 `W = ρ·A·g·L`，平均轴力 `N = −W/2`；
+/// * 两端铰接凝聚几何刚度 `K_{g,c}(x,x) = −W/(2L)` ⇒ 精确屈曲倍数
+///   `λ_cr = k_s / (W/(2L)) = 2·k_s / (ρ·A·g)`；
+/// * 若 `assemble_for_modal` 清空自重缓存或回代读取已凝聚自重，轴力将退化为 0，
+///   本算例会直接失败。
+#[test]
+fn gravity_continuation_buckling_preserves_self_weight_with_axial_release() {
+    let (l, rho, g, k_s) = (5.0, 7850.0, 9.81, 2.0e6);
+    let mut m = Model::new(6);
+    m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    m.add_node(2, [0.0, 0.0, l]).unwrap();
+    m.add_element(Box::new(
+        Frame3D::new(1, [1, 2], E, 0.3, A, I, I, 1.0e-4)
+            .with_euler_bernoulli()
+            .with_density(rho)
+            .with_releases(
+                Releases3D::hinge(),
+                Releases3D {
+                    axial: true,
+                    ..Releases3D::hinge()
+                },
+            ),
+    ))
+    .unwrap();
+    m.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+    m.fix(2, &[2, 3, 4, 5]).unwrap();
+    m.add_spring(2, 0, k_s).unwrap();
+    m.add_spring(2, 1, 2.0 * k_s).unwrap();
+
+    let stat = solve_linear_with(&m, &Loads::new(), g).unwrap();
+    let r = solve_buckling_with_displacements(&m, &stat.displacements, &BucklingOptions::default())
+        .unwrap();
+    assert!(r.converged, "自重接续屈曲未收敛");
+    let expect_lambda = 2.0 * k_s / (rho * A * g);
+    assert_rel(
+        r.factors[0],
+        expect_lambda,
+        1e-10,
+        "自重接续屈曲（轴向释放柱）λ_cr",
+    );
 }

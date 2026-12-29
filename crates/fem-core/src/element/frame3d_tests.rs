@@ -1841,3 +1841,87 @@ fn uniform_axial_load_displacement() {
         );
     }
 }
+
+/// 3D 几何刚度两端铰接凝聚：`K_{g,c}(v,v) = K_{g,c}(w,w) = N/L`，且逐位对称。
+#[test]
+fn geometric_stiffness_condensed_both_hinges_exact_p_over_l() {
+    let (e, nu, a, iy, iz, j, l) = (200e9, 0.3, 0.01, 1e-3, 2e-3, 1e-4, 5.0);
+    let p = 1.0e6;
+    let du = -p * l / (e * a);
+    let mut u = vec![0.0; 12];
+    u[6] = du;
+    let f = Frame3D::new(1, [1, 2], e, nu, a, iy, iz, j)
+        .with_euler_bernoulli()
+        .with_releases(Releases3D::hinge(), Releases3D::hinge());
+    let c = ctx([[0.0, 0.0, 0.0], [l, 0.0, 0.0]], u);
+    let kg = f.geometric_stiffness(&c).unwrap();
+    let expect = -p / l;
+    // 沿 +X 单元：全局 Y/Z 都是横向平移（索引 1, 2, 7, 8）
+    for idx in [1usize, 2, 7, 8] {
+        assert_rel(kg[idx * 12 + idx], expect, 1e-12, "两端铰接横向 K_g 对角");
+    }
+    assert_rel(kg[12 + 7], -expect, 1e-12, "两端铰接 K_g(uy1, uy2)");
+    assert_rel(kg[2 * 12 + 8], -expect, 1e-12, "两端铰接 K_g(uz1, uz2)");
+    for d in [4usize, 5, 10, 11] {
+        for col in 0..12 {
+            assert_eq!(kg[d * 12 + col], 0.0, "释放行 {d} 应为 0");
+            assert_eq!(kg[col * 12 + d], 0.0, "释放列 {d} 应为 0");
+        }
+    }
+    for r in 0..12 {
+        for col in 0..12 {
+            assert_eq!(
+                kg[r * 12 + col].to_bits(),
+                kg[col * 12 + r].to_bits(),
+                "3D K_g 应逐位对称：({r},{col})"
+            );
+        }
+    }
+}
+
+/// 3D 轴向释放 + 均匀升温：杆件自由热膨胀，物理轴力 ≡ 0，几何刚度必须为零。
+#[test]
+fn geometric_stiffness_axial_release_with_uniform_temperature_is_zero() {
+    let (e, nu, a, iy, iz, j, l) = (200e9, 0.3, 0.01, 1e-3, 1e-3, 1e-4, 4.0);
+    let (alpha, dt) = (1.2e-5, 80.0);
+    let f = Frame3D::new(1, [1, 2], e, nu, a, iy, iz, j)
+        .with_euler_bernoulli()
+        .with_releases(
+            Releases3D::fixed(),
+            Releases3D {
+                axial: true,
+                ..Releases3D::fixed()
+            },
+        )
+        .with_thermal_expansion(alpha)
+        .with_temperature(dt, 0.0);
+    let c = ctx([[0.0, 0.0, 0.0], [l, 0.0, 0.0]], vec![0.0; 12]);
+    let kg = f.geometric_stiffness(&c).unwrap();
+    let scale = e * a * alpha * dt / l;
+    for (idx, v) in kg.iter().enumerate() {
+        assert!(
+            v.abs() <= 1e-12 * scale,
+            "3D 轴向释放升温杆 K_g[{idx}] = {v} 应为 0（参考量级 {scale:.3e}）"
+        );
+    }
+}
+
+/// 3D 两端铰接水平梁在自重下：`local_end_displacements` 必须读入未凝聚局部自重，
+/// 回代得到经典简支梁端转角 `±wL³/(24EI_z)`（沿 +X 构件：局部 +v = 全局 +Z，
+/// 自重沿 −Z = 局部 −v，绕局部 +w 产生 `θ_w1 = −wL³/(24EI_z)`、`θ_w2 = +wL³/(24EI_z)`）。
+#[test]
+fn end_displacements_both_hinges_under_self_weight_matches_theory() {
+    let (e, nu, a, iy, iz, j, rho, g, l) = (200e9, 0.3, 0.02, 2e-3, 1e-3, 1e-4, 7850.0, 9.81, 6.0);
+    let f = Frame3D::new(1, [1, 2], e, nu, a, iy, iz, j)
+        .with_euler_bernoulli()
+        .with_density(rho)
+        .with_releases(Releases3D::hinge(), Releases3D::hinge());
+    let c = ctx([[0.0, 0.0, 0.0], [l, 0.0, 0.0]], vec![0.0; 12]);
+    let _ = f.equivalent_nodal_loads(&c).unwrap();
+    let _ = f.self_weight(&c, g).unwrap();
+    let ed = f.local_end_displacements(&c).unwrap();
+    let w = rho * a * g;
+    let expect = w * l.powi(3) / (24.0 * e * iz);
+    assert_rel(ed[5], -expect, 1e-12, "3D 简支梁左端转角 θ_w1");
+    assert_rel(ed[11], expect, 1e-12, "3D 简支梁右端转角 θ_w2");
+}

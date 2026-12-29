@@ -201,6 +201,13 @@ pub struct Frame2D {
     /// 生命周期：`equivalent_nodal_loads()`（装配每个单元的第一步）清零，
     /// `self_weight()` 重新装入 —— 换工况（包括 `gravity = 0`）重新装配后不会残留。
     self_weight_applied: std::cell::RefCell<Vec<f64>>,
+    /// **最近一次自重装配**的未凝聚局部一致节点荷载（长度 6；空 = 无自重）。
+    ///
+    /// 与 `self_weight_applied`（已凝聚、全局分量，供 `local_end_forces` 扣除）
+    /// 生命周期完全一致，专供 `end_displacements` 回代被释放自由度的内部位移
+    /// `u_b = K_bb⁻¹(f_b − K_ba·u_a)`（`self_weight_applied` 的被释放分量已清零，
+    /// 不能作为 `f_b`）。
+    self_weight_local_raw: std::cell::RefCell<Vec<f64>>,
 }
 
 impl Frame2D {
@@ -222,6 +229,7 @@ impl Frame2D {
             section_depth: None,
             eps0: 0.0,
             self_weight_applied: std::cell::RefCell::new(Vec::new()),
+            self_weight_local_raw: std::cell::RefCell::new(Vec::new()),
         }
     }
 
@@ -748,6 +756,7 @@ impl Element for Frame2D {
         // 装配每单元的第一步：清掉上一个工况残留的自重一致荷载
         //（`gravity = 0` 时 `self_weight` 不会被调用，这里清不掉就会污染端力恢复）。
         self.self_weight_applied.borrow_mut().clear();
+        self.self_weight_local_raw.borrow_mut().clear();
         let l = self.length(ctx)?;
         let f_local = self.local_equivalent_load(l)?;
         let released = self.released_local_dofs();
@@ -790,29 +799,39 @@ impl Element for Frame2D {
         // 标准梁柱几何刚度（P-Δ）：轴力 N 引起横向刚度变化
         let released = self.released_local_dofs();
         let t = self.transform(ctx)?;
-        let u_global = ctx.local_u();
-        let mut ul = [0.0f64; 6];
-        for i in 0..6 {
-            let mut s = 0.0;
-            for j in 0..6 {
-                s += t[i][j] * u_global[j];
-            }
-            ul[i] = s;
-        }
-        // 有端部释放时，节点位移不是杆端真实位移；与弹性刚度同一套静力凝聚
-        // 回代被释放分量后，轴力才与参考状态一致。
-        if !released.is_empty() {
+        // 轴向自由度 [0, 3] 在 `local_stiffness` 中与弯曲完全解耦：
+        // 只有轴向释放时才需要通过 `end_displacements` 回代杆端真实轴向位移；
+        // 仅弯曲释放或无释放时直接由节点位移旋转得到，既省去冗余求解又保证逐位一致。
+        let ul = if self.releases[0].axial || self.releases[1].axial {
             let actual = self.end_displacements(ctx)?;
-            ul.copy_from_slice(&actual[..6]);
-        }
+            let mut arr = [0.0f64; 6];
+            arr.copy_from_slice(&actual[..6]);
+            arr
+        } else {
+            let u_global = ctx.local_u();
+            let mut arr = [0.0f64; 6];
+            for i in 0..6 {
+                let mut s = 0.0;
+                for j in 0..6 {
+                    s += t[i][j] * u_global[j];
+                }
+                arr[i] = s;
+            }
+            arr
+        };
         let p1 = ctx.coords[0];
         let p2 = ctx.coords[1];
         let l = ((p2[0] - p1[0]).powi(2) + (p2[1] - p1[1]).powi(2)).sqrt();
-        // 轴力 N = EA·(ε_mech − ε0)（拉正）；ε0 = 0 时与原实现逐位一致。
+        // 轴力 N = EA·(ε_mech − ε0 − α·Δt)（拉正）；
+        // ε0 = 0 且 α·Δt = 0 时与原实现逐位一致。
         let mut force = self.e * self.a * (ul[3] - ul[0]) / l;
         if self.initial_strain_active() {
             self.check_initial_strain()?;
             force -= self.e * self.a * self.eps0;
+        }
+        if self.alpha != 0.0 && self.dt_uniform != 0.0 {
+            self.check_thermal()?;
+            force -= self.e * self.a * self.alpha * self.dt_uniform;
         }
         let f = force / (30.0 * l);
         let l2 = l * l;
@@ -862,6 +881,7 @@ impl Element for Frame2D {
         let f = vec![0.0; ctx.dof_index.len()];
         if self.density <= 0.0 || g == 0.0 {
             self.self_weight_applied.borrow_mut().clear();
+            self.self_weight_local_raw.borrow_mut().clear();
             return Ok(f);
         }
         let l = self.length(ctx)?;
@@ -878,8 +898,10 @@ impl Element for Frame2D {
         let t_flat: Vec<f64> = t.iter().flatten().copied().collect();
         let t_t = transpose(&t_flat, 6, 6);
         let f_global = mat_mul(&t_t, 6, 6, &f_cond, 1);
-        // 记下这份一致荷载：端力恢复要从 `K·u` 里扣掉它（见字段文档）
+        // 记下这份一致荷载：端力恢复要从 `K·u` 里扣掉它（见字段文档）；
+        // 同时保存未凝聚的局部自重，供 `end_displacements` 回代释放端位移使用。
         *self.self_weight_applied.borrow_mut() = f_global.clone();
+        *self.self_weight_local_raw.borrow_mut() = f_local;
         Ok(f_global)
     }
 
@@ -949,16 +971,12 @@ impl Element for Frame2D {
         if released.is_empty() {
             return Ok(u_local);
         }
-        // 一致节点荷载（含自重一致荷载）
+        // 一致节点荷载（含未凝聚的自重一致荷载，确保释放端 f_b 完整）
         let mut f = self.local_equivalent_load(l)?;
-        let sw = self.self_weight_applied.borrow();
-        if sw.len() == 6 {
-            for (i, row) in t.iter().enumerate() {
-                let mut s = 0.0;
-                for (j, tij) in row.iter().enumerate() {
-                    s += tij * sw[j];
-                }
-                f[i] += s;
+        let sw_raw = self.self_weight_local_raw.borrow();
+        if sw_raw.len() == 6 {
+            for (fi, si) in f.iter_mut().zip(sw_raw.iter()) {
+                *fi += si;
             }
         }
         let k = self.local_stiffness(l);
@@ -1036,6 +1054,7 @@ impl Element for Frame2D {
         self.dt_gradient = 0.0;
         self.eps0 = 0.0;
         self.self_weight_applied.borrow_mut().clear();
+        self.self_weight_local_raw.borrow_mut().clear();
         Ok(())
     }
 
@@ -1205,5 +1224,140 @@ mod tests {
                 assert!(v.abs() < 1e-12, "f[{i}] = {v} 应为 0");
             }
         }
+    }
+
+    /// 2D 几何刚度的端部释放凝聚必须与 `Tᵀ·K_g·T` 闭式解析一致：
+    /// * 两端铰接：横向刚度 `K_{g,c}(v,v) = N/L`（简单清零会给出 `6N/(5L)`，错 20%）；
+    /// * 单端铰接（释放 θ₂）：`K_{g,c}(v₂,v₂) = 6N/(5L)`、`K_{g,c}(θ₁,θ₁) = NL/5`、
+    ///   `K_{g,c}(v₂,θ₁) = -N/5`（简单清零会错 50% / 100%）。
+    #[test]
+    fn geometric_stiffness_condensed_matches_closed_form() {
+        let (e, a, i, l) = (200e9, 0.01, 1e-3, 5.0);
+        let p = 1.0e6; // 压力 N = -p
+        let du = -p * l / (e * a);
+        let u = vec![0.0, 0.0, 0.0, du, 0.0, 0.0];
+        let c = ctx([[0.0, 0.0, 0.0], [l, 0.0, 0.0]], u, (0..6).collect());
+
+        // 1) 两端铰接：K_{g,c}(v1,v1) = K_{g,c}(v2,v2) = -P/L，K_{g,c}(v1,v2) = +P/L
+        let both = Frame2D::new(1, [1, 2], e, a, i)
+            .with_releases(Releases2D::hinge(), Releases2D::hinge());
+        let kg = both.geometric_stiffness(&c).unwrap();
+        let expect_v = -p / l;
+        assert!(
+            (kg[6 + 1] - expect_v).abs() / p < 1e-12,
+            "两端铰接 K_g(v1,v1) = {}, 期望 {expect_v}",
+            kg[6 + 1]
+        );
+        assert!(
+            (kg[4 * 6 + 4] - expect_v).abs() / p < 1e-12,
+            "两端铰接 K_g(v2,v2) = {}, 期望 {expect_v}",
+            kg[4 * 6 + 4]
+        );
+        assert!(
+            (kg[6 + 4] + expect_v).abs() / p < 1e-12,
+            "两端铰接 K_g(v1,v2) = {}, 期望 {}",
+            kg[6 + 4],
+            -expect_v
+        );
+        for d in [2usize, 5] {
+            for j in 0..6 {
+                assert_eq!(kg[d * 6 + j], 0.0, "释放行 {d} 应为 0");
+                assert_eq!(kg[j * 6 + d], 0.0, "释放列 {d} 应为 0");
+            }
+        }
+
+        // 2) 单端铰接（释放 θ₂）：
+        //    K_{g,c}(v2,v2) = 6N/(5L), K_{g,c}(θ1,θ1) = NL/5, K_{g,c}(v2,θ1) = -N/5
+        let single = Frame2D::new(2, [1, 2], e, a, i)
+            .with_releases(Releases2D::fixed(), Releases2D::hinge());
+        let kg1 = single.geometric_stiffness(&c).unwrap();
+        let n = -p;
+        assert!(
+            (kg1[4 * 6 + 4] - 1.2 * n / l).abs() / p < 1e-12,
+            "单端铰接 K_g(v2,v2)"
+        );
+        assert!(
+            (kg1[2 * 6 + 2] - n * l / 5.0).abs() / (p * l) < 1e-12,
+            "单端铰接 K_g(θ1,θ1) = {}, 期望 {}",
+            kg1[2 * 6 + 2],
+            n * l / 5.0
+        );
+        assert!(
+            (kg1[4 * 6 + 2] - (-n / 5.0)).abs() / p < 1e-12,
+            "单端铰接 K_g(v2,θ1) = {}, 期望 {}",
+            kg1[4 * 6 + 2],
+            -n / 5.0
+        );
+        for r in 0..6 {
+            for col in 0..6 {
+                assert_eq!(
+                    kg1[r * 6 + col].to_bits(),
+                    kg1[col * 6 + r].to_bits(),
+                    "K_g 应逐位对称"
+                );
+            }
+        }
+    }
+
+    /// 轴向释放 + 均匀升温：杆件可自由膨胀，物理轴力 ≡ 0，几何刚度必须为零，
+    /// 不能因为漏扣 `EA·α·Δt` 产生虚假拉力 `K_g`。
+    #[test]
+    fn geometric_stiffness_axial_release_with_uniform_temperature_is_zero() {
+        let (e, a, i, l) = (200e9, 0.01, 1e-3, 4.0);
+        let (alpha, dt) = (1.2e-5, 80.0);
+        let f = Frame2D::new(1, [1, 2], e, a, i)
+            .with_releases(
+                Releases2D::fixed(),
+                Releases2D {
+                    axial: true,
+                    bending: false,
+                },
+            )
+            .with_thermal_expansion(alpha)
+            .with_temperature(dt, 0.0);
+        let c = ctx(
+            [[0.0, 0.0, 0.0], [l, 0.0, 0.0]],
+            vec![0.0; 6],
+            (0..6).collect(),
+        );
+        let kg = f.geometric_stiffness(&c).unwrap();
+        let scale = e * a * alpha * dt / l;
+        for (idx, v) in kg.iter().enumerate() {
+            assert!(
+                v.abs() <= 1e-12 * scale,
+                "轴向释放升温杆 K_g[{idx}] = {v} 应为 0（参考量级 {scale:.3e}）"
+            );
+        }
+    }
+
+    /// 两端铰接水平梁在自重下：`end_displacements` 必须带入未凝聚的局部自重 `f_b`，
+    /// 回代得到经典简支梁端转角 `θ₁ = −wL³/(24EI)`、`θ₂ = +wL³/(24EI)`。
+    #[test]
+    fn end_displacements_both_hinges_under_self_weight_matches_theory() {
+        let (e, a, i, rho, g, l) = (200e9, 0.02, 1e-3, 7850.0, 9.81, 6.0);
+        let f = Frame2D::new(1, [1, 2], e, a, i)
+            .with_density(rho)
+            .with_releases(Releases2D::hinge(), Releases2D::hinge());
+        let c = ctx(
+            [[0.0, 0.0, 0.0], [l, 0.0, 0.0]],
+            vec![0.0; 6],
+            (0..6).collect(),
+        );
+        let _ = f.equivalent_nodal_loads(&c).unwrap();
+        let _ = f.self_weight(&c, g).unwrap();
+        let ed = f.end_displacements(&c).unwrap();
+        let w = rho * a * g;
+        let expect = w * l.powi(3) / (24.0 * e * i);
+        assert!(
+            (ed[2] + expect).abs() / expect < 1e-12,
+            "左端转角 θ1 = {}, 期望 {}",
+            ed[2],
+            -expect
+        );
+        assert!(
+            (ed[5] - expect).abs() / expect < 1e-12,
+            "右端转角 θ2 = {}, 期望 {expect}",
+            ed[5]
+        );
     }
 }

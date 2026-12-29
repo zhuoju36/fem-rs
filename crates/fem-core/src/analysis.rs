@@ -580,7 +580,13 @@ pub fn solve_linear(model: &Model, loads: &Loads) -> Result<LinearResult> {
 /// 符号分解只做一次；后续 Newton 迭代 / 载荷步只需重新数值分解。
 pub fn solve_linear_with(model: &Model, loads: &Loads, gravity: f64) -> Result<LinearResult> {
     let reference = catenary_reference(model)?;
-    let asm = assemble_with_reference(model, loads, gravity, reference.as_deref(), true)?;
+    let asm = assemble_with_reference(
+        model,
+        loads,
+        gravity,
+        reference.as_deref(),
+        AssemblyLoadMode::Full,
+    )?;
     solve_with_assembly(model, &asm, SolverKind::Direct, None)
 }
 
@@ -667,7 +673,13 @@ impl Default for IterativeOptions {
 /// 静力线性分析（对称稀疏 LDL^T + 节点最小度排序）。
 pub fn solve_linear_ldlt(model: &Model, loads: &Loads) -> Result<LinearResult> {
     let reference = catenary_reference(model)?;
-    let asm = assemble_with_reference(model, loads, 0.0, reference.as_deref(), true)?;
+    let asm = assemble_with_reference(
+        model,
+        loads,
+        0.0,
+        reference.as_deref(),
+        AssemblyLoadMode::Full,
+    )?;
     solve_with_assembly(model, &asm, SolverKind::Ldlt, None)
 }
 
@@ -677,7 +689,13 @@ pub fn solve_linear_iterative(
     opts: &IterativeOptions,
 ) -> Result<LinearResult> {
     let reference = catenary_reference(model)?;
-    let asm = assemble_with_reference(model, loads, 0.0, reference.as_deref(), true)?;
+    let asm = assemble_with_reference(
+        model,
+        loads,
+        0.0,
+        reference.as_deref(),
+        AssemblyLoadMode::Full,
+    )?;
     solve_with_assembly(model, &asm, SolverKind::Iterative, Some(opts))
 }
 
@@ -1766,6 +1784,20 @@ fn assemble_case_element_loads(
     Ok(())
 }
 
+/// 装配时的荷载/质量装配模式。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AssemblyLoadMode {
+    /// 完整装配：外力 + 单元等效荷载 + 自重 + 集中质量（线性静力）。
+    Full,
+    /// 仅装配刚度与集中质量（模态 / 瞬态 / 屈曲 / P-Δ）：
+    /// 跳过 `equivalent_nodal_loads` 与 `self_weight`，从而不清空前序静力分析
+    /// 缓存在单元上的自重状态（如 `solve_linear_with_gravity` 接续
+    /// `solve_buckling_with_displacements` 或 `solve_pdelta`）。
+    MassOnly,
+    /// 仅装配刚度与约束（`FactoredSystem` 批量逐工况入口）。
+    None,
+}
+
 /// 装配：遍历单元，累加刚度、等效节点荷载、自重与集中质量。
 ///
 /// # 结点局部坐标轴
@@ -1790,16 +1822,16 @@ fn assemble_case_element_loads(
 /// * 右端偏置 `K_t(u_ref)·u_ref` 加入 `rhs_offset`，使线性求解得到**总位移**；
 /// * 悬链线单元按 `λ = 1` 取参考荷载（与预平衡求解一致）。
 ///
-/// `include_loads = false` 时只装配刚度 / 约束（跳过外力、等效荷载与质量），
-/// 供一次分解、逐工况重建 RHS 的批量路径使用；此时 `f_applied` / `f_equiv` /
-/// `mass` 均为零，零刚度自动约束按"无荷载"判定（逐工况荷载检查在
-/// [`FactoredSystem::solve_case`] 中进行）。
+/// `load_mode` 控制荷载/质量是否参与装配：
+/// * `Full` —— 线性静力：完整装配外力、等效荷载、自重与质量；
+/// * `MassOnly` —— 模态/瞬态/屈曲/P-Δ：只装刚度与质量，不触碰单元自重缓存；
+/// * `None` —— 批量逐工况 `FactoredSystem`：只装刚度与约束。
 fn assemble_with_reference(
     model: &Model,
     loads: &Loads,
     gravity: f64,
     reference_u: Option<&[f64]>,
-    include_loads: bool,
+    load_mode: AssemblyLoadMode,
 ) -> Result<Assembly> {
     validate_load_inputs(loads, gravity)?;
     // P5.2b：材料非线性实体 `hex8_j2` 不进线性装配 —— 线性静力不调用
@@ -1992,7 +2024,7 @@ fn assemble_with_reference(
     // 早期版本把两者混在一起，导致简支梁的反力分配错误（68750/31250 而非 50000/50000）。
     let mut f_applied = vec![0.0f64; n];
     let mut f_equiv = vec![0.0f64; n];
-    if include_loads {
+    if load_mode == AssemblyLoadMode::Full {
         add_nodal_loads(model, loads, &dof_in_system, &mut f_applied)?;
     }
 
@@ -2048,17 +2080,28 @@ fn assemble_with_reference(
                 asm.add(sa, sb, k_use[a * nl + b]);
             }
         }
-        if include_loads {
-            // 分布荷载 → 等效节点荷载；自重；集中质量（顺序与旧路径一致）。
-            add_element_loads(
-                element.as_ref(),
-                &ctx,
-                gravity,
-                true,
-                &mut f_applied,
-                &mut f_equiv,
-                &mut mass,
-            )?;
+        match load_mode {
+            AssemblyLoadMode::Full => {
+                // 分布荷载 → 等效节点荷载；自重；集中质量（顺序与旧路径一致）。
+                add_element_loads(
+                    element.as_ref(),
+                    &ctx,
+                    gravity,
+                    true,
+                    &mut f_applied,
+                    &mut f_equiv,
+                    &mut mass,
+                )?;
+            }
+            AssemblyLoadMode::MassOnly => {
+                // 仅装配集中质量：不调用 `equivalent_nodal_loads`，保留前序静力
+                // 缓存在单元上的自重状态（接续屈曲/P-Δ 需要）。
+                let m = element.lumped_mass(&ctx)?;
+                for a in 0..nl {
+                    mass[dof_index[a]] += m[a];
+                }
+            }
+            AssemblyLoadMode::None => {}
         }
     }
 
@@ -2315,7 +2358,7 @@ fn assemble_with_reference(
     }
 
     // 用户指定的节点集中质量
-    if include_loads {
+    if load_mode != AssemblyLoadMode::None {
         add_nodal_masses(model, &mut mass);
     }
 
@@ -3712,8 +3755,13 @@ fn factorize_assembly(
 /// [`ldlt_perm`] + `Ldlt`），区别只是"分解与回代被拆开"。
 pub fn assemble_and_factor(model: &Model, gravity: f64) -> Result<FactoredSystem> {
     let reference = catenary_reference(model)?;
-    let assembly =
-        assemble_with_reference(model, &Loads::new(), gravity, reference.as_deref(), true)?;
+    let assembly = assemble_with_reference(
+        model,
+        &Loads::new(),
+        gravity,
+        reference.as_deref(),
+        AssemblyLoadMode::Full,
+    )?;
     factorize_assembly(model, assembly, FactorSolver::Ldlt, false)
 }
 
@@ -3753,7 +3801,8 @@ pub fn assemble_and_factor_for_cases(
                 .into(),
         ));
     }
-    let assembly = assemble_with_reference(model, &Loads::new(), 0.0, None, false)?;
+    let assembly =
+        assemble_with_reference(model, &Loads::new(), 0.0, None, AssemblyLoadMode::None)?;
     factorize_assembly(model, assembly, solver, true)
 }
 
@@ -3922,7 +3971,13 @@ pub fn assemble_for_modal_with_reference(
     // （P4.2 自动生成的局部基不算"用户局部轴"，不受此限，见下方处理。）
     ensure_no_node_axes(model)?;
     crate::mpc::ensure_no_mpc(model)?;
-    let asm = assemble_with_reference(model, &Loads::new(), 0.0, reference_u, true)?;
+    let asm = assemble_with_reference(
+        model,
+        &Loads::new(),
+        0.0,
+        reference_u,
+        AssemblyLoadMode::MassOnly,
+    )?;
     let Assembly {
         asm: coo,
         sys_to_dof,
