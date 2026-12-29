@@ -109,9 +109,10 @@ pub fn solve_buckling_with_displacements(
         ));
     }
     // 混合释放（Conflict = 同一节点部分单元释放、部分未释放）是线性静力的
-    // 合法铰接节点；但几何刚度 `K_g` 没有做释放凝聚（它只看单元轴力/斜率，
-    // 不知道端部释放），混合释放会在屈曲里给出错误的刚度分配 —— fail-closed。
-    model.reject_mixed_release("屈曲分析")?;
+    // 合法铰接节点。frame2d/frame3d 的 `geometric_stiffness` 已按与弹性刚度
+    // 相同的释放变换做 `Tᵀ·K_g·T` 凝聚，因此屈曲可以支持这种节点；其它尚
+    // 未接几何刚度释放凝聚的路径（非线性 / P-Δ / 弧长 / 施工阶段）仍由各自
+    // 入口的 `reject_mixed_release` 显式拒绝。
     // 2) 自由自由度上的 K 与 K_g
     // 悬链线：在参考位移处取切线刚度（参考位移通常来自 `solve_linear`，
     // 已包含悬链线预加载平衡 + 参考荷载引起的线性增量）。悬链线自身的

@@ -1331,9 +1331,9 @@ impl Model {
     /// 供**尚不支持混合释放**的分析路径复用：存在 [`DofState::Conflict`]
     /// （同一节点部分单元释放、部分未释放）时显式拒绝，并给出路径名。
     ///
-    /// 线性静力支持混合释放（梁端铰接 + 柱刚接）；非线性静力 / 弧长法 /
-    /// 施工阶段 / 屈曲 / P-Δ 的自由度分类或几何刚度尚未做一致的释放凝聚，
-    /// 因此 fail-closed：不静默按错误刚度算。
+    /// 线性静力 / 屈曲支持混合释放（梁端铰接 + 柱刚接；屈曲的几何刚度已按
+    /// 与弹性刚度一致的释放变换凝聚）；非线性静力 / 弧长法 / 施工阶段 /
+    /// P-Δ 的自由度分类尚未放开混合释放，因此 fail-closed：不静默按错误刚度算。
     pub fn reject_mixed_release(&self, analysis: &str) -> Result<()> {
         let states = self.dof_states()?;
         for (pos, row) in states.iter().enumerate() {

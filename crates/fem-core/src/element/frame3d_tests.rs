@@ -283,8 +283,8 @@ fn legacy_local_end_forces(f: &Frame3D, c: &ElemCtx, f_global: &[f64]) -> Vec<f6
     out
 }
 
-/// **改造前的 `geometric_stiffness`**（逐字副本）。
-fn legacy_geometric_stiffness(f: &Frame3D, c: &ElemCtx) -> Vec<f64> {
+/// **改造前的局部 `geometric_stiffness`**（不含释放凝聚；返回 12×12 局部矩阵）。
+fn legacy_local_geometric_stiffness(f: &Frame3D, c: &ElemCtx) -> Vec<f64> {
     const K1: [[f64; 4]; 4] = [
         [36.0, 3.0, -36.0, 3.0],
         [3.0, 4.0, -3.0, -1.0],
@@ -314,7 +314,7 @@ fn legacy_geometric_stiffness(f: &Frame3D, c: &ElemCtx) -> Vec<f64> {
     let ff = force / (30.0 * l);
     let idx1 = [1usize, 5, 7, 11];
     let idx2 = [2usize, 4, 8, 10];
-    let mut kl = [[0.0f64; 12]; 12];
+    let mut kl = vec![0.0f64; 144];
     for a in 0..4 {
         for b in 0..4 {
             let pow_a = if a % 2 == 1 { 1 } else { 0 };
@@ -323,17 +323,24 @@ fn legacy_geometric_stiffness(f: &Frame3D, c: &ElemCtx) -> Vec<f64> {
             for _ in 0..(pow_a + pow_b) {
                 lp *= l;
             }
-            kl[idx1[a]][idx1[b]] = ff * K1[a][b] * lp;
-            kl[idx2[a]][idx2[b]] = ff * K2[a][b] * lp;
+            kl[idx1[a] * 12 + idx1[b]] = ff * K1[a][b] * lp;
+            kl[idx2[a] * 12 + idx2[b]] = ff * K2[a][b] * lp;
         }
     }
+    kl
+}
+
+/// **改造前的 `geometric_stiffness`**（逐字副本；不含释放凝聚）。
+fn legacy_geometric_stiffness(f: &Frame3D, c: &ElemCtx) -> Vec<f64> {
+    let kl = legacy_local_geometric_stiffness(f, c);
+    let t = f.transform(c).unwrap();
     let mut kg = vec![0.0f64; 144];
     for a in 0..12 {
         for b in 0..12 {
             let mut s = 0.0;
             for cc in 0..12 {
                 for d in 0..12 {
-                    s += t[cc][a] * kl[cc][d] * t[d][b];
+                    s += t[cc][a] * kl[cc * 12 + d] * t[d][b];
                 }
             }
             kg[a * 12 + b] = s;
@@ -796,9 +803,13 @@ fn zero_iyz_is_bit_identical_to_legacy() {
             let fe_old = legacy_local_end_forces(&b, &c, &f_old);
             assert_bit_eq(&fe_new, &fe_old, &format!("{tag}: local_end_forces"));
 
-            let kg_new = a.geometric_stiffness(&c).unwrap();
-            let kg_old = legacy_geometric_stiffness(&b, &c);
-            assert_bit_eq(&kg_new, &kg_old, &format!("{tag}: geometric_stiffness"));
+            // 有端部释放时几何刚度必须做释放凝聚，旧实现（不做凝聚）不再是对
+            // 照基线；无释放用例仍逐位对拍旧实现。
+            if !tag.contains("释放") {
+                let kg_new = a.geometric_stiffness(&c).unwrap();
+                let kg_old = legacy_geometric_stiffness(&b, &c);
+                assert_bit_eq(&kg_new, &kg_old, &format!("{tag}: geometric_stiffness"));
+            }
 
             assert_bit_eq(
                 &a.lumped_mass(&c).unwrap(),
@@ -998,11 +1009,8 @@ fn zero_offset_is_bit_identical_to_legacy() {
         &legacy_local_end_forces(&b, &c, &f_old),
         "零偏移：local_end_forces",
     );
-    assert_bit_eq(
-        &a.geometric_stiffness(&c).unwrap(),
-        &legacy_geometric_stiffness(&b, &c),
-        "零偏移：geometric_stiffness",
-    );
+    // 本用例带 j 端铰：几何刚度现在必须按释放凝聚，旧实现不再是基线。
+    // 无释放的逐位对拍由 zero_iyz_is_bit_identical_to_legacy 覆盖。
     // 显式给零偏移与完全不调用 builder 也逐位一致
     let default = Frame3D::new(1, [1, 2], 200e9, 0.3, 0.01, 1e-3, 2e-3, 1e-4)
         .with_udl(500.0, -300.0)
@@ -1013,7 +1021,79 @@ fn zero_offset_is_bit_identical_to_legacy() {
         &default.tangent(&c).unwrap().0,
         "显式零偏移 vs 缺省",
     );
-    println!("零偏移全链路逐位一致：K/f_int/等效荷载/自重/端力/几何刚度");
+    println!("零偏移全链路逐位一致：K/f_int/等效荷载/自重/端力（几何刚度按释放凝聚另行验证）");
+}
+
+/// 几何刚度必须用与弹性刚度同一释放变换：`Tᵀ·K_g·T`，不是只清零释放行列。
+#[test]
+fn geometric_stiffness_condenses_releases_consistently() {
+    // 竖杆 + i 端铰（释放两个弯曲转角）。竖杆下局部 y/z 转角映射到全局
+    // rx/ry，正好覆盖"混合释放节点"的 3D 场景。
+    let el = Frame3D::new(1, [1, 2], 200e9, 0.3, 0.01, 1e-3, 2e-3, 1e-4)
+        .with_releases(Releases3D::hinge(), Releases3D::fixed());
+    let coords = [[0.0, 0.0, 0.0], [0.0, 0.0, 5.0]];
+    let mut u = [0.0f64; 12];
+    u[0] = 1e-4;
+    u[6] = -1e-4; // 轴向压缩 ⇒ 非零几何刚度
+    u[1] = 3e-5;
+    u[5] = 2e-5;
+    u[8] = -4e-5;
+    u[10] = 1e-5;
+    let c = ctx(coords, u.to_vec());
+    let l = el.length(&c).unwrap();
+
+    let raw_k = el.local_stiffness(l);
+    let raw_kg_local = legacy_local_geometric_stiffness(&el, &c);
+    let released = el.released_local_dofs();
+    let (condensed, kept) = condense_matrix(&raw_k, 12, &raw_kg_local, &released).unwrap();
+    let m = kept.len();
+    let mut expected_local = vec![0.0f64; 144];
+    for (i, &ki) in kept.iter().enumerate() {
+        for (j, &kj) in kept.iter().enumerate() {
+            expected_local[ki * 12 + kj] = condensed[i * m + j];
+        }
+    }
+    let t = el.transform(&c).unwrap();
+    let t_flat: Vec<f64> = t.iter().flatten().copied().collect();
+    let t_t = transpose(&t_flat, 12, 12);
+    let tmp = mat_mul(&t_t, 12, 12, &expected_local, 12);
+    let expected = mat_mul(&tmp, 12, 12, &t_flat, 12);
+    let actual = el.geometric_stiffness(&c).unwrap();
+    let scale = actual.iter().fold(0.0f64, |mx, v| mx.max(v.abs()));
+    for i in 0..12 {
+        for j in 0..12 {
+            let diff = (actual[i * 12 + j] - expected[i * 12 + j]).abs();
+            assert!(
+                diff <= 1e-10 * scale.max(1.0),
+                "K_g[{i}][{j}] 与 Tᵀ·K_g·T 不一致：实际 {}，期望 {}",
+                actual[i * 12 + j],
+                expected[i * 12 + j]
+            );
+        }
+    }
+    // 全局被完全释放的分量（局部两个转角都释放 ⇒ 竖杆 i 端全局 rx/ry）
+    // 在该单元里必须没有几何刚度贡献；否则混合释放节点上会出现虚假刚度。
+    let released_global = el.released_global_dofs(&coords).unwrap();
+    let mut checked = 0usize;
+    for dof in 0..12 {
+        if !released_global[dof] {
+            continue;
+        }
+        checked += 1;
+        for j in 0..12 {
+            assert!(
+                actual[dof * 12 + j].abs() <= 1e-10 * scale.max(1.0),
+                "释放全局自由度 {dof} 的 K_g 行不为零：{j} → {}",
+                actual[dof * 12 + j]
+            );
+            assert!(
+                actual[j * 12 + dof].abs() <= 1e-10 * scale.max(1.0),
+                "释放全局自由度 {dof} 的 K_g 列不为零：{j} → {}",
+                actual[j * 12 + dof]
+            );
+        }
+    }
+    assert!(checked > 0, "竖杆 + 双弯曲释放应至少释放一个全局分量");
 }
 
 /// **验收**：悬臂 + i 端轴向刚臂 e + 端部竖向力 P

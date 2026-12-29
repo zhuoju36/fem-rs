@@ -6,8 +6,8 @@
 
 use fem_core::analysis::{solve_linear, Loads};
 use fem_core::buckling::{solve_buckling, solve_buckling_with_displacements, BucklingOptions};
-use fem_core::element::frame2d::Frame2D;
-use fem_core::model::Model;
+use fem_core::element::frame2d::{Frame2D, Releases2D};
+use fem_core::model::{DofState, Model};
 
 const E: f64 = 200e9;
 const I: f64 = 1.0e-3;
@@ -65,6 +65,49 @@ fn pinned_pinned_column_euler() {
     // 二阶：4π²EI/L²
     let expect2 = 4.0 * std::f64::consts::PI.powi(2) * E * I / (L * L);
     assert_rel(r.factors[1] * p_ref, expect2, 0.05, "铰接柱二阶临界荷载");
+}
+
+/// 2D 混合释放节点同样不再阻断屈曲（frame2d 的几何刚度释放凝聚回归）。
+#[test]
+fn mixed_release_node_does_not_block_buckling_2d() {
+    let n = 10usize;
+    let p_ref = 1.0e5;
+    let build = |with_dummy: bool| -> Model {
+        let mut m = column(n);
+        m.fix(1, &[0, 1]).unwrap();
+        m.fix(n as u32 + 1, &[1]).unwrap();
+        if with_dummy {
+            m.add_node(12, [5.0, 1.0, 0.0]).unwrap();
+            m.fix(12, &[0, 1, 2]).unwrap();
+            m.add_element(Box::new(
+                Frame2D::new(100, [6, 12], 1.0e6, 1.0e-6, 1.0e-10)
+                    .with_releases(Releases2D::hinge(), Releases2D::fixed()),
+            ))
+            .unwrap();
+        }
+        m
+    };
+    let mut loads = Loads::new();
+    loads.insert((n as u32 + 1, 0), -p_ref);
+
+    let base = solve_buckling(&build(false), &loads, &BucklingOptions::default()).unwrap();
+    let mixed_model = build(true);
+    let states = mixed_model.dof_states().unwrap();
+    assert!(
+        states
+            .iter()
+            .flat_map(|row| row.iter())
+            .any(|state| *state == DofState::Conflict),
+        "2D 测试模型必须真的包含混合释放节点"
+    );
+    let mixed = solve_buckling(&mixed_model, &loads, &BucklingOptions::default()).unwrap();
+    assert!(mixed.converged, "2D 混合释放柱屈曲未收敛");
+    assert_rel(
+        mixed.factors[0],
+        base.factors[0],
+        0.01,
+        "2D 混合释放柱临界荷载",
+    );
 }
 
 /// 固支-自由柱（悬臂）：P_cr = π²EI/(4L²)。
@@ -131,7 +174,7 @@ fn tension_case_reports_error() {
 // 3D 框架几何刚度
 // ---------------------------------------------------------------------------
 
-use fem_core::element::frame3d::Frame3D;
+use fem_core::element::frame3d::{Frame3D, Releases3D};
 
 /// 3D 悬臂柱：P_cr = π²EI/(4L²)，I 取弱轴（弯曲先发生在 I 较小方向）。
 #[test]
@@ -216,6 +259,83 @@ fn frame3d_pinned_pinned_column_euler() {
     let p_cr = r.factors[0] * p_ref;
     let expect = std::f64::consts::PI.powi(2) * E * i / (L * L);
     assert_rel(p_cr, expect, 0.02, "3D 铰接柱临界荷载");
+}
+
+/// 混合释放节点（同一节点上部分杆端释放、部分不释放）不再阻断屈曲。
+///
+/// 在解析铰接柱的中间节点接一根极弱的短杆，短杆 i 端释放两个弯曲转角；
+/// 该节点的全局转动自由度因此成为 `DofState::Conflict`。新内核应在同一
+/// 混合释放模型上收敛并给出与无短杆基准几乎相同的临界荷载（短杆刚度只有
+/// 主柱的 ~1e-6，只用来制造混合释放，不应改变物理结果）。
+#[test]
+fn mixed_release_node_does_not_block_buckling() {
+    let i = 1.0e-3;
+    let n = 10usize;
+    let build = |with_dummy: bool| -> Model {
+        let mut m = Model::new(6);
+        for k in 0..=n {
+            m.add_node(k as u32 + 1, [k as f64 * L / n as f64, 0.0, 0.0])
+                .unwrap();
+        }
+        for k in 0..n {
+            m.add_element(Box::new(
+                Frame3D::new(
+                    k as u32 + 1,
+                    [k as u32 + 1, k as u32 + 2],
+                    E,
+                    0.3,
+                    A,
+                    i,
+                    i,
+                    1.0e-4,
+                )
+                .with_euler_bernoulli(),
+            ))
+            .unwrap();
+        }
+        m.fix(1, &[0, 1, 2, 3]).unwrap();
+        m.fix(n as u32 + 1, &[1, 2]).unwrap();
+        if with_dummy {
+            // 固定在 (5,1,0) 的辅助节点；短杆沿 +Y 从中间节点 6 连过去。
+            m.add_node(12, [5.0, 1.0, 0.0]).unwrap();
+            m.fix(12, &[0, 1, 2, 3, 4, 5]).unwrap();
+            m.add_element(Box::new(
+                Frame3D::new(100, [6, 12], 1.0e6, 0.3, 1.0e-6, 1.0e-10, 1.0e-10, 1.0e-12)
+                    .with_releases(Releases3D::hinge(), Releases3D::fixed())
+                    .with_euler_bernoulli(),
+            ))
+            .unwrap();
+        }
+        m
+    };
+
+    let p_ref = 1.0e5;
+    let mut loads = Loads::new();
+    loads.insert((n as u32 + 1, 0), -p_ref);
+    loads.insert((n as u32 + 1, 1), 1.0);
+
+    let base = solve_buckling(&build(false), &loads, &BucklingOptions::default()).unwrap();
+    let mixed_model = build(true);
+    let states = mixed_model.dof_states().unwrap();
+    assert!(
+        states
+            .iter()
+            .flat_map(|row| row.iter())
+            .any(|state| *state == DofState::Conflict),
+        "测试模型必须真的包含混合释放节点"
+    );
+    let mixed = solve_buckling(&mixed_model, &loads, &BucklingOptions::default()).unwrap();
+    assert!(mixed.converged, "混合释放柱屈曲未收敛");
+    assert!(
+        mixed.factors.first().copied().unwrap_or(0.0) > 0.0,
+        "混合释放柱应有正屈曲因子"
+    );
+    assert_rel(
+        mixed.factors[0],
+        base.factors[0],
+        0.01,
+        "混合释放柱临界荷载",
+    );
 }
 
 // ---------------------------------------------------------------------------

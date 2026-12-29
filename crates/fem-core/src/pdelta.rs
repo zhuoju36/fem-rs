@@ -300,9 +300,10 @@ pub fn solve_p_delta(model: &Model, loads: &Loads, opts: &PDeltaOptions) -> Resu
     model.ensure_no_tension_membrane("P-Δ 二阶分析")?;
     // P5.1：实体单元只交付线性静力 + 模态（P-Δ 需要几何刚度，实体归 P5.2）。
     model.ensure_no_any_solid("P-Δ 二阶分析")?;
-    // 混合释放（Conflict）是线性静力的合法铰接节点，但 P-Δ 的几何刚度没有做
-    // 释放凝聚（`geometric_stiffness` 不知端部释放），混合释放会给出错误的
-    // 二阶刚度分配 —— fail-closed（拆节点或改用线性静力）。
+    // 混合释放（Conflict）是线性静力的合法铰接节点，屈曲路径已通过几何刚度
+    // 释放凝聚支持它；P-Δ 仍沿用旧的自由度分类（只处理 Active/Released），
+    // 尚未验证混合释放的二阶刚度与位移回代，因此继续 fail-closed（拆节点或
+    // 改用线性静力/屈曲）。
     model.reject_mixed_release("P-Δ 二阶分析")?;
     let t0 = Instant::now();
     let max_iter = opts.max_iter.max(1);

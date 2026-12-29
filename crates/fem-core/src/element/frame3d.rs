@@ -59,13 +59,15 @@
 //!   `LinearResult::displacements` 上该分量为 0，**不是**构件端部的真实转角；
 //! * 端部刚域偏移与释放的先后：**先凝聚、后刚臂**（释放作用在构件端面）。
 //!
-//! ## 非线性 / 施工阶段 / 弧长路径
+//! ## 非线性 / P-Δ / 施工阶段 / 弧长路径
 //!
 //! 这些路径**不支持**"同一节点上部分单元释放、部分未释放"的**混合释放**：
 //! 遇到 [`crate::model::DofState::Conflict`] 显式报 `INVALID_MODEL`
 //! （建议拆节点或改用线性静力），不会静默按错误刚度计算。
 //! 全部相邻单元都释放（[`crate::model::DofState::Released`]）的释放在这些
 //! 路径里仍按"剔除自由度"处理（与线性路径同口径）。
+//! 屈曲分析不走这条限制：几何刚度会用与弹性刚度相同的释放变换做
+//! `Tᵀ·K_g·T` 凝聚（见 [`super::condense::condense_matrix`]）。
 //!
 //! **默认行为：Timoshenko（含剪切变形）**。
 //!
@@ -519,7 +521,7 @@
 //! * 线性屈曲的 `K_g` 含预应力轴力，但**不**做几何非线性重分布（要重分布请用
 //!   共旋/非线性路径）。
 
-use super::condense::{condense, released_displacements};
+use super::condense::{condense, condense_matrix, released_displacements};
 use super::local_axes::{block_diag_transform_12, sap_frame_axes};
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
@@ -1275,6 +1277,25 @@ impl Frame3D {
         })
     }
 
+    /// 几何刚度的一致释放凝聚：与弹性刚度用同一释放变换 `T`，返回
+    /// `Tᵀ·K_g·T` 和保留自由度。`K_bb` 奇异时的错误与 [`Self::condense_local`]
+    /// 同口径，带单元号与释放组合。
+    fn condense_geometric_local(&self, k: &[f64], g: &[f64]) -> Result<(Vec<f64>, Vec<usize>)> {
+        self.check_release_mechanism()?;
+        let released = self.released_local_dofs();
+        condense_matrix(k, 12, g, &released).map_err(|e| match e {
+            FemError::Invalid(detail) => FemError::Invalid(format!(
+                "frame3d {}: 端部释放组合 [{}] 使几何刚度凝聚的 K_bb 奇异\
+                 （该组合在单元内部构成机构）：{detail}。请调整释放组合：\
+                 不要两端同时释放同一平动分量或扭转，或把铰接处拆成两个节点、\
+                 改用桁架单元",
+                self.id,
+                self.released_dof_names().join(", ")
+            )),
+            other => other,
+        })
+    }
+
     /// 局部刚度矩阵（12×12，含凝聚结果）。
     pub(super) fn local_stiffness(&self, l: f64) -> Vec<f64> {
         let n = 12;
@@ -1983,6 +2004,7 @@ impl Element for Frame3D {
             [-36.0, 3.0, 36.0, 3.0],
             [-3.0, -1.0, 3.0, 4.0],
         ];
+        let released = self.released_local_dofs();
         let t = self.transform(ctx)?;
         // 构件侧位移：q_member = A·q_node，再旋转到构件局部系
         let u_global = ctx.local_u();
@@ -1994,6 +2016,12 @@ impl Element for Frame3D {
                 s += t[i][j] * u_member[j];
             }
             ul[i] = s;
+        }
+        // 有端部释放时，节点位移不是杆端真实位移：先用同一套静力凝聚回代
+        // 被释放分量的内部值（例如铰接端转角），轴力必须由回代后的杆端位移
+        // 计算。无释放时不走这条分支，保持与旧实现逐位一致。
+        if !released.is_empty() {
+            ul = self.local_end_displacements(ctx)?;
         }
         let p1 = ctx.coords[0];
         let p2 = ctx.coords[1];
@@ -2015,7 +2043,7 @@ impl Element for Frame3D {
         let f = force / (30.0 * l);
         let idx1 = [1usize, 5, 7, 11]; // xz 平面：v, θz
         let idx2 = [2usize, 4, 8, 10]; // xy 平面：w, θy
-        let mut kl = [[0.0f64; 12]; 12];
+        let mut kl = vec![0.0f64; 144];
         for a in 0..4 {
             for b in 0..4 {
                 let pow_a = if a % 2 == 1 { 1 } else { 0 };
@@ -2024,9 +2052,23 @@ impl Element for Frame3D {
                 for _ in 0..(pow_a + pow_b) {
                     lp *= l;
                 }
-                kl[idx1[a]][idx1[b]] = f * K1[a][b] * lp;
-                kl[idx2[a]][idx2[b]] = f * K2[a][b] * lp;
+                kl[idx1[a] * 12 + idx1[b]] = f * K1[a][b] * lp;
+                kl[idx2[a] * 12 + idx2[b]] = f * K2[a][b] * lp;
             }
+        }
+        // 几何刚度也必须按与弹性刚度相同的释放变换凝聚；只清零释放行列会
+        // 漏掉内部释放转角对保留自由度的几何刚度贡献。
+        if !released.is_empty() {
+            let raw_k = self.local_stiffness(l);
+            let (condensed, kept) = self.condense_geometric_local(&raw_k, &kl)?;
+            let m_kept = kept.len();
+            let mut expanded = vec![0.0f64; 144];
+            for (i, &ki) in kept.iter().enumerate() {
+                for (j, &kj) in kept.iter().enumerate() {
+                    expanded[ki * 12 + kj] = condensed[i * m_kept + j];
+                }
+            }
+            kl = expanded;
         }
         let mut kg = vec![0.0f64; 144];
         for a in 0..12 {
@@ -2034,7 +2076,7 @@ impl Element for Frame3D {
                 let mut s = 0.0;
                 for c in 0..12 {
                     for d in 0..12 {
-                        s += t[c][a] * kl[c][d] * t[d][b];
+                        s += t[c][a] * kl[c * 12 + d] * t[d][b];
                     }
                 }
                 kg[a * 12 + b] = s;

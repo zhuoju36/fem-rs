@@ -105,7 +105,7 @@
 //! 仍由温度梯度分支处理。已知局限同 [`crate::element::frame3d::Frame3D`]：
 //! 无锚固滑移、无粘结、无初始曲率/初始弯矩，分段常数初始应变请拆成多个单元。
 
-use super::condense::{condense, released_displacements};
+use super::condense::{condense, condense_matrix, released_displacements};
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
 use crate::linalg::{mat_mul, transpose};
@@ -515,6 +515,12 @@ impl Frame2D {
         k
     }
 
+    /// 几何刚度的一致释放凝聚（与弹性刚度同一 `T`）。
+    fn condense_geometric_local(&self, k: &[f64], g: &[f64]) -> Result<(Vec<f64>, Vec<usize>)> {
+        let released = self.released_local_dofs();
+        condense_matrix(k, 6, g, &released)
+    }
+
     /// 全局变换矩阵 T（6×6，块对角）。
     fn transform(&self, ctx: &ElemCtx) -> Result<[[f64; 6]; 6]> {
         let p1 = ctx.coords[0];
@@ -782,6 +788,7 @@ impl Element for Frame2D {
 
     fn geometric_stiffness(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
         // 标准梁柱几何刚度（P-Δ）：轴力 N 引起横向刚度变化
+        let released = self.released_local_dofs();
         let t = self.transform(ctx)?;
         let u_global = ctx.local_u();
         let mut ul = [0.0f64; 6];
@@ -791,6 +798,12 @@ impl Element for Frame2D {
                 s += t[i][j] * u_global[j];
             }
             ul[i] = s;
+        }
+        // 有端部释放时，节点位移不是杆端真实位移；与弹性刚度同一套静力凝聚
+        // 回代被释放分量后，轴力才与参考状态一致。
+        if !released.is_empty() {
+            let actual = self.end_displacements(ctx)?;
+            ul.copy_from_slice(&actual[..6]);
         }
         let p1 = ctx.coords[0];
         let p2 = ctx.coords[1];
@@ -810,11 +823,25 @@ impl Element for Frame2D {
             [-36.0, -3.0 * l, 36.0, -3.0 * l],
             [3.0 * l, -l2, -3.0 * l, 4.0 * l2],
         ];
-        let mut kl = [[0.0f64; 6]; 6];
+        let mut kl = vec![0.0f64; 36];
         for a in 0..4 {
             for b in 0..4 {
-                kl[idx[a]][idx[b]] = f * pat[a][b];
+                kl[idx[a] * 6 + idx[b]] = f * pat[a][b];
             }
+        }
+        // 几何刚度按与弹性刚度相同的释放变换凝聚（只清零释放行列会漏掉内部
+        // 释放转角对保留自由度的几何刚度贡献）。
+        if !released.is_empty() {
+            let raw_k = self.local_stiffness(l);
+            let (condensed, kept) = self.condense_geometric_local(&raw_k, &kl)?;
+            let m_kept = kept.len();
+            let mut expanded = vec![0.0f64; 36];
+            for (i, &ki) in kept.iter().enumerate() {
+                for (j, &kj) in kept.iter().enumerate() {
+                    expanded[ki * 6 + kj] = condensed[i * m_kept + j];
+                }
+            }
+            kl = expanded;
         }
         let mut kg = vec![0.0f64; 36];
         for a in 0..6 {
@@ -822,7 +849,7 @@ impl Element for Frame2D {
                 let mut s = 0.0;
                 for c in 0..6 {
                     for d in 0..6 {
-                        s += t[c][a] * kl[c][d] * t[d][b];
+                        s += t[c][a] * kl[c * 6 + d] * t[d][b];
                     }
                 }
                 kg[a * 6 + b] = s;

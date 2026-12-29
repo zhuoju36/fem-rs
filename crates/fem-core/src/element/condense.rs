@@ -40,12 +40,12 @@
 //! （或分量）为 0，这样模型装配层无需知道释放的细节；模型层对自由度状态的
 //! 处理见 [`crate::model::DofState`]。
 //!
-//! ## 已知局限（有意如此）
+//! ## 几何刚度
 //!
-//! 凝聚是**线性静力**意义下的消元：它精确消去释放自由度、不引入任何近似，
-//! 但只对"端力为零"这一类线性约束成立。几何刚度（P-Δ/屈曲）没有做释放
-//! 凝聚 —— 因此那些路径遇到"同一节点部分单元释放、部分不释放"的混合释放
-//! 会显式拒绝（见 `frame3d` 模块文档"非线性 / 施工阶段 / 弧长路径"）。
+//! [`condense_matrix`] 用同一个释放变换 `T`（`u_full = T·u_kept`）对另一张
+//! 对称矩阵做 `Tᵀ·M·T` 凝聚。屈曲的几何刚度用它做端部释放凝聚；P-Δ /
+//! 非线性 / 施工阶段 / 弧长路径尚未放开混合释放，遇到
+//! [`crate::model::DofState::Conflict`] 仍显式拒绝（见 `frame3d` 模块文档）。
 
 use crate::error::{FemError, Result};
 use crate::linalg::solve_dense;
@@ -152,6 +152,102 @@ pub fn condense(
     }
 
     Ok((kc, fc, kept))
+}
+
+/// 用静态凝聚的释放变换 `T` 对矩阵 `m` 做一致凝聚：`M_c = Tᵀ·M·T`。
+///
+/// 释放自由度由弹性刚度 `k` 的 `K_bb⁻¹·K_ba` 决定；`m` 只负责被变换的
+/// 广义刚度（例如几何刚度 `K_g`），不参与释放变换本身。这对屈曲的
+/// "释放端力矩恒为零"是必要的：只把释放行列清零会漏掉内部释放转角对保留
+/// 自由度的几何刚度贡献。
+///
+/// * `k` —— `n × n` 行主序**凝聚前**的弹性刚度（决定 `T`）；
+/// * `m` —— `n × n` 行主序待凝聚矩阵（例如 `K_g`）；
+/// * `released` —— 被释放的自由度索引（未排序也可以）。
+///
+/// 返回 `(m_cond, kept)`；`m_cond` 为 `m_kept × m_kept`。释放集为空时原样
+/// 返回 `m`，保证无释放路径逐位不变。
+pub fn condense_matrix(
+    k: &[f64],
+    n: usize,
+    m: &[f64],
+    released: &[usize],
+) -> Result<(Vec<f64>, Vec<usize>)> {
+    if k.len() != n * n || m.len() != n * n {
+        return Err(FemError::Invalid(format!(
+            "condense_matrix: 矩阵维度不符（k: {}, m: {}, n: {n}）",
+            k.len(),
+            m.len()
+        )));
+    }
+    let mut rel: Vec<usize> = released.to_vec();
+    rel.sort_unstable();
+    rel.dedup();
+    if rel.iter().any(|&r| r >= n) {
+        return Err(FemError::Invalid(
+            "condense_matrix: 释放自由度索引越界".into(),
+        ));
+    }
+    let kept: Vec<usize> = (0..n).filter(|i| !rel.contains(i)).collect();
+    let m_kept = kept.len();
+    if rel.is_empty() {
+        return Ok((m.to_vec(), kept));
+    }
+    let r = rel.len();
+
+    // K_bb · X = K_ba，X 为 r × m_kept。X 决定释放自由度：
+    // u_b = −K_bb⁻¹·K_ba·u_a = −X·u_a。
+    let mut kbb = vec![0.0; r * r];
+    for (i, &ri) in rel.iter().enumerate() {
+        for (j, &rj) in rel.iter().enumerate() {
+            kbb[i * r + j] = k[ri * n + rj];
+        }
+    }
+    let mut x = vec![0.0; r * m_kept];
+    for col in 0..m_kept {
+        let mut rhs = vec![0.0; r];
+        for i in 0..r {
+            rhs[i] = k[rel[i] * n + kept[col]];
+        }
+        solve_dense(&kbb, r, &mut rhs).map_err(FemError::Invalid)?;
+        for i in 0..r {
+            x[i * m_kept + col] = rhs[i];
+        }
+    }
+
+    // T (n × m_kept)：保留自由度取单位块，释放自由度取 −X。
+    let mut t = vec![0.0; n * m_kept];
+    for (col, &ki) in kept.iter().enumerate() {
+        t[ki * m_kept + col] = 1.0;
+    }
+    for row in 0..r {
+        for col in 0..m_kept {
+            t[rel[row] * m_kept + col] = -x[row * m_kept + col];
+        }
+    }
+
+    // M_c = Tᵀ·M·T：先算 M·T（n × m_kept），再左乘 Tᵀ。
+    let mut mt = vec![0.0; n * m_kept];
+    for a in 0..n {
+        for col in 0..m_kept {
+            let mut s = 0.0;
+            for c in 0..n {
+                s += m[a * n + c] * t[c * m_kept + col];
+            }
+            mt[a * m_kept + col] = s;
+        }
+    }
+    let mut mc = vec![0.0; m_kept * m_kept];
+    for row in 0..m_kept {
+        for col in 0..m_kept {
+            let mut s = 0.0;
+            for a in 0..n {
+                s += t[a * m_kept + row] * mt[a * m_kept + col];
+            }
+            mc[row * m_kept + col] = s;
+        }
+    }
+    Ok((mc, kept))
 }
 
 /// 由凝聚前的单元方程回代**被释放自由度的内部位移** `u_b`。
@@ -284,6 +380,58 @@ mod tests {
         assert_eq!(kc, k);
         assert_eq!(fc, f);
         assert_eq!(kept, vec![0, 1]);
+    }
+
+    /// 矩阵凝聚用同一释放变换：`M_c = Tᵀ·M·T`，不是简单把释放行列清零。
+    ///
+    /// k = [[3, 1], [1, 2]]，释放 DOF 1：T = [1, −1/2]ᵀ。
+    /// m = [[5, 6], [6, 7]] ⇒ M_c = 5 − 6 + 7/4 = 3/4。
+    #[test]
+    fn condense_matrix_transforms_by_release_operator() {
+        let k = vec![3.0, 1.0, 1.0, 2.0];
+        let m = vec![5.0, 6.0, 6.0, 7.0];
+        let (mc, kept) = condense_matrix(&k, 2, &m, &[1]).unwrap();
+        assert_eq!(kept, vec![0]);
+        assert!((mc[0] - 0.75).abs() < 1e-12, "mc = {mc:?}");
+        // 与用释放位移回代构造的 T 对拍：T = [1, -0.5]ᵀ
+        let t = [1.0, -0.5];
+        let expect =
+            t[0] * m[0] * t[0] + t[0] * m[1] * t[1] + t[1] * m[2] * t[0] + t[1] * m[3] * t[1];
+        assert!((mc[0] - expect).abs() < 1e-12);
+    }
+
+    #[test]
+    fn condense_matrix_no_release_and_invalid_inputs() {
+        let k = vec![1.0, 2.0, 3.0, 4.0];
+        let m = vec![10.0, 20.0, 30.0, 40.0];
+        let (mc, kept) = condense_matrix(&k, 2, &m, &[]).unwrap();
+        assert_eq!(mc, m);
+        assert_eq!(kept, vec![0, 1]);
+        assert!(condense_matrix(&k, 2, &[1.0], &[]).is_err());
+        assert!(condense_matrix(&k, 2, &m, &[2]).is_err());
+    }
+
+    #[test]
+    fn condense_matrix_result_is_symmetric() {
+        let k = vec![
+            12.0, 6.0, -12.0, 6.0, //
+            6.0, 4.0, -6.0, 2.0, //
+            -12.0, -6.0, 12.0, -6.0, //
+            6.0, 2.0, -6.0, 4.0,
+        ];
+        let m = vec![
+            2.0, 0.5, 1.0, 0.0, //
+            0.5, 3.0, 0.25, 1.0, //
+            1.0, 0.25, 4.0, 0.5, //
+            0.0, 1.0, 0.5, 2.0,
+        ];
+        let (mc, kept) = condense_matrix(&k, 4, &m, &[1]).unwrap();
+        assert_eq!(kept, vec![0, 2, 3]);
+        for i in 0..3 {
+            for j in 0..3 {
+                assert!((mc[i * 3 + j] - mc[j * 3 + i]).abs() < 1e-10);
+            }
+        }
     }
 
     /// 凝聚后：被释放自由度上的内力为零（等价于力矩为零）
