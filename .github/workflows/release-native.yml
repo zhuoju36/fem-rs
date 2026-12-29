@@ -77,14 +77,14 @@ jobs:
       - name: Build fem-cli (femrs binary)
         shell: bash
         run: |
-          cargo build -p fem-cli --release --target ${{ matrix.target }}
+          cargo build -p fem-cli --profile release-native --target ${{ matrix.target }}
 
       - name: Smoke test native binary
         if: matrix.smoke
         shell: bash
         run: |
           set -euo pipefail
-          BIN="target/${{ matrix.target }}/release/femrs${{ matrix.bin_ext }}"
+          BIN="target/${{ matrix.target }}/release-native/femrs${{ matrix.bin_ext }}"
           "$BIN" --version
           OUT=$(printf '%s\n' \
             '{"type":"ping","id":"p1"}' \
@@ -113,9 +113,9 @@ jobs:
           ARCHIVE="femrs-native-${{ matrix.asset_label }}.${{ matrix.archive_ext }}"
           mkdir -p "$STAGE" dist
 
-          BIN="target/${{ matrix.target }}/release/femrs${{ matrix.bin_ext }}"
+          BIN="target/${{ matrix.target }}/release-native/femrs${{ matrix.bin_ext }}"
           KERNEL_VERSION="$("$BIN" --version | awk '{print $2}')"
-          cp "target/${{ matrix.target }}/release/femrs${{ matrix.bin_ext }}" "$STAGE/"
+          cp "target/${{ matrix.target }}/release-native/femrs${{ matrix.bin_ext }}" "$STAGE/"
           cp LICENSE "$STAGE/"
           cat > "$STAGE/VERSION.json" <<EOF
           {

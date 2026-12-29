@@ -30,6 +30,12 @@ panic = "abort"
 # 自定义段，导致 wasm-bindgen / wasm-opt 无法识别已启用的特性（如 simd128）。
 # 体积优化交给 wasm-opt（wasm-pack 默认流程）处理。
 
+# 原生 sidecar 发布配置：体积不敏感，开启 -O3 以启用激进循环展开与自动向量化
+# （WASM 仍使用上面的 release / opt-level = "z" 以保持 ~400 KB 体积）
+[profile.release-native]
+inherits = "release"
+opt-level = 3
+
 # 性能基准用（不影响 wasm 产物体积）
 [profile.bench]
 opt-level = 3

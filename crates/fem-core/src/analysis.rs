@@ -2840,15 +2840,13 @@ fn check_mechanism_probe(
 }
 
 /// LDL^T 的节点图最小度排序（`ns % ndf == 0` 时按节点重排，否则自然序）。
-fn ldlt_perm(model: &Model, ns: usize, col_ptr: &[usize], row_idx: &[usize]) -> Vec<usize> {
-    let ndf = model.ndf;
-    if ns % ndf == 0 {
-        let adj = fem_linalg::ordering::node_graph(ns, ndf, col_ptr, row_idx);
-        let node_order = fem_linalg::ordering::min_degree_order(ns / ndf, &adj);
-        fem_linalg::ordering::node_order_to_dof(&node_order, ndf)
-    } else {
-        (0..ns).collect()
-    }
+fn ldlt_perm(
+    model: &Model,
+    dof_to_global: &[usize],
+    col_ptr: &[usize],
+    row_idx: &[usize],
+) -> Vec<usize> {
+    fem_linalg::ordering::order_dofs_by_node(dof_to_global, model.ndf, col_ptr, row_idx)
 }
 
 /// 按 `Assembly` 的系统自由度映射构造约束后线性方程组右端项（含非零指定位移耦合修正）。
@@ -2953,9 +2951,9 @@ fn solve_with_ldlt(model: &Model, assembly: &Assembly) -> Result<LinearResult> {
 
     let rhs = build_constrained_rhs(assembly, |gi| assembly.rhs_load(gi));
 
-    // 排序：节点图最小度
+    // 排序：按节点归组最小度（含部分释放/混合单元时不再退化为自然序）
     let t2 = Instant::now();
-    let perm = ldlt_perm(model, ns, &col_ptr, &row_idx);
+    let perm = ldlt_perm(model, &assembly.sys_to_dof, &col_ptr, &row_idx);
     let symbolic_ms = t2.elapsed().as_secs_f64() * 1e3;
 
     // 分解 + 求解
@@ -3696,7 +3694,7 @@ fn factorize_assembly(
     let nnz_a = values.len();
     let (factors, factor_nnz, fill_ratio) = match solver {
         FactorSolver::Ldlt => {
-            let perm = ldlt_perm(model, ns, &col_ptr, &row_idx);
+            let perm = ldlt_perm(model, &assembly.sys_to_dof, &col_ptr, &row_idx);
             let factors =
                 fem_linalg::ldlt::Ldlt::factorize(ns, &col_ptr, &row_idx, &values, Some(&perm))
                     .map_err(|e| {
@@ -4049,15 +4047,10 @@ pub fn assemble_for_modal_with_reference(
     }
     let (col_ptr, row_idx, values) = kff.to_csc();
 
-    // 排序（节点图最小度；非节点结构则退化为自然序）
+    // 排序：按自由自由度所属原节点做最小度排序（部分支座导致 nf % ndf != 0
+    // 时也不再退化为自然序，避免模态/屈曲/P-Δ 的填充暴涨）
     let ndf = model.ndf;
-    let perm = if nf % ndf == 0 {
-        let adj = fem_linalg::ordering::node_graph(nf, ndf, &col_ptr, &row_idx);
-        let node_order = fem_linalg::ordering::min_degree_order(nf / ndf, &adj);
-        fem_linalg::ordering::node_order_to_dof(&node_order, ndf)
-    } else {
-        (0..nf).collect()
-    };
+    let perm = fem_linalg::ordering::order_dofs_by_node(&free_global, ndf, &col_ptr, &row_idx);
 
     let mass_free: Vec<f64> = free_global.iter().map(|&gi| mass[gi]).collect();
     Ok(crate::modal::ModalAssembly {
