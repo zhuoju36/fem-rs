@@ -352,15 +352,14 @@ fn shell4_corot_hash() -> u64 {
 // 冻结哈希（基线 3ef019d）
 // ======================================================================
 
-/// SAP2000 `(u, v, w)` 重定标（ADR-0021 Phase 1）与节点级自由度排序修复后测得的 FNV-1a 哈希。
-/// 注：`inclined_plate4_modal` 原先按 `i / 6` 误把两个 `plate4` 节点拼成同一顶点，
-/// 修复为按 `free_global[i] / ndf` 归组后消去序改变，末位 ULP 随之更新。
+/// 确定性分桶稳定排序装配（`CooAssembler::into_csc` 按单元插入序稳定累加同位置重复项）
+/// 与节点级自由度排序后测得的 FNV-1a 哈希。
 const BASELINE: [(&str, u64); 7] = [
-    ("shell3", 0xee36_c471_cb9a_4ed2),
-    ("plate4", 0x31b6_6c0b_be02_37f8),
-    ("membrane4", 0x2de5_cdf5_e7e2_0fe5),
-    ("inclined_plate4_static", 0x2b28_e16a_1b01_8e19),
-    ("inclined_plate4_modal", 0xa807_f75f_91f0_9639),
+    ("shell3", 0x2e0e_122f_7659_90cd),
+    ("plate4", 0xed60_16c6_2730_7976),
+    ("membrane4", 0xfb33_935d_9eb7_b1be),
+    ("inclined_plate4_static", 0xc271_8ee6_866f_82d3),
+    ("inclined_plate4_modal", 0xc79a_2a68_0573_be2d),
     ("shell3_element", 0x12a3_78f6_b25d_770e),
     ("shell4_corotational", 0xcc17_c167_9547_2874),
 ];
@@ -383,9 +382,11 @@ fn legacy_models_bitwise_unchanged() {
     let actual = actual_hashes();
     for ((name, got), (_, want)) in actual.iter().zip(BASELINE.iter()) {
         println!("{name}: {got:016x}（基线 {want:016x}）");
+    }
+    for ((name, got), (_, want)) in actual.iter().zip(BASELINE.iter()) {
         assert_eq!(
             got, want,
-            "模型 {name} 的位模式哈希与 SAP2000 基准不同：实际 {got:016x}，期望 {want:016x}"
+            "模型 {name} 的位模式哈希与基准不同：实际 {got:016x}，期望 {want:016x}"
         );
     }
 }

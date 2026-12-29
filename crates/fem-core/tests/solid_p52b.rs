@@ -789,7 +789,8 @@ fn legacy_plate4_bits() -> u64 {
 /// 基线 `2bcfd0f` 上测得的位模式哈希（独立检出、`cargo test` 同一 debug 构建）。
 const BASELINE_HEX8: u64 = 0xf6de_7945_a1fc_e69a;
 const BASELINE_HEX8_TL: u64 = 0x0bf4_731f_b022_322b;
-const BASELINE_SHELL4: u64 = 0x92b3_cdba_425e_8627;
+// 分桶稳定排序装配（CooAssembler::into_csc）后同位置重复项按单元插入序稳定累加
+const BASELINE_SHELL4: u64 = 0x6b39_1832_c962_20e8;
 const BASELINE_PLATE4: u64 = 0x61f4_cde0_2923_38a5;
 
 #[test]

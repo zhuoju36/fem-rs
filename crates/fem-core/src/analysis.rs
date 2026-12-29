@@ -2030,7 +2030,9 @@ fn assemble_with_reference(
 
     // ---- 2. 装配全局刚度、等效节点荷载、自重与集中质量
     let t0 = Instant::now();
-    let mut asm = CooAssembler::new(ns);
+    // 预估下三角 COO 项数：2 节点单元下三角约 2*ndf*(2*ndf+1)/2；预分配减少重分配次数
+    let est_per_elem = (ndf * (2 * ndf + 1)).max(4);
+    let mut asm = CooAssembler::with_capacity(ns, model.elements.len().saturating_mul(est_per_elem));
     let mut mass = vec![0.0f64; n];
 
     for element in &model.elements {
@@ -2565,21 +2567,48 @@ fn expand_symmetric(asm: &CooAssembler) -> CooAssembler {
     out
 }
 
-/// 约束后的刚度矩阵（COO，**完整对称**）：剔除含约束自由度的耦合，固定自由度换成单位行。
-///
-/// [`solve_with_ldlt`]、[`assemble_and_factor`] 与直接法共用这段**逐位相同**的
-/// 约束施加逻辑；近奇异/机构探测（[`check_mechanism_probe`]）也读这个矩阵。
+/// 约束后的刚度矩阵（COO，**完整对称**）：直接由下三角 `assembly.asm` 一次扫描
+/// 对称展开并剔除含约束自由度的耦合，固定自由度换成单位行（免去 `expand_symmetric`
+/// 的整表中间拷贝）。
 fn constrained_coo(assembly: &Assembly) -> CooAssembler {
     let ns = assembly.ns;
-    let full = expand_symmetric(&assembly.asm);
-    let mut constrained = CooAssembler::new(ns);
-    for &(i, j, v) in full.entries.iter() {
+    let mut constrained = CooAssembler::with_capacity(ns, assembly.asm.entries.len() * 2);
+    for &(i, j, v) in assembly.asm.entries.iter() {
         let gi = assembly.sys_to_dof[i];
         let gj = assembly.sys_to_dof[j];
         if assembly.fixed[gi] || assembly.fixed[gj] {
             continue;
         }
         constrained.add(i, j, v);
+        if i != j {
+            constrained.add(j, i, v);
+        }
+    }
+    for (si, &gi) in assembly.sys_to_dof.iter().enumerate() {
+        if assembly.fixed[gi] {
+            constrained.add(si, si, 1.0);
+        }
+    }
+    constrained
+}
+
+/// 约束后的刚度矩阵（COO，**仅下三角** `i >= j`）：专供对称 `LDLᵀ` 路径使用。
+///
+/// 相比 [`constrained_coo`] 省去对称展开，项数、排序量与 CSC 内存均直接减半。
+fn constrained_lower_coo(assembly: &Assembly) -> CooAssembler {
+    let ns = assembly.ns;
+    let mut constrained = CooAssembler::with_capacity(ns, assembly.asm.entries.len());
+    for &(i, j, v) in assembly.asm.entries.iter() {
+        let gi = assembly.sys_to_dof[i];
+        let gj = assembly.sys_to_dof[j];
+        if assembly.fixed[gi] || assembly.fixed[gj] {
+            continue;
+        }
+        if i >= j {
+            constrained.add(i, j, v);
+        } else {
+            constrained.add(j, i, v);
+        }
     }
     for (si, &gi) in assembly.sys_to_dof.iter().enumerate() {
         if assembly.fixed[gi] {
@@ -2730,7 +2759,10 @@ fn mechanism_from_factor_failure(model: &Model, assembly: &Assembly, detail: &st
 fn check_mechanism_probe(
     model: &Model,
     assembly: &Assembly,
-    constrained: &CooAssembler,
+    col_ptr: &[usize],
+    row_idx: &[usize],
+    values: &[f64],
+    lower_only: bool,
     solve: &mut dyn FnMut(&mut [f64]) -> std::result::Result<(), fem_linalg::LinError>,
 ) -> Result<()> {
     if !assembly.has_element_release {
@@ -2743,9 +2775,11 @@ fn check_mechanism_probe(
 
     // ---- 1. 对角（用于缩放）与缩放后的行和上界（λ_max 的 Gershgorin 上界）
     let mut diag = vec![0.0f64; ns];
-    for &(i, j, v) in constrained.entries.iter() {
-        if i == j {
-            diag[i] += v;
+    for c in 0..ns {
+        for p in col_ptr[c]..col_ptr[c + 1] {
+            if row_idx[p] == c {
+                diag[c] += values[p];
+            }
         }
     }
     for (si, &d) in diag.iter().enumerate() {
@@ -2764,9 +2798,18 @@ fn check_mechanism_probe(
             ));
         }
     }
+    let inv_sqrt_diag: Vec<f64> = diag.iter().map(|&d| 1.0 / d.sqrt()).collect();
     let mut row_scaled = vec![0.0f64; ns];
-    for &(i, j, v) in constrained.entries.iter() {
-        row_scaled[i] += v.abs() / (diag[i].sqrt() * diag[j].sqrt());
+    for c in 0..ns {
+        let sc = inv_sqrt_diag[c];
+        for p in col_ptr[c]..col_ptr[c + 1] {
+            let r = row_idx[p];
+            let contrib = values[p].abs() * inv_sqrt_diag[r] * sc;
+            row_scaled[r] += contrib;
+            if lower_only && r != c {
+                row_scaled[c] += contrib;
+            }
+        }
     }
     let rho_max = row_scaled.iter().copied().fold(0.0f64, f64::max).max(1.0);
 
@@ -2943,10 +2986,9 @@ fn solve_with_ldlt(model: &Model, assembly: &Assembly) -> Result<LinearResult> {
     let assembly_ms = assembly.assembly_ms;
     let t_total = Instant::now();
 
-    // 约束：剔除含约束自由度的耦合，固定自由度用单位行
+    // 约束：直接从下三角过滤约束（免对称展开与整表克隆，项数与 CSC 内存直接减半）
     let t1 = Instant::now();
-    let constrained = constrained_coo(assembly);
-    let (col_ptr, row_idx, values) = constrained.to_csc();
+    let (col_ptr, row_idx, values) = constrained_lower_coo(assembly).into_csc();
     let csc_ms = t1.elapsed().as_secs_f64() * 1e3;
 
     let rhs = build_constrained_rhs(assembly, |gi| assembly.rhs_load(gi));
@@ -2963,13 +3005,23 @@ fn solve_with_ldlt(model: &Model, assembly: &Assembly) -> Result<LinearResult> {
         mechanism_from_factor_failure(model, assembly, &format!("稀疏 LDLᵀ 分解失败：{e}"))
     })?;
     let numeric_ms = t3.elapsed().as_secs_f64() * 1e3;
-    // 近奇异 / 零能机构探测（与直接法同一口径；LDLᵀ 也漏检舍入后的伪主元）。
-    check_mechanism_probe(model, assembly, &constrained, &mut |b| factors.solve(b))?;
+    // 近奇异 / 零能机构探测（直接复用已去重的下三角 CSC，无需保留 COO 缓冲）。
+    check_mechanism_probe(
+        model,
+        assembly,
+        &col_ptr,
+        &row_idx,
+        &values,
+        true,
+        &mut |b| factors.solve(b),
+    )?;
     let t4 = Instant::now();
     let mut sol = rhs;
     factors.solve(&mut sol)?;
     let solve_ms = t4.elapsed().as_secs_f64() * 1e3;
 
+    // 与旧口径一致：按完整对称非零数 `nnz_full` 计填充率（每条严格下三角项计 2，对角计 1）
+    let nnz_full = values.len().saturating_mul(2).saturating_sub(ns).max(1);
     let solution = expand_system_solution(assembly, &sol);
     finalize_linear_result(
         model,
@@ -2985,7 +3037,7 @@ fn solve_with_ldlt(model: &Model, assembly: &Assembly) -> Result<LinearResult> {
             solve_ms,
             total_ms: t_total.elapsed().as_secs_f64() * 1e3,
             nnz: factors.nnz_l() + ns,
-            fill_ratio: (factors.nnz_l() + ns) as f64 / (values.len().max(1)) as f64,
+            fill_ratio: (factors.nnz_l() + ns) as f64 / nnz_full as f64,
             iterations: 0,
             relative_residual: 0.0,
         },
@@ -3689,9 +3741,17 @@ fn factorize_assembly(
     case_mode: bool,
 ) -> Result<FactoredSystem> {
     let ns = assembly.ns;
-    let constrained = constrained_coo(&assembly);
-    let (col_ptr, row_idx, values) = constrained.to_csc();
-    let nnz_a = values.len();
+    let lower_only = solver == FactorSolver::Ldlt;
+    let (col_ptr, row_idx, values) = if lower_only {
+        constrained_lower_coo(&assembly).into_csc()
+    } else {
+        constrained_coo(&assembly).into_csc()
+    };
+    let nnz_a = if lower_only {
+        values.len().saturating_mul(2).saturating_sub(ns).max(1)
+    } else {
+        values.len()
+    };
     let (factors, factor_nnz, fill_ratio) = match solver {
         FactorSolver::Ldlt => {
             let perm = ldlt_perm(model, &assembly.sys_to_dof, &col_ptr, &row_idx);
@@ -3720,7 +3780,15 @@ fn factorize_assembly(
         }
     };
     // 与逐工况直接法/LDLT 同一口径：分解成功不代表没有零能模式（舍入伪主元）。
-    check_mechanism_probe(model, &assembly, &constrained, &mut |b| factors.solve(b))?;
+    check_mechanism_probe(
+        model,
+        &assembly,
+        &col_ptr,
+        &row_idx,
+        &values,
+        lower_only,
+        &mut |b| factors.solve(b),
+    )?;
     let n = assembly.n;
     let dof_in_system = assembly.dof_in_system.clone();
     let explicit_fixed = explicit_fixed_snapshot(model);
@@ -4034,7 +4102,7 @@ pub fn assemble_for_modal_with_reference(
     }
 
     // 自由自由度刚度矩阵（对称完整）
-    let mut kff = CooAssembler::new(nf);
+    let mut kff = CooAssembler::with_capacity(nf, coo.entries.len() * 2);
     for &(i, j, v) in coo.entries.iter() {
         let (ri, rj) = (sys_of_free[i], sys_of_free[j]);
         if ri == usize::MAX || rj == usize::MAX {
@@ -4045,7 +4113,7 @@ pub fn assemble_for_modal_with_reference(
             kff.add(rj, ri, v);
         }
     }
-    let (col_ptr, row_idx, values) = kff.to_csc();
+    let (col_ptr, row_idx, values) = kff.into_csc();
 
     // 排序：按自由自由度所属原节点做最小度排序（部分支座导致 nf % ndf != 0
     // 时也不再退化为自然序，避免模态/屈曲/P-Δ 的填充暴涨）
@@ -4114,8 +4182,7 @@ fn solve_with_assembly(
         }
         SolverKind::Direct => {
             // 施加约束：剔除含约束自由度的行/列，约束自由度改为单位行
-            let constrained = constrained_coo(assembly);
-            let (col_ptr, row_idx, values) = constrained.to_csc();
+            let (col_ptr, row_idx, values) = constrained_coo(assembly).into_csc();
             csc_total = t1.elapsed().as_secs_f64() * 1e3;
             nnz = values.len();
 
@@ -4133,7 +4200,15 @@ fn solve_with_assembly(
 
             // 近奇异 / 零能机构探测：稀疏 LU 对"精确奇异但舍入后主元非零"的
             // 矩阵会静默成功（内部铰三铰共线实测 1e12+ 位移），必须在回代前拦下。
-            check_mechanism_probe(model, assembly, &constrained, &mut |b| solver.solve(b))?;
+            check_mechanism_probe(
+                model,
+                assembly,
+                &col_ptr,
+                &row_idx,
+                &values,
+                false,
+                &mut |b| solver.solve(b),
+            )?;
 
             let t4 = Instant::now();
             solver.solve(&mut rhs)?;
