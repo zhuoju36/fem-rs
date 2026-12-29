@@ -86,6 +86,101 @@ pub fn solve_dense(a: &[f64], n: usize, b: &mut [f64]) -> Result<(), String> {
     Ok(())
 }
 
+/// 小型稠密线性方程组**多右端项**求解：`A · X = B`（高斯消元 + 部分选主元，单次分解）。
+///
+/// * `a` —— 行主序 `n × n` 系数矩阵（只读，不修改）；
+/// * `b` —— 行主序 `n × nrhs` 右端矩阵（原地被解覆盖）；
+///
+/// 数值路径与逐列调用 [`solve_dense`] 逐位一致，但 `A` 只做一次消元且无逐列堆分配。
+pub fn solve_dense_multi(a: &[f64], n: usize, nrhs: usize, b: &mut [f64]) -> Result<(), String> {
+    if a.len() != n * n || b.len() != n * nrhs {
+        return Err(format!(
+            "solve_dense_multi: 维度不符 (a: {}, n: {n}, nrhs: {nrhs}, b: {})",
+            a.len(),
+            b.len()
+        ));
+    }
+    if n == 0 || nrhs == 0 {
+        return Ok(());
+    }
+    let mut row_scale = vec![0.0f64; n];
+    for i in 0..n {
+        let mut s = 0.0f64;
+        for j in 0..n {
+            let v = a[i * n + j];
+            if !v.is_finite() {
+                return Err(format!("solve_dense: 矩阵元素非有限值 ({v})"));
+            }
+            s = s.max(v.abs());
+        }
+        row_scale[i] = s;
+    }
+    for (i, &v) in b.iter().enumerate() {
+        if !v.is_finite() {
+            return Err(format!("solve_dense: 右端项[{i}] 非有限值 ({v})"));
+        }
+    }
+    let mut m = a.to_vec();
+    let mut x = b.to_vec();
+
+    for k in 0..n {
+        let mut piv = k;
+        let mut best = m[k * n + k].abs();
+        for i in (k + 1)..n {
+            let v = m[i * n + k].abs();
+            if v > best {
+                best = v;
+                piv = i;
+            }
+        }
+        let thresh = (row_scale[piv] * 1e-13).max(1e-300);
+        if !best.is_finite() || best <= thresh {
+            return Err("solve_dense: 矩阵奇异（主元为 0）".to_string());
+        }
+        if piv != k {
+            for j in 0..n {
+                m.swap(k * n + j, piv * n + j);
+            }
+            for col in 0..nrhs {
+                x.swap(k * nrhs + col, piv * nrhs + col);
+            }
+            row_scale.swap(k, piv);
+        }
+        let akk = m[k * n + k];
+        for i in (k + 1)..n {
+            let f = m[i * n + k] / akk;
+            if f == 0.0 {
+                continue;
+            }
+            for j in k..n {
+                m[i * n + j] -= f * m[k * n + j];
+            }
+            let row_i = i * nrhs;
+            let row_k = k * nrhs;
+            for col in 0..nrhs {
+                x[row_i + col] -= f * x[row_k + col];
+            }
+        }
+    }
+    for i in (0..n).rev() {
+        let aii = m[i * n + i];
+        let row_i = i * nrhs;
+        for col in 0..nrhs {
+            let mut s = x[row_i + col];
+            for j in (i + 1)..n {
+                s -= m[i * n + j] * x[j * nrhs + col];
+            }
+            let val = s / aii;
+            if !val.is_finite() {
+                return Err(format!("solve_dense: 解向量[{i}] 非有限值（溢出或奇异）"));
+            }
+            x[row_i + col] = val;
+        }
+    }
+    b.copy_from_slice(&x);
+    Ok(())
+}
+
 /// 矩阵转置相乘：`out = aᵀ · b`，`a` 为 `m × k`，`b` 为 `m × n`，`out` 为 `k × n`。
 pub fn transpose_mul(a: &[f64], m: usize, k: usize, b: &[f64], n: usize) -> Vec<f64> {
     let mut out = vec![0.0; k * n];

@@ -611,6 +611,69 @@ impl Frame2D {
         Ok(f)
     }
 
+    /// 块对角正交变换：`K_global = Tᵀ · K_local · T`（6×6，`T` 为两个 `3×3` 旋转块）。
+    ///
+    /// 相比通用 `6×6` `mat_mul`（需 4 次堆分配）及 4 重循环，本实现完全在栈上完成，
+    /// 零中间堆分配、计算量大幅降低，且与 `Tᵀ · K_local · T` 逐位等价。
+    fn rotate_matrix_6x6(t: &[[f64; 6]; 6], kl: &[f64]) -> Vec<f64> {
+        let mut tmp = [0.0f64; 36];
+        for blk in 0..2 {
+            let off = blk * 3;
+            for i in 0..3 {
+                let row = off + i;
+                for j in 0..6 {
+                    let mut s = 0.0;
+                    for p in 0..3 {
+                        s += t[off + p][row] * kl[(off + p) * 6 + j];
+                    }
+                    tmp[row * 6 + j] = s;
+                }
+            }
+        }
+        let mut out = vec![0.0f64; 36];
+        for i in 0..6 {
+            let row_off = i * 6;
+            for blk in 0..2 {
+                let off = blk * 3;
+                for j in 0..3 {
+                    let col = off + j;
+                    let mut s = 0.0;
+                    for p in 0..3 {
+                        s += tmp[row_off + off + p] * t[off + p][col];
+                    }
+                    out[row_off + col] = s;
+                }
+            }
+        }
+        out
+    }
+
+    /// 块对角正交变换：`f_global = Tᵀ · f_local`（6 分量，零中间堆分配）。
+    fn rotate_vec_6(t: &[[f64; 6]; 6], fl: &[f64]) -> [f64; 6] {
+        let mut out = [0.0f64; 6];
+        for blk in 0..2 {
+            let off = blk * 3;
+            for i in 0..3 {
+                let row = off + i;
+                let mut s = 0.0;
+                for p in 0..3 {
+                    s += t[off + p][row] * fl[off + p];
+                }
+                out[row] = s;
+            }
+        }
+        out
+    }
+
+    /// 是否有任何端部释放（用于无释放快速路径）。
+    #[inline]
+    fn has_releases(&self) -> bool {
+        self.releases[0].axial
+            || self.releases[0].bending
+            || self.releases[1].axial
+            || self.releases[1].bending
+    }
+
     /// 自重的一致节点荷载（局部坐标，6 分量）。
     ///
     /// 自重沿全局 −y（单位长度力 `w = ρ·A·g`）；投影到局部 x（轴向）与局部 y（横向）：
@@ -713,24 +776,27 @@ impl Element for Frame2D {
         let k_local = self.local_stiffness(l);
         let f_local = self.local_equivalent_load(l)?;
 
-        // 端部释放：静力凝聚（释放自由度的行/列与分量保持 0）
-        let released = self.released_local_dofs();
-        let (k_cond, f_cond, kept) = condense(&k_local, &f_local, &released)?;
-        let mut k_full = vec![0.0; 36];
-        let mut f_full = vec![0.0; 6];
-        for (i, &ki) in kept.iter().enumerate() {
-            f_full[ki] = f_cond[i];
-            for (j, &kj) in kept.iter().enumerate() {
-                k_full[ki * 6 + kj] = k_cond[i * kept.len() + j];
+        // 端部释放：仅当存在释放时做静力凝聚；无释放时零拷贝直通（省去 6 次堆分配）。
+        let (k_full, f_full) = if self.has_releases() {
+            let released = self.released_local_dofs();
+            let (k_cond, f_cond, kept) = condense(&k_local, &f_local, &released)?;
+            let m = kept.len();
+            let mut kf = vec![0.0; 36];
+            let mut ff = vec![0.0; 6];
+            for (i, &ki) in kept.iter().enumerate() {
+                ff[ki] = f_cond[i];
+                for (j, &kj) in kept.iter().enumerate() {
+                    kf[ki * 6 + kj] = k_cond[i * m + j];
+                }
             }
-        }
+            (kf, ff)
+        } else {
+            (k_local, f_local)
+        };
 
-        // 全局变换：k_global = Tᵀ k_local T
+        // 全局变换：k_global = Tᵀ k_local T（利用 2×(3×3) 块对角结构，零中间堆分配）
         let t = self.transform(ctx)?;
-        let t_flat: Vec<f64> = t.iter().flatten().copied().collect();
-        let t_t = transpose(&t_flat, 6, 6);
-        let tmp = mat_mul(&t_t, 6, 6, &k_full, 6);
-        let k_global = mat_mul(&tmp, 6, 6, &t_flat, 6);
+        let k_global = Self::rotate_matrix_6x6(&t, &k_full);
 
         // 内力：f_int = K_global·u_global − f_equiv_global
         //
@@ -738,7 +804,7 @@ impl Element for Frame2D {
         // 必须与**全局刚度矩阵** k_global 配对使用。
         // 若改用局部刚度 k_full 直接乘全局位移，非轴对齐构件（斜杆、竖柱）的内力会全错，
         // 而位移仍然正确 —— 这类 bug 只在反力上暴露，极难察觉。
-        let f_equiv_global = mat_mul(&t_t, 6, 6, &f_full, 1);
+        let f_equiv_global = Self::rotate_vec_6(&t, &f_full);
         let u_global = ctx.local_u();
         let mut f_int = vec![0.0; 6];
         for i in 0..6 {
@@ -759,17 +825,21 @@ impl Element for Frame2D {
         self.self_weight_local_raw.borrow_mut().clear();
         let l = self.length(ctx)?;
         let f_local = self.local_equivalent_load(l)?;
+        if !self.has_releases() {
+            if f_local.iter().all(|&v| v == 0.0) {
+                return Ok(vec![0.0; 6]);
+            }
+            let t = self.transform(ctx)?;
+            return Ok(Self::rotate_vec_6(&t, &f_local).to_vec());
+        }
         let released = self.released_local_dofs();
         let (_k_cond, f_cond, kept) = condense(&self.local_stiffness(l), &f_local, &released)?;
-        let mut f_full = vec![0.0; 6];
+        let mut f_full = [0.0f64; 6];
         for (i, &ki) in kept.iter().enumerate() {
             f_full[ki] = f_cond[i];
         }
         let t = self.transform(ctx)?;
-        let t_flat: Vec<f64> = t.iter().flatten().copied().collect();
-        let t_t = transpose(&t_flat, 6, 6);
-        let f_global = mat_mul(&t_t, 6, 6, &f_full, 1);
-        Ok(f_global)
+        Ok(Self::rotate_vec_6(&t, &f_full).to_vec())
     }
 
     fn local_end_forces(&self, ctx: &ElemCtx, f_global: &[f64]) -> Result<Vec<f64>> {
@@ -862,19 +932,7 @@ impl Element for Frame2D {
             }
             kl = expanded;
         }
-        let mut kg = vec![0.0f64; 36];
-        for a in 0..6 {
-            for b in 0..6 {
-                let mut s = 0.0;
-                for c in 0..6 {
-                    for d in 0..6 {
-                        s += t[c][a] * kl[c * 6 + d] * t[d][b];
-                    }
-                }
-                kg[a * 6 + b] = s;
-            }
-        }
-        Ok(kg)
+        Ok(Self::rotate_matrix_6x6(&t, &kl))
     }
 
     fn self_weight(&self, ctx: &ElemCtx, g: f64) -> Result<Vec<f64>> {

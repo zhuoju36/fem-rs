@@ -48,7 +48,7 @@
 //! [`crate::model::DofState::Conflict`] 仍显式拒绝（见 `frame3d` 模块文档）。
 
 use crate::error::{FemError, Result};
-use crate::linalg::solve_dense;
+use crate::linalg::{solve_dense, solve_dense_multi};
 
 /// 静力凝聚。
 ///
@@ -108,35 +108,25 @@ pub fn condense(
         }
     }
 
-    // 求解 K_bb · X = [f_b | K_ba]，X 为 r × (r + m)
-    let mut rhs = vec![0.0; r * (r + m)];
+    // 求解 K_bb · X = [f_b | K_ba]，X 为 r × (1 + m)（单次消元，无冗余零列与逐列堆分配）
+    let nrhs = 1 + m;
+    let mut x = vec![0.0; r * nrhs];
     for i in 0..r {
-        rhs[i * (r + m)] = fb[i];
+        x[i * nrhs] = fb[i];
         for j in 0..m {
-            // K_ba[j][i] = k[kept[j] * n + rel[i]]
-            rhs[i * (r + m) + r + j] = k[kept[j] * n + rel[i]];
+            // K_ba[i][j] = k[kept[j] * n + rel[i]]（对称）
+            x[i * nrhs + 1 + j] = k[kept[j] * n + rel[i]];
         }
     }
-    // 逐列求解（每次一个右端项）
-    let mut x = vec![0.0; r * (r + m)];
-    for col in 0..(r + m) {
-        let mut b_col = vec![0.0; r];
-        for i in 0..r {
-            b_col[i] = rhs[i * (r + m) + col];
-        }
-        solve_dense(&kbb, r, &mut b_col).map_err(FemError::Invalid)?;
-        for i in 0..r {
-            x[i * (r + m) + col] = b_col[i];
-        }
-    }
+    solve_dense_multi(&kbb, r, nrhs, &mut x).map_err(FemError::Invalid)?;
 
-    // K_c = K_aa - K_ab · X[:, r..]
+    // K_c = K_aa - K_ab · X[:, 1..]
     let mut kc = vec![0.0; m * m];
     for i in 0..m {
         for j in 0..m {
             let mut s = kaa[i * m + j];
             for t in 0..r {
-                s -= kab[i * r + t] * x[t * (r + m) + r + j];
+                s -= kab[i * r + t] * x[t * nrhs + 1 + j];
             }
             kc[i * m + j] = s;
         }
@@ -146,7 +136,7 @@ pub fn condense(
     for i in 0..m {
         let mut s = fa[i];
         for t in 0..r {
-            s -= kab[i * r + t] * x[t * (r + m)];
+            s -= kab[i * r + t] * x[t * nrhs];
         }
         fc[i] = s;
     }
@@ -204,16 +194,12 @@ pub fn condense_matrix(
         }
     }
     let mut x = vec![0.0; r * m_kept];
-    for col in 0..m_kept {
-        let mut rhs = vec![0.0; r];
-        for i in 0..r {
-            rhs[i] = k[rel[i] * n + kept[col]];
-        }
-        solve_dense(&kbb, r, &mut rhs).map_err(FemError::Invalid)?;
-        for i in 0..r {
-            x[i * m_kept + col] = rhs[i];
+    for i in 0..r {
+        for col in 0..m_kept {
+            x[i * m_kept + col] = k[rel[i] * n + kept[col]];
         }
     }
+    solve_dense_multi(&kbb, r, m_kept, &mut x).map_err(FemError::Invalid)?;
 
     // T (n × m_kept)：保留自由度取单位块，释放自由度取 −X。
     let mut t = vec![0.0; n * m_kept];

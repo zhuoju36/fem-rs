@@ -1634,7 +1634,79 @@ impl Frame3D {
         Ok(Self::local_consistent_load((qx, qx), (qy, qy), (qz, qz), l).to_vec())
     }
 
-    /// 两端刚臂偏移是否全零（⇒ 走改造前的代码路径，逐位一致）。
+    /// 块对角正交变换：`K_global = Tᵀ · K_local · T`（12×12，`T` 为四个 `3×3` 旋转块）。
+    ///
+    /// 相比通用 `12×12` `mat_mul`（3,456 次乘加 + 4 次堆分配）及 `O(12⁴)` 4 重循环
+    /// （20,736 次迭代），本实现仅需 864 次乘加且零中间堆分配，与 `Tᵀ · K_local · T` 逐位等价。
+    fn rotate_matrix_12x12(t: &[[f64; 12]; 12], kl: &[f64]) -> Vec<f64> {
+        let mut tmp = [0.0f64; 144];
+        for blk in 0..4 {
+            let off = blk * 3;
+            for i in 0..3 {
+                let row = off + i;
+                for j in 0..12 {
+                    let mut s = 0.0;
+                    for p in 0..3 {
+                        s += t[off + p][row] * kl[(off + p) * 12 + j];
+                    }
+                    tmp[row * 12 + j] = s;
+                }
+            }
+        }
+        let mut out = vec![0.0f64; 144];
+        for i in 0..12 {
+            let row_off = i * 12;
+            for blk in 0..4 {
+                let off = blk * 3;
+                for j in 0..3 {
+                    let col = off + j;
+                    let mut s = 0.0;
+                    for p in 0..3 {
+                        s += tmp[row_off + off + p] * t[off + p][col];
+                    }
+                    out[row_off + col] = s;
+                }
+            }
+        }
+        out
+    }
+
+    /// 块对角正交变换：`f_global = Tᵀ · f_local`（12 分量，零中间堆分配）。
+    fn rotate_vec_12(t: &[[f64; 12]; 12], fl: &[f64]) -> [f64; 12] {
+        let mut out = [0.0f64; 12];
+        for blk in 0..4 {
+            let off = blk * 3;
+            for i in 0..3 {
+                let row = off + i;
+                let mut s = 0.0;
+                for p in 0..3 {
+                    s += t[off + p][row] * fl[off + p];
+                }
+                out[row] = s;
+            }
+        }
+        out
+    }
+
+    /// 是否有任何端部释放（用于无释放快速路径）。
+    #[inline]
+    fn has_releases(&self) -> bool {
+        let [a, b] = self.releases;
+        a.axial
+            || a.shear_y
+            || a.shear_z
+            || a.torsion
+            || a.bend_y
+            || a.bend_z
+            || b.axial
+            || b.shear_y
+            || b.shear_z
+            || b.torsion
+            || b.bend_y
+            || b.bend_z
+    }
+
+    /// 端部刚域偏移是否全零（⇒ 走改造前的代码路径，逐位一致）。
     fn arm_is_identity(&self) -> bool {
         self.offset_i == [0.0; 3] && self.offset_j == [0.0; 3]
     }
@@ -1892,23 +1964,25 @@ impl Element for Frame3D {
         let k_local = self.local_stiffness(l);
         let f_local = self.local_equivalent_load(l)?;
 
-        // 凝聚前先做机构检查；K_bb 奇异时给出带单元号与释放组合的可操作错误
-        let (k_cond, f_cond, kept) = self.condense_local(&k_local, &f_local)?;
-        let m = kept.len();
-        let mut k_full = vec![0.0; 144];
-        let mut f_full = vec![0.0; 12];
-        for (i, &ki) in kept.iter().enumerate() {
-            f_full[ki] = f_cond[i];
-            for (j, &kj) in kept.iter().enumerate() {
-                k_full[ki * 12 + kj] = k_cond[i * m + j];
+        // 凝聚前先做机构检查；无释放时零拷贝直通（省去 6 次堆分配）。
+        let (k_full, f_full) = if self.has_releases() {
+            let (k_cond, f_cond, kept) = self.condense_local(&k_local, &f_local)?;
+            let m = kept.len();
+            let mut kf = vec![0.0; 144];
+            let mut ff = vec![0.0; 12];
+            for (i, &ki) in kept.iter().enumerate() {
+                ff[ki] = f_cond[i];
+                for (j, &kj) in kept.iter().enumerate() {
+                    kf[ki * 12 + kj] = k_cond[i * m + j];
+                }
             }
-        }
+            (kf, ff)
+        } else {
+            (k_local, f_local)
+        };
 
         let t = self.transform(ctx)?;
-        let t_flat: Vec<f64> = t.iter().flatten().copied().collect();
-        let t_t = transpose(&t_flat, 12, 12);
-        let tmp = mat_mul(&t_t, 12, 12, &k_full, 12);
-        let k_member_global = mat_mul(&tmp, 12, 12, &t_flat, 12);
+        let k_member_global = Self::rotate_matrix_12x12(&t, &k_full);
         // 刚臂：K_node = Aᵀ·K_member·A（零偏移时原样返回 ⇒ 逐位一致）
         let k_global = self.to_member(&k_member_global);
 
@@ -1918,7 +1992,7 @@ impl Element for Frame3D {
         // 必须与**全局刚度矩阵** k_global 配对使用；
         // 若改用局部刚度 k_full 直接乘全局位移，非轴对齐构件的内力会全错，
         // 而位移仍然正确 —— 这类 bug 只在反力上暴露，极难察觉。
-        let f_equiv_member = mat_mul(&t_t, 12, 12, &f_full, 1);
+        let f_equiv_member = Self::rotate_vec_12(&t, &f_full);
         let f_equiv_global = self.equivalent_load_to_node(&f_equiv_member);
         let u_global = ctx.local_u();
         let mut f_int = vec![0.0; 12];
@@ -1941,16 +2015,22 @@ impl Element for Frame3D {
         self.check_iyz()?;
         let l = self.length(ctx)?;
         let f_local = self.local_equivalent_load(l)?;
+        if !self.has_releases() {
+            if f_local.iter().all(|&v| v == 0.0) {
+                return Ok(vec![0.0; 12]);
+            }
+            let t = self.transform(ctx)?;
+            let f_member = Self::rotate_vec_12(&t, &f_local);
+            return Ok(self.equivalent_load_to_node(&f_member));
+        }
         // 与 tangent 同一套机构检查与奇异诊断
         let (_kc, fc, kept) = self.condense_local(&self.local_stiffness(l), &f_local)?;
-        let mut f_full = vec![0.0; 12];
+        let mut f_full = [0.0f64; 12];
         for (i, &ki) in kept.iter().enumerate() {
             f_full[ki] = fc[i];
         }
         let t = self.transform(ctx)?;
-        let t_flat: Vec<f64> = t.iter().flatten().copied().collect();
-        let t_t = transpose(&t_flat, 12, 12);
-        let f_member = mat_mul(&t_t, 12, 12, &f_full, 1);
+        let f_member = Self::rotate_vec_12(&t, &f_full);
         // 释放作用在**构件端面** ⇒ 凝聚先于刚臂；这里再经 Aᵀ 搬到节点
         Ok(self.equivalent_load_to_node(&f_member))
     }
@@ -2083,18 +2163,7 @@ impl Element for Frame3D {
             }
             kl = expanded;
         }
-        let mut kg = vec![0.0f64; 144];
-        for a in 0..12 {
-            for b in 0..12 {
-                let mut s = 0.0;
-                for c in 0..12 {
-                    for d in 0..12 {
-                        s += t[c][a] * kl[c * 12 + d] * t[d][b];
-                    }
-                }
-                kg[a * 12 + b] = s;
-            }
-        }
+        let kg = Self::rotate_matrix_12x12(&t, &kl);
         // 刚臂：K_node = Aᵀ·K_member·A（零偏移原样返回 ⇒ 逐位一致）
         Ok(self.to_member(&kg))
     }
