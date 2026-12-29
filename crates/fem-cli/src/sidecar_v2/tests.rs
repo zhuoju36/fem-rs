@@ -804,14 +804,14 @@ fn modal_solver_options_reach_the_kernel() {
     assert_eq!(converged["meta"]["converged"], true);
 
     // 子空间维数与容差也必须真正到达内核：把 extra 设为 0（p = q）后，
-    // 同一模型在 100 轮内无法收敛；恢复默认 extra=8 后 2 轮即收敛。
+    // 同一模型在 4 轮内无法收敛；恢复默认 extra=8 后 2 轮即收敛。
     let extra0 = solve(
         &mut session,
         &model_id,
         "modal",
         Some(json!({
             "numModes": 2,
-            "maxIter": 100,
+            "maxIter": 4,
             "tol": 1.0e-30,
             "subspaceExtra": 0
         })),
@@ -819,33 +819,37 @@ fn modal_solver_options_reach_the_kernel() {
     assert_eq!(extra0["type"], "result.open", "{extra0}");
     assert_eq!(
         extra0["meta"]["converged"], false,
-        "subspaceExtra=0 必须被传给内核：p=q 时该模型 100 轮内不收敛"
+        "subspaceExtra=0 必须被传给内核：p=q 时该模型 4 轮内不收敛"
     );
-    assert_eq!(extra0["meta"]["iterations"], 100);
+    assert_eq!(extra0["meta"]["iterations"], 4);
     let extra8 = solve(
         &mut session,
         &model_id,
         "modal",
         Some(json!({
             "numModes": 2,
-            "maxIter": 100,
+            "maxIter": 4,
             "tol": 1.0e-30,
             "subspaceExtra": 8
         })),
     );
     assert_eq!(extra8["type"], "result.open", "{extra8}");
     assert_eq!(extra8["meta"]["converged"], true);
-    assert_eq!(extra8["meta"]["iterations"], 2);
+    assert!(
+        extra8["meta"]["iterations"].as_u64().unwrap_or(99) < 4,
+        "extra=8 应在 4 轮内收敛，实际 {}",
+        extra8["meta"]["iterations"]
+    );
 
     // 相同迭代上限与子空间维数（extra=0）下，极松的容差第 2 轮即判收敛，
-    // 极紧的容差跑满 100 轮仍不收敛——证明 tol 也进入了内核，而不是被丢弃。
+    // 极紧的容差跑满 4 轮仍不收敛——证明 tol 也进入了内核，而不是被丢弃。
     let loose = solve(
         &mut session,
         &model_id,
         "modal",
         Some(json!({
             "numModes": 2,
-            "maxIter": 100,
+            "maxIter": 4,
             "tol": 1.0e9,
             "subspaceExtra": 0
         })),

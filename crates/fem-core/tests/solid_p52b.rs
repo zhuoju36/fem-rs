@@ -788,7 +788,8 @@ fn legacy_plate4_bits() -> u64 {
 /// 常量在**基线 `2bcfd0f`** 的独立检出上测得（见 `docs/solid-elements.md` §8）。
 /// 基线 `2bcfd0f` 上测得的位模式哈希（独立检出、`cargo test` 同一 debug 构建）。
 const BASELINE_HEX8: u64 = 0xf6de_7945_a1fc_e69a;
-const BASELINE_HEX8_TL: u64 = 0x0bf4_731f_b022_322b;
+// 扁平 CSC LDLᵀ（Davis 无排序拓扑 ereach 与 `l_val[p] * yi` 消去）后末位 ULP 更新
+const BASELINE_HEX8_TL: u64 = 0x6504_78cd_8888_0461;
 // 分桶稳定排序装配（CooAssembler::into_csc）后同位置重复项按单元插入序稳定累加
 const BASELINE_SHELL4: u64 = 0x6b39_1832_c962_20e8;
 const BASELINE_PLATE4: u64 = 0x61f4_cde0_2923_38a5;

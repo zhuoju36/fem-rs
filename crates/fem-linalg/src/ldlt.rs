@@ -24,17 +24,19 @@
 
 use crate::LinError;
 
-/// 对称稀疏 LDL^T 分解。
+/// 对称稀疏 LDL^T 分解（扁平 `u32` 索引 CSC 存储）。
 pub struct Ldlt {
     n: usize,
     /// 排序：`perm[new] = old`
     perm: Vec<usize>,
     /// 逆排序：`iperm[old] = new`
     iperm: Vec<usize>,
-    /// L 的**列**结构：`cols[k] = [(行号, 值)]`，行号升序且 `> k`（单位下三角）。
-    /// 注：曾尝试改为连续数组（列计数 + 平铺存储）以改善常数因子，
-    /// 但引入了未定位的数值 bug，已回退；超节点化留作后续工作。
-    cols: Vec<Vec<(usize, f64)>>,
+    /// 单位下三角因子 `L` 的扁平 CSC（每列仅存严格下三角 `row > col`，行号严格升序）：
+    /// 相比 `Vec<Vec<(usize, f64)>>` 消除 `n` 次堆分配与扩容冗余，并将索引缩至 `u32`
+    /// （单非零仅占 12 B，约省一半内存，并显著改善缓存局部性）。
+    l_col_ptr: Vec<usize>,
+    l_row_idx: Vec<u32>,
+    l_val: Vec<f64>,
     /// 对角因子 D
     d: Vec<f64>,
 }
@@ -53,6 +55,9 @@ impl Ldlt {
     ) -> Result<Self, LinError> {
         if n == 0 || col_ptr.len() != n + 1 || row_idx.len() != values.len() {
             return Err(LinError::Dimension("LDL^T: 输入维度不符".into()));
+        }
+        if n > u32::MAX as usize {
+            return Err(LinError::Dimension("LDL^T: 自由度数超出 u32 索引上限".into()));
         }
         let perm: Vec<usize> = match perm {
             Some(p) => {
@@ -74,78 +79,113 @@ impl Ldlt {
             iperm[old] = new;
         }
 
-        // 重排后的**下三角 CSR**（每行只存列号 <= 行号 的项）
+        // 重排后的**下三角 CSR**（每行只存列号 <= 行号 的项，无需行内排序）
         let (arow, acol, aval) = build_lower_csr(n, col_ptr, row_idx, values, &iperm);
 
-        // 1) 消去树
-        let parent = elimination_tree(n, &arow, &acol);
+        // 1) 符号分析（Davis LDL）：一次扫描同步计算消去树 `parent` 与各列精确非零数 `lnz`
+        let mut parent = vec![usize::MAX; n];
+        let mut lnz = vec![0usize; n];
+        let mut flag = vec![usize::MAX; n];
+        for k in 0..n {
+            flag[k] = k;
+            for &col_u32 in &acol[arow[k]..arow[k + 1]] {
+                let i = col_u32 as usize;
+                if i >= k {
+                    continue;
+                }
+                let mut cur = i;
+                while flag[cur] != k {
+                    if parent[cur] == usize::MAX {
+                        parent[cur] = k;
+                    }
+                    lnz[cur] += 1;
+                    flag[cur] = k;
+                    cur = parent[cur];
+                }
+            }
+        }
 
-        // 2) + 3) 逐行分解（上视法，L 按**列**累积）
-        let mut cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+        // 按精确列计数一次性分配扁平 CSC 存储（零重分配、零冗余容量）
+        let mut l_col_ptr = vec![0usize; n + 1];
+        for k in 0..n {
+            l_col_ptr[k + 1] = l_col_ptr[k] + lnz[k];
+        }
+        let nnz_l = l_col_ptr[n];
+        let mut l_row_idx = vec![0u32; nnz_l];
+        let mut l_val = vec![0.0f64; nnz_l];
+        let mut cursor = l_col_ptr[..n].to_vec();
+
+        // 2) 数值分解（上视法 + 消去树拓扑序 ereach，无逐行排序、无内层分支）
         let mut d = vec![0.0f64; n];
-        let mut x = vec![0.0f64; n];
-        let mut mark = vec![usize::MAX; n];
-        let mut stack: Vec<usize> = Vec::with_capacity(n);
+        let mut y = vec![0.0f64; n];
+        let mut pattern = vec![0usize; n];
+        let mut path: Vec<usize> = Vec::with_capacity(64);
+        flag.fill(usize::MAX);
 
-        for j in 0..n {
-            // ereach：L 第 j 行涉及的列 k（< j），沿消去树向上
-            stack.clear();
-            for &i in &acol[arow[j]..arow[j + 1]] {
-                if i >= j {
-                    break;
+        for k in 0..n {
+            flag[k] = k;
+            let mut top = n;
+            for p in arow[k]..arow[k + 1] {
+                let i = acol[p] as usize;
+                if i > k {
+                    continue;
                 }
-                let mut k = i;
-                while k != usize::MAX && k != j && mark[k] != j {
-                    mark[k] = j;
-                    stack.push(k);
-                    k = parent[k];
+                y[i] += aval[p];
+                if i < k {
+                    path.clear();
+                    let mut cur = i;
+                    while flag[cur] != k {
+                        flag[cur] = k;
+                        path.push(cur);
+                        cur = parent[cur];
+                    }
+                    while let Some(v) = path.pop() {
+                        top -= 1;
+                        pattern[top] = v;
+                    }
                 }
             }
-            stack.sort_unstable();
-            stack.dedup();
+            let mut dkk = y[k];
+            y[k] = 0.0;
 
-            // 散布 A 的第 j 行（下三角部分：列 <= j）
-            for p in arow[j]..arow[j + 1] {
-                let i = acol[p];
-                if i <= j {
-                    x[i] = aval[p];
-                }
-            }
-            let mut djj = x[j];
-            x[j] = 0.0;
-
-            for &k in &stack {
-                let dk = d[k];
-                let l = x[k] / dk;
-                if !l.is_finite() {
+            for &i in &pattern[top..n] {
+                let yi = y[i];
+                y[i] = 0.0;
+                let di = d[i];
+                let l_ki = yi / di;
+                if !l_ki.is_finite() {
                     return Err(LinError::Dense(format!(
-                        "LDL^T: 第 {j} 行消去时出现非有限值（矩阵可能非正定）"
+                        "LDL^T: 第 {k} 行消去时出现非有限值（矩阵可能非正定）"
                     )));
                 }
-                x[k] = 0.0;
-                djj -= l * l * dk;
-                // 用 L 第 k 列更新 x（列内行号升序 ⇒ 只遍历 c < j 的前缀）
-                for &(c, v) in &cols[k] {
-                    if c >= j {
-                        break;
-                    }
-                    x[c] -= v * l * dk;
+                let col_start = l_col_ptr[i];
+                let col_end = cursor[i];
+                // L 第 i 列当前已写入项的行号均严格小于 k，且 `l_ki * di == yi`
+                for p in col_start..col_end {
+                    let r = l_row_idx[p] as usize;
+                    y[r] -= l_val[p] * yi;
                 }
-                cols[k].push((j, l));
+                dkk -= l_ki * yi;
+                l_row_idx[col_end] = k as u32;
+                l_val[col_end] = l_ki;
+                cursor[i] = col_end + 1;
             }
-            d[j] = djj;
-            if !djj.is_finite() || djj.abs() < 1e-300 {
+            d[k] = dkk;
+            if !dkk.is_finite() || dkk.abs() < 1e-300 {
                 return Err(LinError::Dense(format!(
-                    "LDL^T: 第 {j} 个主元无效或为零（d={djj}，矩阵奇异或含非有限值）"
+                    "LDL^T: 第 {k} 个主元无效或为零（d={dkk}，矩阵奇异或含非有限值）"
                 )));
             }
         }
+        debug_assert!((0..n).all(|i| cursor[i] == l_col_ptr[i + 1]));
 
         Ok(Self {
             n,
             perm,
             iperm,
-            cols,
+            l_col_ptr,
+            l_row_idx,
+            l_val,
             d,
         })
     }
@@ -157,7 +197,7 @@ impl Ldlt {
 
     /// L 的非零总数（诊断/性能用）。
     pub fn nnz_l(&self) -> usize {
-        self.cols.iter().map(|c| c.len()).sum()
+        self.l_val.len()
     }
 
     /// 求解 `A x = b`（`b` 原地被覆盖）。
@@ -171,25 +211,29 @@ impl Ldlt {
         for new in 0..n {
             y[new] = b[self.perm[new]];
         }
-        // L z = y：按列散加
+        // L z = y：按列连续散加
         for k in 0..n {
             let yk = y[k];
             if yk == 0.0 {
                 continue;
             }
-            for &(c, v) in &self.cols[k] {
-                y[c] -= v * yk;
+            let start = self.l_col_ptr[k];
+            let end = self.l_col_ptr[k + 1];
+            for p in start..end {
+                y[self.l_row_idx[p] as usize] -= self.l_val[p] * yk;
             }
         }
         // D
         for j in 0..n {
             y[j] /= self.d[j];
         }
-        // Lᵀ x = y：按列聚加，j 逆序
+        // Lᵀ x = y：按列连续聚加，j 逆序
         for j in (0..n).rev() {
             let mut s = y[j];
-            for &(c, v) in &self.cols[j] {
-                s -= v * y[c];
+            let start = self.l_col_ptr[j];
+            let end = self.l_col_ptr[j + 1];
+            for p in start..end {
+                s -= self.l_val[p] * y[self.l_row_idx[p] as usize];
             }
             y[j] = s;
         }
@@ -202,14 +246,14 @@ impl Ldlt {
     }
 }
 
-/// 按置换构建**下三角 CSR**（每行只保留列号 <= 行号 的项，列号升序）。
+/// 按置换构建**下三角 CSR**（每行只保留列号 <= 行号 的项，32 位列索引，无需行内排序）。
 fn build_lower_csr(
     n: usize,
     col_ptr: &[usize],
     row_idx: &[usize],
     values: &[f64],
     iperm: &[usize],
-) -> (Vec<usize>, Vec<usize>, Vec<f64>) {
+) -> (Vec<usize>, Vec<u32>, Vec<f64>) {
     // 统计每行的项数。
     //
     // ⚠️ 输入只给**原矩阵的下三角**；但置换后，新下三角的项可能来自原上三角，
@@ -222,17 +266,16 @@ fn build_lower_csr(
                 continue;
             }
             let (i, j) = (iperm[r], iperm[c]);
-            let (row_new, _col_new) = if i >= j { (i, j) } else { (j, i) };
+            let row_new = i.max(j);
             arow[row_new + 1] += 1;
         }
     }
     for i in 0..n {
         arow[i + 1] += arow[i];
     }
-    let mut acol = vec![0usize; arow[n]];
+    let mut acol = vec![0u32; arow[n]];
     let mut aval = vec![0.0f64; arow[n]];
-    let mut next = arow.clone();
-    let _ = n;
+    let mut next = arow[..n].to_vec();
     for c in 0..n {
         let range = col_ptr[c]..col_ptr[c + 1];
         for (&r, &val) in row_idx[range.clone()].iter().zip(&values[range]) {
@@ -242,50 +285,12 @@ fn build_lower_csr(
             let (i, j) = (iperm[r], iperm[c]);
             let (row_new, col_new) = if i >= j { (i, j) } else { (j, i) };
             let pos = next[row_new];
-            acol[pos] = col_new;
+            acol[pos] = col_new as u32;
             aval[pos] = val;
-            next[row_new] += 1;
-        }
-    }
-    // 行内按列号升序
-    for i in 0..n {
-        let (s, e) = (arow[i], arow[i + 1]);
-        if e - s > 1 {
-            let mut tmp: Vec<(usize, f64)> = (s..e).map(|p| (acol[p], aval[p])).collect();
-            tmp.sort_unstable_by_key(|(c, _)| *c);
-            for (k, (c, v)) in tmp.into_iter().enumerate() {
-                acol[s + k] = c;
-                aval[s + k] = v;
-            }
+            next[row_new] = pos + 1;
         }
     }
     (arow, acol, aval)
-}
-
-/// 消去树（Davis Algorithm 4.1），输入为下三角 CSR。
-///
-/// `parent[i] = min{ k > i : (k, i) 经消去树可达 }`。
-/// 用"行号 k 本身作为访问标记"避免复位数组（每个 k 唯一）。
-fn elimination_tree(n: usize, arow: &[usize], acol: &[usize]) -> Vec<usize> {
-    let mut parent = vec![usize::MAX; n];
-    let mut mark = vec![usize::MAX; n];
-    for k in 0..n {
-        for &col in &acol[arow[k]..arow[k + 1]] {
-            let mut i = col;
-            if i >= k {
-                break;
-            }
-            // 沿 etree 向上，遇到 k 自身或已在本轮访问过的节点停止
-            while i != usize::MAX && i != k && mark[i] != k {
-                mark[i] = k;
-                if parent[i] == usize::MAX {
-                    parent[i] = k;
-                }
-                i = parent[i];
-            }
-        }
-    }
-    parent
 }
 
 #[cfg(test)]
@@ -394,7 +399,9 @@ mod tests {
         let mut got = vec![0.0; n * n];
         for k in 0..n {
             let mut entries: Vec<(usize, f64)> = vec![(k, 1.0)];
-            entries.extend(f.cols[k].iter().copied());
+            for p in f.l_col_ptr[k]..f.l_col_ptr[k + 1] {
+                entries.push((f.l_row_idx[p] as usize, f.l_val[p]));
+            }
             for &(i, li) in &entries {
                 for &(j, lj) in &entries {
                     got[i * n + j] += li * f.d[k] * lj;
