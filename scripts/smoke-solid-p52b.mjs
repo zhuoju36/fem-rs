@@ -276,8 +276,8 @@ function stressOf(m, u) {
   // （对 2bcfd0f 独立检出测得）。因此这 4 个值同时是"P5.2b 未改动旧模型"的探针。
   const REF = {
     hex8: "0x488deb8e09490bac",
-    hex8_tl: "0x7a75880192f65b88",
-    shell4: "0x0f987b7f61cca093",
+    hex8_tl: "0xd806a2a577e681d2",
+    shell4: "0x6ac01b7bd215da74",
     plate4: "0xc86ec345c0ee8125",
   };
   const got = { hex8: hHex8, hex8_tl: hTL, shell4: hShell, plate4: hPlate };

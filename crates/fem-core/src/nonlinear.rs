@@ -553,12 +553,8 @@ impl CachedLdlt {
             && self.col_ptr.as_slice() == col_ptr
             && self.row_idx.as_slice() == row_idx;
         if !reuse {
-            let sym = fem_linalg::ldlt::LdltSymbolic::analyze(
-                nf,
-                col_ptr,
-                row_idx,
-                Some(&self.perm),
-            )?;
+            let sym =
+                fem_linalg::ldlt::LdltSymbolic::analyze(nf, col_ptr, row_idx, Some(&self.perm))?;
             self.col_ptr.clear();
             self.col_ptr.extend_from_slice(col_ptr);
             self.row_idx.clear();

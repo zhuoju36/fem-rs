@@ -123,13 +123,7 @@ fn clear_w(mark: isize, lemax: isize, w: &mut [isize], n: usize) -> isize {
 }
 
 #[inline]
-fn bucket_insert(
-    i: usize,
-    deg: usize,
-    head: &mut [isize],
-    next: &mut [isize],
-    last: &mut [isize],
-) {
+fn bucket_insert(i: usize, deg: usize, head: &mut [isize], next: &mut [isize], last: &mut [isize]) {
     let h = head[deg];
     next[i] = h;
     last[i] = EMPTY;
@@ -140,13 +134,7 @@ fn bucket_insert(
 }
 
 #[inline]
-fn bucket_remove(
-    i: usize,
-    deg: usize,
-    head: &mut [isize],
-    next: &mut [isize],
-    last: &mut [isize],
-) {
+fn bucket_remove(i: usize, deg: usize, head: &mut [isize], next: &mut [isize], last: &mut [isize]) {
     let prev = last[i];
     let nxt = next[i];
     if prev == EMPTY {

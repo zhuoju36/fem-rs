@@ -1184,7 +1184,11 @@ pub fn solve_arc_length(
     // ---------- 起点 path[0]（λ = 0，u = 0） ----------
     let initial_np = {
         let sys = cx.assemble(&u0, 0.0, true)?;
-        let np = cx.solver.borrow_mut().negative_pivots(sys.k, nf).unwrap_or(0);
+        let np = cx
+            .solver
+            .borrow_mut()
+            .negative_pivots(sys.k, nf)
+            .unwrap_or(0);
         let fint_all = sys.fint_all.expect("want_forces");
         let spring_forces_v =
             crate::analysis::spring_forces_rotated(model, &rotation.rot, rotation.has_any, &u0);

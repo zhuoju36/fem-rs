@@ -242,7 +242,11 @@ impl Ldlt {
     }
 
     /// 求解 `A x = b`（`b` 原地被覆盖），复用调用方提供的 `scratch` 缓冲区以避免重复堆分配。
-    pub fn solve_with_scratch(&self, b: &mut [f64], scratch: &mut Vec<f64>) -> Result<(), LinError> {
+    pub fn solve_with_scratch(
+        &self,
+        b: &mut [f64],
+        scratch: &mut Vec<f64>,
+    ) -> Result<(), LinError> {
         let n = self.n;
         if b.len() != n {
             return Err(LinError::Dimension("LDL^T: 右端项长度不符".into()));
@@ -1084,7 +1088,11 @@ mod tests {
             let mut b2 = rhs.clone();
             ldlt2.solve_with_scratch(&mut b2, &mut scratch).unwrap();
             for i in 0..n {
-                assert_eq!(b2[i].to_bits(), b[i].to_bits(), "符号复用解与一次性分解应逐位一致");
+                assert_eq!(
+                    b2[i].to_bits(),
+                    b[i].to_bits(),
+                    "符号复用解与一次性分解应逐位一致"
+                );
             }
         }
     }

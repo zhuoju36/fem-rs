@@ -599,16 +599,8 @@ fn mixed_release_compressed_column_matches_fixed_pinned_euler_2d_and_3d() {
         m.fix(stub_node, &[1, 2, 3, 4, 5]).unwrap();
 
         let states = m.dof_states().unwrap();
-        assert_eq!(
-            states[n][4],
-            DofState::Conflict,
-            "3D 柱顶 θy 应为 Conflict"
-        );
-        assert_eq!(
-            states[n][5],
-            DofState::Conflict,
-            "3D 柱顶 θz 应为 Conflict"
-        );
+        assert_eq!(states[n][4], DofState::Conflict, "3D 柱顶 θy 应为 Conflict");
+        assert_eq!(states[n][5], DofState::Conflict, "3D 柱顶 θz 应为 Conflict");
 
         let mut loads = Loads::new();
         loads.insert((top, 0), -p_ref);

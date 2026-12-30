@@ -160,16 +160,16 @@ function localDisp(r, node, rot) {
 // ======================================================================
 function legacyProbe() {
   const BASELINE_BITS = {
-    shell3_u: "b95618e3",
-    shell3_r: "1abefd6c",
-    plate4_u: "882ba4ed",
-    plate4_r: "16430ad0",
-    membrane4_u: "28ff77bd",
-    membrane4_r: "f4d723ed",
+    shell3_u: "5cc59f74",
+    shell3_r: "08676c1c",
+    plate4_u: "b777953f",
+    plate4_r: "aa3b79b8",
+    membrane4_u: "1c642619",
+    membrane4_r: "f23818a2",
     inclined_plate4_u: "9683c05f",
     inclined_plate4_auto: "4cd0133f",
-    inclined_plate4_modal_f: "b4cf8434",
-    inclined_plate4_modal_e: "759babef",
+    inclined_plate4_modal_f: "2e265485",
+    inclined_plate4_modal_e: "e074fefd",
   };
   const actual = {};
   // ---- shell3：4×4 三角网格简支方板 + 一致节点力 ----

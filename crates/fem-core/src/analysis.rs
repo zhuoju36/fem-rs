@@ -2032,7 +2032,8 @@ fn assemble_with_reference(
     let t0 = Instant::now();
     // 预估下三角 COO 项数：2 节点单元下三角约 2*ndf*(2*ndf+1)/2；预分配减少重分配次数
     let est_per_elem = (ndf * (2 * ndf + 1)).max(4);
-    let mut asm = CooAssembler::with_capacity(ns, model.elements.len().saturating_mul(est_per_elem));
+    let mut asm =
+        CooAssembler::with_capacity(ns, model.elements.len().saturating_mul(est_per_elem));
     let mut mass = vec![0.0f64; n];
 
     for element in &model.elements {
