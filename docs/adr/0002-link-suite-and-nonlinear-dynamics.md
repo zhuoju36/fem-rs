@@ -19,6 +19,21 @@ v10 结构文档需要 Link 的线性扩展（耦合矩阵、质量、局部轴�
 （`ModalAssembly::damping = None`），结果逐位不变。`link.rs` 中与实现矛盾的
 "全局轴"旧注释已更正（零长 `beta=0` 仍为全局轴，零长 `beta≠0` 绕全局 X）。
 
+**0.4.0 旧模型数值兼容路径**：0.3.9/0.3.10 的装配（旧 `to_csc` → 分桶稳定排序）、
+LDLᵀ（上视法 → 扁平/超节点）与排序（贪心最小度 → 商图 AMD）性能重构改变了旧
+模型末位浮点；bio 的冻结基准来自 v0.3.8。为恢复旧模型逐位一致，凡模型**不含**
+0.4.0 新增 Link 单元（`LinkEx` / `NonlinearLink`）时：
+
+* 线性静力直接法/批量复用使用 v0.3.8 的整表排序 `CooAssembler::to_csc_legacy`
+  （`constrained_coo` 的旧顺序）；
+* 线性 LDLᵀ、模态、屈曲使用 `fem-linalg` 的 `legacy_ldlt`（v0.3.8 上视法）与
+  `legacy_ordering`（v0.3.8 节点图最小度）；
+* 屈曲使用 v0.3.8 子空间迭代（保留 0.3.9 的秩亏保护；满秩时该保护不触发）。
+
+含 `LinkEx` / `NonlinearLink` 的新模型仍走当前优化实现。fem-rs 自身的位模式
+基准（`plate_membrane_tri_legacy_bits` / `solid_p52b`）随之恢复为 v0.3.8 实测值，
+并非放宽期望或掩盖变化。
+
 ### 2. `Element` trait 扩展（全部带默认实现）
 
 `elastic_stiffness`、`damping`、`has_damping`、`set_velocity`、

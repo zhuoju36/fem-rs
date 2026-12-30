@@ -15,6 +15,7 @@ pub mod buckling;
 pub mod element;
 pub mod error;
 pub mod influence;
+mod legacy_buckling;
 pub mod linalg;
 pub mod material;
 pub mod modal;

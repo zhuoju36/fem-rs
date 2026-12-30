@@ -544,6 +544,10 @@ impl Element for LinkEx {
         Some("link-ex")
     }
 
+    fn is_link_suite_element(&self) -> bool {
+        true
+    }
+
     fn link_local_deformation(&self, ctx: &ElemCtx) -> Result<Option<Vec<f64>>> {
         let u = ctx.local_u();
         if u.len() < 12 {

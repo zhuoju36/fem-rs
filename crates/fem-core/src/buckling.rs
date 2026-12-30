@@ -98,6 +98,14 @@ pub fn solve_buckling_with_displacements(
     reference_displacements: &[f64],
     opts: &BucklingOptions,
 ) -> Result<BucklingResult> {
+    // 旧模型（无 0.4.0 Link 套件单元）走 v0.3.8 逐位兼容实现。
+    if model.uses_legacy_numerics() {
+        return crate::legacy_buckling::solve_buckling_with_displacements_legacy(
+            model,
+            reference_displacements,
+            opts,
+        );
+    }
     // P4.1：纯板/纯膜明确不在屈曲范围（见 solve_buckling）。
     model.ensure_no_plate_or_membrane("线性特征值屈曲")?;
     // P5.1：实体单元只交付线性静力 + 模态（几何刚度/屈曲归 P5.2）。

@@ -790,8 +790,8 @@ fn legacy_plate4_bits() -> u64 {
 const BASELINE_HEX8: u64 = 0xf6de_7945_a1fc_e69a;
 // 左视超节点 LDLᵀ + 商图 AMD 降填充置换后末位 ULP 更新
 const BASELINE_HEX8_TL: u64 = 0x0d07_68f1_d250_dc04;
-// 分桶稳定排序装配（CooAssembler::into_csc）后同位置重复项按单元插入序稳定累加
-const BASELINE_SHELL4: u64 = 0x6b39_1832_c962_20e8;
+// v0.3.8 旧模型逐位兼容路径（旧排序 CSC + v0.3.8 LDLT）恢复后的实测哈希
+const BASELINE_SHELL4: u64 = 0x92b3_cdba_425e_8627;
 const BASELINE_PLATE4: u64 = 0x61f4_cde0_2923_38a5;
 
 #[test]

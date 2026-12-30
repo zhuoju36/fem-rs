@@ -352,14 +352,17 @@ fn shell4_corot_hash() -> u64 {
 // 冻结哈希（基线 3ef019d）
 // ======================================================================
 
-/// 确定性分桶稳定排序装配（`CooAssembler::into_csc` 按单元插入序稳定累加同位置重复项）
-/// 与节点级自由度排序后测得的 FNV-1a 哈希。
+/// v0.3.8 基准（旧模型兼容路径恢复后）测得的 FNV-1a 哈希。
+///
+/// 0.3.9/0.3.10 的性能重构曾把旧模型末位结果改成新值并更新过本表；为满足
+/// 旧模型逐位不变（bio 冻结基准来自 v0.3.8），0.4.0 起旧模型使用 v0.3.8
+/// 数值兼容路径，因此这里恢复为 v0.3.8 实测哈希（不是放宽容差）。
 const BASELINE: [(&str, u64); 7] = [
-    ("shell3", 0x2e0e_122f_7659_90cd),
-    ("plate4", 0xed60_16c6_2730_7976),
-    ("membrane4", 0xfb33_935d_9eb7_b1be),
-    ("inclined_plate4_static", 0xc271_8ee6_866f_82d3),
-    ("inclined_plate4_modal", 0x30ce_e2fd_adcc_ae3e),
+    ("shell3", 0xee36_c471_cb9a_4ed2),
+    ("plate4", 0x31b6_6c0b_be02_37f8),
+    ("membrane4", 0x2de5_cdf5_e7e2_0fe5),
+    ("inclined_plate4_static", 0x2b28_e16a_1b01_8e19),
+    ("inclined_plate4_modal", 0x5e79_5596_921f_e9c8),
     ("shell3_element", 0x12a3_78f6_b25d_770e),
     ("shell4_corotational", 0xcc17_c167_9547_2874),
 ];

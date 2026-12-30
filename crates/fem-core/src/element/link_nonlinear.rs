@@ -1316,6 +1316,10 @@ impl Element for NonlinearLink {
         true
     }
 
+    fn is_link_suite_element(&self) -> bool {
+        true
+    }
+
     fn link_kind(&self) -> Option<&'static str> {
         Some(self.law_type.name())
     }

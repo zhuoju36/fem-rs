@@ -372,6 +372,14 @@ pub trait Element: std::fmt::Debug {
         false
     }
 
+    /// 是否为 **0.4.0 Link 能力套件新增单元**（`LinkEx` / `NonlinearLink`）。
+    ///
+    /// 用于数值兼容性分流：不含这些单元（且无单元阻尼）的旧模型继续走
+    /// v0.3.8 的逐位兼容路径；新模型走优化后的新路径。
+    fn is_link_suite_element(&self) -> bool {
+        false
+    }
+
     /// Link 类单元类型标签（用于非线性瞬态 `linkForces` 输出）；非 Link 返回 `None`。
     fn link_kind(&self) -> Option<&'static str> {
         None

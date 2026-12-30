@@ -10,6 +10,8 @@
 
 pub mod blockamg;
 pub mod ldlt;
+pub mod legacy_ldlt;
+pub mod legacy_ordering;
 pub mod ordering;
 
 pub use blockamg::{BlockAmgParams, LevelInfo as BlockLevelInfo, NodalBlockAmg};

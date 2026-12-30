@@ -290,6 +290,26 @@ pub fn solve_modal(model: &Model, opts: &ModalOptions) -> Result<ModalResult> {
     Ok(solve_modal_inner(model, opts)?.0)
 }
 
+/// 模态求解使用的 LDLᵀ 分解：旧模型走 v0.3.8 兼容实现（逐位一致），
+/// 新 Link 套件模型走当前超节点实现。
+enum ModalFactors {
+    Current(fem_linalg::ldlt::Ldlt),
+    Legacy(fem_linalg::legacy_ldlt::Ldlt),
+}
+
+impl ModalFactors {
+    fn solve_with_scratch(
+        &self,
+        b: &mut [f64],
+        scratch: &mut Vec<f64>,
+    ) -> std::result::Result<(), fem_linalg::LinError> {
+        match self {
+            ModalFactors::Current(f) => f.solve_with_scratch(b, scratch),
+            ModalFactors::Legacy(f) => f.solve_with_scratch(b, scratch),
+        }
+    }
+}
+
 /// 模态分析 + 逐模态端力 / 支座反力恢复（ADR-0075 决策 3、ADR-0076 F-05）。
 ///
 /// 与 [`solve_modal`] 使用**同一次** `catenary_reference(model)`：先在同一悬链线
@@ -360,13 +380,23 @@ fn solve_modal_inner(
 
     // K 的 LDL^T（符号分解一次，迭代中反复回代）
     let order_perm = asm.perm.clone();
-    let factors = fem_linalg::ldlt::Ldlt::factorize(
-        nf,
-        &asm.col_ptr,
-        &asm.row_idx,
-        &asm.values,
-        Some(&order_perm),
-    )?;
+    let factors = if model.uses_legacy_numerics() {
+        ModalFactors::Legacy(fem_linalg::legacy_ldlt::Ldlt::factorize(
+            nf,
+            &asm.col_ptr,
+            &asm.row_idx,
+            &asm.values,
+            Some(&order_perm),
+        )?)
+    } else {
+        ModalFactors::Current(fem_linalg::ldlt::Ldlt::factorize(
+            nf,
+            &asm.col_ptr,
+            &asm.row_idx,
+            &asm.values,
+            Some(&order_perm),
+        )?)
+    };
 
     // 初始子空间（确定性伪随机）
     let mut seed: u64 = 0x2545F4914F6CDD1D;

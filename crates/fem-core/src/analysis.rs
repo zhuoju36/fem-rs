@@ -2892,7 +2892,27 @@ fn ldlt_perm(
     col_ptr: &[usize],
     row_idx: &[usize],
 ) -> Vec<usize> {
-    fem_linalg::ordering::order_dofs_by_node(dof_to_global, model.ndf, col_ptr, row_idx)
+    if model.uses_legacy_numerics() {
+        legacy_ldlt_perm(dof_to_global.len(), model.ndf, col_ptr, row_idx)
+    } else {
+        fem_linalg::ordering::order_dofs_by_node(dof_to_global, model.ndf, col_ptr, row_idx)
+    }
+}
+
+/// **v0.3.8 逐位兼容**的节点图最小度排序（旧模型专用）。
+pub(crate) fn legacy_ldlt_perm(
+    n: usize,
+    ndf: usize,
+    col_ptr: &[usize],
+    row_idx: &[usize],
+) -> Vec<usize> {
+    if ndf > 0 && n % ndf == 0 {
+        let adj = fem_linalg::legacy_ordering::node_graph(n, ndf, col_ptr, row_idx);
+        let node_order = fem_linalg::legacy_ordering::min_degree_order(n / ndf, &adj);
+        fem_linalg::legacy_ordering::node_order_to_dof(&node_order, ndf)
+    } else {
+        (0..n).collect()
+    }
 }
 
 /// 按 `Assembly` 的系统自由度映射构造约束后线性方程组右端项（含非零指定位移耦合修正）。
@@ -2991,7 +3011,12 @@ fn solve_with_ldlt(model: &Model, assembly: &Assembly) -> Result<LinearResult> {
 
     // 约束：直接从下三角过滤约束（免对称展开与整表克隆，项数与 CSC 内存直接减半）
     let t1 = Instant::now();
-    let (col_ptr, row_idx, values) = constrained_lower_coo(assembly).into_csc();
+    let legacy = model.uses_legacy_numerics();
+    let (col_ptr, row_idx, values) = if legacy {
+        constrained_coo(assembly).to_csc_legacy()
+    } else {
+        constrained_lower_coo(assembly).into_csc()
+    };
     let csc_ms = t1.elapsed().as_secs_f64() * 1e3;
 
     let rhs = build_constrained_rhs(assembly, |gi| assembly.rhs_load(gi));
@@ -3003,10 +3028,29 @@ fn solve_with_ldlt(model: &Model, assembly: &Assembly) -> Result<LinearResult> {
 
     // 分解 + 求解
     let t3 = Instant::now();
-    let factors = fem_linalg::ldlt::Ldlt::factorize(ns, &col_ptr, &row_idx, &values, Some(&perm))
-        .map_err(|e| {
-        mechanism_from_factor_failure(model, assembly, &format!("稀疏 LDLᵀ 分解失败：{e}"))
-    })?;
+    let factors = if legacy {
+        LdltFactors::Legacy(Box::new(
+            fem_linalg::legacy_ldlt::Ldlt::factorize(ns, &col_ptr, &row_idx, &values, Some(&perm))
+                .map_err(|e| {
+                    mechanism_from_factor_failure(
+                        model,
+                        assembly,
+                        &format!("稀疏 LDLᵀ 分解失败：{e}"),
+                    )
+                })?,
+        ))
+    } else {
+        LdltFactors::Current(
+            fem_linalg::ldlt::Ldlt::factorize(ns, &col_ptr, &row_idx, &values, Some(&perm))
+                .map_err(|e| {
+                    mechanism_from_factor_failure(
+                        model,
+                        assembly,
+                        &format!("稀疏 LDLᵀ 分解失败：{e}"),
+                    )
+                })?,
+        )
+    };
     let numeric_ms = t3.elapsed().as_secs_f64() * 1e3;
     // 近奇异 / 零能机构探测（直接复用已去重的下三角 CSC，无需保留 COO 缓冲）。
     check_mechanism_probe(
@@ -3015,7 +3059,7 @@ fn solve_with_ldlt(model: &Model, assembly: &Assembly) -> Result<LinearResult> {
         &col_ptr,
         &row_idx,
         &values,
-        true,
+        !legacy,
         &mut |b| factors.solve(b),
     )?;
     let t4 = Instant::now();
@@ -3082,6 +3126,8 @@ pub struct LinearCase<'a> {
 /// 约束后刚度矩阵的已分解因子（两种可复用分解路径）。
 enum Factors {
     Ldlt(fem_linalg::ldlt::Ldlt),
+    /// v0.3.8 逐位兼容 LDLᵀ（旧模型路径）
+    LdltLegacy(Box<fem_linalg::legacy_ldlt::Ldlt>),
     /// 稀疏 LU 的符号/数值因子较大（clippy::large_enum_variant）；装箱保持
     /// `Factors` 枚举紧凑，不影响逐工况求解路径。
     Direct(Box<fem_linalg::SparseSolver>),
@@ -3091,7 +3137,30 @@ impl Factors {
     fn solve(&self, b: &mut [f64]) -> std::result::Result<(), fem_linalg::LinError> {
         match self {
             Factors::Ldlt(f) => f.solve(b),
+            Factors::LdltLegacy(f) => f.solve(b),
             Factors::Direct(f) => f.solve(b),
+        }
+    }
+}
+
+/// 线性求解器选择：旧模型用 v0.3.8 LDLᵀ，新模型用当前超节点 LDLᵀ。
+enum LdltFactors {
+    Current(fem_linalg::ldlt::Ldlt),
+    Legacy(Box<fem_linalg::legacy_ldlt::Ldlt>),
+}
+
+impl LdltFactors {
+    fn solve(&self, b: &mut [f64]) -> std::result::Result<(), fem_linalg::LinError> {
+        match self {
+            LdltFactors::Current(f) => f.solve(b),
+            LdltFactors::Legacy(f) => f.solve(b),
+        }
+    }
+
+    fn nnz_l(&self) -> usize {
+        match self {
+            LdltFactors::Current(f) => f.nnz_l(),
+            LdltFactors::Legacy(f) => f.nnz_l(),
         }
     }
 }
@@ -3744,8 +3813,11 @@ fn factorize_assembly(
     case_mode: bool,
 ) -> Result<FactoredSystem> {
     let ns = assembly.ns;
-    let lower_only = solver == FactorSolver::Ldlt;
-    let (col_ptr, row_idx, values) = if lower_only {
+    let legacy = model.uses_legacy_numerics();
+    let lower_only = solver == FactorSolver::Ldlt && !legacy;
+    let (col_ptr, row_idx, values) = if legacy {
+        constrained_coo(&assembly).to_csc_legacy()
+    } else if lower_only {
         constrained_lower_coo(&assembly).into_csc()
     } else {
         constrained_coo(&assembly).into_csc()
@@ -3758,18 +3830,42 @@ fn factorize_assembly(
     let (factors, factor_nnz, fill_ratio) = match solver {
         FactorSolver::Ldlt => {
             let perm = ldlt_perm(model, &assembly.sys_to_dof, &col_ptr, &row_idx);
-            let factors =
-                fem_linalg::ldlt::Ldlt::factorize(ns, &col_ptr, &row_idx, &values, Some(&perm))
-                    .map_err(|e| {
-                        mechanism_from_factor_failure(
-                            model,
-                            &assembly,
-                            &format!("稀疏 LDLᵀ 分解失败：{e}"),
-                        )
-                    })?;
-            let factor_nnz = factors.nnz_l() + ns;
-            let fill_ratio = factor_nnz as f64 / nnz_a.max(1) as f64;
-            (Factors::Ldlt(factors), factor_nnz, fill_ratio)
+            if legacy {
+                let factors = fem_linalg::legacy_ldlt::Ldlt::factorize(
+                    ns,
+                    &col_ptr,
+                    &row_idx,
+                    &values,
+                    Some(&perm),
+                )
+                .map_err(|e| {
+                    mechanism_from_factor_failure(
+                        model,
+                        &assembly,
+                        &format!("稀疏 LDLᵀ 分解失败：{e}"),
+                    )
+                })?;
+                let factor_nnz = factors.nnz_l() + ns;
+                let fill_ratio = factor_nnz as f64 / nnz_a.max(1) as f64;
+                (
+                    Factors::LdltLegacy(Box::new(factors)),
+                    factor_nnz,
+                    fill_ratio,
+                )
+            } else {
+                let factors =
+                    fem_linalg::ldlt::Ldlt::factorize(ns, &col_ptr, &row_idx, &values, Some(&perm))
+                        .map_err(|e| {
+                            mechanism_from_factor_failure(
+                                model,
+                                &assembly,
+                                &format!("稀疏 LDLᵀ 分解失败：{e}"),
+                            )
+                        })?;
+                let factor_nnz = factors.nnz_l() + ns;
+                let fill_ratio = factor_nnz as f64 / nnz_a.max(1) as f64;
+                (Factors::Ldlt(factors), factor_nnz, fill_ratio)
+            }
         }
         FactorSolver::Direct => {
             // 与 `solve_linear_with` 的 Direct 路径逐位相同：同一 CSC、同一
@@ -4116,7 +4212,11 @@ pub fn assemble_for_modal_with_reference(
             kff.add(rj, ri, v);
         }
     }
-    let (col_ptr, row_idx, values) = kff.into_csc();
+    let (col_ptr, row_idx, values) = if model.uses_legacy_numerics() {
+        kff.to_csc_legacy()
+    } else {
+        kff.into_csc()
+    };
 
     // 单元阻尼矩阵（仅当模型存在带阻尼单元时装配；无阻尼模型不进入额外循环，
     // 模态/时程数值与旧实现逐位一致）。
@@ -4178,7 +4278,11 @@ pub fn assemble_for_modal_with_reference(
     // 排序：按自由自由度所属原节点做最小度排序（部分支座导致 nf % ndf != 0
     // 时也不再退化为自然序，避免模态/屈曲/P-Δ 的填充暴涨）
     let ndf = model.ndf;
-    let perm = fem_linalg::ordering::order_dofs_by_node(&free_global, ndf, &col_ptr, &row_idx);
+    let perm = if model.uses_legacy_numerics() {
+        legacy_ldlt_perm(nf, ndf, &col_ptr, &row_idx)
+    } else {
+        fem_linalg::ordering::order_dofs_by_node(&free_global, ndf, &col_ptr, &row_idx)
+    };
 
     let mass_free: Vec<f64> = free_global.iter().map(|&gi| mass[gi]).collect();
     Ok(crate::modal::ModalAssembly {
@@ -4243,7 +4347,12 @@ fn solve_with_assembly(
         }
         SolverKind::Direct => {
             // 施加约束：剔除含约束自由度的行/列，约束自由度改为单位行
-            let (col_ptr, row_idx, values) = constrained_coo(assembly).into_csc();
+            let constrained = constrained_coo(assembly);
+            let (col_ptr, row_idx, values) = if model.uses_legacy_numerics() {
+                constrained.to_csc_legacy()
+            } else {
+                constrained.into_csc()
+            };
             csc_total = t1.elapsed().as_secs_f64() * 1e3;
             nnz = values.len();
 

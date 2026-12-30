@@ -48,6 +48,41 @@ impl CooAssembler {
         csc_from_triples(self.n, self.entries.iter().copied())
     }
 
+    /// **v0.3.8 逐位兼容**的 CSC 转换：整表按 `(列, 行)` 不稳定排序后合并重复项。
+    ///
+    /// 新 `into_csc` 用按列分桶稳定排序，重复项的累加顺序与旧版不同，会改变
+    /// 旧模型末位浮点结果。仅旧模型兼容路径使用本方法。
+    pub fn to_csc_legacy(&self) -> (Vec<usize>, Vec<usize>, Vec<f64>) {
+        let mut sorted = self.entries.clone();
+        sorted.sort_unstable_by_key(|a| (a.1, a.0));
+
+        let mut col_ptr = vec![0usize; self.n + 1];
+        let mut row_idx: Vec<usize> = Vec::with_capacity(sorted.len());
+        let mut values: Vec<f64> = Vec::with_capacity(sorted.len());
+
+        let mut cur_col = 0usize;
+        let mut last_col: Option<usize> = None;
+        for (r, c, v) in sorted {
+            while cur_col < c {
+                col_ptr[cur_col + 1] = row_idx.len();
+                cur_col += 1;
+            }
+            if last_col == Some(c) && row_idx.last() == Some(&r) {
+                *values.last_mut().expect("values 非空") += v;
+            } else {
+                row_idx.push(r);
+                values.push(v);
+            }
+            last_col = Some(c);
+        }
+        while cur_col < self.n {
+            col_ptr[cur_col + 1] = row_idx.len();
+            cur_col += 1;
+        }
+
+        (col_ptr, row_idx, values)
+    }
+
     /// 消费形式转为 CSC 格式：按列散射后立即释放 24 B/项 的原始 COO 三元组，
     /// 显著降低大型模型的装配峰值内存（零整表 `.clone()`）。
     pub fn into_csc(self) -> (Vec<usize>, Vec<usize>, Vec<f64>) {

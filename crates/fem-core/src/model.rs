@@ -1160,6 +1160,15 @@ impl Model {
         }
     }
 
+    /// 是否使用 **v0.3.8 逐位兼容数值路径**（旧单元、无 0.4.0 Link 套件单元）。
+    ///
+    /// 0.3.9/0.3.10 的装配/排序/LDLT 性能重构改变了旧模型的末位浮点结果；
+    /// 为满足旧模型逐位不变，旧模型在关键路径上继续使用 v0.3.8 算法。
+    /// 含 `LinkEx` / `NonlinearLink` 的新模型走优化后的新路径。
+    pub fn uses_legacy_numerics(&self) -> bool {
+        !self.elements.iter().any(|el| el.is_link_suite_element())
+    }
+
     /// 节点集中质量。
     pub fn nodal_mass(&self, node_pos: usize, comp: usize) -> f64 {
         self.nodal_mass[node_pos][comp]
