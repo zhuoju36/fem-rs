@@ -1140,6 +1140,8 @@ fn solve_stage(
     let mut dlam = dlam0;
     let mut cutbacks = 0usize;
     let mut total_iters = 0usize;
+    // 复用本阶段的节点级 AMD 降填充置换，与 `solve_static_nonlinear` 保持逐位同口径。
+    let mut cached_perm: Option<Vec<usize>> = None;
 
     while applied < 1.0 - 1e-12 {
         let target = (applied + dlam).min(1.0);
@@ -1175,8 +1177,11 @@ fn solve_stage(
                 converged = true;
                 break;
             }
-            let (cp, ri, vals) = sys.k.to_csc();
-            let factors = fem_linalg::ldlt::Ldlt::factorize(nf, &cp, &ri, &vals, None)?;
+            let (cp, ri, vals) = sys.k.into_csc();
+            let perm = cached_perm.get_or_insert_with(|| {
+                fem_linalg::ordering::order_dofs_by_node(&free, model.ndf, &cp, &ri)
+            });
+            let factors = fem_linalg::ldlt::Ldlt::factorize(nf, &cp, &ri, &vals, Some(perm))?;
             let mut du = r.clone();
             factors.solve(&mut du)?;
             for i in 0..nf {
@@ -1436,7 +1441,9 @@ fn assemble_staged(
                     }
                     for &(ia, ca) in &maps[a] {
                         for &(ib, cb) in &maps[b] {
-                            k.add(ia, ib, ca * kab * cb);
+                            if ia >= ib {
+                                k.add(ia, ib, ca * kab * cb);
+                            }
                         }
                     }
                 }
@@ -1454,7 +1461,7 @@ fn assemble_staged(
                 }
                 for b in 0..m {
                     let fb = free_of[dof_index[b]];
-                    if fa != usize::MAX && fb != usize::MAX {
+                    if fa != usize::MAX && fb != usize::MAX && fa >= fb {
                         k.add(fa, fb, kl[a * m + b]);
                     }
                 }

@@ -386,15 +386,19 @@ pub fn solve_p_delta(model: &Model, loads: &Loads, opts: &PDeltaOptions) -> Resu
         // (a) K_g(u_{k−1}) 的自由自由度块 + 右端 −(K_g·u_linear)|free
         let (kg, mut rhs) = geometric_stiffness_and_rhs(model, &u, &u_lin, &free_of, nf)?;
 
-        // (b) K_t = K_L + K_g，LDL^T 分解（复用与线性路径一致的节点排序）
-        let mut kt = CooAssembler::new(nf);
+        // (b) K_t = K_L + K_g（仅装下三角），LDL^T 分解（复用与线性路径一致的节点排序）
+        let mut kt = CooAssembler::with_capacity(nf, k_base.len() / 2 + kg.entries.len());
         for &(i, j, v) in &k_base {
-            kt.add(i, j, v);
+            if i >= j {
+                kt.add(i, j, v);
+            }
         }
         for &(i, j, v) in &kg.entries {
-            kt.add(i, j, v);
+            if i >= j {
+                kt.add(i, j, v);
+            }
         }
-        let (col_ptr, row_idx, values) = kt.to_csc();
+        let (col_ptr, row_idx, values) = kt.into_csc();
         let factors = match fem_linalg::ldlt::Ldlt::factorize(
             nf,
             &col_ptr,
@@ -717,7 +721,8 @@ fn geometric_stiffness_and_rhs(
     free_of: &[usize],
     nf: usize,
 ) -> Result<(CooAssembler, Vec<f64>)> {
-    let mut kg = CooAssembler::new(nf);
+    let est_per_elem = (model.ndf * (2 * model.ndf + 1)).max(4) * 2;
+    let mut kg = CooAssembler::with_capacity(nf, model.elements.len().saturating_mul(est_per_elem));
     let mut rhs = vec![0.0f64; nf];
     for element in &model.elements {
         let coords = model.element_coords(element.as_ref())?;

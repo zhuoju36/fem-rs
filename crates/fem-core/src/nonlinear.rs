@@ -395,7 +395,8 @@ fn assemble_trial(
     rotation: &crate::analysis::NonlinearRotation,
 ) -> Result<TrialSystem> {
     let nf = free.len();
-    let mut k = CooAssembler::new(nf);
+    let est_per_elem = (model.ndf * (2 * model.ndf + 1)).max(4);
+    let mut k = CooAssembler::with_capacity(nf, model.elements.len().saturating_mul(est_per_elem));
     let mut fint = vec![0.0f64; nf];
     let mut noise_scale = 0.0f64;
     // P4.2：`u` 是**方程基**（倾斜纯板/纯膜结点在自动局部基下）的位移；单元
@@ -502,7 +503,7 @@ fn assemble_trial(
             }
             for b in 0..m {
                 let fb = free_of[dof_index[b]];
-                if fa != usize::MAX && fb != usize::MAX {
+                if fa != usize::MAX && fb != usize::MAX && fa >= fb {
                     k.add(fa, fb, kl[a * m + b]);
                 }
             }
@@ -525,9 +526,13 @@ fn assemble_trial(
 ///
 /// 返回 `None` = 分解失败（零主元/非有限值 ⇒ 切线奇异到不可分解）。调用方应
 /// 把它视为稳定性边界，而不是"0 个负主元"。
-pub(crate) fn tangent_negative_pivots(k: &CooAssembler, nf: usize) -> Option<usize> {
-    let (col_ptr, row_idx, values) = k.to_csc();
-    let factors = fem_linalg::ldlt::Ldlt::factorize(nf, &col_ptr, &row_idx, &values, None).ok()?;
+pub(crate) fn tangent_negative_pivots(
+    k: CooAssembler,
+    nf: usize,
+    perm: Option<&[usize]>,
+) -> Option<usize> {
+    let (col_ptr, row_idx, values) = k.into_csc();
+    let factors = fem_linalg::ldlt::Ldlt::factorize(nf, &col_ptr, &row_idx, &values, perm).ok()?;
     Some(factors.diagonal().iter().filter(|&&d| d < 0.0).count())
 }
 
@@ -880,20 +885,25 @@ fn solve_static_nonlinear_impl(
     let mut residual_history: Vec<Vec<f64>> = Vec::new();
     let mut step_history: Vec<StepSnapshot> = Vec::new();
 
-    // ---------- 稳定性诊断状态（只读输出，不参与求解决策） ----------
-    // λ = 0 初始构型的负主元数作为"是否增加"的基线（正常结构为 0）。
-    // 注意：这里只做一次额外的装配+分解，且随即 revert，不影响后续加载路径。
-    let initial_negative_pivots = {
+    // ---------- 稳定性诊断状态 + 复用 AMD 降填充置换 ----------
+    // λ = 0 初始构型的负主元数作为"是否增加"的基线，同时复用其稀疏模式计算一次
+    // 节点级 AMD 置换，供后续全部 Newton 迭代步与负主元探针共享（避免自然序填充膨胀）。
+    let (initial_negative_pivots, cached_perm) = {
         for el in &model.elements {
             el.set_load_factor(0.0);
         }
         let sys = assemble_trial(model, &u, &free, &free_of, &rotation)?;
-        let c = tangent_negative_pivots(&sys.k, nf).unwrap_or(0);
+        let (cp, ri, vals) = sys.k.into_csc();
+        let perm = fem_linalg::ordering::order_dofs_by_node(&free, model.ndf, &cp, &ri);
+        let c = fem_linalg::ldlt::Ldlt::factorize(nf, &cp, &ri, &vals, Some(&perm))
+            .ok()
+            .map(|f| f.diagonal().iter().filter(|&&d| d < 0.0).count())
+            .unwrap_or(0);
         for el in &model.elements {
             el.revert();
             el.set_load_factor(1.0);
         }
-        c
+        (c, perm)
     };
     let mut negative_pivots: Vec<usize> = Vec::with_capacity(opts.load_steps.max(1));
     let mut previous_negative_pivots = initial_negative_pivots;
@@ -963,11 +973,29 @@ fn solve_static_nonlinear_impl(
                 converged = true;
                 break;
             }
-            // 解 K_t Δu = R
-            let (cp, ri, vals) = sys.k.to_csc();
-            let factors = fem_linalg::ldlt::Ldlt::factorize(nf, &cp, &ri, &vals, None)?;
+            // 解 K_t Δu = R（复用首步算好的 AMD 节点置换）
+            //
+            // 若在步内试探迭代（`_iter > 0` 或非初始步）发散导致切线奇异，
+            // 跳出本步循环触发 `revert + dlam *= 0.5` 折半重试（与弧长法同口径）；
+            // 仅在初始未变形构形首步首迭代即奇异时直接向上报错。
+            let (cp, ri, vals) = sys.k.into_csc();
+            let factors =
+                match fem_linalg::ldlt::Ldlt::factorize(nf, &cp, &ri, &vals, Some(&cached_perm)) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        if steps == 0 && _iter == 0 && cutbacks == 0 {
+                            return Err(e.into());
+                        }
+                        break;
+                    }
+                };
             let mut du = r.clone();
-            factors.solve(&mut du)?;
+            if let Err(e) = factors.solve(&mut du) {
+                if steps == 0 && _iter == 0 && cutbacks == 0 {
+                    return Err(e.into());
+                }
+                break;
+            }
             for i in 0..nf {
                 u[free[i]] += du[i];
             }
@@ -1026,7 +1054,7 @@ fn solve_static_nonlinear_impl(
                     .map(|(a, b)| 0.5 * (a + b))
                     .collect();
                 match assemble_trial(model, &u_mid, &free, &free_of, &rotation) {
-                    Ok(sys_mid) => tangent_negative_pivots(&sys_mid.k, nf),
+                    Ok(sys_mid) => tangent_negative_pivots(sys_mid.k, nf, Some(&cached_perm)),
                     // 诊断探针失败不影响求解；收敛构型那一次仍会记录
                     Err(_) => None,
                 }
@@ -1036,7 +1064,7 @@ fn solve_static_nonlinear_impl(
 
             // 探针 B：收敛构型。顺带重算试探状态，保证 commit 的内变量与最终 u 一致。
             let sys = assemble_trial(model, &u, &free, &free_of, &rotation)?;
-            let conv_count = tangent_negative_pivots(&sys.k, nf);
+            let conv_count = tangent_negative_pivots(sys.k, nf, Some(&cached_perm));
             let converged_singular = conv_count.is_none();
             let count = match (conv_count, mid_count) {
                 (Some(c), Some(m)) => c.max(m),

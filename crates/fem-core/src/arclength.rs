@@ -385,7 +385,8 @@ fn assemble(
     rotation: &crate::analysis::NonlinearRotation,
 ) -> Result<Assembled> {
     let nf = free.len();
-    let mut k = CooAssembler::new(nf);
+    let est_per_elem = (model.ndf * (2 * model.ndf + 1)).max(4);
+    let mut k = CooAssembler::with_capacity(nf, model.elements.len().saturating_mul(est_per_elem));
     let mut fint = vec![0.0f64; nf];
     let mut dfint_dlam = vec![0.0f64; nf];
     let mut fint_all = if want_forces {
@@ -523,7 +524,7 @@ fn assemble(
             }
             for b in 0..m {
                 let fb = free_of[dof_index[b]];
-                if fa != usize::MAX && fb != usize::MAX {
+                if fa != usize::MAX && fb != usize::MAX && fa >= fb {
                     k.add(fa, fb, kl[a * m + b]);
                 }
             }
@@ -655,6 +656,8 @@ struct Ctx<'a> {
     /// 载荷因子尺度 ψ
     psi: f64,
     nf: usize,
+    /// 复用的节点级 AMD 降填充置换
+    perm: &'a [usize],
 }
 
 impl<'a> Ctx<'a> {
@@ -731,9 +734,11 @@ fn attempt_step(
     let (du_pred, dlam_pred) = {
         let mut du_pred: Option<Vec<f64>> = None;
         let mut dlam_pred = 0.0f64;
-        let (cp, ri, vals) = start.k.to_csc();
+        let (cp, ri, vals) = start.k.into_csc();
         if nf > 0 {
-            if let Ok(factors) = fem_linalg::ldlt::Ldlt::factorize(nf, &cp, &ri, &vals, None) {
+            if let Ok(factors) =
+                fem_linalg::ldlt::Ldlt::factorize(nf, &cp, &ri, &vals, Some(cx.perm))
+            {
                 // 切线载荷方向 = F_ref − ∂f_int/∂λ（悬链线比例单元荷载随 λ 变化）。
                 let mut ut: Vec<f64> = (0..nf).map(|i| cx.f_ref[i] - start.dfint_dlam[i]).collect();
                 if factors.solve(&mut ut).is_ok() && ut.iter().all(|v| v.is_finite()) {
@@ -826,9 +831,9 @@ fn attempt_step(
                 }));
             }
         }
-        // 双右端回代：K_t·δu_R = R, K_t·δu_F = F_ref（同一次分解）
-        let (cp, ri, vals) = sys.k.to_csc();
-        let factors = match fem_linalg::ldlt::Ldlt::factorize(nf, &cp, &ri, &vals, None) {
+        // 双右端回代：K_t·δu_R = R, K_t·δu_F = F_ref（同一次分解，复用 AMD 置换）
+        let (cp, ri, vals) = sys.k.into_csc();
+        let factors = match fem_linalg::ldlt::Ldlt::factorize(nf, &cp, &ri, &vals, Some(cx.perm)) {
             Ok(f) => f,
             Err(_) => {
                 return Ok(Err(FailedStep {
@@ -918,7 +923,7 @@ fn attempt_step(
 
     // ---------- 收敛：全量内力/端力、负主元、达成半径 ----------
     let full = cx.assemble(&u, lam, true)?;
-    let np = tangent_negative_pivots(&full.k, nf);
+    let np = tangent_negative_pivots(full.k, nf, Some(cx.perm));
     let fint_all = full.fint_all.expect("want_forces 应给出全量内力");
     // P4.2：弹簧力在结点局部系 → 全局（无自动基时原样返回）。
     let spring_forces_v =
@@ -1122,7 +1127,7 @@ pub fn solve_arc_length(
     }
     let _load_factor_guard = ArcLengthLoadFactorGuard(model);
     let u0 = vec![0.0f64; n];
-    let psi = {
+    let (psi, cached_perm) = {
         let sys0 = assemble(model, &u0, 0.0, &free, &free_of, false, &rotation)?;
         // 载荷方向包含悬链线比例单元荷载对 λ 的导数（若存在）：λ 在弧长法里
         // 是未知量，比例线荷载 / 集中荷载直接进入悬链线内力，必须进入切线。
@@ -1135,9 +1140,10 @@ pub fn solve_arc_length(
                     .into(),
             ));
         }
-        let (cp, ri, vals) = sys0.k.to_csc();
+        let (cp, ri, vals) = sys0.k.into_csc();
+        let perm = fem_linalg::ordering::order_dofs_by_node(&free, model.ndf, &cp, &ri);
         let factors =
-            fem_linalg::ldlt::Ldlt::factorize(nf, &cp, &ri, &vals, None).map_err(|e| {
+            fem_linalg::ldlt::Ldlt::factorize(nf, &cp, &ri, &vals, Some(&perm)).map_err(|e| {
                 FemError::Invalid(format!(
                     "弧长法：未变形构形的切线刚度奇异/非正定（{e}），无法建立首个预测步。\
                  请检查约束是否充分（是否存在机构自由度）、荷载是否施加在自由自由度上"
@@ -1154,7 +1160,7 @@ pub fn solve_arc_length(
                 "弧长法：参考荷载下的线性位移为零，无法确定弧长尺度 ψ".into(),
             ));
         }
-        s
+        (s, perm)
     };
     let ds0 = opts.psi * psi * std::f64::consts::SQRT_2;
     let ds_min = ds0 * RADIUS_MIN_RATIO;
@@ -1171,12 +1177,13 @@ pub fn solve_arc_length(
         f_ref_norm,
         psi,
         nf,
+        perm: &cached_perm,
     };
 
     // ---------- 起点 path[0]（λ = 0，u = 0） ----------
     let initial_np = {
         let sys = cx.assemble(&u0, 0.0, true)?;
-        let np = tangent_negative_pivots(&sys.k, nf).unwrap_or(0);
+        let np = tangent_negative_pivots(sys.k, nf, Some(cx.perm)).unwrap_or(0);
         let fint_all = sys.fint_all.expect("want_forces");
         let spring_forces_v =
             crate::analysis::spring_forces_rotated(model, &rotation.rot, rotation.has_any, &u0);

@@ -132,7 +132,8 @@ pub fn solve_buckling_with_displacements(
 
     // K_g（自由自由度）
     let u_ref = reference_displacements;
-    let mut kg = CooAssembler::new(nf);
+    let est_per_elem = (model.ndf * (2 * model.ndf + 1)).max(4) * 2;
+    let mut kg = CooAssembler::with_capacity(nf, model.elements.len().saturating_mul(est_per_elem));
     for el in &model.elements {
         let coords = model.element_coords(el.as_ref())?;
         let dof_index = model.element_dof_indices(el.as_ref())?;
@@ -156,7 +157,7 @@ pub fn solve_buckling_with_displacements(
             }
         }
     }
-    let (kgcp, kgri, kgval) = kg.to_csc();
+    let (kgcp, kgri, kgval) = kg.into_csc();
     let matvec_kg = |x: &[f64], y: &mut [f64]| {
         y.fill(0.0);
         for j in 0..nf {

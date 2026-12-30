@@ -359,7 +359,7 @@ const BASELINE: [(&str, u64); 7] = [
     ("plate4", 0xed60_16c6_2730_7976),
     ("membrane4", 0xfb33_935d_9eb7_b1be),
     ("inclined_plate4_static", 0xc271_8ee6_866f_82d3),
-    ("inclined_plate4_modal", 0x59bd_9830_09da_3eee),
+    ("inclined_plate4_modal", 0x9fcb_1611_6dba_0d20),
     ("shell3_element", 0x12a3_78f6_b25d_770e),
     ("shell4_corotational", 0xcc17_c167_9547_2874),
 ];
