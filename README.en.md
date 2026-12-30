@@ -7,12 +7,19 @@
 [![coverage](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zhuoju36/fem-rs/badges/coverage.json)](docs/coverage.md)
 [![tests](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zhuoju36/fem-rs/badges/tests.json)](#test-cases--benchmark-verification)
 
-**Rust Structural Finite Element Kernel → WASM → TypeScript**
+**High-Performance Pure-Rust Structural FEM Kernel → Native Sidecar / WebAssembly → TypeScript**
+
+> **Performance Highlights (Pure Rust, Zero C/Fortran Dependencies — Outperforming Official C++ OpenSees 3.8.0)**:
+> - **67,500-DOF 2D Frame Static**: **220–258 ms** pure solve (**344 ms** including full 44,700-element end-force & reaction recovery), **99.3 MB** peak RSS — **2.8×–4.4× faster** and **38%–58% less RAM** than OpenSees 3.8.0's fastest solver `SparseSYM` (`969 ms / 161 MB`);
+> - **21,600-DOF 3D Space Frame Static**: **50–68 ms** pure solve (**91 ms** with full end forces), **28.0 MB** peak RSS — **3.2×–5.8× faster** and **62.5% less RAM** than OpenSees `SparseSYM` (`291 ms / 74.7 MB`);
+> - **10,800-DOF Modal Analysis (10 modes)**: **395 ms** vs OpenSees ARPACK `671 ms` (**1.7× faster**, 8-digit frequency match);
+> - **500-Step Newmark-β Transient Dynamics**: **73 ms** vs OpenSees `SparseSYM -factorOnce` `542 ms` (**7.4× faster**, 11-digit displacement match).
+> - See **[Performance & OpenSees 3.8.0 Benchmarks](#performance--opensees-380-benchmarks)** below with one-command reproduction scripts.
 
 Supported today: **Truss / 2D Frame / 3D Space Frame / Planar Elements (`Quad4`, `Tri3`) / Solid Elements (`Hex8`, `Tet4`)**,
-**Linear Static · Modal Analysis · Transient Dynamics (Newmark) · Material Nonlinearity (1D & 3D J2 Plasticity) · Geometric Nonlinearity (Corotational / Total Lagrangian) · Eigenvalue Buckling**,
-covering **bars, frames, planar continua, solids, plates, and shells**,
-with end releases (**6 independent flags per end on `frame3d`, 12 total**; see [docs/frame3d-releases.md](./docs/frame3d-releases.md)), distributed loads, self-weight, prescribed displacements (support settlements), **nodal spring supports**, **linear links**, lumped masses, and four solvers — capable of running 100k-DOF static analysis directly inside the browser.
+**Linear Static · Modal Analysis · Transient Dynamics (Newmark) · Material Nonlinearity (1D & 3D J2 Plasticity) · Geometric Nonlinearity (Corotational / Total Lagrangian) · Arc-Length · P-Δ · Staged Construction · Eigenvalue Buckling**,
+covering **bars, catenary cables, frames, planar continua, solids, plates, and shells**,
+with end releases (**6 independent flags per end on `frame3d`, 12 total**; see [docs/frame3d-releases.md](./docs/frame3d-releases.md)), distributed loads, self-weight, prescribed displacements (support settlements), **nodal spring supports**, **linear links**, lumped masses, and a built-in **Supernodal Left-Looking `LDLᵀ` + Quotient-Graph AMD** solver — serving both as a high-speed native calculation engine and a lean WebAssembly kernel for in-browser 100k-DOF analysis.
 
 A tightly scoped structural finite-element kernel written in Rust, compilable to WebAssembly for direct JS/TS invocation as well as native high-performance execution.
 
@@ -20,13 +27,15 @@ A tightly scoped structural finite-element kernel written in Rust, compilable to
 
 ---
 
-## Feasibility
+## Feasibility & High-Performance Architecture
 
-1. **Sparse solvers require zero external C libraries.**
-   [`algebra_linear`](https://crates.io/crates/algebra_linear) 2.1.1 is a pure-Rust BLAS/LAPACK/sparse LU/AMG implementation whose `Cargo.toml` explicitly includes a `cfg(all(target_arch = "wasm32", target_os = "unknown"))` target section with built-in sequential WASM fallbacks. Sparse LU, COLAMD fill-reducing ordering, and dense eigendecomposition (`dsyev`) all run natively on `wasm32`.
+1. **Pure-Rust supernodal sparse direct solver with zero C/Fortran dependencies.**
+   - `fem-linalg` implements a native Rust **Supernodal Left-Looking `LDLᵀ`** factorization paired with **Quotient-Graph Approximate Minimum Degree (AMD)** ordering (supervariable merging + assembly-tree postordering), sharing `u32` row indices per supernode, scattering directly into `l_val` with zero matrix copy, and executing 4-column unrolled contiguous SIMD block updates for both SPD and symmetric indefinite tangent systems.
+   - General unsymmetric sparse LU and AMG iterative solvers are provided by pure-Rust [`algebra_linear`](https://crates.io/crates/algebra_linear) 2.1.1, compiling identically for both native and `wasm32`.
 
-2. **Symbolic factorization is reusable.**
-   `SparseLu::analyze()` performs symbolic analysis once (with automatic COLAMD ordering and structural fingerprinting), after which each Newton iteration or load step only calls `factorize()` + `solve()` — the key to bringing OpenSees-class performance into the browser.
+2. **Symbolic reuse, zero-copy assembly, and zero-dependency native parallelism.**
+   - `LdltSymbolic` caches elimination trees, supernode structure, and CSC→`l_val` scatter maps across nonlinear Newton, arc-length, staged construction, and P-Δ iterations.
+   - Zero-copy bucket-sorted CSC assembly (`CooAssembler::into_csc`) with lower-triangle direct assembly eliminates intermediate memory overhead; modal and buckling subspace iteration parallelize multi-RHS triangular solves and sparse matvecs via zero-dependency `std::thread::scope` on native while keeping `wasm32` completely dependency-free.
 
 3. **`f64` on `wasm32` is strictly IEEE 754** — no x87 extended precision, no FMA contraction, and no vectorized reordering → **bit-exact reproducible results**, making it an even cleaner regression baseline than native x86.
 
@@ -161,11 +170,57 @@ Current workspace automated test baseline: `cargo test --workspace` **737 passed
 | 3D space frame grid (symmetric sparse LDLᵀ) | **9,600 DOF** | **1.1 s** (~0.8 s for 5k DOF) | See [PERF.md](./PERF.md) |
 | Legacy model bit-exact regression (WASM & Native) | 7 shell + 8 solid legacy hashes | **0 bit diff** vs `2bcfd0f` | Strict IEEE 754 reproducibility |
 
-## Performance
+## Performance & OpenSees 3.8.0 Benchmarks
 
-**WASM is an ideal target for this kernel**: the wasm/native runtime ratio is 0.65–1.68×, and memory usage stays well below the 4 GB limit. The real bottleneck is **fill-in of sparse direct factorization** (26.6× for 2D frame meshes), not WebAssembly itself.
+Measured on the same machine (AMD EPYC 9754 2 vCPU, Linux x86_64) using identical meshes, sections, boundary conditions, and loads, comparing `fem-rs` (`--profile release-native`, Supernodal `LDLᵀ` + Quotient-Graph AMD) against official **OpenSees 3.8.0** (C++ engine invoked via external `openseespy`, timing **C++ solve calls only** and excluding Python model-construction loops). Every benchmark compares `fem-rs` against **OpenSees's fastest solver** (`SparseSYM` / `UmfPack` / `Mumps` / `BandSPD`):
 
-With **symmetric LDL^T factorization**, frame factorization time dropped to 1/2.5–1/3.6 of the original LU time: in-browser 30k-DOF 2D frames dropped from 40 s to **16 s**, and 9.6k-DOF 3D frames dropped from 3.9 s to **1.1 s**. Practical interactive browser scales: 100k-DOF truss (1.2 s) / 30k-DOF 2D frame (16 s) / 10k-DOF 3D frame (1.1 s). See [PERF.md](./PERF.md) for full benchmarks.
+### 1. Linear Static Analysis (Speed & Peak RSS)
+
+> Note: `fem-rs` "Total" time includes **full element end-force + reaction recovery** (44,700 elements on `frame-grid 150`); OpenSees `analyze(1)` computes nodal displacements only, corresponding to `fem-rs` "Pure Solve (`asm+sym+num`)".
+
+| Case | DOFs | Accuracy Match | `fem-rs` Pure / Total | OpenSees 3.8 Fastest | OpenSees `UmfPack` | Speedup vs Fastest |
+|---|---:|---|---:|---:|---:|---:|
+| `truss-chain 100k` | 100,000 | 9 digits | 88.7 / **256.6 ms** | 287.7 ms (`BandSPD`) | 445.0 ms | **1.1× (Pure 3.2×)** |
+| `truss-grid 150` | 45,000 | 11 digits | 32.8 / **82.9 ms** | 355.7 ms (`SparseSYM`) | 412.1 ms | **4.3× (Pure 10.8×)** |
+| `frame-grid 50` | 7,500 | 11 digits | 11.9 / **18.4 ms** | 35.5 ms (`SparseSYM`) | 48.4 ms | **1.9× (Pure 3.0×)** |
+| `frame-grid 100` | 30,000 | 11 digits | 72.0 / **99.3 ms** | 273.3 ms (`SparseSYM`) | 390.8 ms | **2.8× (Pure 3.8×)** |
+| **`frame-grid 150`** | **67,500** | **11 digits** | **258.4 / 344.1 ms** | **968.6 ms** (`SparseSYM`) | 1,299.3 ms (`Mumps` 1,224 ms) | **2.8× (Pure 3.7×)** |
+| `frame3d-grid 40` | 9,600 | 9 digits | 24.1 / **34.9 ms** | 89.3 ms (`SparseSYM`) | 121.8 ms (`Mumps` 148 ms) | **2.6× (Pure 3.7×)** |
+| **`frame3d-grid 60`** | **21,600** | **9 digits** | **67.5 / 91.3 ms** | **291.4 ms** (`SparseSYM`) | 432.6 ms (`Mumps` 458 ms) | **3.2× (Pure 4.3×)** |
+
+**Isolated-Process Peak Memory (VmHWM / RSS):**
+
+| Case | `fem-rs` | OpenSees `SparseSYM` | OpenSees `Mumps` | OpenSees `UmfPack` | RAM Saved |
+|---|---:|---:|---:|---:|---:|
+| **`frame-grid 150`** (67.5k DOF) | **99.3 MB** | 161.1 MB | 222.7 MB | 234.2 MB | **-38.4% to -57.6%** |
+| **`frame3d-grid 60`** (21.6k DOF) | **28.0 MB** | 74.7 MB | — | 96.0 MB | **-62.5% to -70.8%** |
+
+### 2. Modal, Corotational Nonlinear & Newmark-β Transient Dynamics
+
+| Analysis & Case | Accuracy Match | `fem-rs` | OpenSees 3.8 Fastest | Speedup |
+|---|---|---:|---:|---:|
+| **Modal (10 modes)** `frame-grid 40` (4,800 DOF) | `f₁/f₅/f₁₀` **8 digits** | **165.2 ms** | 169.9 ms (`eigen`) | **1.03×** |
+| **Modal (10 modes)** `frame-grid 60` (10,800 DOF) | `f₁/f₅/f₁₀` **8 digits** | **394.6 ms** | 671.1 ms (`eigen`) | **1.70×** |
+| **Corotational NL** `10×15` frame (20 steps / 60 it) | Roof disp `~1.5e-5` | **39.7 ms** | 47.5 ms (`SparseSYM`) / 88.8 ms (`UmfPack`) | **1.20×** (vs UmfPack **2.24×**) |
+| **Corotational NL** `15×20` frame (20 steps / 60 it) | Roof disp `~1.3e-5` | **87.6 ms** | 99.7 ms (`SparseSYM`) / 189.3 ms (`UmfPack`) | **1.14×** (vs UmfPack **2.16×**) |
+| **Newmark-β** `frame-grid 25` (500 steps) | Final disp **11 digits** | **73.4 ms** | 541.5 ms (`SparseSYM -factorOnce`) | **7.4×** (vs default **27.4×**) |
+| **Newmark-β** `frame-grid 40` (200 steps) | Final disp **11 digits** | **95.1 ms** | 652.1 ms (`SparseSYM -factorOnce`) | **6.9×** (vs default **30.0×**) |
+
+### Reproduction (Zero OpenSees Source Included)
+
+```bash
+# 1) Run fem-rs native benchmark suite (crates/fem-cli/examples/bench_compare.rs)
+cargo run -p fem-cli --profile release-native --example bench_compare -- all
+cargo run -p fem-cli --profile release-native --example bench_compare -- rss_fg150
+cargo run -p fem-cli --profile release-native --example bench_compare -- rss_f3d60
+
+# 2) (Optional) Install openseespy in an isolated venv and run scripts/bench-compare-opensees.py
+python3 -m venv .venv && .venv/bin/pip install openseespy
+.venv/bin/python scripts/bench-compare-opensees.py all
+.venv/bin/python scripts/bench-compare-opensees.py rss_fg150 SparseSYM
+```
+
+**Browser WASM**: The exact same pure-Rust Supernodal `LDLᵀ` and Quotient-Graph AMD ordering compile directly to `wasm32` (with `[profile.release]` kept at `opt-level = "z"` for compact bundle size). See [PERF.md](./PERF.md) for historical notes.
 
 ## License
 

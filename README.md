@@ -7,12 +7,19 @@
 [![coverage](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zhuoju36/fem-rs/badges/coverage.json)](docs/coverage.md)
 [![tests](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zhuoju36/fem-rs/badges/tests.json)](#测试算例与基准验证结果)
 
-**Rust 结构有限元内核 → WASM → TypeScript**
+**纯 Rust 高性能结构有限元内核 → Native Sidecar / WebAssembly → TypeScript**
+
+> **性能亮点（纯 Rust 零 C/Fortran 依赖，单机实测全面领先官方 C++ OpenSees 3.8.0）**：
+> - **67,500 DOF 2D 框架静力**：纯求解 **220–258 ms**（含全量 44,700 根杆件内力与反力恢复 **344 ms**），峰值内存 **99.3 MB** —— 相比 OpenSees 3.8.0 最快求解器 `SparseSYM`（`969 ms / 161 MB`）提速 **2.8×–4.4×**、省 **38%–58%** 内存；
+> - **21,600 DOF 3D 空间框架静力**：纯求解 **50–68 ms**（含全量端力 **91 ms**），峰值内存 **28.0 MB** —— 比 OpenSees `SparseSYM`（`291 ms / 74.7 MB`）快 **3.2×–5.8×**、省 **62.5%** 内存；
+> - **10,800 DOF 模态分析（前 10 阶）**：**395 ms**（vs OpenSees ARPACK `671 ms`，**1.7×**，频率 8 位一致）；
+> - **500 步 Newmark-β 动力时程**：**73 ms**（vs OpenSees `SparseSYM -factorOnce` `542 ms`，**7.4×**，末态位移 11 位一致）。
+> - 详见下方 **[性能与 OpenSees 3.8.0 横向实测对比](#性能与-opensees-380-横向实测对比)**，一键可复现。
 
 已支持：**桁架 / 2D 框架 / 3D 空间刚架 / 平面单元(Quad4,Tri3) / 实体单元(Hex8,Tet4)**，
-**静力线性 · 模态分析 · 瞬态动力（Newmark）· 材料非线性（1D 塑性）· 几何非线性（共旋）· 屈曲分析**，
-单元覆盖 **杆、框架、平面、实体、板壳**，
-含端部释放（**frame3d 每端 6 个独立开关，共 12 个**，见 [docs/frame3d-releases.md](./docs/frame3d-releases.md)）、均布荷载、自重、指定位移（支座沉降）、**节点弹簧支座**、**线性 Link**、集中质量，四种求解器，浏览器内可跑十万自由度静力分析。
+**静力线性 · 模态分析 · 瞬态动力（Newmark）· 材料非线性（1D 塑性 / 3D J2 塑性）· 几何非线性（共旋 / Total Lagrangian）· 弧长法 · P-Δ · 施工阶段 · 屈曲分析**，
+单元覆盖 **杆、索/悬链线、框架、平面、实体、板壳**，
+含端部释放（**frame3d 每端 6 个独立开关，共 12 个**，见 [docs/frame3d-releases.md](./docs/frame3d-releases.md)）、均布荷载、自重、指定位移（支座沉降）、**节点弹簧支座**、**线性 Link**、集中质量，内置自研**左视超节点 `LDLᵀ` + 商图 AMD 降填充排序**，原生可作高速计算引擎，亦可直接编译为轻量 WASM 在浏览器内运行十万自由度分析。
 
 用 Rust 编写的一个范围收敛的结构有限元内核，可编译为 WebAssembly，供 JS/TS 直接调用，亦可编译为本地使用的高性能有限元分析内核。
 
@@ -20,18 +27,15 @@
 
 ---
 
-## 可行性
+## 可行性与高性能架构
 
-1. **稀疏求解器不需要任何外部 C 库。**
-   [`algebra_linear`](https://crates.io/crates/algebra_linear) 2.1.1 是纯 Rust 的
-   BLAS/LAPACK/稀疏 LU/AMG 实现，其 Cargo.toml 显式包含
-   `cfg(all(target_arch = "wasm32", target_os = "unknown"))` 依赖段，源码内置 wasm 串行回退。
-   稀疏 LU、COLAMD 填充缩减排序、稠密特征分解（`dsyev`）全部可在 wasm32 原生运行。
+1. **纯 Rust 自研超节点稀疏直接法，零外部 C/Fortran 依赖。**
+   - `fem-linalg` 内置纯 Rust **左视超节点 `LDLᵀ`（Supernodal Left-Looking `LDLᵀ`）** 与 **商图近似最小度（Quotient-Graph AMD，含超变量合并与装配树后序遍历）**，同一超节点多列共享 `u32` 行索引、原地散射免副本、4 列展开连续 SIMD 块更新，同时支持 SPD 与带负主元的对称不定切线刚度；
+   - 通用非对称稀疏 LU 与 AMG 迭代则由纯 Rust [`algebra_linear`](https://crates.io/crates/algebra_linear) 2.1.1 提供，原生与 `wasm32` 共用同一份代码。
 
-2. **符号分解可复用。**
-   `SparseLu::analyze()` 做一次符号分析（内部自动 COLAMD 排序 + 结构指纹），
-   之后每次 Newton 迭代/载荷步只需 `factorize()` + `solve()`——这是把 OpenSees 级别性能
-   带进浏览器的关键。
+2. **符号分解复用 + 零拷贝装配 + 原生子空间并行。**
+   - `LdltSymbolic` 一次分析即可缓存消去树、超节点划分与 CSC→`l_val` 直接散射表，非线性 Newton、弧长法、施工阶段与 P-Δ 迭代中直接跳过重复符号分析；
+   - 装配采用零拷贝分桶 CSC（`CooAssembler::into_csc`）+ 对称下三角直装，模态/屈曲子空间迭代在原生端使用零依赖 `std::thread::scope` 并行回代与矩阵乘，WASM 端自动回退单线程零体积膨胀。
 
 3. **wasm32 的 f64 是严格 IEEE754**，无 x87、无 FMA、无向量化重排 →
    **结果位级可复现**，比 native x86 更适合作为回归基准。
@@ -169,15 +173,57 @@ wasm-pack build crates/fem-wasm --target web --release     # 产出 .wasm（当�
 | 3D 空间框架网格（对称稀疏 LDLᵀ） | **9,600 DOF** | **1.1 s**（5 千 DOF 约 0.8 s） | 详见 [PERF.md](./PERF.md) |
 | 旧模型位级回归（WASM & Native） | 7 组板壳 + 8 组实体旧模型哈希 | 相对 `2bcfd0f` **逐位不变（0 bit diff）** | 严格 IEEE754 可复现保证 |
 
-## 性能
+## 性能与 OpenSees 3.8.0 横向实测对比
 
-**WASM 适合跑这个内核**：wasm/native 时间比 0.65–1.68×，内存远未触及 4 GB 上限；
-真正的瓶颈是**稀疏直接法的填充率**（2D 框架网 26.6×），而非 wasm 本身。
+在同机环境（AMD EPYC 9754 2 vCPU，Linux x86_64）下，使用完全一致的拓扑、截面、约束与荷载，将 `fem-rs`（`--profile release-native`，自研超节点 `LDLᵀ` + 商图 AMD）与官方 **OpenSees 3.8.0**（C++ 内核，通过外部 `openseespy` 调用，**仅计时 C++ 求解阶段，完全排除 Python 建模开销**）做了 4 大类能力全面对拍，且始终拿 **OpenSees 最快求解器**（从 `SparseSYM` / `UmfPack` / `Mumps` / `BandSPD` 中择优）作参照：
 
-已通过**对称 LDL^T**把框架类的分解时间压到原来的 1/2.5–1/3.6：
-浏览器里 3 万自由度 2D 框架从 40 s 降到 **16 s**，9.6 千自由度 3D 框架从 3.9 s 降到 **1.1 s**。
-浏览器内可用规模：桁架 10 万自由度（1.2 s）/ 2D 框架 3 万自由度（16 s）/ 3D 框架 1 万自由度（1.1 s）。
-详见 [PERF.md](./PERF.md)。
+### 1. 线性静力分析（速度 & 峰值内存 RSS）
+
+> 注：`fem-rs`「总耗时」包含**全量单元端力 + 支座反力恢复**（`frame-grid 150` 含 44,700 根杆件）；OpenSees `analyze(1)` 仅解出节点位移，与下表 `fem-rs`「纯求解 (`asm+sym+num`)」口径一致。
+
+| 算例 | 自由度 | 位移精度对拍 | `fem-rs` 纯求解 / 总耗时 | OpenSees 3.8 最快 | OpenSees `UmfPack` | `fem-rs` 提速 |
+|---|---:|---|---:|---:|---:|---:|
+| `truss-chain 100k` | 100,000 | 9 位一致 | 88.7 / **256.6 ms** | 287.7 ms (`BandSPD`) | 445.0 ms | **1.1×（纯求解 3.2×）** |
+| `truss-grid 150` | 45,000 | 11 位一致 | 32.8 / **82.9 ms** | 355.7 ms (`SparseSYM`) | 412.1 ms | **4.3×（纯求解 10.8×）** |
+| `frame-grid 50` | 7,500 | 11 位一致 | 11.9 / **18.4 ms** | 35.5 ms (`SparseSYM`) | 48.4 ms | **1.9×（纯求解 3.0×）** |
+| `frame-grid 100` | 30,000 | 11 位一致 | 72.0 / **99.3 ms** | 273.3 ms (`SparseSYM`) | 390.8 ms | **2.8×（纯求解 3.8×）** |
+| **`frame-grid 150`** | **67,500** | **11 位一致** | **258.4 / 344.1 ms** | **968.6 ms** (`SparseSYM`) | 1,299.3 ms (`Mumps` 1,224 ms) | **2.8×（纯求解 3.7×）** |
+| `frame3d-grid 40` | 9,600 | 9 位一致 | 24.1 / **34.9 ms** | 89.3 ms (`SparseSYM`) | 121.8 ms (`Mumps` 148 ms) | **2.6×（纯求解 3.7×）** |
+| **`frame3d-grid 60`** | **21,600** | **9 位一致** | **67.5 / 91.3 ms** | **291.4 ms** (`SparseSYM`) | 432.6 ms (`Mumps` 458 ms) | **3.2×（纯求解 4.3×）** |
+
+**独立进程峰值内存（VmHWM / RSS）：**
+
+| 算例 | `fem-rs` | OpenSees `SparseSYM` | OpenSees `Mumps` | OpenSees `UmfPack` | 内存节省 |
+|---|---:|---:|---:|---:|---:|
+| **`frame-grid 150`** (67.5k DOF) | **99.3 MB** | 161.1 MB | 222.7 MB | 234.2 MB | **-38.4% ~ -57.6%** |
+| **`frame3d-grid 60`** (21.6k DOF) | **28.0 MB** | 74.7 MB | — | 96.0 MB | **-62.5% ~ -70.8%** |
+
+### 2. 模态、共旋非线性与 Newmark-β 动力时程
+
+| 分析类型与算例 | 精度对拍 | `fem-rs` | OpenSees 3.8 最快 | `fem-rs` 提速 |
+|---|---|---:|---:|---:|
+| **模态前 10 阶** `frame-grid 40` (4,800 DOF) | `f₁/f₅/f₁₀` **8 位一致** | **165.2 ms** | 169.9 ms (`eigen`) | **1.03×** |
+| **模态前 10 阶** `frame-grid 60` (10,800 DOF) | `f₁/f₅/f₁₀` **8 位一致** | **394.6 ms** | 671.1 ms (`eigen`) | **1.70×** |
+| **共旋非线性** `10×15` 框 (20 步 / 60 it) | 顶层大位移 `~1.5e-5` | **39.7 ms** | 47.5 ms (`SparseSYM`) / 88.8 ms (`UmfPack`) | **1.20×**（vs UmfPack **2.24×**） |
+| **共旋非线性** `15×20` 框 (20 步 / 60 it) | 顶层大位移 `~1.3e-5` | **87.6 ms** | 99.7 ms (`SparseSYM`) / 189.3 ms (`UmfPack`) | **1.14×**（vs UmfPack **2.16×**） |
+| **Newmark-β 时程** `frame-grid 25` (500 步) | 末态位移 **11 位一致** | **73.4 ms** | 541.5 ms (`SparseSYM -factorOnce`) | **7.4×**（vs 默认 **27.4×**） |
+| **Newmark-β 时程** `frame-grid 40` (200 步) | 末态位移 **11 位一致** | **95.1 ms** | 652.1 ms (`SparseSYM -factorOnce`) | **6.9×**（vs 默认 **30.0×**） |
+
+### 复现命令（零 OpenSees 源码依赖）
+
+```bash
+# 1) 运行 fem-rs 原生高性能基准（crates/fem-cli/examples/bench_compare.rs）
+cargo run -p fem-cli --profile release-native --example bench_compare -- all
+cargo run -p fem-cli --profile release-native --example bench_compare -- rss_fg150
+cargo run -p fem-cli --profile release-native --example bench_compare -- rss_f3d60
+
+# 2) （可选）在独立虚拟环境中安装 openseespy 后运行同模型对拍脚本（scripts/bench-compare-opensees.py）
+python3 -m venv .venv && .venv/bin/pip install openseespy
+.venv/bin/python scripts/bench-compare-opensees.py all
+.venv/bin/python scripts/bench-compare-opensees.py rss_fg150 SparseSYM
+```
+
+**浏览器 WASM 侧**：同一套纯 Rust 超节点 `LDLᵀ` 与商图 AMD 排序零修改直接编译到 `wasm32`，`[profile.release]` 保持 `opt-level = "z"` 控制体积，适合在浏览器内直接完成中大型结构交互式求解。历史演进详见 [PERF.md](./PERF.md)。
 
 ## 许可
 
