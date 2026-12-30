@@ -1140,8 +1140,8 @@ fn solve_stage(
     let mut dlam = dlam0;
     let mut cutbacks = 0usize;
     let mut total_iters = 0usize;
-    // 复用本阶段的节点级 AMD 降填充置换，与 `solve_static_nonlinear` 保持逐位同口径。
-    let mut cached_perm: Option<Vec<usize>> = None;
+    // 复用本阶段的节点级 AMD 降填充置换与 LDLᵀ 超节点符号分析，与 `solve_static_nonlinear` 保持逐位同口径。
+    let mut cached_ldlt: Option<crate::nonlinear::CachedLdlt> = None;
 
     while applied < 1.0 - 1e-12 {
         let target = (applied + dlam).min(1.0);
@@ -1178,12 +1178,13 @@ fn solve_stage(
                 break;
             }
             let (cp, ri, vals) = sys.k.into_csc();
-            let perm = cached_perm.get_or_insert_with(|| {
-                fem_linalg::ordering::order_dofs_by_node(&free, model.ndf, &cp, &ri)
+            let solver = cached_ldlt.get_or_insert_with(|| {
+                let perm = fem_linalg::ordering::order_dofs_by_node(&free, model.ndf, &cp, &ri);
+                crate::nonlinear::CachedLdlt::new(perm)
             });
-            let factors = fem_linalg::ldlt::Ldlt::factorize(nf, &cp, &ri, &vals, Some(perm))?;
+            let factors = solver.factorize(nf, &cp, &ri, &vals)?;
             let mut du = r.clone();
-            factors.solve(&mut du)?;
+            solver.solve(&factors, &mut du)?;
             for i in 0..nf {
                 u[free[i]] += du[i];
             }

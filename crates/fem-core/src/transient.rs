@@ -411,17 +411,20 @@ pub fn solve_transient(
         }
     };
 
-    // ---- 有效刚度 K_eff = K(1 + γβ_R/(βΔt)) + M·(αγ/(βΔt) + 1/(βΔt²))
+    // ---- 有效刚度 K_eff = K(1 + γβ_R/(βΔt)) + M·(αγ/(βΔt) + 1/(βΔt²))（仅装下三角）
     let scale_k = 1.0 + gamma * opts.rayleigh_stiffness / (beta * dt);
     let scale_m = opts.rayleigh_mass * gamma / (beta * dt) + 1.0 / (beta * dt * dt);
-    let mut keff = CooAssembler::new(nf);
+    let mut keff = CooAssembler::with_capacity(nf, asm.values.len() / 2 + nf + 1);
     for j in 0..nf {
         for p in asm.col_ptr[j]..asm.col_ptr[j + 1] {
-            keff.add(asm.row_idx[p], j, asm.values[p] * scale_k);
+            let r = asm.row_idx[p];
+            if r >= j {
+                keff.add(r, j, asm.values[p] * scale_k);
+            }
         }
         keff.add(j, j, asm.mass[j] * scale_m);
     }
-    let (cp, ri, vals) = keff.to_csc();
+    let (cp, ri, vals) = keff.into_csc();
     let factors = fem_linalg::ldlt::Ldlt::factorize(nf, &cp, &ri, &vals, Some(&asm.perm))?;
 
     // ---- 状态的初始值
@@ -465,76 +468,83 @@ pub fn solve_transient(
         }
         g
     };
-    let energy_of = |u: &[f64], v: &[f64]| -> f64 {
-        let mut ku = vec![0.0f64; nf];
-        asm.matvec(u, &mut ku);
+    let mut ku_buf = vec![0.0f64; nf];
+    let mut energy_of = |u: &[f64], v: &[f64]| -> f64 {
+        asm.matvec(u, &mut ku_buf);
         let mut e = 0.0;
         for i in 0..nf {
             e += 0.5 * asm.mass[i] * v[i] * v[i];
         }
         let mut ep = 0.0;
         for i in 0..nf {
-            ep += 0.5 * u[i] * ku[i];
+            ep += 0.5 * u[i] * ku_buf[i];
         }
         e + ep
     };
 
     time.push(0.0);
-    hist_u.push(to_global(&u));
+    let u0_global = to_global(&u);
+    hist_spring.push(spring_force_vector(model, &u0_global));
+    hist_u.push(u0_global);
     hist_v.push(to_global(&v));
     hist_a.push(to_global(&a));
-    hist_spring.push(spring_force_vector(model, &to_global(&u)));
     energy.push(energy_of(&u, &v));
 
     let c1 = 1.0 / (beta * dt * dt);
     let c2 = 1.0 / (beta * dt);
     let c3 = 1.0 / (2.0 * beta) - 1.0;
 
+    // 复用时间步内的中间工作缓冲区，避免每步重复堆分配
+    let mut cvvec = vec![0.0f64; nf];
+    let mut kcv = vec![0.0f64; nf];
+    let mut solve_scratch = Vec::with_capacity(nf);
+    let mut u_next = vec![0.0f64; nf];
+    let mut a_next = vec![0.0f64; nf];
+    let mut v_next = vec![0.0f64; nf];
+
     for step in 0..opts.steps {
         let t_next = (step + 1) as f64 * dt;
         // 有效荷载 F_eff = F(t+Δt) + M·[c1 u + c2 v + c3 a] + C·[γ/(βΔt)u + (γ/β−1)v + Δt(γ/(2β)−1)a]
-        let mut fe = eval_load(patterns, &pat_dof, t_next, nf);
-        apply_ground(&mut fe, ground.as_ref(), &asm.mass, t_next);
-        let mut cvvec = vec![0.0f64; nf];
+        eval_load_into(patterns, &pat_dof, t_next, &mut u_next);
+        apply_ground(&mut u_next, ground.as_ref(), &asm.mass, t_next);
         for i in 0..nf {
             cvvec[i] = gamma / (beta * dt) * u[i]
                 + (gamma / beta - 1.0) * v[i]
                 + dt * (gamma / (2.0 * beta) - 1.0) * a[i];
         }
-        let mut kcv = vec![0.0f64; nf];
         if opts.rayleigh_stiffness != 0.0 {
             asm.matvec(&cvvec, &mut kcv);
+        } else {
+            kcv.fill(0.0);
         }
         for i in 0..nf {
             let mi = asm.mass[i];
-            fe[i] += mi * (c1 * u[i] + c2 * v[i] + c3 * a[i]);
-            fe[i] += opts.rayleigh_mass * mi * cvvec[i];
-            fe[i] += opts.rayleigh_stiffness * kcv[i];
+            u_next[i] += mi * (c1 * u[i] + c2 * v[i] + c3 * a[i]);
+            u_next[i] += opts.rayleigh_mass * mi * cvvec[i];
+            u_next[i] += opts.rayleigh_stiffness * kcv[i];
         }
 
-        // 求解
-        let mut u_next = fe;
-        factors.solve(&mut u_next)?;
+        // 求解（复用回代 scratch）
+        factors.solve_with_scratch(&mut u_next, &mut solve_scratch)?;
 
         // 更新加速度与速度
-        let mut a_next = vec![0.0f64; nf];
         for i in 0..nf {
             a_next[i] = c1 * (u_next[i] - u[i]) - c2 * v[i] - c3 * a[i];
         }
-        let mut v_next = vec![0.0f64; nf];
         for i in 0..nf {
             v_next[i] = v[i] + dt * ((1.0 - gamma) * a[i] + gamma * a_next[i]);
         }
 
-        u = u_next;
-        v = v_next;
-        a = a_next;
+        std::mem::swap(&mut u, &mut u_next);
+        std::mem::swap(&mut v, &mut v_next);
+        std::mem::swap(&mut a, &mut a_next);
         time.push(t_next);
         energy.push(energy_of(&u, &v));
-        hist_u.push(to_global(&u));
+        let ug = to_global(&u);
+        hist_spring.push(spring_force_vector(model, &ug));
+        hist_u.push(ug);
         hist_v.push(to_global(&v));
         hist_a.push(to_global(&a));
-        hist_spring.push(spring_force_vector(model, &to_global(&u)));
     }
 
     Ok(TransientResult {
@@ -551,12 +561,18 @@ pub fn solve_transient(
 /// 计算某时刻的节点力荷载向量（自由自由度坐标）。
 fn eval_load(patterns: &[LoadPattern], pat_dof: &[Option<usize>], t: f64, nf: usize) -> Vec<f64> {
     let mut f = vec![0.0f64; nf];
+    eval_load_into(patterns, pat_dof, t, &mut f);
+    f
+}
+
+/// 覆写版节点力荷载求值（避免每步堆分配）。
+fn eval_load_into(patterns: &[LoadPattern], pat_dof: &[Option<usize>], t: f64, f: &mut [f64]) {
+    f.fill(0.0);
     for (p, dof) in patterns.iter().zip(pat_dof.iter()) {
         if let Some(i) = dof {
             f[*i] += p.series.at(t);
         }
     }
-    f
 }
 
 /// 地面运动的影响向量非零项：局部自由自由度索引 + 该方向的地面加速度时程。

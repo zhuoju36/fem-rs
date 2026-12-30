@@ -194,36 +194,126 @@ pub fn solve_buckling_with_displacements(
         }
         z.push(col);
     }
+    // 预分配并跨迭代复用工作缓冲，避免每步重复分配
+    let mut kb_cache: Vec<Vec<f64>> = vec![vec![0.0f64; nf]; p];
+    let mut k_tmp = vec![0.0f64; nf];
     // K-正交化初始基
-    k_orthonormalize(&mut z, &asm.col_ptr, &asm.row_idx, &asm.values, nf);
+    k_orthonormalize(
+        &mut z,
+        &mut kb_cache,
+        &mut k_tmp,
+        &asm.col_ptr,
+        &asm.row_idx,
+        &asm.values,
+        nf,
+    );
 
     let mut mu = vec![0.0f64; q];
     let mut converged = false;
     let mut iterations = 0;
-    let mut kz: Vec<Vec<f64>> = vec![Vec::new(); p];
+    let mut w: Vec<Vec<f64>> = vec![vec![0.0f64; nf]; p];
+    let mut kz: Vec<Vec<f64>> = vec![vec![0.0f64; nf]; p];
+    let mut znew: Vec<Vec<f64>> = vec![vec![0.0f64; nf]; p];
+    let mut b = vec![0.0f64; p * p];
+    let mut solve_scratch: Vec<f64> = Vec::with_capacity(nf);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let n_threads = if nf.saturating_mul(p) >= 4096 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(p)
+    } else {
+        1
+    };
 
     for iter in 0..opts.max_iter {
         iterations = iter + 1;
         // W = −K⁻¹ (K_g Z)
-        let mut w: Vec<Vec<f64>> = Vec::with_capacity(p);
-        for col in z.iter() {
-            let mut tmp = vec![0.0f64; nf];
-            matvec_kg(col, &mut tmp);
+        #[cfg(not(target_arch = "wasm32"))]
+        if n_threads > 1 {
+            let chunk = p.div_ceil(n_threads);
+            let kfac_ref = &kfac;
+            let mv_kg = &matvec_kg;
+            let first_err: std::sync::Mutex<Option<fem_linalg::LinError>> =
+                std::sync::Mutex::new(None);
+            std::thread::scope(|s| {
+                for (z_chunk, w_chunk) in z.chunks(chunk).zip(w.chunks_mut(chunk)) {
+                    let err_ref = &first_err;
+                    s.spawn(move || {
+                        let mut scratch = Vec::with_capacity(nf);
+                        for (col, tmp) in z_chunk.iter().zip(w_chunk.iter_mut()) {
+                            mv_kg(col, tmp);
+                            for v in tmp.iter_mut() {
+                                *v = -*v;
+                            }
+                            if let Err(e) = kfac_ref.solve_with_scratch(tmp, &mut scratch) {
+                                let mut guard = err_ref.lock().unwrap();
+                                if guard.is_none() {
+                                    *guard = Some(e);
+                                }
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(e) = first_err.into_inner().unwrap() {
+                return Err(e.into());
+            }
+        } else {
+            for (col, tmp) in z.iter().zip(w.iter_mut()) {
+                matvec_kg(col, tmp);
+                for v in tmp.iter_mut() {
+                    *v = -*v;
+                }
+                kfac.solve_with_scratch(tmp, &mut solve_scratch)?;
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        for (col, tmp) in z.iter().zip(w.iter_mut()) {
+            matvec_kg(col, tmp);
             for v in tmp.iter_mut() {
                 *v = -*v;
             }
-            kfac.solve(&mut tmp)?;
-            w.push(tmp);
+            kfac.solve_with_scratch(tmp, &mut solve_scratch)?;
         }
-        // K-正交化
-        k_orthonormalize(&mut w, &asm.col_ptr, &asm.row_idx, &asm.values, nf);
-        z = w;
+
+        // K-正交化（缓存 K·z[b]，将矩阵乘从 O(p²) 降至 O(p)）
+        k_orthonormalize(
+            &mut w,
+            &mut kb_cache,
+            &mut k_tmp,
+            &asm.col_ptr,
+            &asm.row_idx,
+            &asm.values,
+            nf,
+        );
+        std::mem::swap(&mut z, &mut w);
+
         // B = Zᵀ K_g Z
-        let mut b = vec![0.0f64; p * p];
-        for (i, col) in z.iter().enumerate() {
-            let mut tmp = vec![0.0f64; nf];
-            matvec_kg(col, &mut tmp);
-            kz[i] = tmp;
+        b.fill(0.0);
+        #[cfg(not(target_arch = "wasm32"))]
+        if n_threads > 1 {
+            let chunk = p.div_ceil(n_threads);
+            let mv_kg = &matvec_kg;
+            std::thread::scope(|s| {
+                for (z_chunk, kz_chunk) in z.chunks(chunk).zip(kz.chunks_mut(chunk)) {
+                    s.spawn(move || {
+                        for (col, out) in z_chunk.iter().zip(kz_chunk.iter_mut()) {
+                            mv_kg(col, out);
+                        }
+                    });
+                }
+            });
+        } else {
+            for (col, out) in z.iter().zip(kz.iter_mut()) {
+                matvec_kg(col, out);
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        for (col, out) in z.iter().zip(kz.iter_mut()) {
+            matvec_kg(col, out);
         }
         for i in 0..p {
             for j in i..p {
@@ -283,7 +373,9 @@ pub fn solve_buckling_with_displacements(
                 order.push(idx);
             }
         }
-        let mut znew: Vec<Vec<f64>> = vec![vec![0.0f64; nf]; p];
+        for col in &mut znew {
+            col.fill(0.0);
+        }
         for (dst, &src) in order.iter().enumerate() {
             for a in 0..p {
                 let coef = eigvecs[a * p + src];
@@ -295,7 +387,7 @@ pub fn solve_buckling_with_displacements(
                 }
             }
         }
-        z = znew;
+        std::mem::swap(&mut z, &mut znew);
         if iter > 0 && change < opts.tol {
             converged = true;
             break;
@@ -329,15 +421,20 @@ pub fn solve_buckling_with_displacements(
 ///
 /// ⚠️ 注意：内积必须用 `K·b`（矩阵乘），不是 `K⁻¹·b`（回代）。
 /// 早期版本误用 K⁻¹ 当内积，子空间迅速退化成正交随机基，特征值符号全乱。
+///
+/// 缓存已正交化基向量对应的 `kb_cache[b] = K·z[b]`，将每步稀疏矩阵乘次数
+/// 从 `O(p²)` 降至 `O(p)`，并完全复用调用方提供的缓冲。
 fn k_orthonormalize(
     z: &mut [Vec<f64>],
+    kb_cache: &mut [Vec<f64>],
+    kz_tmp: &mut [f64],
     col_ptr: &[usize],
     row_idx: &[usize],
     values: &[f64],
     nf: usize,
 ) {
-    let matvec = |x: &[f64]| -> Vec<f64> {
-        let mut y = vec![0.0f64; nf];
+    let matvec_into = |x: &[f64], y: &mut [f64]| {
+        y.fill(0.0);
         for j in 0..nf {
             let xj = x[j];
             if xj == 0.0 {
@@ -347,52 +444,60 @@ fn k_orthonormalize(
                 y[row_idx[p]] += values[p] * xj;
             }
         }
-        y
     };
     let p = z.len();
     for a in 0..p {
-        let kz0 = matvec(&z[a]);
+        matvec_into(&z[a], kz_tmp);
         let mut init_nrm2 = 0.0;
         for i in 0..nf {
-            init_nrm2 += z[a][i] * kz0[i];
+            init_nrm2 += z[a][i] * kz_tmp[i];
         }
         if init_nrm2 <= 1e-300 {
             z[a].fill(0.0);
+            kb_cache[a].fill(0.0);
             continue;
         }
         let init_nrm = init_nrm2.sqrt();
         // 两次修正 Gram–Schmidt（DGKS 再正交化）：消除单次正交化在近线性相关
-        // 向量上的精度损失。
+        // 向量上的精度损失；直接复用已缓存的 `kb_cache[b] = K·z[b]`。
+        let (z_prev, z_rest) = z.split_at_mut(a);
+        let za = &mut z_rest[0];
         for _ in 0..2 {
             for b in 0..a {
-                let kb = matvec(&z[b]);
+                let kb = &kb_cache[b];
                 let mut c = 0.0;
                 for i in 0..nf {
-                    c += z[a][i] * kb[i];
+                    c += za[i] * kb[i];
                 }
                 if c == 0.0 {
                     continue;
                 }
+                let zb = &z_prev[b];
                 for i in 0..nf {
-                    z[a][i] -= c * z[b][i];
+                    za[i] -= c * zb[i];
                 }
             }
         }
-        let kz = matvec(&z[a]);
+        matvec_into(za, &mut kb_cache[a]);
         let mut nrm2 = 0.0;
         for i in 0..nf {
-            nrm2 += z[a][i] * kz[i];
+            nrm2 += za[i] * kb_cache[a][i];
         }
         let nrm = nrm2.max(0.0).sqrt();
         // 当 `rank(K_g) < p`（例如含轴向自由度的少自由度体系）时，多余的迭代向量
         // 落在已张成子空间内，正交化后仅剩舍入噪声；绝不能把噪声放大回单位向量
         // （否则 Z 中出现重复基向量，导致 B = Zᵀ K_g Z 特征值倍增、临界荷载减半）。
         if nrm <= 1e-12 * init_nrm || nrm <= 1e-150 {
-            z[a].fill(0.0);
+            za.fill(0.0);
+            kb_cache[a].fill(0.0);
             continue;
         }
-        for v in z[a].iter_mut().take(nf) {
-            *v /= nrm;
+        let inv_nrm = 1.0 / nrm;
+        for v in za.iter_mut().take(nf) {
+            *v *= inv_nrm;
+        }
+        for v in kb_cache[a].iter_mut().take(nf) {
+            *v *= inv_nrm;
         }
     }
 }

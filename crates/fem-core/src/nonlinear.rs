@@ -518,22 +518,69 @@ fn assemble_trial(
     })
 }
 
-/// 当前切线刚度 `K_t` 的**负主元数**：`LDL^T` 的 `D` 对角中 `d < 0` 的个数。
+/// 复用符号分析与回代工作区的 `LDLᵀ` 缓存（供非线性/弧长/施工阶段/P-Δ 共享）。
 ///
-/// `LDL^T` 的对称置换 `P K_t Pᵀ` 是合同变换，由 Sylvester 惯性定理，`D` 的负
-/// 元素个数 = `K_t` 的负特征值个数（换序不改变惯性）。这里只读取
-/// [`fem_linalg::ldlt::Ldlt::diagonal`]，不改动 LDL^T 的数值算法。
-///
-/// 返回 `None` = 分解失败（零主元/非有限值 ⇒ 切线奇异到不可分解）。调用方应
-/// 把它视为稳定性边界，而不是"0 个负主元"。
-pub(crate) fn tangent_negative_pivots(
-    k: CooAssembler,
-    nf: usize,
-    perm: Option<&[usize]>,
-) -> Option<usize> {
-    let (col_ptr, row_idx, values) = k.into_csc();
-    let factors = fem_linalg::ldlt::Ldlt::factorize(nf, &col_ptr, &row_idx, &values, perm).ok()?;
-    Some(factors.diagonal().iter().filter(|&&d| d < 0.0).count())
+/// 当切线刚度矩阵的稀疏模式 `(col_ptr, row_idx)` 与前一步一致时，直接跳过消去树构建、
+/// 超节点识别与索引散射表生成，仅执行数值分解与零分配回代；若模式意外变化（如单向
+/// 接触/单元开关），自动重新分析，确保绝对安全。
+pub(crate) struct CachedLdlt {
+    perm: Vec<usize>,
+    col_ptr: Vec<usize>,
+    row_idx: Vec<usize>,
+    sym: Option<fem_linalg::ldlt::LdltSymbolic>,
+    scratch: Vec<f64>,
+}
+
+impl CachedLdlt {
+    pub(crate) fn new(perm: Vec<usize>) -> Self {
+        Self {
+            perm,
+            col_ptr: Vec::new(),
+            row_idx: Vec::new(),
+            sym: None,
+            scratch: Vec::new(),
+        }
+    }
+
+    pub(crate) fn factorize(
+        &mut self,
+        nf: usize,
+        col_ptr: &[usize],
+        row_idx: &[usize],
+        values: &[f64],
+    ) -> std::result::Result<fem_linalg::ldlt::Ldlt, fem_linalg::LinError> {
+        let reuse = self.sym.is_some()
+            && self.col_ptr.as_slice() == col_ptr
+            && self.row_idx.as_slice() == row_idx;
+        if !reuse {
+            let sym = fem_linalg::ldlt::LdltSymbolic::analyze(
+                nf,
+                col_ptr,
+                row_idx,
+                Some(&self.perm),
+            )?;
+            self.col_ptr.clear();
+            self.col_ptr.extend_from_slice(col_ptr);
+            self.row_idx.clear();
+            self.row_idx.extend_from_slice(row_idx);
+            self.sym = Some(sym);
+        }
+        fem_linalg::ldlt::Ldlt::factorize_numeric(self.sym.as_ref().unwrap(), values)
+    }
+
+    pub(crate) fn solve(
+        &mut self,
+        factors: &fem_linalg::ldlt::Ldlt,
+        rhs: &mut [f64],
+    ) -> std::result::Result<(), fem_linalg::LinError> {
+        factors.solve_with_scratch(rhs, &mut self.scratch)
+    }
+
+    pub(crate) fn negative_pivots(&mut self, k: CooAssembler, nf: usize) -> Option<usize> {
+        let (col_ptr, row_idx, values) = k.into_csc();
+        let factors = self.factorize(nf, &col_ptr, &row_idx, &values).ok()?;
+        Some(factors.diagonal().iter().filter(|&&d| d < 0.0).count())
+    }
 }
 
 /// 位移向量的欧氏范数。
@@ -885,17 +932,19 @@ fn solve_static_nonlinear_impl(
     let mut residual_history: Vec<Vec<f64>> = Vec::new();
     let mut step_history: Vec<StepSnapshot> = Vec::new();
 
-    // ---------- 稳定性诊断状态 + 复用 AMD 降填充置换 ----------
+    // ---------- 稳定性诊断状态 + 复用 AMD 置换与 LDLᵀ 符号分析 ----------
     // λ = 0 初始构型的负主元数作为"是否增加"的基线，同时复用其稀疏模式计算一次
-    // 节点级 AMD 置换，供后续全部 Newton 迭代步与负主元探针共享（避免自然序填充膨胀）。
-    let (initial_negative_pivots, cached_perm) = {
+    // 节点级 AMD 置换与超节点符号分析，供后续全部 Newton 迭代步与负主元探针共享。
+    let (initial_negative_pivots, mut cached_ldlt) = {
         for el in &model.elements {
             el.set_load_factor(0.0);
         }
         let sys = assemble_trial(model, &u, &free, &free_of, &rotation)?;
         let (cp, ri, vals) = sys.k.into_csc();
         let perm = fem_linalg::ordering::order_dofs_by_node(&free, model.ndf, &cp, &ri);
-        let c = fem_linalg::ldlt::Ldlt::factorize(nf, &cp, &ri, &vals, Some(&perm))
+        let mut solver = CachedLdlt::new(perm);
+        let c = solver
+            .factorize(nf, &cp, &ri, &vals)
             .ok()
             .map(|f| f.diagonal().iter().filter(|&&d| d < 0.0).count())
             .unwrap_or(0);
@@ -903,7 +952,7 @@ fn solve_static_nonlinear_impl(
             el.revert();
             el.set_load_factor(1.0);
         }
-        (c, perm)
+        (c, solver)
     };
     let mut negative_pivots: Vec<usize> = Vec::with_capacity(opts.load_steps.max(1));
     let mut previous_negative_pivots = initial_negative_pivots;
@@ -979,18 +1028,17 @@ fn solve_static_nonlinear_impl(
             // 跳出本步循环触发 `revert + dlam *= 0.5` 折半重试（与弧长法同口径）；
             // 仅在初始未变形构形首步首迭代即奇异时直接向上报错。
             let (cp, ri, vals) = sys.k.into_csc();
-            let factors =
-                match fem_linalg::ldlt::Ldlt::factorize(nf, &cp, &ri, &vals, Some(&cached_perm)) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        if steps == 0 && _iter == 0 && cutbacks == 0 {
-                            return Err(e.into());
-                        }
-                        break;
+            let factors = match cached_ldlt.factorize(nf, &cp, &ri, &vals) {
+                Ok(f) => f,
+                Err(e) => {
+                    if steps == 0 && _iter == 0 && cutbacks == 0 {
+                        return Err(e.into());
                     }
-                };
+                    break;
+                }
+            };
             let mut du = r.clone();
-            if let Err(e) = factors.solve(&mut du) {
+            if let Err(e) = cached_ldlt.solve(&factors, &mut du) {
                 if steps == 0 && _iter == 0 && cutbacks == 0 {
                     return Err(e.into());
                 }
@@ -1054,7 +1102,7 @@ fn solve_static_nonlinear_impl(
                     .map(|(a, b)| 0.5 * (a + b))
                     .collect();
                 match assemble_trial(model, &u_mid, &free, &free_of, &rotation) {
-                    Ok(sys_mid) => tangent_negative_pivots(sys_mid.k, nf, Some(&cached_perm)),
+                    Ok(sys_mid) => cached_ldlt.negative_pivots(sys_mid.k, nf),
                     // 诊断探针失败不影响求解；收敛构型那一次仍会记录
                     Err(_) => None,
                 }
@@ -1064,7 +1112,7 @@ fn solve_static_nonlinear_impl(
 
             // 探针 B：收敛构型。顺带重算试探状态，保证 commit 的内变量与最终 u 一致。
             let sys = assemble_trial(model, &u, &free, &free_of, &rotation)?;
-            let conv_count = tangent_negative_pivots(sys.k, nf, Some(&cached_perm));
+            let conv_count = cached_ldlt.negative_pivots(sys.k, nf);
             let converged_singular = conv_count.is_none();
             let count = match (conv_count, mid_count) {
                 (Some(c), Some(m)) => c.max(m),

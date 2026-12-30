@@ -208,7 +208,7 @@ use crate::assembly::CooAssembler;
 use crate::element::ElemCtx;
 use crate::error::{FemError, Result};
 use crate::model::{DofState, Model};
-use crate::nonlinear::{external_load, tangent_negative_pivots};
+use crate::nonlinear::{external_load, CachedLdlt};
 
 /// 自适应目标迭代数：每步收敛后按 `sqrt(目标/实际)` 缩放弧长。
 pub const DESIRED_ITERATIONS: f64 = 5.0;
@@ -656,8 +656,8 @@ struct Ctx<'a> {
     /// 载荷因子尺度 ψ
     psi: f64,
     nf: usize,
-    /// 复用的节点级 AMD 降填充置换
-    perm: &'a [usize],
+    /// 复用的节点级 AMD 置换 + `LDLᵀ` 超节点符号分析缓存
+    solver: std::cell::RefCell<CachedLdlt>,
 }
 
 impl<'a> Ctx<'a> {
@@ -736,12 +736,11 @@ fn attempt_step(
         let mut dlam_pred = 0.0f64;
         let (cp, ri, vals) = start.k.into_csc();
         if nf > 0 {
-            if let Ok(factors) =
-                fem_linalg::ldlt::Ldlt::factorize(nf, &cp, &ri, &vals, Some(cx.perm))
-            {
+            let mut solver = cx.solver.borrow_mut();
+            if let Ok(factors) = solver.factorize(nf, &cp, &ri, &vals) {
                 // 切线载荷方向 = F_ref − ∂f_int/∂λ（悬链线比例单元荷载随 λ 变化）。
                 let mut ut: Vec<f64> = (0..nf).map(|i| cx.f_ref[i] - start.dfint_dlam[i]).collect();
-                if factors.solve(&mut ut).is_ok() && ut.iter().all(|v| v.is_finite()) {
+                if solver.solve(&factors, &mut ut).is_ok() && ut.iter().all(|v| v.is_finite()) {
                     let ut2 = dot(&ut, &ut);
                     // 与上一步增量（尺度内积）同向；首步取 λ 增大方向。
                     let mut s = 1.0f64;
@@ -831,9 +830,10 @@ fn attempt_step(
                 }));
             }
         }
-        // 双右端回代：K_t·δu_R = R, K_t·δu_F = F_ref（同一次分解，复用 AMD 置换）
+        // 双右端回代：K_t·δu_R = R, K_t·δu_F = F_ref（复用超节点符号分析与回代工作区）
         let (cp, ri, vals) = sys.k.into_csc();
-        let factors = match fem_linalg::ldlt::Ldlt::factorize(nf, &cp, &ri, &vals, Some(cx.perm)) {
+        let mut solver = cx.solver.borrow_mut();
+        let factors = match solver.factorize(nf, &cp, &ri, &vals) {
             Ok(f) => f,
             Err(_) => {
                 return Ok(Err(FailedStep {
@@ -843,7 +843,7 @@ fn attempt_step(
             }
         };
         let mut du_r = r;
-        if factors.solve(&mut du_r).is_err() {
+        if solver.solve(&factors, &mut du_r).is_err() {
             return Ok(Err(FailedStep {
                 reason: StepFailure::SingularTangent,
                 iters,
@@ -851,12 +851,13 @@ fn attempt_step(
         }
         // K_t·δu_F = F_ref − ∂f_int/∂λ（λ 是未知量；悬链线比例荷载随 λ 变）。
         let mut du_f: Vec<f64> = (0..nf).map(|i| cx.f_ref[i] - sys.dfint_dlam[i]).collect();
-        if factors.solve(&mut du_f).is_err() {
+        if solver.solve(&factors, &mut du_f).is_err() {
             return Ok(Err(FailedStep {
                 reason: StepFailure::SingularTangent,
                 iters,
             }));
         }
+        drop(solver);
 
         // 球面约束 → δλ 的二次方程
         let du_tot: Vec<f64> = cx.free.iter().map(|&g| u[g] - u_start[g]).collect();
@@ -923,7 +924,7 @@ fn attempt_step(
 
     // ---------- 收敛：全量内力/端力、负主元、达成半径 ----------
     let full = cx.assemble(&u, lam, true)?;
-    let np = tangent_negative_pivots(full.k, nf, Some(cx.perm));
+    let np = cx.solver.borrow_mut().negative_pivots(full.k, nf);
     let fint_all = full.fint_all.expect("want_forces 应给出全量内力");
     // P4.2：弹簧力在结点局部系 → 全局（无自动基时原样返回）。
     let spring_forces_v =
@@ -1142,15 +1143,15 @@ pub fn solve_arc_length(
         }
         let (cp, ri, vals) = sys0.k.into_csc();
         let perm = fem_linalg::ordering::order_dofs_by_node(&free, model.ndf, &cp, &ri);
-        let factors =
-            fem_linalg::ldlt::Ldlt::factorize(nf, &cp, &ri, &vals, Some(&perm)).map_err(|e| {
-                FemError::Invalid(format!(
-                    "弧长法：未变形构形的切线刚度奇异/非正定（{e}），无法建立首个预测步。\
+        let mut solver = CachedLdlt::new(perm);
+        let factors = solver.factorize(nf, &cp, &ri, &vals).map_err(|e| {
+            FemError::Invalid(format!(
+                "弧长法：未变形构形的切线刚度奇异/非正定（{e}），无法建立首个预测步。\
                  请检查约束是否充分（是否存在机构自由度）、荷载是否施加在自由自由度上"
-                ))
-            })?;
+            ))
+        })?;
         let mut ut = f_dir;
-        factors.solve(&mut ut)?;
+        solver.solve(&factors, &mut ut)?;
         for el in &model.elements {
             el.revert();
         }
@@ -1160,7 +1161,7 @@ pub fn solve_arc_length(
                 "弧长法：参考荷载下的线性位移为零，无法确定弧长尺度 ψ".into(),
             ));
         }
-        (s, perm)
+        (s, solver)
     };
     let ds0 = opts.psi * psi * std::f64::consts::SQRT_2;
     let ds_min = ds0 * RADIUS_MIN_RATIO;
@@ -1177,13 +1178,13 @@ pub fn solve_arc_length(
         f_ref_norm,
         psi,
         nf,
-        perm: &cached_perm,
+        solver: std::cell::RefCell::new(cached_perm),
     };
 
     // ---------- 起点 path[0]（λ = 0，u = 0） ----------
     let initial_np = {
         let sys = cx.assemble(&u0, 0.0, true)?;
-        let np = tangent_negative_pivots(sys.k, nf, Some(cx.perm)).unwrap_or(0);
+        let np = cx.solver.borrow_mut().negative_pivots(sys.k, nf).unwrap_or(0);
         let fint_all = sys.fint_all.expect("want_forces");
         let spring_forces_v =
             crate::analysis::spring_forces_rotated(model, &rotation.rot, rotation.has_any, &u0);

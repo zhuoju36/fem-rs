@@ -381,12 +381,13 @@ pub fn solve_p_delta(model: &Model, loads: &Loads, opts: &PDeltaOptions) -> Resu
     let mut amplification = 1.0f64;
     // 临界因子估计：Rayleigh 商 −(ΔᵀK_LΔ)/(ΔᵀK_gΔ)，见模块文档
     let mut critical_factor_estimate: Option<f64> = None;
+    let mut cached_ldlt = crate::nonlinear::CachedLdlt::new(asm.perm.clone());
 
     for k in 1..=max_iter {
         // (a) K_g(u_{k−1}) 的自由自由度块 + 右端 −(K_g·u_linear)|free
         let (kg, mut rhs) = geometric_stiffness_and_rhs(model, &u, &u_lin, &free_of, nf)?;
 
-        // (b) K_t = K_L + K_g（仅装下三角），LDL^T 分解（复用与线性路径一致的节点排序）
+        // (b) K_t = K_L + K_g（仅装下三角），复用超节点 LDLᵀ 符号分析
         let mut kt = CooAssembler::with_capacity(nf, k_base.len() / 2 + kg.entries.len());
         for &(i, j, v) in &k_base {
             if i >= j {
@@ -399,13 +400,7 @@ pub fn solve_p_delta(model: &Model, loads: &Loads, opts: &PDeltaOptions) -> Resu
             }
         }
         let (col_ptr, row_idx, values) = kt.into_csc();
-        let factors = match fem_linalg::ldlt::Ldlt::factorize(
-            nf,
-            &col_ptr,
-            &row_idx,
-            &values,
-            Some(&asm.perm),
-        ) {
+        let factors = match cached_ldlt.factorize(nf, &col_ptr, &row_idx, &values) {
             Ok(f) => f,
             Err(e) => {
                 // 切线刚度奇异（P-Δ 意义下的临界点）：保留上一个稳定迭代值，
@@ -428,7 +423,7 @@ pub fn solve_p_delta(model: &Model, loads: &Loads, opts: &PDeltaOptions) -> Resu
         }
 
         // (c) 解修正量并更新 u = u_linear + Δ
-        factors.solve(&mut rhs)?;
+        cached_ldlt.solve(&factors, &mut rhs)?;
         // Rayleigh 商估计临界因子（K_g 受压时 ΔᵀK_gΔ < 0）
         let delta = rhs.clone();
         let mut quad_k = 0.0f64;

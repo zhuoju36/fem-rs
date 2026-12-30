@@ -384,23 +384,77 @@ fn solve_modal_inner(
     let mut converged = false;
     let mut iterations = 0;
 
+    // 预分配并跨迭代复用工作缓冲，避免每步重复堆分配
+    let mut y: Vec<Vec<f64>> = vec![vec![0.0f64; nf]; p];
+    let mut kz: Vec<Vec<f64>> = vec![vec![0.0f64; nf]; p];
+    let mut x_new: Vec<Vec<f64>> = vec![vec![0.0f64; nf]; p];
+    let mut kp = vec![0.0f64; p * p];
+    let mut solve_scratch: Vec<f64> = Vec::with_capacity(nf);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let n_threads = if nf.saturating_mul(p) >= 4096 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(p)
+    } else {
+        1
+    };
+
     for iter in 0..opts.max_iter {
         iterations = iter + 1;
         // ---- Y = K⁻¹ M X（M 对角：M X 的每个分量乘质量；无质量自由度右端为 0）
-        let mut y: Vec<Vec<f64>> = Vec::with_capacity(p);
-        for col in x.iter() {
-            let mut rhs = vec![0.0f64; nf];
+        #[cfg(not(target_arch = "wasm32"))]
+        if n_threads > 1 {
+            let chunk = p.div_ceil(n_threads);
+            let mass_ref = &asm.mass;
+            let fac_ref = &factors;
+            let first_err: std::sync::Mutex<Option<fem_linalg::LinError>> =
+                std::sync::Mutex::new(None);
+            std::thread::scope(|s| {
+                for (x_chunk, y_chunk) in x.chunks(chunk).zip(y.chunks_mut(chunk)) {
+                    let err_ref = &first_err;
+                    s.spawn(move || {
+                        let mut scratch = Vec::with_capacity(nf);
+                        for (col, rhs) in x_chunk.iter().zip(y_chunk.iter_mut()) {
+                            for i in 0..nf {
+                                rhs[i] = mass_ref[i] * col[i];
+                            }
+                            if let Err(e) = fac_ref.solve_with_scratch(rhs, &mut scratch) {
+                                let mut guard = err_ref.lock().unwrap();
+                                if guard.is_none() {
+                                    *guard = Some(e);
+                                }
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(e) = first_err.into_inner().unwrap() {
+                return Err(e.into());
+            }
+        } else {
+            for (col, rhs) in x.iter().zip(y.iter_mut()) {
+                for i in 0..nf {
+                    rhs[i] = asm.mass[i] * col[i];
+                }
+                factors.solve_with_scratch(rhs, &mut solve_scratch)?;
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        for (col, rhs) in x.iter().zip(y.iter_mut()) {
             for i in 0..nf {
                 rhs[i] = asm.mass[i] * col[i];
             }
-            factors.solve(&mut rhs)?;
-            y.push(rhs);
+            factors.solve_with_scratch(rhs, &mut solve_scratch)?;
         }
-        // ---- M-正交化（修改 Gram–Schmidt）
-        let mut zt: Vec<Vec<f64>> = Vec::with_capacity(p);
-        for ya in y.iter().take(p) {
-            let mut va = ya.clone();
-            for zb in &zt {
+
+        // ---- M-正交化（原地修改 Gram–Schmidt，零向量克隆）
+        for a in 0..p {
+            let (prev, rest) = y.split_at_mut(a);
+            let va = &mut rest[0];
+            for zb in prev.iter() {
                 let mut c = 0.0;
                 for i in 0..nf {
                     c += va[i] * asm.mass[i] * zb[i];
@@ -419,18 +473,34 @@ fn solve_modal_inner(
                     *v /= nrm;
                 }
             }
-            zt.push(va);
         }
-        let z = zt;
+        let z = &y;
 
         // ---- Rayleigh–Ritz：Kp = Zᵀ K Z（p×p）
-        let mut kp = vec![0.0f64; p * p];
-        let mut kz: Vec<Vec<f64>> = Vec::with_capacity(p);
-        for col in z.iter() {
-            let mut out = vec![0.0f64; nf];
-            asm.matvec(col, &mut out);
-            kz.push(out);
+        kp.fill(0.0);
+        #[cfg(not(target_arch = "wasm32"))]
+        if n_threads > 1 {
+            let chunk = p.div_ceil(n_threads);
+            let asm_ref = &asm;
+            std::thread::scope(|s| {
+                for (z_chunk, kz_chunk) in z.chunks(chunk).zip(kz.chunks_mut(chunk)) {
+                    s.spawn(move || {
+                        for (col, out) in z_chunk.iter().zip(kz_chunk.iter_mut()) {
+                            asm_ref.matvec(col, out);
+                        }
+                    });
+                }
+            });
+        } else {
+            for (col, out) in z.iter().zip(kz.iter_mut()) {
+                asm.matvec(col, out);
+            }
         }
+        #[cfg(target_arch = "wasm32")]
+        for (col, out) in z.iter().zip(kz.iter_mut()) {
+            asm.matvec(col, out);
+        }
+
         for a in 0..p {
             for b in a..p {
                 let mut s = 0.0;
@@ -443,8 +513,10 @@ fn solve_modal_inner(
         }
         let (mu, y_ritz) = jacobi_eigen(&mut kp, p);
 
-        // ---- 更新子空间：X = Z·Y_ritz
-        let mut x_new: Vec<Vec<f64>> = vec![vec![0.0f64; nf]; p];
+        // ---- 更新子空间：X = Z·Y_ritz（复用 x_new 缓冲）
+        for col in &mut x_new {
+            col.fill(0.0);
+        }
         for a in 0..p {
             for j in 0..p {
                 let coef = y_ritz[a * p + j];
@@ -456,7 +528,7 @@ fn solve_modal_inner(
                 }
             }
         }
-        x = x_new;
+        std::mem::swap(&mut x, &mut x_new);
 
         // ---- 收敛判断（前 q 个特征值相对变化）
         let mut change = 0.0f64;
