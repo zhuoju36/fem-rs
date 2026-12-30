@@ -697,6 +697,36 @@ pub struct ModalAssembly {
     pub ndf: usize,
     /// 排序（`perm[new] = old`）
     pub perm: Vec<usize>,
+    /// **单元阻尼矩阵**（自由自由度，完整对称 CSC）；`None` = 模型无单元阻尼，
+    /// 线性瞬态走与旧实现**逐位相同**的路径。
+    pub damping: Option<crate::modal::ModalDamping>,
+}
+
+/// 自由自由度上的单元阻尼矩阵（完整 CSC，用于 `C·v` 与有效刚度叠加）。
+#[derive(Debug, Clone)]
+pub struct ModalDamping {
+    /// 列指针
+    pub col_ptr: Vec<usize>,
+    /// 行索引
+    pub row_idx: Vec<usize>,
+    /// 值
+    pub values: Vec<f64>,
+}
+
+impl ModalDamping {
+    /// `y = C x`。
+    pub fn matvec(&self, n: usize, x: &[f64], y: &mut [f64]) {
+        y.fill(0.0);
+        for j in 0..n {
+            let xj = x[j];
+            if xj == 0.0 {
+                continue;
+            }
+            for p in self.col_ptr[j]..self.col_ptr[j + 1] {
+                y[self.row_idx[p]] += self.values[p] * xj;
+            }
+        }
+    }
 }
 
 impl ModalAssembly {

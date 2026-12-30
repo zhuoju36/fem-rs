@@ -1,0 +1,689 @@
+//! **非线性瞬态动力分析**：HHT-α 时间积分 + Newton–Raphson。
+//!
+//! 求解
+//! `M ü + C_eff u̇ + f_int(u) = F(t)`，其中
+//!
+//! * `M` 为集中质量（对角，含 `LinkEx` / `NonlinearLink` 的 `mass` /
+//!   `rotInertia`）；
+//! * `C_eff = C_elem,tangent + C_elem,const + α_M M + β_R K_elastic`；
+//!   Rayleigh 刚度项只使用**弹性/有效刚度** `K_elastic`（不把非线性 Link 的
+//!   切线刚度混入），非线性 Link 的 `effectiveDamping` 不进入非线性分析；
+//! * HHT-α：`α ∈ [-1/3, 0]`，缺省 `-0.05`；`α = 0` 退化为梯形 Newmark
+//!   （`β = 1/4, γ = 1/2`）；
+//! * 每个时间步 Newton 迭代，残差相对容差 + 位移增量相对容差；
+//! * 步内不收敛时时间子步**二分**（`revert()` 回滚全部单元状态），最小步长
+//!   仍不收敛显式报错；收敛后 `commit()`；
+//! * 外力复用 [`LoadPattern`] / [`TimeSeries`] / 地面运动。
+
+use web_time::Instant;
+
+use crate::analysis::{
+    add_spring_terms, assemble_for_modal_with_reference, spring_forces as spring_force_vector,
+};
+use crate::assembly::CooAssembler;
+use crate::element::ElemCtx;
+use crate::error::{FemError, Result};
+use crate::model::Model;
+use crate::transient::{GroundMotion, LoadPattern, TimeSeries};
+
+/// 非线性瞬态选项。
+#[derive(Debug, Clone)]
+pub struct NonlinearTransientOptions {
+    /// 时间步长（名义步长）
+    pub dt: f64,
+    /// 步数（总时长 = dt × steps）
+    pub steps: usize,
+    /// Rayleigh 质量阻尼系数
+    pub rayleigh_mass: f64,
+    /// Rayleigh 刚度阻尼系数（只作用于弹性/有效刚度）
+    pub rayleigh_stiffness: f64,
+    /// HHT-α 参数（`[-1/3, 0]`；0 = 梯形 Newmark）
+    pub alpha: f64,
+    /// 每步最大 Newton 迭代次数
+    pub max_iter: usize,
+    /// 收敛相对容差
+    pub tolerance: f64,
+    /// 最大二分次数（每个名义步）
+    pub max_cutbacks: usize,
+    /// 初始速度（长度 = 总自由度数；`None` 则全零）
+    pub initial_velocity: Option<Vec<f64>>,
+    /// 地面运动（基底加速度，一致激励）
+    pub ground_motion: Option<GroundMotion>,
+}
+
+impl Default for NonlinearTransientOptions {
+    fn default() -> Self {
+        Self {
+            dt: 0.01,
+            steps: 100,
+            rayleigh_mass: 0.0,
+            rayleigh_stiffness: 0.0,
+            alpha: -0.05,
+            max_iter: 30,
+            tolerance: 1e-8,
+            max_cutbacks: 12,
+            initial_velocity: None,
+            ground_motion: None,
+        }
+    }
+}
+
+/// 非线性瞬态结果（与线性 [`crate::transient::TransientResult`] 字段兼容，
+/// 追加 `link_forces`）。
+#[derive(Debug, Clone)]
+pub struct NonlinearTransientResult {
+    /// 时间点（含 t=0；时间子步二分时点数可能多于 steps+1）
+    pub time: Vec<f64>,
+    /// 位移历程
+    pub displacements: Vec<Vec<f64>>,
+    /// 速度历程
+    pub velocities: Vec<Vec<f64>>,
+    /// 加速度历程
+    pub accelerations: Vec<Vec<f64>>,
+    /// 弹簧力历程
+    pub spring_forces: Vec<Vec<f64>>,
+    /// 每步机械能 `½vᵀMv + ½uᵀf_int`（非线性时程为近似，含滞回耗能未分离）
+    pub energy: Vec<f64>,
+    /// **Link 局部端力 + 局部相对变形**：`link_forces[step]` 为扁平数组，每个
+    /// Link 占 18 个值（12 局部端力 + 6 局部相对变形），顺序 = 模型中 Link
+    /// 类单元出现顺序。
+    pub link_forces: Vec<Vec<f64>>,
+    /// Link 类单元编号（与 `link_forces` 每块的顺序一致）
+    pub link_element_ids: Vec<u32>,
+    /// Link 类单元类型标签
+    pub link_kinds: Vec<String>,
+    /// 累计二分次数
+    pub cutbacks: usize,
+    /// 分析耗时（ms）
+    pub total_ms: f64,
+}
+
+struct GroundTerm {
+    /// 自由自由度局部索引（`r_i = 1` 且该方向有质量）
+    dofs: Vec<usize>,
+    series: TimeSeries,
+}
+
+/// HHT-α + Newton 非线性瞬态求解。
+#[allow(clippy::too_many_lines)]
+pub fn solve_nonlinear_transient(
+    model: &Model,
+    patterns: &[LoadPattern],
+    opts: &NonlinearTransientOptions,
+) -> Result<NonlinearTransientResult> {
+    if !opts.dt.is_finite() || opts.dt <= 0.0 || opts.steps == 0 {
+        return Err(FemError::Invalid(
+            "非线性瞬态：dt 必须 > 0 且 steps > 0".into(),
+        ));
+    }
+    if !opts.alpha.is_finite() || !(-1.0 / 3.0..=0.0).contains(&opts.alpha) {
+        return Err(FemError::InvalidOptions(format!(
+            "非线性瞬态：HHT alpha 必须在 [-1/3, 0] 内，实际 {}",
+            opts.alpha
+        )));
+    }
+    if opts.max_iter == 0 {
+        return Err(FemError::InvalidOptions(
+            "非线性瞬态：maxIter 必须 ≥ 1".into(),
+        ));
+    }
+    if !opts.tolerance.is_finite() || opts.tolerance <= 0.0 {
+        return Err(FemError::InvalidOptions(
+            "非线性瞬态：tolerance 必须为正有限数".into(),
+        ));
+    }
+    if !opts.rayleigh_mass.is_finite() || !opts.rayleigh_stiffness.is_finite() {
+        return Err(FemError::InvalidOptions(
+            "非线性瞬态：Rayleigh 阻尼系数必须有限".into(),
+        ));
+    }
+    model.ensure_no_plate_or_membrane("非线性时程")?;
+    model.ensure_no_tension_membrane("非线性时程")?;
+    model.ensure_no_any_solid("非线性时程")?;
+    // MPC 由 assemble_for_modal 拒绝（含 fixed Link 的约束）；这里显式说明。
+    if !model.mpcs.is_empty() {
+        return Err(FemError::NotImplementedOwned(
+            "非线性瞬态不支持模型 MPC（含 Link fixed 方向的等效约束）：\
+             MPC 消元尚未接入 HHT/Newton 路径"
+                .into(),
+        ));
+    }
+    for (k, p) in patterns.iter().enumerate() {
+        p.series.validate().map_err(|e| match e {
+            FemError::InvalidOptions(m) => FemError::InvalidOptions(format!(
+                "荷载模式 #{k}（节点 {} comp {}）：{m}",
+                p.node, p.comp
+            )),
+            other => other,
+        })?;
+    }
+    let t0 = Instant::now();
+    let asm = assemble_for_modal_with_reference(model, None)?;
+    let n_full = model.n_dofs();
+    let nf = asm.n_free;
+    if nf == 0 {
+        return Err(FemError::Invalid("非线性瞬态：没有自由自由度".into()));
+    }
+    let ndf = model.ndf;
+    let mut free_of = vec![usize::MAX; n_full];
+    for (i, &gi) in asm.free_global.iter().enumerate() {
+        free_of[gi] = i;
+    }
+    let mass = asm.mass.clone();
+    let k_elastic = &asm; // ModalAssembly 的 K 为自由自由度完整对称 CSC（弹性/有效）
+
+    // ---- 荷载模式 → 自由自由度索引
+    let mut pat_dof: Vec<Option<usize>> = Vec::with_capacity(patterns.len());
+    for p in patterns {
+        let pos = model.node_pos(p.node)?;
+        if p.comp >= model.ndf {
+            return Err(FemError::Dimension(format!(
+                "荷载分量 {} 超出 ndf {}",
+                p.comp, model.ndf
+            )));
+        }
+        let gi = model.dof_index(pos, p.comp);
+        pat_dof.push(if free_of[gi] == usize::MAX {
+            None
+        } else {
+            Some(free_of[gi])
+        });
+    }
+
+    // ---- 地面运动
+    let ground: Option<GroundTerm> = match &opts.ground_motion {
+        None => None,
+        Some(gm) => {
+            if gm.comp >= model.ndf {
+                return Err(FemError::Dimension(format!(
+                    "地面运动方向 comp={} 超出模型 ndf={}",
+                    gm.comp, model.ndf
+                )));
+            }
+            if gm.comp > GroundMotion::MAX_TRANSLATIONAL_COMP {
+                return Err(FemError::InvalidOptions(format!(
+                    "地面运动只支持平动方向 comp ∈ {{0,1,2}}，收到 {}",
+                    gm.comp
+                )));
+            }
+            if model.ndf == 3 && model.dim() == 2 && gm.comp == 2 {
+                return Err(FemError::InvalidOptions(
+                    "地面运动只支持平动方向：2D 模型 comp=2 是 θz 转角".into(),
+                ));
+            }
+            gm.series.validate()?;
+            let dofs: Vec<usize> = (0..nf)
+                .filter(|&i| asm.free_global[i] % ndf == gm.comp && mass[i] > 0.0)
+                .collect();
+            if dofs.is_empty() {
+                return Err(FemError::Invalid(format!(
+                    "地面运动 {} 方向没有质量：请给单元密度或 addNodalMass",
+                    gm.direction()
+                )));
+            }
+            Some(GroundTerm {
+                dofs,
+                series: gm.series.clone(),
+            })
+        }
+    };
+
+    // ---- 常量单元阻尼（排除非线性 Link，其阻尼由 tangent_damping 提供）
+    let c0 = {
+        let mut coo = CooAssembler::new(nf);
+        let zero_u = vec![0.0; n_full];
+        for el in &model.elements {
+            if el.is_nonlinear_link() || !el.has_damping() {
+                continue;
+            }
+            let coords = model.element_coords(el.as_ref())?;
+            let dof_index = model.element_dof_indices(el.as_ref())?;
+            let ctx = ElemCtx {
+                coords: &coords,
+                u: &zero_u,
+                dof_index: &dof_index,
+            };
+            let c = el.damping(&ctx)?;
+            let nl = dof_index.len();
+            for a in 0..nl {
+                let ra = free_of[dof_index[a]];
+                if ra == usize::MAX {
+                    continue;
+                }
+                for b in 0..nl {
+                    let rb = free_of[dof_index[b]];
+                    if rb == usize::MAX || c[a * nl + b] == 0.0 {
+                        continue;
+                    }
+                    coo.add(ra, rb, c[a * nl + b]);
+                }
+            }
+        }
+        if coo.entries.is_empty() {
+            None
+        } else {
+            let (cp, ri, vals) = coo.into_csc();
+            Some((cp, ri, vals))
+        }
+    };
+    let c0_matvec = |x: &[f64], y: &mut [f64]| {
+        y.fill(0.0);
+        if let Some((cp, ri, vals)) = &c0 {
+            for j in 0..nf {
+                let xj = x[j];
+                if xj == 0.0 {
+                    continue;
+                }
+                for p in cp[j]..cp[j + 1] {
+                    y[ri[p]] += vals[p] * xj;
+                }
+            }
+        }
+    };
+
+    // ---- 初始状态
+    let mut u = vec![0.0f64; n_full];
+    let mut v = vec![0.0f64; n_full];
+    if let Some(iv) = &opts.initial_velocity {
+        if iv.len() != n_full {
+            return Err(FemError::Dimension("初始速度长度不符".into()));
+        }
+        v.copy_from_slice(iv);
+    }
+    let mut a = vec![0.0f64; n_full];
+    let beta = (1.0 + opts.alpha) * (1.0 + opts.alpha) / 4.0;
+    let gamma = 0.5 - opts.alpha;
+
+    let f0 = eval_external(patterns, &pat_dof, ground.as_ref(), &mass, 0.0, nf);
+    // 初始内力/阻尼（u = 0）
+    let sys0 = assemble_trial(model, &u, &v, &free_of, nf)?;
+    for el in &model.elements {
+        el.commit();
+    }
+    let mut vf = vec![0.0; nf];
+    let mut af = vec![0.0; nf];
+    for i in 0..nf {
+        vf[i] = v[asm.free_global[i]];
+    }
+    let mut c0v0 = vec![0.0; nf];
+    c0_matvec(&vf, &mut c0v0);
+    let mut kelv0 = vec![0.0; nf];
+    k_elastic.matvec(&vf, &mut kelv0);
+    for i in 0..nf {
+        let inertia = f0[i]
+            - sys0.fint[i]
+            - sys0.fdamp[i]
+            - c0v0[i]
+            - opts.rayleigh_mass * mass[i] * vf[i]
+            - opts.rayleigh_stiffness * kelv0[i];
+        af[i] = if mass[i] > 0.0 {
+            inertia / mass[i]
+        } else {
+            0.0
+        };
+        a[asm.free_global[i]] = af[i];
+    }
+
+    let mut hist_t = vec![0.0];
+    let mut hist_u = vec![u.clone()];
+    let mut hist_v = vec![v.clone()];
+    let mut hist_a = vec![a.clone()];
+    let mut hist_spring = vec![spring_force_vector(model, &u)];
+    let mut hist_energy = vec![energy_of(&mass, &vf, &sys0.fint, &vec![0.0; nf])];
+    let (link_ids, link_kinds) = link_inventory(model);
+    let mut hist_links = vec![link_forces_step(model, &u)?];
+
+    let mut prev_fint = sys0.fint.clone();
+    let mut prev_fdamp = sys0.fdamp.clone();
+    let mut prev_vf = vf.clone();
+    let mut prev_time = 0.0;
+    let t_end = opts.dt * opts.steps as f64;
+    let mut t = 0.0;
+    let mut h = opts.dt;
+    let mut cutbacks = 0usize;
+    let mut total_cutbacks = 0usize;
+
+    while t < t_end - 1e-12 * t_end.max(1.0) {
+        let target = (t + h).min(t_end);
+        let step = target - t;
+        // Newmark 系数（随子步长变化）
+        let c1_s = 1.0 / (beta * step * step);
+        let c2_s = 1.0 / (beta * step);
+        let c3_s = 1.0 / (2.0 * beta) - 1.0;
+        let c4_s = gamma / (beta * step);
+        let c5_s = 1.0 - gamma / beta;
+        let c6_s = step * (1.0 - gamma / (2.0 * beta));
+        let f_next = eval_external(patterns, &pat_dof, ground.as_ref(), &mass, target, nf);
+        let f_prev = eval_external(patterns, &pat_dof, ground.as_ref(), &mass, prev_time, nf);
+        let mut prev_c0v = vec![0.0; nf];
+        c0_matvec(&prev_vf, &mut prev_c0v);
+        let mut prev_kelv = vec![0.0; nf];
+        k_elastic.matvec(&prev_vf, &mut prev_kelv);
+
+        let u_prev_full = u.clone();
+        let v_prev_full = v.clone();
+        let a_prev_full = a.clone();
+        let mut u_try = u_prev_full.clone();
+
+        let mut converged = false;
+        let mut last_dunorm = f64::INFINITY;
+        let mut a_try_full = vec![0.0; n_full];
+        let mut v_try_full = vec![0.0; n_full];
+        for iter in 0..=opts.max_iter {
+            // Newmark 运动学
+            for i in 0..n_full {
+                let du = u_try[i] - u_prev_full[i];
+                a_try_full[i] = c1_s * du - c2_s * v_prev_full[i] - c3_s * a_prev_full[i];
+                v_try_full[i] = c4_s * du + c5_s * v_prev_full[i] + c6_s * a_prev_full[i];
+            }
+            let sys = assemble_trial(model, &u_try, &v_try_full, &free_of, nf)?;
+            let mut vf_try = vec![0.0; nf];
+            let mut af_try = vec![0.0; nf];
+            for i in 0..nf {
+                vf_try[i] = v_try_full[asm.free_global[i]];
+                af_try[i] = a_try_full[asm.free_global[i]];
+            }
+            let mut c0v = vec![0.0; nf];
+            c0_matvec(&vf_try, &mut c0v);
+            let mut kelv = vec![0.0; nf];
+            k_elastic.matvec(&vf_try, &mut kelv);
+            let mut r = vec![0.0; nf];
+            let mut scale = 1.0f64;
+            for i in 0..nf {
+                let cur = sys.fint[i]
+                    + sys.fdamp[i]
+                    + c0v[i]
+                    + opts.rayleigh_mass * mass[i] * vf_try[i]
+                    + opts.rayleigh_stiffness * kelv[i]
+                    - f_next[i];
+                let prev = prev_fint[i]
+                    + prev_fdamp[i]
+                    + prev_c0v[i]
+                    + opts.rayleigh_mass * mass[i] * prev_vf[i]
+                    + opts.rayleigh_stiffness * prev_kelv[i]
+                    - f_prev[i];
+                r[i] = mass[i] * af_try[i] + (1.0 + opts.alpha) * cur - opts.alpha * prev;
+                scale = scale
+                    .max((sys.fint[i] + sys.fdamp[i] - f_next[i]).abs())
+                    .max(f_next[i].abs());
+            }
+            let rnorm = r.iter().map(|v| v * v).sum::<f64>().sqrt();
+            let unorm = u_try.iter().map(|v| v * v).sum::<f64>().sqrt();
+            let tol_abs = opts.tolerance * scale;
+            if !rnorm.is_finite() {
+                break;
+            }
+            if rnorm <= tol_abs && last_dunorm <= opts.tolerance * unorm.max(1e-12) {
+                converged = true;
+                break;
+            }
+            if iter == opts.max_iter {
+                break;
+            }
+            // Jacobian J = M c1 + (1+α)(K_t + C_t c4 + C0 c4 + α_M M c4 + β_R K_el c4)
+            let mut jcoo = CooAssembler::new(nf);
+            for (i, &mi) in mass.iter().enumerate().take(nf) {
+                let d = mi * c1_s + (1.0 + opts.alpha) * opts.rayleigh_mass * mi * c4_s;
+                if d != 0.0 {
+                    jcoo.add(i, i, d);
+                }
+            }
+            let coef = 1.0 + opts.alpha;
+            for i in 0..nf {
+                for p in sys.k_col_ptr[i]..sys.k_col_ptr[i + 1] {
+                    let row = sys.k_row_idx[p];
+                    if row >= i {
+                        jcoo.add(row, i, coef * sys.k_values[p]);
+                    }
+                }
+                for p in sys.c_col_ptr[i]..sys.c_col_ptr[i + 1] {
+                    let row = sys.c_row_idx[p];
+                    if row >= i {
+                        jcoo.add(row, i, coef * c4_s * sys.c_values[p]);
+                    }
+                }
+            }
+            if let Some((cp, ri, vals)) = &c0 {
+                for j in 0..nf {
+                    for p in cp[j]..cp[j + 1] {
+                        let row = ri[p];
+                        if row >= j {
+                            jcoo.add(row, j, coef * c4_s * vals[p]);
+                        }
+                    }
+                }
+            }
+            // K_elastic（Rayleigh 刚度项）下三角
+            for j in 0..nf {
+                for p in k_elastic.col_ptr[j]..k_elastic.col_ptr[j + 1] {
+                    let row = k_elastic.row_idx[p];
+                    if row >= j {
+                        jcoo.add(
+                            row,
+                            j,
+                            coef * opts.rayleigh_stiffness * c4_s * k_elastic.values[p],
+                        );
+                    }
+                }
+            }
+            let (cp, ri, vals) = jcoo.into_csc();
+            let factors = match fem_linalg::ldlt::Ldlt::factorize(nf, &cp, &ri, &vals, None) {
+                Ok(f) => f,
+                Err(_) => break,
+            };
+            let mut du = r.clone();
+            if factors
+                .solve_with_scratch(&mut du, &mut Vec::with_capacity(nf))
+                .is_err()
+            {
+                break;
+            }
+            let mut max_du = 0.0f64;
+            for i in 0..nf {
+                let d = -du[i];
+                max_du = max_du.max(d.abs());
+                u_try[asm.free_global[i]] += d;
+            }
+            last_dunorm = max_du;
+        }
+
+        if converged {
+            // 重新按最终 u,v 组装一次，得到一致的 fint/fdamp 与能量，然后提交
+            let sys = assemble_trial(model, &u_try, &v_try_full, &free_of, nf)?;
+            for el in &model.elements {
+                el.commit();
+            }
+            u = u_try;
+            v = v_try_full;
+            a = a_try_full;
+            t = target;
+            prev_time = t;
+            prev_fint = sys.fint;
+            prev_fdamp = sys.fdamp;
+            prev_vf = (0..nf).map(|i| v[asm.free_global[i]]).collect();
+            let uf: Vec<f64> = (0..nf).map(|i| u[asm.free_global[i]]).collect();
+            hist_t.push(t);
+            hist_u.push(u.clone());
+            hist_v.push(v.clone());
+            hist_a.push(a.clone());
+            hist_spring.push(spring_force_vector(model, &u));
+            hist_energy.push(energy_of(&mass, &prev_vf, &prev_fint, &uf));
+            hist_links.push(link_forces_step(model, &u)?);
+            cutbacks = 0;
+            // 二分后逐步恢复名义步长
+            if h < opts.dt {
+                h = (h * 2.0).min(opts.dt);
+            }
+        } else {
+            for el in &model.elements {
+                el.revert();
+            }
+            h *= 0.5;
+            cutbacks += 1;
+            total_cutbacks += 1;
+            if cutbacks > opts.max_cutbacks || h < opts.dt * 1e-9 {
+                return Err(FemError::Invalid(format!(
+                    "非线性瞬态不收敛：t={t:.6e} 处连续二分 {} 次，步长已降至 {h:.3e}；\
+                     请检查本构参数、约束或减小初始 dt",
+                    cutbacks
+                )));
+            }
+        }
+    }
+
+    Ok(NonlinearTransientResult {
+        time: hist_t,
+        displacements: hist_u,
+        velocities: hist_v,
+        accelerations: hist_a,
+        spring_forces: hist_spring,
+        energy: hist_energy,
+        link_forces: hist_links,
+        link_element_ids: link_ids,
+        link_kinds,
+        cutbacks: total_cutbacks,
+        total_ms: t0.elapsed().as_secs_f64() * 1e3,
+    })
+}
+
+struct TrialSys {
+    k_col_ptr: Vec<usize>,
+    k_row_idx: Vec<usize>,
+    k_values: Vec<f64>,
+    c_col_ptr: Vec<usize>,
+    c_row_idx: Vec<usize>,
+    c_values: Vec<f64>,
+    fint: Vec<f64>,
+    fdamp: Vec<f64>,
+}
+
+fn assemble_trial(
+    model: &Model,
+    u: &[f64],
+    v: &[f64],
+    free_of: &[usize],
+    nf: usize,
+) -> Result<TrialSys> {
+    let mut kcoo = CooAssembler::new(nf);
+    let mut ccoo = CooAssembler::new(nf);
+    let mut fint = vec![0.0; nf];
+    let mut fdamp = vec![0.0; nf];
+    for el in &model.elements {
+        let coords = model.element_coords(el.as_ref())?;
+        let dof_index = model.element_dof_indices(el.as_ref())?;
+        let ctx = ElemCtx {
+            coords: &coords,
+            u,
+            dof_index: &dof_index,
+        };
+        // 速度输入（局部顺序）
+        let vloc: Vec<f64> = dof_index.iter().map(|&d| v[d]).collect();
+        el.set_velocity(&vloc);
+        el.set_trial(&ctx)?;
+        let (k, f) = el.tangent(&ctx)?;
+        let fd = el.damping_force(&ctx)?;
+        let ct = el.tangent_damping(&ctx)?;
+        let nl = dof_index.len();
+        for a in 0..nl {
+            let fa = free_of[dof_index[a]];
+            if fa == usize::MAX {
+                continue;
+            }
+            fint[fa] += f[a];
+            fdamp[fa] += fd[a];
+            for b in 0..nl {
+                let fb = free_of[dof_index[b]];
+                if fb == usize::MAX {
+                    continue;
+                }
+                if fa >= fb {
+                    kcoo.add(fa, fb, k[a * nl + b]);
+                    ccoo.add(fa, fb, ct[a * nl + b]);
+                }
+            }
+        }
+    }
+    add_spring_terms(model, u, free_of, &mut fint, &mut kcoo);
+    let (k_col_ptr, k_row_idx, k_values) = kcoo.into_csc();
+    let (c_col_ptr, c_row_idx, c_values) = ccoo.into_csc();
+    Ok(TrialSys {
+        k_col_ptr,
+        k_row_idx,
+        k_values,
+        c_col_ptr,
+        c_row_idx,
+        c_values,
+        fint,
+        fdamp,
+    })
+}
+
+fn eval_external(
+    patterns: &[LoadPattern],
+    pat_dof: &[Option<usize>],
+    ground: Option<&GroundTerm>,
+    mass: &[f64],
+    t: f64,
+    nf: usize,
+) -> Vec<f64> {
+    let mut f = vec![0.0; nf];
+    for (p, dof) in patterns.iter().zip(pat_dof.iter()) {
+        if let Some(i) = dof {
+            f[*i] += p.series.at(t);
+        }
+    }
+    if let Some(g) = ground {
+        let ag = g.series.at(t);
+        for &i in &g.dofs {
+            f[i] -= mass[i] * ag;
+        }
+    }
+    f
+}
+
+fn energy_of(mass: &[f64], v: &[f64], fint: &[f64], u: &[f64]) -> f64 {
+    let mut e = 0.0;
+    for i in 0..mass.len().min(v.len()).min(fint.len()) {
+        e += 0.5 * mass[i] * v[i] * v[i];
+        if i < u.len() {
+            e += 0.5 * u[i] * fint[i];
+        }
+    }
+    e
+}
+
+fn link_inventory(model: &Model) -> (Vec<u32>, Vec<String>) {
+    let mut ids = Vec::new();
+    let mut kinds = Vec::new();
+    for el in &model.elements {
+        if let Some(kind) = el.link_kind() {
+            ids.push(el.id());
+            kinds.push(kind.to_string());
+        }
+    }
+    (ids, kinds)
+}
+
+fn link_forces_step(model: &Model, u: &[f64]) -> Result<Vec<f64>> {
+    let mut out = Vec::new();
+    for el in &model.elements {
+        if el.link_kind().is_none() {
+            continue;
+        }
+        let coords = model.element_coords(el.as_ref())?;
+        let dof_index = model.element_dof_indices(el.as_ref())?;
+        let ctx = ElemCtx {
+            coords: &coords,
+            u,
+            dof_index: &dof_index,
+        };
+        let (_, f_global) = el.tangent(&ctx)?;
+        let local = el.local_end_forces(&ctx, &f_global)?;
+        out.extend_from_slice(&local);
+        let def = el
+            .link_local_deformation(&ctx)?
+            .unwrap_or_else(|| vec![0.0; 6]);
+        out.extend_from_slice(&def);
+    }
+    Ok(out)
+}

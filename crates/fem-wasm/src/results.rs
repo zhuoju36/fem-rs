@@ -681,6 +681,10 @@ pub struct TransientResultJs {
     pub(crate) accelerations: js_sys::Array,
     pub(crate) spring_forces: js_sys::Array,
     pub(crate) energy: Float64Array,
+    /// 非线性时程的 Link 局部端力/局部位移（每步扁平数组）；线性时程为空
+    pub(crate) link_forces: js_sys::Array,
+    /// 非线性时程的累计时间子步二分次数（线性时程为 0）
+    pub(crate) cutbacks: u32,
 }
 
 #[wasm_bindgen]
@@ -715,6 +719,80 @@ impl TransientResultJs {
     #[wasm_bindgen(getter)]
     pub fn energy(&self) -> Float64Array {
         self.energy.clone()
+    }
+    /// **Link 局部端力/局部相对变形**：`Array<Float64Array>`，每步长度 =
+    /// `18 × Link 数`（12 局部端力 + 6 局部相对变形）；线性时程为空数组。
+    #[wasm_bindgen(getter, js_name = linkForces)]
+    pub fn link_forces(&self) -> js_sys::Array {
+        self.link_forces.clone()
+    }
+    /// 非线性时程累计时间子步二分次数（线性时程恒为 0）
+    #[wasm_bindgen(getter)]
+    pub fn cutbacks(&self) -> u32 {
+        self.cutbacks
+    }
+}
+
+/// 稳态谐波结果（JS 侧）。
+#[wasm_bindgen]
+pub struct SteadyStateResultJs {
+    pub(crate) frequencies: Float64Array,
+    pub(crate) displacements: js_sys::Array,
+    pub(crate) displacements_imag: js_sys::Array,
+    pub(crate) velocities: js_sys::Array,
+    pub(crate) velocities_imag: js_sys::Array,
+    pub(crate) accelerations: js_sys::Array,
+    pub(crate) accelerations_imag: js_sys::Array,
+    pub(crate) displacement_amplitude: js_sys::Array,
+    pub(crate) displacement_phase: js_sys::Array,
+}
+
+#[wasm_bindgen]
+impl SteadyStateResultJs {
+    /// 频率点（Hz）
+    #[wasm_bindgen(getter)]
+    pub fn frequencies(&self) -> Float64Array {
+        self.frequencies.clone()
+    }
+    /// 位移复幅值实部：`Array<Float64Array>`（每频率一个总自由度向量）
+    #[wasm_bindgen(getter)]
+    pub fn displacements(&self) -> js_sys::Array {
+        self.displacements.clone()
+    }
+    /// 位移复幅值虚部
+    #[wasm_bindgen(getter, js_name = displacementsImag)]
+    pub fn displacements_imag(&self) -> js_sys::Array {
+        self.displacements_imag.clone()
+    }
+    /// 速度复幅值实部
+    #[wasm_bindgen(getter)]
+    pub fn velocities(&self) -> js_sys::Array {
+        self.velocities.clone()
+    }
+    /// 速度复幅值虚部
+    #[wasm_bindgen(getter, js_name = velocitiesImag)]
+    pub fn velocities_imag(&self) -> js_sys::Array {
+        self.velocities_imag.clone()
+    }
+    /// 加速度复幅值实部
+    #[wasm_bindgen(getter)]
+    pub fn accelerations(&self) -> js_sys::Array {
+        self.accelerations.clone()
+    }
+    /// 加速度复幅值虚部
+    #[wasm_bindgen(getter, js_name = accelerationsImag)]
+    pub fn accelerations_imag(&self) -> js_sys::Array {
+        self.accelerations_imag.clone()
+    }
+    /// 位移幅值
+    #[wasm_bindgen(getter, js_name = displacementAmplitude)]
+    pub fn displacement_amplitude(&self) -> js_sys::Array {
+        self.displacement_amplitude.clone()
+    }
+    /// 位移相位（rad）
+    #[wasm_bindgen(getter, js_name = displacementPhase)]
+    pub fn displacement_phase(&self) -> js_sys::Array {
+        self.displacement_phase.clone()
     }
 }
 

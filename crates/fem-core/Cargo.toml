@@ -11,3 +11,5 @@ fem-linalg.workspace = true
 num-traits.workspace = true
 # wasm32 上 std::time::Instant 不可用；web-time 在 native 上回退到 std
 web-time = "1.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

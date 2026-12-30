@@ -15,6 +15,9 @@ pub mod frame3d_plastic;
 pub mod hex8_j2;
 pub mod hex8_tl;
 pub mod link;
+pub mod link_extended;
+pub mod link_nonlinear;
+pub mod link_params;
 pub mod local_axes;
 pub mod plate_membrane;
 pub mod plate_membrane_corotational;
@@ -303,6 +306,81 @@ pub trait Element: std::fmt::Debug {
     /// 线性单元返回常量刚度；非线性单元必须返回当前状态的一致切线
     /// （否则 Newton 收敛退化，见 ROADMAP §6.1）。
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)>;
+
+    /// **弹性 / 有效刚度矩阵**（全局分量，`n×n`），供线性化分析（稳态谐波、
+    /// 非线性瞬态的 Rayleigh 刚度项、模态等）使用。
+    ///
+    /// 默认实现等价于当前 [`Element::tangent`] 的刚度部分（线性单元与线性化
+    /// 路径逐位一致）。有状态的非线性单元应覆盖本方法，返回**不依赖当前
+    /// 内变量**的弹性/有效切线刚度，避免把塑性切线混入线性化阻尼项。
+    fn elastic_stiffness(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        Ok(self.tangent(ctx)?.0)
+    }
+
+    /// **与速度无关的单元阻尼矩阵**（全局分量，`n×n`）。
+    ///
+    /// 线性瞬态使用 `C_eff = Σ C_elem + αM + βK`；默认全零（既有单元逐位不变）。
+    /// 速度相关的非线性单元（如 Damper）在速度输入后通过
+    /// [`Element::tangent_damping`] / [`Element::damping_force`] 提供切线阻尼。
+    fn damping(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        let n = ctx.dof_index.len();
+        Ok(vec![0.0; n * n])
+    }
+
+    /// 是否有**非零**单元阻尼（避免无阻尼模型在模态/时程装配里额外遍历）。
+    ///
+    /// 默认 `false`；实现 [`Element::damping`] 的单元必须同时覆盖本方法。
+    fn has_damping(&self) -> bool {
+        false
+    }
+
+    /// **速度输入**（非线性瞬态用）：该单元自由度的局部速度，顺序与
+    /// [`ElemCtx::local_u`] 一致。线性单元为空实现。
+    fn set_velocity(&self, _v_local: &[f64]) {}
+
+    /// 当前试探状态的**阻尼力**（全局分量；节点作用在单元上的力，与
+    /// [`Element::tangent`] 的内力同号）。按 [`Element::set_velocity`] 输入的
+    /// 速度计算。默认全零。
+    fn damping_force(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        Ok(vec![0.0; ctx.dof_index.len()])
+    }
+
+    /// 当前试探状态的**切线阻尼矩阵** `∂F_damp/∂v`（全局分量，`n×n`）。
+    /// 默认全零。
+    fn tangent_damping(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        let n = ctx.dof_index.len();
+        Ok(vec![0.0; n * n])
+    }
+
+    /// **频变线性属性**（稳态谐波分析）：若本单元在频率 `freq_hz` 处有专用
+    /// 的频变刚度/阻尼（如 Link 的 `frequencyDependent`），返回
+    /// `Some((K_global, C_global))`；默认 `None`（使用
+    /// [`Element::elastic_stiffness`] 与 [`Element::damping`]）。
+    fn frequency_response(
+        &self,
+        _ctx: &ElemCtx,
+        _freq_hz: f64,
+    ) -> Result<Option<(Vec<f64>, Vec<f64>)>> {
+        Ok(None)
+    }
+
+    /// 是否为**非线性 Link**（`addNonlinearLink`）。
+    ///
+    /// 非线性瞬态据此区分：其速度相关阻尼通过 [`Element::tangent_damping`]
+    /// 提供，线性 `effectiveDamping` 不重复计入。
+    fn is_nonlinear_link(&self) -> bool {
+        false
+    }
+
+    /// Link 类单元类型标签（用于非线性瞬态 `linkForces` 输出）；非 Link 返回 `None`。
+    fn link_kind(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// 当前状态下的**局部相对变形**（6 分量，局部系）；非 Link 返回 `None`。
+    fn link_local_deformation(&self, _ctx: &ElemCtx) -> Result<Option<Vec<f64>>> {
+        Ok(None)
+    }
 
     /// 单元上分布荷载的**等效节点荷载**（全局分量，长度 = 单元自由度）。
     ///

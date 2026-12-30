@@ -95,6 +95,8 @@ pub const KERNEL_ANALYSES: &[&str] = &[
     "nonlinear",
     "arc-length",
     "transient",
+    "nonlinear-transient",
+    "steady-state",
     // Bio 的阶段/续算链分析名（`FemrsSolveCall.analysis === 'staged-nonlinear'`）。
     "staged-nonlinear",
 ];
@@ -123,7 +125,18 @@ pub const FEATURES: &[&str] = &[
     "result.nonlinear-diagnostics",
     "result.arclength-path",
     "result.time-history",
+    "result.link-forces",
     "result.staged",
+    // Link 扩展 / 非线性 / 频域
+    "link.extended",
+    "link.nonlinear",
+    "link.coupled",
+    "link.fixed-mpc",
+    "link.mass",
+    "link.frequency-dependent",
+    "element-damping",
+    "nonlinear-transient",
+    "steady-state",
     // 模型 op
     "frame3d.releases",
     "frame3d.hinge",
@@ -190,7 +203,9 @@ pub fn capabilities() -> Value {
             "bioAnalysisAliases": {
                 "nonlinear-static": "nonlinear",
                 "p-delta": "pdelta",
-                "time-history": "transient"
+                "time-history": "transient",
+                "nonlinear-time-history": "nonlinear-transient",
+                "harmonic": "steady-state"
             }
         }
     })

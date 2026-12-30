@@ -1257,6 +1257,73 @@ fn transient_entry_reports_time_history() {
 }
 
 #[test]
+fn link_ex_nonlinear_transient_and_steady_state_entries() {
+    let ops = vec![
+        json!({"op":"addNode","args":{"id":1,"x":0.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":2,"x":0.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addLinkEx","args":{
+            "id":1,"n1":1,"n2":2,
+            "params":{"k":[1000.0,0.0,0.0,0.0,0.0,0.0],"mass":4.0}
+        }}),
+        json!({"op":"addNonlinearLink","args":{
+            "id":2,"n1":1,"n2":2,"type":"damper",
+            "params":{"directions":{"U1":{"nonlinear":true,"damping":5.0,"dampingExponent":1.0}}}
+        }}),
+        json!({"op":"fixNode","args":{"node":1,"comps":[1,2,3,4,5]}}),
+        json!({"op":"fixNode","args":{"node":2,"comps":[0,1,2,3,4,5]}}),
+        json!({"op":"addPattern","args":{"node":1,"comp":0,"kind":"const","a":10.0}}),
+    ];
+    let (mut session, model_id, _) = build_model(6, None, "model", ops);
+
+    // ---- 稳态谐波（f = 0 静态极限）：u = 10/1000 = 0.01
+    let open = solve(
+        &mut session,
+        &model_id,
+        "steady-state",
+        Some(json!({"frequencies":[0.0]})),
+    );
+    assert_eq!(open["type"], "result.open", "{open}");
+    assert_eq!(open["analysis"], "steady-state");
+    let dr = read_f64(&mut session, &open, "displacements");
+    assert_eq!(dr.len(), 12);
+    assert!(close(dr[0], 0.01, 1e-12), "u={}", dr[0]);
+    assert_eq!(open["meta"]["ndf"], 6);
+
+    // ---- 非线性瞬态：time-history 扩展 + linkForces + linkElementIds
+    let nl = solve(
+        &mut session,
+        &model_id,
+        "nonlinear-transient",
+        Some(json!({
+            "dt":0.01,"steps":5,"rayleighMass":0.0,"rayleighStiffness":0.0,
+            "alpha":0.0
+        })),
+    );
+    assert_eq!(nl["type"], "result.open", "{nl}");
+    assert_eq!(nl["analysis"], "nonlinear-transient");
+    let time = read_f64(&mut session, &nl, "time");
+    assert_eq!(time.len(), 6);
+    assert!(close(time[5], 0.05, 1e-12));
+    assert_eq!(column_shape(&nl, "displacements"), Some(vec![6, 12]));
+    let links = read_f64(&mut session, &nl, "linkForces");
+    assert_eq!(links.len(), 6 * 36, "2 links × 18 values per step");
+    assert_eq!(column_shape(&nl, "linkForces"), Some(vec![6, 36]));
+    let ids = read_u32(&mut session, &nl, "linkElementIds");
+    assert_eq!(ids, vec![1, 2]);
+    assert_eq!(nl["meta"]["cutbacks"], 0);
+    assert_eq!(column_shape(&nl, "springForces"), Some(vec![6, 12]));
+
+    // ---- 未知选项显式失败
+    let bad = solve(
+        &mut session,
+        &model_id,
+        "nonlinear-transient",
+        Some(json!({"dt":0.01,"steps":2,"rayleighMass":0.0,"rayleighStiffness":0.0,"foo":1})),
+    );
+    assert_eq!(bad["code"], "invalid_options", "{bad}");
+}
+
+#[test]
 fn unknown_options_and_analysis_are_explicit() {
     let (mut session, model_id) = cantilever_model();
     let bad = solve(

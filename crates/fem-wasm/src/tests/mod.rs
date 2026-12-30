@@ -2008,3 +2008,50 @@ fn modal_with_forces_wasm_api_exposes_per_mode_tables() {
     assert!(pmf.mode_element_forces().to_vec().is_empty());
     assert_eq!(plain.frequencies().to_vec().len(), 1);
 }
+
+/// `addLinkEx` / `addNonlinearLink` 的 JSON 参数在 wasm 绑定层正确落到内核，
+/// 并可通过稳态谐波与非线性瞬态内核入口求解（native 侧检查，不依赖 JS 数组）。
+#[test]
+fn link_ex_and_nonlinear_link_wasm_bindings() {
+    let mut m = FemModel::new(6);
+    m.add_node(1, 0.0, 0.0, 0.0).unwrap();
+    m.add_node(2, 0.0, 0.0, 0.0).unwrap();
+    m.add_link_ex(1, 1, 2, r#"{"k":[1000.0,0,0,0,0,0],"mass":4.0,"beta":0.0}"#)
+        .unwrap();
+    m.add_nonlinear_link(
+        2,
+        1,
+        2,
+        "damper",
+        r#"{"directions":{"U1":{"nonlinear":true,"damping":5.0,"dampingExponent":1.0}}}"#,
+    )
+    .unwrap();
+    m.fix_node(1, &[1, 2, 3, 4, 5]).unwrap();
+    m.fix_node(2, &[0, 1, 2, 3, 4, 5]).unwrap();
+    m.loads.insert((1, 0), 10.0);
+
+    // 稳态谐波 f = 0：u = 10/1000 = 0.01
+    let ss = fem_core::steady_state::solve_steady_state(
+        &m.inner,
+        &m.loads,
+        &[],
+        None,
+        &[0.0],
+        &Default::default(),
+    )
+    .unwrap();
+    assert!((ss.points[0].displacement_real[0] - 0.01).abs() < 1e-12);
+
+    // 非线性瞬态：2 个 Link × 18 值
+    let opts = fem_core::nonlinear_transient::NonlinearTransientOptions {
+        dt: 0.01,
+        steps: 5,
+        alpha: 0.0,
+        ..Default::default()
+    };
+    let tr =
+        fem_core::nonlinear_transient::solve_nonlinear_transient(&m.inner, &[], &opts).unwrap();
+    assert_eq!(tr.time.len(), 6);
+    assert_eq!(tr.link_forces[0].len(), 36);
+    assert_eq!(tr.link_element_ids, vec![1, 2]);
+}

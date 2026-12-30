@@ -17,9 +17,9 @@
 > - See **[Performance & OpenSees 3.8.0 Benchmarks](#performance--opensees-380-benchmarks)** below with one-command reproduction scripts.
 
 Supported today: **Truss / 2D Frame / 3D Space Frame / Planar Elements (`Quad4`, `Tri3`) / Solid Elements (`Hex8`, `Tet4`)**,
-**Linear Static · Modal Analysis · Transient Dynamics (Newmark) · Material Nonlinearity (1D & 3D J2 Plasticity) · Geometric Nonlinearity (Corotational / Total Lagrangian) · Arc-Length · P-Δ · Staged Construction · Eigenvalue Buckling**,
+**Linear Static · Modal Analysis · Transient Dynamics (Newmark) · Nonlinear Transient (HHT-α + Newton) · Steady-State Harmonic · Material Nonlinearity (1D, 3D J2, Link constitutive laws) · Geometric Nonlinearity (Corotational / Total Lagrangian) · Arc-Length · P-Δ · Staged Construction · Eigenvalue Buckling**,
 covering **bars, catenary cables, frames, planar continua, solids, plates, and shells**,
-with end releases (**6 independent flags per end on `frame3d`, 12 total**; see [docs/frame3d-releases.md](./docs/frame3d-releases.md)), distributed loads, self-weight, prescribed displacements (support settlements), **nodal spring supports**, **linear links**, lumped masses, and a built-in **Supernodal Left-Looking `LDLᵀ` + Quotient-Graph AMD** solver — serving both as a high-speed native calculation engine and a lean WebAssembly kernel for in-browser 100k-DOF analysis.
+with end releases (**6 independent flags per end on `frame3d`, 12 total**; see [docs/frame3d-releases.md](./docs/frame3d-releases.md)), distributed loads, self-weight, prescribed displacements (support settlements), **nodal spring supports**, **Links (extended linear + nonlinear: multi-linear elastic/plastic, gap, hook, damper, Wen, rubber/friction isolators)**, lumped masses, and a built-in **Supernodal Left-Looking `LDLᵀ` + Quotient-Graph AMD** solver — serving both as a high-speed native calculation engine and a lean WebAssembly kernel for in-browser 100k-DOF analysis (see [ADR-0002](./docs/adr/0002-link-suite-and-nonlinear-dynamics.md)).
 
 A tightly scoped structural finite-element kernel written in Rust, compilable to WebAssembly for direct JS/TS invocation as well as native high-performance execution.
 

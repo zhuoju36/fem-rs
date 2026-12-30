@@ -707,6 +707,11 @@ fn solve_static_nonlinear_impl(
 ) -> Result<NonlinearResult> {
     let t0 = Instant::now();
     let n = model.n_dofs();
+    // 静力分析速度恒为零：清掉可能残留自上一轮时程的速度输入（速度相关
+    // 本构如 Damper / 摩擦系数在静力下应按 v = 0 取值）。
+    for el in &model.elements {
+        el.set_velocity(&vec![0.0; el.n_local()]);
+    }
     if u_initial.is_none() {
         for el in &model.elements {
             el.clear_staged_state();

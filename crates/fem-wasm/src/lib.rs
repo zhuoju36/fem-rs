@@ -16,6 +16,8 @@ use fem_core::element::frame3d::Frame3D;
 use fem_core::element::frame3d_plastic::Frame3DPlastic;
 use fem_core::element::hex8_tl::Hex8TL;
 use fem_core::element::link::Link;
+use fem_core::element::link_nonlinear::LinkLawType;
+use fem_core::element::link_params::{LinkExParams, NonlinearLinkParams};
 use fem_core::element::plate_membrane::{Membrane4, Plate4};
 use fem_core::element::shell3::Shell3;
 use fem_core::element::shell4::Shell4;
@@ -26,7 +28,9 @@ use fem_core::modal::{
     solve_modal, solve_modal_with_forces, ModalForces, ModalOptions, ModalResult,
 };
 use fem_core::model::Model;
+use fem_core::nonlinear_transient::{solve_nonlinear_transient, NonlinearTransientOptions};
 use fem_core::pdelta::{solve_p_delta, PDeltaOptions};
+use fem_core::steady_state::{solve_steady_state, SteadyStateOptions};
 use fem_core::transient::{
     solve_transient, GroundMotion, LoadPattern, TimeSeries, TransientOptions,
 };
@@ -44,7 +48,7 @@ mod tests;
 pub use bench::{bench, bench_ex, bench_ldlt, version};
 pub use results::{
     ArcLengthResultJs, BucklingResultJs, ModalForcesJs, ModalParticipationJs, ModalResultJs,
-    NonlinearResultJs, PDeltaResultJs, StaticResult, TransientResultJs,
+    NonlinearResultJs, PDeltaResultJs, StaticResult, SteadyStateResultJs, TransientResultJs,
 };
 pub use staged::{StagedFemModel, StagedNonlinearResultJs};
 
@@ -466,6 +470,58 @@ impl FemModel {
         // 早失败：ndf = 0 等非法维数在 addTruss 时就报 INVALID_MODEL
         el.validate().map_err(to_js_error)?;
         self.inner.add_element(Box::new(el)).map_err(to_js_error)
+    }
+
+    /// **扩展线性 Link**（`addLinkEx`）：JSON 参数，支持 6×6 耦合刚度/阻尼、
+    /// 局部轴/`beta`、质量/转动惯量、自重、`fixed`（模型 MPC）与频变属性。
+    ///
+    /// `paramsJson` 形如
+    /// `{ "k":[6], "c":[6], "beta":0, "axes":[[x,y,z],[x,y,z],[x,y,z]],
+    ///    "mass":0, "rotInertia":[3], "weight":0, "pDelta":[4],
+    ///    "coupledStiffness":[36], "coupledDamping":[36],
+    ///    "fixed":[6] 或 ["U1",...],
+    ///    "frequencyDependent":{"frequencies":[...],"stiffness":[[36]],"damping":[[36]]} }`
+    ///
+    /// `coupledStiffness`/`coupledDamping` 为局部系行主序 6×6 对称矩阵，
+    /// 全局刚度 `K_global = Rᵀ K_local R`。`pDelta` 为四项
+    /// `[PDM2I,PDM2J,PDM3I,PDM3J]`，本版本未实现几何刚度，非零时抛
+    /// `NOT_IMPLEMENTED`。`fixed` 用模型 MPC 实现（不是大刚度）；模型 MPC
+    /// 在不支持 MPC 的分析（模态/瞬态/非线性）中会显式拒绝。
+    #[wasm_bindgen(js_name = addLinkEx)]
+    pub fn add_link_ex(
+        &mut self,
+        id: u32,
+        n1: u32,
+        n2: u32,
+        params_json: &str,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        let p = LinkExParams::from_json(params_json).map_err(to_js_error)?;
+        let link = p.build(id, n1, n2).map_err(to_js_error)?;
+        self.inner.add_link_ex(link).map_err(to_js_error)
+    }
+
+    /// **非线性 Link**（`addNonlinearLink`）：`type` 为契约类型字符串，
+    /// `paramsJson` 含 `directions`（`U1..R3`，字段同 `LinkDirectionalProps`）
+    /// 以及 `mass` / `rotInertia` / `beta` / `axes` / `pDelta` / `weight`。
+    ///
+    /// 线性分析按 `effectiveStiffness`/`effectiveDamping` 使用；非线性分析
+    /// （`solveNonlinear` / `solveNonlinearIncremental` / `solveNonlinearTransient`）
+    /// 按逐自由度本构。类型支持：`multi-linear-elastic`、`multi-linear-plastic`
+    /// （kinematic）、`gap`、`hook`、`damper`、`plastic-wen`、`rubber-isolator`、
+    /// `high-damping-rubber-isolator`、`friction-isolator`、`tc-friction-isolator`。
+    #[wasm_bindgen(js_name = addNonlinearLink)]
+    pub fn add_nonlinear_link(
+        &mut self,
+        id: u32,
+        n1: u32,
+        n2: u32,
+        law_type: &str,
+        params_json: &str,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        let ty = LinkLawType::parse(law_type).map_err(to_js_error)?;
+        let p = NonlinearLinkParams::from_json(params_json).map_err(to_js_error)?;
+        let link = p.build(id, n1, n2, ty).map_err(to_js_error)?;
+        self.inner.add_nonlinear_link(link).map_err(to_js_error)
     }
 
     /// 添加**一维双模量（拉压不同弹性模量）桁架单元**（`TrussPlastic + BimodularElastic1D`）。
@@ -3561,6 +3617,146 @@ impl FemModel {
             accelerations: to_arr(&r.accelerations),
             spring_forces: to_arr(&r.spring_forces),
             energy: Float64Array::from(&r.energy[..]),
+            link_forces: js_sys::Array::new(),
+            cutbacks: 0,
+        })
+    }
+
+    /// **非线性瞬态动力分析**（HHT-α + Newton–Raphson，时间子步二分）。
+    ///
+    /// 参数：`dt`、`steps`、Rayleigh 质量/刚度系数、`alpha`（HHT-α，缺省
+    /// -0.05；`alpha=0` 退化为梯形 Newmark）、`maxIter`、`tolerance`。
+    /// 荷载复用 `addPattern*` / `setGroundMotion*`；模型含非线性 Link 时
+    /// 必须走本入口（线性 `solveTransient` 不会调用本构）。
+    ///
+    /// 返回结构与 `solveTransient` 兼容，`linkForces` 追加每步 Link 的
+    /// 12 个局部端力 + 6 个局部相对变形（展平，每个 Link 18 个值）。
+    #[wasm_bindgen(js_name = solveNonlinearTransient)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_nonlinear_transient_js(
+        &self,
+        dt: f64,
+        steps: u32,
+        rayleigh_mass: f64,
+        rayleigh_stiffness: f64,
+        alpha: f64,
+        max_iter: u32,
+        tolerance: f64,
+    ) -> Result<TransientResultJs, wasm_bindgen::JsError> {
+        let opts = NonlinearTransientOptions {
+            dt,
+            steps: steps as usize,
+            rayleigh_mass,
+            rayleigh_stiffness,
+            alpha,
+            max_iter: max_iter as usize,
+            tolerance,
+            ground_motion: self.ground_motion.clone(),
+            ..Default::default()
+        };
+        let r =
+            solve_nonlinear_transient(&self.inner, &self.patterns, &opts).map_err(to_js_error)?;
+        let to_arr = |h: &Vec<Vec<f64>>| {
+            let arr = js_sys::Array::new();
+            for v in h {
+                arr.push(&Float64Array::from(&v[..]));
+            }
+            arr
+        };
+        Ok(TransientResultJs {
+            time: Float64Array::from(&r.time[..]),
+            displacements: to_arr(&r.displacements),
+            velocities: to_arr(&r.velocities),
+            accelerations: to_arr(&r.accelerations),
+            spring_forces: to_arr(&r.spring_forces),
+            energy: Float64Array::from(&r.energy[..]),
+            link_forces: to_arr(&r.link_forces),
+            cutbacks: r.cutbacks as u32,
+        })
+    }
+
+    /// **稳态谐波（频域）求解**：对 `frequencies`（Hz）求
+    /// `(K(ω)−ω²M+iωC(ω))U = F(ω)` 的复位移/速度/加速度幅值。
+    ///
+    /// `optionsJson` 形如 `{ "rayleighMass":0, "rayleighStiffness":0 }`
+    /// （可省略 / 空字符串）。荷载使用 `loads`（同相位实幅值）与
+    /// `addPattern*`（`Constant` 各频率同相位；`Trig` 仅在其自振频率处生效）、
+    /// `setGroundMotion*`（基底加速度复幅值）。返回各频率的实部/虚部、幅值与
+    /// 相位。
+    #[wasm_bindgen(js_name = solveSteadyState)]
+    pub fn solve_steady_state_js(
+        &self,
+        frequencies: &[f64],
+        options_json: &str,
+    ) -> Result<SteadyStateResultJs, wasm_bindgen::JsError> {
+        let mut opts = SteadyStateOptions::default();
+        if !options_json.trim().is_empty() {
+            let v: serde_json::Value = serde_json::from_str(options_json).map_err(|e| {
+                to_js_error(fem_core::FemError::InvalidOptions(format!(
+                    "稳态谐波 optionsJson 解析失败：{e}"
+                )))
+            })?;
+            if let Some(x) = v.get("rayleighMass") {
+                opts.rayleigh_mass = x.as_f64().ok_or_else(|| {
+                    to_js_error(fem_core::FemError::InvalidOptions(
+                        "rayleighMass 必须为数字".into(),
+                    ))
+                })?;
+            }
+            if let Some(x) = v.get("rayleighStiffness") {
+                opts.rayleigh_stiffness = x.as_f64().ok_or_else(|| {
+                    to_js_error(fem_core::FemError::InvalidOptions(
+                        "rayleighStiffness 必须为数字".into(),
+                    ))
+                })?;
+            }
+        }
+        let r = solve_steady_state(
+            &self.inner,
+            &self.loads,
+            &self.patterns,
+            self.ground_motion.as_ref(),
+            frequencies,
+            &opts,
+        )
+        .map_err(to_js_error)?;
+        let to_arr = |h: &Vec<Vec<f64>>| {
+            let arr = js_sys::Array::new();
+            for v in h {
+                arr.push(&Float64Array::from(&v[..]));
+            }
+            arr
+        };
+        let mut freq = Vec::with_capacity(r.points.len());
+        let mut dr = Vec::with_capacity(r.points.len());
+        let mut di = Vec::with_capacity(r.points.len());
+        let mut vr = Vec::with_capacity(r.points.len());
+        let mut vi = Vec::with_capacity(r.points.len());
+        let mut ar = Vec::with_capacity(r.points.len());
+        let mut ai = Vec::with_capacity(r.points.len());
+        let mut amp = Vec::with_capacity(r.points.len());
+        let mut ph = Vec::with_capacity(r.points.len());
+        for p in r.points {
+            freq.push(p.frequency);
+            dr.push(p.displacement_real);
+            di.push(p.displacement_imag);
+            vr.push(p.velocity_real);
+            vi.push(p.velocity_imag);
+            ar.push(p.acceleration_real);
+            ai.push(p.acceleration_imag);
+            amp.push(p.displacement_amplitude);
+            ph.push(p.displacement_phase);
+        }
+        Ok(SteadyStateResultJs {
+            frequencies: Float64Array::from(&freq[..]),
+            displacements: to_arr(&dr),
+            displacements_imag: to_arr(&di),
+            velocities: to_arr(&vr),
+            velocities_imag: to_arr(&vi),
+            accelerations: to_arr(&ar),
+            accelerations_imag: to_arr(&ai),
+            displacement_amplitude: to_arr(&amp),
+            displacement_phase: to_arr(&ph),
         })
     }
 

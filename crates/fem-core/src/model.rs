@@ -467,6 +467,87 @@ impl Model {
         Ok(())
     }
 
+    /// 添加**扩展线性 Link**（[`crate::element::link_extended::LinkEx`]）。
+    ///
+    /// 除 [`Model::add_element`] 的校验外，`fixed[d] = true` 的方向通过
+    /// **模型 MPC** 约束 `u[node2,d] = u[node1,d]`（不是大刚度），并同时把该
+    /// 方向的相对刚度清零。MPC 只在线性静力 / 施工阶段等支持 MPC 的路径可用；
+    /// 模态 / 瞬态 / 非线性路径会因模型含 MPC 而显式 `NOT_IMPLEMENTED`。
+    /// 若添加 MPC 失败（例如从自由度已被约束），本方法回滚刚加入的单元。
+    pub fn add_link_ex(&mut self, link: crate::element::link_extended::LinkEx) -> Result<()> {
+        link.validate()?;
+        let id = link.id;
+        let fixed: Vec<usize> = link.fixed_dofs();
+        let nodes = link.nodes;
+        self.add_element(Box::new(link))?;
+        let mut added_slaves = Vec::new();
+        for c in fixed {
+            let slave_dof = self.dof_index(self.node_pos(nodes[1])?, c);
+            let r = self.add_mpc(
+                DofRef {
+                    node: nodes[1],
+                    comp: c,
+                },
+                &[(
+                    DofRef {
+                        node: nodes[0],
+                        comp: c,
+                    },
+                    1.0,
+                )],
+                0.0,
+            );
+            if let Err(e) = r {
+                // 回滚刚加入的单元与已经添加的 MPC，保持全有或全无
+                self.elements.retain(|el| el.id() != id);
+                self.mpcs.retain(|m| !added_slaves.contains(&m.slave));
+                return Err(e);
+            }
+            added_slaves.push(slave_dof);
+        }
+        Ok(())
+    }
+
+    /// 添加**非线性 Link**（[`crate::element::link_nonlinear::NonlinearLink`]）。
+    ///
+    /// 与 [`Model::add_link_ex`] 相同：`fixed` 方向用模型 MPC（`u[node2,d] =
+    /// u[node1,d]`）实现，失败时回滚。非线性时程等不支持 MPC 的路径会显式拒绝。
+    pub fn add_nonlinear_link(
+        &mut self,
+        link: crate::element::link_nonlinear::NonlinearLink,
+    ) -> Result<()> {
+        link.validate()?;
+        let id = link.id;
+        let fixed: Vec<usize> = link.fixed_dofs();
+        let nodes = link.nodes;
+        self.add_element(Box::new(link))?;
+        let mut added_slaves = Vec::new();
+        for c in fixed {
+            let slave_dof = self.dof_index(self.node_pos(nodes[1])?, c);
+            let r = self.add_mpc(
+                DofRef {
+                    node: nodes[1],
+                    comp: c,
+                },
+                &[(
+                    DofRef {
+                        node: nodes[0],
+                        comp: c,
+                    },
+                    1.0,
+                )],
+                0.0,
+            );
+            if let Err(e) = r {
+                self.elements.retain(|el| el.id() != id);
+                self.mpcs.retain(|m| !added_slaves.contains(&m.slave));
+                return Err(e);
+            }
+            added_slaves.push(slave_dof);
+        }
+        Ok(())
+    }
+
     /// 添加 **J2 弹塑性六面体** `hex8_j2`（P5.2b，小应变材料非线性）。
     ///
     /// ## 材料参数（单位见 [`crate::element::hex8_j2`] 模块文档）

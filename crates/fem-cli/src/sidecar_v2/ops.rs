@@ -26,6 +26,8 @@ use fem_core::element::frame3d_plastic::Frame3DPlastic;
 use fem_core::element::hex8_j2::Hex8J2;
 use fem_core::element::hex8_tl::Hex8TL;
 use fem_core::element::link::Link;
+use fem_core::element::link_nonlinear::LinkLawType;
+use fem_core::element::link_params::{LinkExParams, NonlinearLinkParams};
 use fem_core::element::plate_membrane::{Membrane3, Membrane4, Plate3, Plate4};
 use fem_core::element::plate_membrane_corotational::{
     Membrane3Corotational, Membrane4Corotational, Plate3Corotational, Plate4Corotational,
@@ -856,6 +858,27 @@ struct AddLinkArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AddLinkExArgs {
+    id: u32,
+    n1: u32,
+    n2: u32,
+    /// 与 wasm `addLinkEx` 的任意 JSON 对象同构
+    params: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AddNonlinearLinkArgs {
+    id: u32,
+    n1: u32,
+    n2: u32,
+    #[serde(rename = "type")]
+    law_type: String,
+    params: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SetFrame3DOrthoShearArgs {
     id: u32,
     g_y: f64,
@@ -1670,6 +1693,41 @@ pub fn apply_model_op(m: &mut ModelState, op: &str, args: &Value) -> Result<(), 
             // 系就是全局系、数值相同。统一标 `local` 才与内核输出口径一致
             // （标 `global` 会让消费方把局部分量当全局分量读）。
             m.add_element(Box::new(el), "link", "local", "addLink")?;
+        }
+        "addLinkEx" => {
+            let a: AddLinkExArgs = parse_args(op, args)?;
+            let p: LinkExParams = serde_json::from_value(a.params)
+                .map_err(|e| OpError::invalid_model(format!("addLinkEx({}): params: {e}", a.id)))?;
+            let el = p
+                .build(a.id, a.n1, a.n2)
+                .map_err(|e| OpError::invalid_model(format!("addLinkEx({}): {e}", a.id)))?;
+            m.model
+                .add_link_ex(el)
+                .map_err(|e| OpError::invalid_model(format!("addLinkEx({}): {e}", a.id)))?;
+            m.records.push(ElemRecord {
+                id: a.id,
+                element_type: "link",
+                force_basis: "local",
+            });
+        }
+        "addNonlinearLink" => {
+            let a: AddNonlinearLinkArgs = parse_args(op, args)?;
+            let law = LinkLawType::parse(&a.law_type)
+                .map_err(|e| OpError::invalid_model(format!("addNonlinearLink({}): {e}", a.id)))?;
+            let p: NonlinearLinkParams = serde_json::from_value(a.params).map_err(|e| {
+                OpError::invalid_model(format!("addNonlinearLink({}): params: {e}", a.id))
+            })?;
+            let el = p
+                .build(a.id, a.n1, a.n2, law)
+                .map_err(|e| OpError::invalid_model(format!("addNonlinearLink({}): {e}", a.id)))?;
+            m.model
+                .add_nonlinear_link(el)
+                .map_err(|e| OpError::invalid_model(format!("addNonlinearLink({}): {e}", a.id)))?;
+            m.records.push(ElemRecord {
+                id: a.id,
+                element_type: "link",
+                force_basis: "local",
+            });
         }
         "setFrameLoad" => {
             let a: SetFrameLoadArgs = parse_args(op, args)?;

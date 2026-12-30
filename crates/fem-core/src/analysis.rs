@@ -1436,7 +1436,9 @@ pub(crate) fn nonlinear_auto_constrained(
             u: &u_zero,
             dof_index: &dof_index,
         };
-        let (k_global, _) = element.tangent(&ctx)?;
+        // 线性装配使用**弹性/有效刚度**：默认等价于 `tangent`（既有单元逐位
+        // 不变）；非线性 Link 覆盖为 SAP 有效刚度（线性分析用 effectiveStiffness）。
+        let k_global = element.elastic_stiffness(&ctx)?;
         let nl = dof_index.len();
         let rotated = if rotation.has_any {
             rotate_element_stiffness(model, element.as_ref(), &rotation.rot, &k_global, nl)?
@@ -4116,6 +4118,63 @@ pub fn assemble_for_modal_with_reference(
     }
     let (col_ptr, row_idx, values) = kff.into_csc();
 
+    // 单元阻尼矩阵（仅当模型存在带阻尼单元时装配；无阻尼模型不进入额外循环，
+    // 模态/时程数值与旧实现逐位一致）。
+    let damping = if model.elements.iter().any(|e| e.has_damping()) {
+        let zero_u = vec![0.0f64; model.n_dofs()];
+        let mut cff = CooAssembler::new(nf);
+        for element in &model.elements {
+            if !element.has_damping() {
+                continue;
+            }
+            let coords = model.element_coords(element.as_ref())?;
+            let dof_index = model.element_dof_indices(element.as_ref())?;
+            let ctx = ElemCtx {
+                coords: &coords,
+                u: &zero_u,
+                dof_index: &dof_index,
+            };
+            let c = element.damping(&ctx)?;
+            let nl = dof_index.len();
+            if c.len() != nl * nl {
+                return Err(FemError::Dimension(format!(
+                    "element {} returned {} damping entries, expected {}",
+                    element.id(),
+                    c.len(),
+                    nl * nl
+                )));
+            }
+            for a in 0..nl {
+                let ra = sys_of_free[dof_index[a]];
+                if ra == usize::MAX {
+                    continue;
+                }
+                for b in 0..nl {
+                    let rb = sys_of_free[dof_index[b]];
+                    if rb == usize::MAX {
+                        continue;
+                    }
+                    let v = c[a * nl + b];
+                    if v != 0.0 {
+                        cff.add(ra, rb, v);
+                    }
+                }
+            }
+        }
+        if cff.entries.is_empty() {
+            None
+        } else {
+            let (cp, ri, vals) = cff.into_csc();
+            Some(crate::modal::ModalDamping {
+                col_ptr: cp,
+                row_idx: ri,
+                values: vals,
+            })
+        }
+    } else {
+        None
+    };
+
     // 排序：按自由自由度所属原节点做最小度排序（部分支座导致 nf % ndf != 0
     // 时也不再退化为自然序，避免模态/屈曲/P-Δ 的填充暴涨）
     let ndf = model.ndf;
@@ -4135,6 +4194,7 @@ pub fn assemble_for_modal_with_reference(
         rot: rot.clone(),
         mass_full: mass.clone(),
         ndf,
+        damping,
     })
 }
 

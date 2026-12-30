@@ -20,8 +20,10 @@ use fem_core::arclength::{solve_arc_length, ArcLengthOptions};
 use fem_core::buckling::{solve_buckling, BucklingOptions};
 use fem_core::modal::{solve_modal, solve_modal_with_forces, ModalOptions};
 use fem_core::nonlinear::{solve_static_nonlinear, NonlinearOptions};
+use fem_core::nonlinear_transient::{solve_nonlinear_transient, NonlinearTransientOptions};
 use fem_core::pdelta::{solve_p_delta, PDeltaOptions};
 use fem_core::staged::{solve_staged_nonlinear, StagedNonlinearOptions, StagedNonlinearStage};
+use fem_core::steady_state::{solve_steady_state, SteadyStateOptions};
 use fem_core::transient::{solve_transient, TransientOptions};
 use fem_core::FemError;
 use serde::Deserialize;
@@ -446,6 +448,33 @@ struct TransientOptionsDto {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NonlinearTransientOptionsDto {
+    dt: f64,
+    steps: usize,
+    rayleigh_mass: f64,
+    rayleigh_stiffness: f64,
+    #[serde(default)]
+    alpha: Option<f64>,
+    #[serde(default)]
+    max_iter: Option<usize>,
+    #[serde(default)]
+    tolerance: Option<f64>,
+    #[serde(default)]
+    tol: Option<f64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SteadyStateOptionsDto {
+    frequencies: Vec<f64>,
+    #[serde(default)]
+    rayleigh_mass: Option<f64>,
+    #[serde(default)]
+    rayleigh_stiffness: Option<f64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct StagedOptionsDto {
     #[serde(default)]
     max_iter: Option<usize>,
@@ -478,6 +507,8 @@ pub fn solve(
         "nonlinear" | "nonlinear-static" => "nonlinear",
         "arc-length" => "arc-length",
         "transient" | "time-history" => "transient",
+        "nonlinear-transient" | "time-history-nonlinear" => "nonlinear-transient",
+        "steady-state" | "harmonic" => "steady-state",
         "staged" | "staged-nonlinear" => "staged",
         "response-spectrum" => {
             return Err(SolveError::new(
@@ -492,7 +523,8 @@ pub fn solve(
                 "unsupported_analysis",
                 format!(
                     "unsupported analysis '{other}'; expected \
-                     linear|modal|buckling|pdelta|nonlinear|arc-length|transient|staged-nonlinear"
+                     linear|modal|buckling|pdelta|nonlinear|arc-length|transient|\
+                     nonlinear-transient|steady-state|staged-nonlinear"
                 ),
             ))
         }
@@ -548,6 +580,15 @@ pub fn solve(
                 "transient" => {
                     let opts: TransientOptionsDto = parse_options("transient", options)?;
                     solve_transient_entry(model, &opts)
+                }
+                "nonlinear-transient" => {
+                    let opts: NonlinearTransientOptionsDto =
+                        parse_options("nonlinear-transient", options)?;
+                    solve_nonlinear_transient_entry(model, &opts)
+                }
+                "steady-state" => {
+                    let opts: SteadyStateOptionsDto = parse_options("steady-state", options)?;
+                    solve_steady_state_entry(model, &opts)
                 }
                 _ => unreachable!("analysis names are filtered above"),
             }
@@ -1034,6 +1075,149 @@ fn solve_transient_entry(
         .meta("velocityLength", json!(vel_len))
         .meta("accelerationLength", json!(acc_len))
         .meta("springForceLength", json!(spring_len))
+        .meta("totalMs", json!(r.total_ms));
+    Ok(out)
+}
+
+fn solve_nonlinear_transient_entry(
+    state: &super::ops::ModelState,
+    opts: &NonlinearTransientOptionsDto,
+) -> Result<BuiltResult, SolveError> {
+    if !opts.dt.is_finite() || opts.dt <= 0.0 {
+        return Err(SolveError::options(format!(
+            "nonlinear-transient.dt must be a positive finite number, got {}",
+            opts.dt
+        )));
+    }
+    if opts.steps == 0 {
+        return Err(SolveError::options(
+            "nonlinear-transient.steps must be >= 1".to_string(),
+        ));
+    }
+    if !opts.rayleigh_mass.is_finite() || !opts.rayleigh_stiffness.is_finite() {
+        return Err(SolveError::options(
+            "nonlinear-transient Rayleigh damping coefficients must be finite".to_string(),
+        ));
+    }
+    let tolerance =
+        resolve_tolerance("nonlinear-transient", opts.tol, opts.tolerance)?.unwrap_or(1e-8);
+    let to = NonlinearTransientOptions {
+        dt: opts.dt,
+        steps: opts.steps,
+        rayleigh_mass: opts.rayleigh_mass,
+        rayleigh_stiffness: opts.rayleigh_stiffness,
+        alpha: opts.alpha.unwrap_or(-0.05),
+        max_iter: match opts.max_iter {
+            Some(n) if n > 0 => n,
+            _ => 30,
+        },
+        tolerance,
+        ground_motion: state.ground_motion.clone(),
+        ..Default::default()
+    };
+    let r = solve_nonlinear_transient(&state.model, &state.patterns, &to).map_err(kernel_error)?;
+    let (disp, disp_len) = flat_history(&r.displacements);
+    let (vel, vel_len) = flat_history(&r.velocities);
+    let (acc, acc_len) = flat_history(&r.accelerations);
+    let (spring, spring_len) = flat_history(&r.spring_forces);
+    let rows = r.time.len();
+    let mut out = BuiltResult::new("nonlinear-transient");
+    out.f64("time", r.time)
+        .f64("displacements", disp)
+        .f64("velocities", vel)
+        .f64("accelerations", acc)
+        .f64("springForces", spring)
+        .f64("energy", r.energy);
+    let mut link_width = 0usize;
+    let mut link_flat = Vec::new();
+    for step in &r.link_forces {
+        link_width = link_width.max(step.len());
+        link_flat.extend_from_slice(step);
+    }
+    out.f64("linkForces", link_flat);
+    out.shape("displacements", vec![rows, disp_len])
+        .shape("velocities", vec![rows, vel_len])
+        .shape("accelerations", vec![rows, acc_len])
+        .shape("springForces", vec![rows, spring_len]);
+    if link_width > 0 {
+        out.shape("linkForces", vec![rows, link_width]);
+    }
+    out.u32("linkElementIds", r.link_element_ids);
+    out.meta("linkKinds", json!(r.link_kinds))
+        .meta("ndf", json!(state.model.ndf))
+        .meta("stateLength", json!(disp_len))
+        .meta("velocityLength", json!(vel_len))
+        .meta("accelerationLength", json!(acc_len))
+        .meta("springForceLength", json!(spring_len))
+        .meta("linkForceLength", json!(link_width))
+        .meta("cutbacks", json!(r.cutbacks))
+        .meta("totalMs", json!(r.total_ms));
+    Ok(out)
+}
+
+fn solve_steady_state_entry(
+    state: &super::ops::ModelState,
+    opts: &SteadyStateOptionsDto,
+) -> Result<BuiltResult, SolveError> {
+    let so = SteadyStateOptions {
+        rayleigh_mass: opts.rayleigh_mass.unwrap_or(0.0),
+        rayleigh_stiffness: opts.rayleigh_stiffness.unwrap_or(0.0),
+    };
+    let r = solve_steady_state(
+        &state.model,
+        &state.loads,
+        &state.patterns,
+        state.ground_motion.as_ref(),
+        &opts.frequencies,
+        &so,
+    )
+    .map_err(kernel_error)?;
+    let n = state.model.n_dofs();
+    let nfreq = r.points.len();
+    let mut freq = Vec::with_capacity(nfreq);
+    let mut dr = Vec::with_capacity(nfreq * n);
+    let mut di = Vec::with_capacity(nfreq * n);
+    let mut vr = Vec::with_capacity(nfreq * n);
+    let mut vi = Vec::with_capacity(nfreq * n);
+    let mut ar = Vec::with_capacity(nfreq * n);
+    let mut ai = Vec::with_capacity(nfreq * n);
+    let mut amp = Vec::with_capacity(nfreq * n);
+    let mut ph = Vec::with_capacity(nfreq * n);
+    for p in r.points {
+        freq.push(p.frequency);
+        dr.extend_from_slice(&p.displacement_real);
+        di.extend_from_slice(&p.displacement_imag);
+        vr.extend_from_slice(&p.velocity_real);
+        vi.extend_from_slice(&p.velocity_imag);
+        ar.extend_from_slice(&p.acceleration_real);
+        ai.extend_from_slice(&p.acceleration_imag);
+        amp.extend_from_slice(&p.displacement_amplitude);
+        ph.extend_from_slice(&p.displacement_phase);
+    }
+    let mut out = BuiltResult::new("steady-state");
+    out.f64("frequencies", freq)
+        .f64("displacements", dr)
+        .f64("displacementsImag", di)
+        .f64("velocities", vr)
+        .f64("velocitiesImag", vi)
+        .f64("accelerations", ar)
+        .f64("accelerationsImag", ai)
+        .f64("displacementAmplitude", amp)
+        .f64("displacementPhase", ph);
+    for name in [
+        "displacements",
+        "displacementsImag",
+        "velocities",
+        "velocitiesImag",
+        "accelerations",
+        "accelerationsImag",
+        "displacementAmplitude",
+        "displacementPhase",
+    ] {
+        out.shape(name, vec![nfreq, n]);
+    }
+    out.meta("ndf", json!(state.model.ndf))
+        .meta("frequencies", json!(nfreq))
         .meta("totalMs", json!(r.total_ms));
     Ok(out)
 }

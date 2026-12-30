@@ -21,9 +21,11 @@ pub mod modal;
 pub mod model;
 pub mod mpc;
 pub mod nonlinear;
+pub mod nonlinear_transient;
 pub mod pdelta;
 pub mod solid_stress;
 pub mod staged;
+pub mod steady_state;
 pub mod transient;
 
 pub use error::{FemError, Result};

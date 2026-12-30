@@ -317,6 +317,7 @@ pub fn solve_transient(
     let catenary_ref = crate::analysis::catenary_reference(model)?;
     let asm = crate::analysis::assemble_for_modal_with_reference(model, catenary_ref.as_deref())?;
     let nf = asm.n_free;
+    let elem_damping = asm.damping.as_ref();
     let (beta, gamma) = (opts.beta, opts.gamma);
     if beta <= 0.0 {
         return Err(FemError::Invalid("瞬态分析：beta 必须 > 0".into()));
@@ -414,6 +415,8 @@ pub fn solve_transient(
     // ---- 有效刚度 K_eff = K(1 + γβ_R/(βΔt)) + M·(αγ/(βΔt) + 1/(βΔt²))（仅装下三角）
     let scale_k = 1.0 + gamma * opts.rayleigh_stiffness / (beta * dt);
     let scale_m = opts.rayleigh_mass * gamma / (beta * dt) + 1.0 / (beta * dt * dt);
+    // 单元阻尼：C_eff = C_elem + αM + β_R K，出现在 K_eff 的 γ/(βΔt)·C 项。
+    let scale_c = gamma / (beta * dt);
     let mut keff = CooAssembler::with_capacity(nf, asm.values.len() / 2 + nf + 1);
     for j in 0..nf {
         for p in asm.col_ptr[j]..asm.col_ptr[j + 1] {
@@ -423,6 +426,16 @@ pub fn solve_transient(
             }
         }
         keff.add(j, j, asm.mass[j] * scale_m);
+    }
+    if let Some(c) = elem_damping {
+        for j in 0..nf {
+            for p in c.col_ptr[j]..c.col_ptr[j + 1] {
+                let r = c.row_idx[p];
+                if r >= j {
+                    keff.add(r, j, c.values[p] * scale_c);
+                }
+            }
+        }
     }
     let (cp, ri, vals) = keff.into_csc();
     let factors = fem_linalg::ldlt::Ldlt::factorize(nf, &cp, &ri, &vals, Some(&asm.perm))?;
@@ -447,8 +460,13 @@ pub fn solve_transient(
     asm.matvec(&u, &mut ku0); // K·u0 = 0（u0 为零）
     let mut kv0 = vec![0.0f64; nf];
     asm.matvec(&v, &mut kv0); // K·v0（初始速度可能非零）
+    let mut cv0 = vec![0.0f64; nf];
+    if let Some(c) = elem_damping {
+        c.matvec(nf, &v, &mut cv0);
+    }
     for i in 0..nf {
-        let cv = opts.rayleigh_mass * asm.mass[i] * v[i] + opts.rayleigh_stiffness * kv0[i];
+        let cv =
+            opts.rayleigh_mass * asm.mass[i] * v[i] + opts.rayleigh_stiffness * kv0[i] + cv0[i];
         if asm.mass[i] > 0.0 {
             a[i] = (f0[i] - cv - ku0[i]) / asm.mass[i];
         }
@@ -497,6 +515,7 @@ pub fn solve_transient(
     // 复用时间步内的中间工作缓冲区，避免每步重复堆分配
     let mut cvvec = vec![0.0f64; nf];
     let mut kcv = vec![0.0f64; nf];
+    let mut ccv = vec![0.0f64; nf];
     let mut solve_scratch = Vec::with_capacity(nf);
     let mut u_next = vec![0.0f64; nf];
     let mut a_next = vec![0.0f64; nf];
@@ -517,11 +536,17 @@ pub fn solve_transient(
         } else {
             kcv.fill(0.0);
         }
+        if let Some(c) = elem_damping {
+            c.matvec(nf, &cvvec, &mut ccv);
+        } else {
+            ccv.fill(0.0);
+        }
         for i in 0..nf {
             let mi = asm.mass[i];
             u_next[i] += mi * (c1 * u[i] + c2 * v[i] + c3 * a[i]);
             u_next[i] += opts.rayleigh_mass * mi * cvvec[i];
             u_next[i] += opts.rayleigh_stiffness * kcv[i];
+            u_next[i] += ccv[i];
         }
 
         // 求解（复用回代 scratch）
