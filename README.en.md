@@ -172,6 +172,8 @@ Current workspace automated test baseline: `cargo test --workspace` **737 passed
 
 ## Performance & OpenSees 3.8.0 Benchmarks
 
+![fem-rs vs OpenSees 3.8.0 Benchmark](docs/images/benchmark-vs-opensees.png)
+
 Measured on the same machine (AMD EPYC 9754 2 vCPU, Linux x86_64) using identical meshes, sections, boundary conditions, and loads, comparing `fem-rs` (`--profile release-native`, Supernodal `LDLᵀ` + Quotient-Graph AMD) against official **OpenSees 3.8.0** (C++ engine invoked via external `openseespy`, timing **C++ solve calls only** and excluding Python model-construction loops). Every benchmark compares `fem-rs` against **OpenSees's fastest solver** (`SparseSYM` / `UmfPack` / `Mumps` / `BandSPD`):
 
 ### 1. Linear Static Analysis (Speed & Peak RSS)

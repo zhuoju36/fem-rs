@@ -175,6 +175,8 @@ wasm-pack build crates/fem-wasm --target web --release     # 产出 .wasm（当�
 
 ## 性能与 OpenSees 3.8.0 横向实测对比
 
+![fem-rs vs OpenSees 3.8.0 性能与内存对比](docs/images/benchmark-vs-opensees.png)
+
 在同机环境（AMD EPYC 9754 2 vCPU，Linux x86_64）下，使用完全一致的拓扑、截面、约束与荷载，将 `fem-rs`（`--profile release-native`，自研超节点 `LDLᵀ` + 商图 AMD）与官方 **OpenSees 3.8.0**（C++ 内核，通过外部 `openseespy` 调用，**仅计时 C++ 求解阶段，完全排除 Python 建模开销**）做了 4 大类能力全面对拍，且始终拿 **OpenSees 最快求解器**（从 `SparseSYM` / `UmfPack` / `Mumps` / `BandSPD` 中择优）作参照：
 
 ### 1. 线性静力分析（速度 & 峰值内存 RSS）
