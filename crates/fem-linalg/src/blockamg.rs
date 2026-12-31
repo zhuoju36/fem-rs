@@ -344,8 +344,58 @@ impl NodalBlockAmg {
         Ok(())
     }
 
-    /// PCG 求解 `A x = b`，返回 `(迭代次数, 相对残差)`。
+    /// PCG 求解 `A X = B`（`B` / `X` 按列主序存放，`X` 的列初值会被清零）。
+    ///
+    /// 各矩阵列长度均为 `n × nrhs`；单列就是 `nrhs = 1`。逐列求解，返回
+    /// `(最大迭代次数, 最大相对残差)`。没有单独的单列 RHS 签名。
     pub fn solve_pcg(
+        &self,
+        b: &[f64],
+        x: &mut [f64],
+        nrhs: usize,
+        tolerance: f64,
+        max_iterations: usize,
+    ) -> Result<(usize, f64), LinError> {
+        let expected = self.n().checked_mul(nrhs).ok_or_else(|| {
+            LinError::Dimension(format!(
+                "block-AMG: 右端项行列规模溢出：n = {} × nrhs = {nrhs}",
+                self.n()
+            ))
+        })?;
+        if b.len() != expected || x.len() != expected {
+            return Err(LinError::Dimension(format!(
+                "block-AMG: 右端项长度不符（期望 n × nrhs = {} × {nrhs} = {expected}，实际 b={} / x={}）",
+                self.n(),
+                b.len(),
+                x.len()
+            )));
+        }
+        if nrhs == 0 {
+            return Ok((0, 0.0));
+        }
+        let n = self.n();
+        let mut max_iters = 0usize;
+        let mut max_resid = 0.0f64;
+        for j in 0..nrhs {
+            let start = j * n;
+            let (iters, resid) = self.solve_pcg_column(
+                &b[start..start + n],
+                &mut x[start..start + n],
+                tolerance,
+                max_iterations,
+            )?;
+            if iters > max_iters {
+                max_iters = iters;
+            }
+            if resid > max_resid {
+                max_resid = resid;
+            }
+        }
+        Ok((max_iters, max_resid))
+    }
+
+    /// 单列 PCG 主体；`solve_pcg` 按列调用。
+    fn solve_pcg_column(
         &self,
         b: &[f64],
         x: &mut [f64],
@@ -353,9 +403,6 @@ impl NodalBlockAmg {
         max_iterations: usize,
     ) -> Result<(usize, f64), LinError> {
         let n = b.len();
-        if x.len() != n || n != self.n() {
-            return Err(LinError::Dimension("block-AMG: 右端项长度不符".into()));
-        }
         x.fill(0.0);
         let mut r = b.to_vec();
         let mut z = vec![0.0; n];
@@ -957,7 +1004,7 @@ mod tests {
         )
         .unwrap();
         let mut x = vec![0.0; n];
-        let (iters, resid) = amg.solve_pcg(&b, &mut x, 1e-10, 500).unwrap();
+        let (iters, resid) = amg.solve_pcg(&b, &mut x, 1, 1e-10, 500).unwrap();
         assert!(resid < 1e-10, "相对残差 {resid:.3e}，迭代 {iters}");
         // 验证 A x = b
         let mut ax = vec![0.0; n];
@@ -967,6 +1014,37 @@ mod tests {
                 (ax[i] - b[i]).abs() < 1e-8,
                 "第 {i} 行残差 {}",
                 ax[i] - b[i]
+            );
+        }
+    }
+
+    #[test]
+    fn solve_pcg_solves_multiple_rhs_columns() {
+        let n = 20;
+        let a = laplacian(n);
+        // 与 solves_1d_laplacian 同一组精确解：第一列全 1，第二列 [1,2,…,n]。
+        let mut b = vec![0.0; 2 * n];
+        b[0] = 1.0;
+        b[n - 1] = 1.0;
+        b[2 * n - 1] = (n + 1) as f64;
+        let amg = NodalBlockAmg::build(
+            n,
+            &a.col_ptr,
+            &a.row_idx,
+            &a.values,
+            1,
+            BlockAmgParams::default(),
+        )
+        .unwrap();
+        let mut x = vec![0.0; 2 * n];
+        let (iters, resid) = amg.solve_pcg(&b, &mut x, 2, 1e-10, 500).unwrap();
+        assert!(resid < 1e-10, "相对残差 {resid:.3e}，迭代 {iters}");
+        for i in 0..n {
+            assert!((x[i] - 1.0).abs() < 1e-8, "第一列 x[{i}] = {}", x[i]);
+            assert!(
+                (x[n + i] - (i + 1) as f64).abs() < 1e-7,
+                "第二列 x[{i}] = {}",
+                x[n + i]
             );
         }
     }
@@ -1027,17 +1105,17 @@ mod tests {
             Err(LinError::Dimension(_))
         ));
         assert!(matches!(
-            amg.solve_pcg(&[1.0; 7], &mut x_ok, 1e-8, 10),
+            amg.solve_pcg(&[1.0; 7], &mut x_ok, 1, 1e-8, 10),
             Err(LinError::Dimension(_))
         ));
         assert!(matches!(
-            amg.solve_pcg(&[1.0; 8], &mut x_bad, 1e-8, 10),
+            amg.solve_pcg(&[1.0; 8], &mut x_bad, 1, 1e-8, 10),
             Err(LinError::Dimension(_))
         ));
 
         // Zero RHS returns (0, 0.0) and zero solution
         let mut x_zero = vec![123.0; 8];
-        let (iters_zero, resid_zero) = amg.solve_pcg(&[0.0; 8], &mut x_zero, 1e-10, 50).unwrap();
+        let (iters_zero, resid_zero) = amg.solve_pcg(&[0.0; 8], &mut x_zero, 1, 1e-10, 50).unwrap();
         assert_eq!(iters_zero, 0);
         assert_eq!(resid_zero, 0.0);
         assert!(x_zero.iter().all(|&v| v == 0.0));
@@ -1073,7 +1151,7 @@ mod tests {
             .map(|i| if i % 2 == 0 { 1.0 } else { -0.5 })
             .collect();
         let mut x = vec![0.0; n];
-        let (iters, rel_resid) = amg.solve_pcg(&b, &mut x, 1e-15, 1).unwrap();
+        let (iters, rel_resid) = amg.solve_pcg(&b, &mut x, 1, 1e-15, 1).unwrap();
         assert_eq!(iters, 1);
         assert!(rel_resid >= 1e-15 && rel_resid.is_finite());
     }

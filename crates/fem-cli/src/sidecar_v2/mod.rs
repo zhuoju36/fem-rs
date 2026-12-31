@@ -28,27 +28,29 @@
 //!   原文保留在 `message` 开头 `[KERNEL_CODE]`）；**例外**：`linear` 批量
 //!   复用（`reuseFactor`）的结构/固定集合失配返回 `invalid_model`，其余分析
 //!   与旧 `solve` 的 `INVALID_MODEL` 保持 `solve_failed`；
-//! * 线性静力支持 `reuseFactor`（一次分解、逐工况改荷载复用）与
-//!   `model.update`（commit 后只改荷载的白名单 op）；能力位 `linear.reuse-factor`
-//!   与 `model.load-update` 声明。
+//! * 线性静力支持 `reuseFactor`（一次分解、逐工况改荷载复用）、
+//!   `model.update`（commit 后只改荷载的白名单 op）与 `solve.batch`
+//!   （一个分解 + RHS 列矩阵一次回代，返回多个 `resultId`）；能力位
+//!   `linear.reuse-factor`、`model.load-update`、`linear.batch-rhs` 声明。
 
 mod base64;
 mod ops;
 mod results;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Write};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use fem_core::analysis::{assemble_and_factor_for_cases, FactorSolver, LinearCase};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 #[allow(unused_imports)]
 pub use base64::{decode_f64, decode_u32, encode_f64, encode_u32};
 
-use ops::{is_load_only_op, ProgramState};
-use results::Column;
+use ops::{apply_model_op, is_linear_batch_op, is_load_only_op, ModelState, ProgramState};
+use results::{BuiltResult, Column};
 
 /// 协议主版本。
 pub const PROTOCOL_VERSION: u32 = 2;
@@ -57,6 +59,12 @@ pub const PROTOCOL_VERSION: u32 = 2;
 pub const MAX_MODELS: usize = 8;
 pub const MAX_RESULTS: usize = 16;
 pub const MAX_OPS_PER_CHUNK: usize = 10_000;
+/// `solve.batch` 单个工况的 op 上限。
+///
+/// 与 `model.extend` 的分块上限分开：一个大型工程模型的单个工况可能有几万条
+/// 节点荷载，按分块上限会整批退回逐工况。这里仍保留硬上限，避免畸形请求无界
+/// 分配；对应能力声明中的 `limits.maxBatchOpsPerCase`。
+pub const MAX_BATCH_OPS_PER_CASE: usize = 100_000;
 pub const MAX_RESULT_VALUES_PER_READ: usize = 1_048_576;
 
 /// Bio 的 23 种元素类型词表（`FEMRS_SUPPORTED_TYPES`）。
@@ -106,6 +114,7 @@ pub const FEATURES: &[&str] = &[
     // 分析 / 求解选项
     "gravity",
     "linear.reuse-factor",
+    "linear.batch-rhs",
     "model.load-update",
     "modal.participation",
     "modal.mode-forces",
@@ -192,6 +201,7 @@ pub fn capabilities() -> Value {
         "limits": {
             "ndfMax": 6,
             "maxOpsPerChunk": MAX_OPS_PER_CHUNK,
+            "maxBatchOpsPerCase": MAX_BATCH_OPS_PER_CASE,
             "maxResultValuesPerRead": MAX_RESULT_VALUES_PER_READ,
             "maxModels": MAX_MODELS,
             "maxResults": MAX_RESULTS,
@@ -266,6 +276,51 @@ struct SolveReq {
     analysis: String,
     #[serde(default)]
     options: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SolveBatchReq {
+    model_id: String,
+    analysis: String,
+    #[serde(default)]
+    options: Option<SolveBatchOptions>,
+    cases: Vec<SolveBatchCaseReq>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SolveBatchOptions {
+    #[serde(default)]
+    solver: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SolveBatchCaseReq {
+    case_id: String,
+    #[serde(default)]
+    gravity: Option<f64>,
+    #[serde(default)]
+    gravity_elements: Option<Vec<u32>>,
+    #[serde(default)]
+    ops: Vec<Value>,
+}
+
+/// 已通过协议层校验、按顺序可施加的批量工况。
+struct ParsedBatchCase {
+    case_id: String,
+    gravity: f64,
+    gravity_elements: Option<Vec<u32>>,
+    ops: Vec<(String, Value)>,
+}
+
+/// `solve.batch` 的一个已完成结果。
+struct BatchResultItem {
+    case_id: String,
+    result: BuiltResult,
+    timing_ms: f64,
+    load_epoch: u64,
 }
 
 #[derive(Deserialize)]
@@ -505,6 +560,7 @@ impl Session {
             "model.commit" => self.handle_model_commit(id, rest),
             "model.release" => self.handle_model_release(id, rest),
             "solve" => self.handle_solve(id, rest),
+            "solve.batch" => self.handle_solve_batch(id, rest),
             "result.read" => self.handle_result_read(id, rest),
             "result.release" => self.handle_result_release(id, rest),
             "query" => self.handle_query(id, rest),
@@ -1247,6 +1303,291 @@ impl Session {
         }
     }
 
+    fn handle_solve_batch(&mut self, id: Option<String>, rest: Value) -> (Value, bool) {
+        let req: SolveBatchReq = match serde_json::from_value(rest) {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    Self::error_frame(
+                        id,
+                        "invalid_options",
+                        format!("invalid solve.batch frame: {e}"),
+                        None,
+                    ),
+                    false,
+                )
+            }
+        };
+        if !matches!(req.analysis.as_str(), "linear" | "linear-static") {
+            return (
+                Self::error_frame(
+                    id,
+                    "unsupported_analysis",
+                    format!(
+                        "solve.batch only supports linear static analysis; got '{}'",
+                        req.analysis
+                    ),
+                    None,
+                ),
+                false,
+            );
+        }
+        let solver = req
+            .options
+            .as_ref()
+            .and_then(|o| o.solver.as_deref())
+            .unwrap_or("direct");
+        if !matches!(solver, "direct" | "lu") {
+            return (
+                Self::error_frame(
+                    id,
+                    "invalid_options",
+                    format!("solve.batch requires solver 'direct' (or 'lu'); got '{solver}'"),
+                    None,
+                ),
+                false,
+            );
+        }
+        if req.cases.is_empty() {
+            return (
+                Self::error_frame(
+                    id,
+                    "invalid_options",
+                    "solve.batch requires at least one case",
+                    None,
+                ),
+                false,
+            );
+        }
+        if self.results.len().saturating_add(req.cases.len()) > MAX_RESULTS {
+            return (
+                Self::error_frame(
+                    id,
+                    "resource_limit",
+                    format!(
+                        "result handle limit reached (maxResults = {MAX_RESULTS}); release unused results first"
+                    ),
+                    None,
+                ),
+                false,
+            );
+        }
+        let mut parsed_cases = Vec::with_capacity(req.cases.len());
+        let mut seen = BTreeSet::new();
+        for (case_index, case) in req.cases.iter().enumerate() {
+            if case.case_id.is_empty() {
+                return (
+                    Self::error_frame(
+                        id,
+                        "invalid_options",
+                        format!("solve.batch case {case_index}: caseId must not be empty"),
+                        None,
+                    ),
+                    false,
+                );
+            }
+            if !seen.insert(case.case_id.as_str()) {
+                return (
+                    Self::error_frame(
+                        id,
+                        "invalid_options",
+                        format!(
+                            "solve.batch case {case_index}: duplicate caseId '{}'",
+                            case.case_id
+                        ),
+                        None,
+                    ),
+                    false,
+                );
+            }
+            let gravity = case.gravity.unwrap_or(0.0);
+            if !gravity.is_finite() {
+                return (
+                    Self::error_frame(
+                        id,
+                        "invalid_options",
+                        format!(
+                            "solve.batch case '{}': gravity must be finite, got {gravity}",
+                            case.case_id
+                        ),
+                        None,
+                    ),
+                    false,
+                );
+            }
+            if case.ops.len() > MAX_BATCH_OPS_PER_CASE {
+                return (
+                    Self::error_frame(
+                        id,
+                        "invalid_options",
+                        format!(
+                            "solve.batch case '{}': {} ops exceeds maxBatchOpsPerCase = {MAX_BATCH_OPS_PER_CASE}",
+                            case.case_id,
+                            case.ops.len()
+                        ),
+                        None,
+                    ),
+                    false,
+                );
+            }
+            let mut ops = Vec::with_capacity(case.ops.len());
+            for (op_index, op) in case.ops.iter().enumerate() {
+                let (name, args) = match split_op(op) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        return (
+                            Self::error_frame(
+                                id,
+                                "invalid_op_args",
+                                format!("solve.batch case '{}' op {op_index}: {msg}", case.case_id),
+                                None,
+                            ),
+                            false,
+                        )
+                    }
+                };
+                if !is_linear_batch_op(&name) {
+                    return (
+                        Self::error_frame(
+                            id,
+                            "unsupported_feature",
+                            format!(
+                                "solve.batch case '{}' op {op_index}: '{name}' is not a supported linear-batch load op",
+                                case.case_id
+                            ),
+                            None,
+                        ),
+                        false,
+                    );
+                }
+                ops.push((name, args));
+            }
+            parsed_cases.push(ParsedBatchCase {
+                case_id: case.case_id.clone(),
+                gravity,
+                gravity_elements: case.gravity_elements.clone(),
+                ops,
+            });
+        }
+
+        let model_id = req.model_id.clone();
+        let t0 = Instant::now();
+        let outcome: Result<(Vec<BatchResultItem>, u64), results::SolveError> = {
+            let Some(entry) = self.models.get_mut(&model_id) else {
+                return (
+                    Self::error_frame(
+                        id,
+                        "unknown_model",
+                        format!("unknown modelId '{model_id}'"),
+                        None,
+                    ),
+                    false,
+                );
+            };
+            if let Some(reason) = &entry.failed {
+                return (
+                    Self::error_frame(
+                        id,
+                        "invalid_model",
+                        format!("model build failed: {reason}"),
+                        None,
+                    ),
+                    false,
+                );
+            }
+            if !entry.committed {
+                return (
+                    Self::error_frame(
+                        id,
+                        "model_not_committed",
+                        format!("model '{model_id}' is not committed; commit it before solving"),
+                        None,
+                    ),
+                    false,
+                );
+            }
+            let starting_epoch = entry.load_epoch;
+            match &mut entry.state {
+                ProgramState::Model(state) => {
+                    let outcome = solve_batch_for_model(state, &parsed_cases, starting_epoch);
+                    if let Ok((_, final_epoch)) = &outcome {
+                        entry.load_epoch = *final_epoch;
+                    }
+                    outcome
+                }
+                ProgramState::Staged(_) => {
+                    return (
+                        Self::error_frame(
+                            id,
+                            "unsupported_analysis",
+                            "solve.batch only supports a 'model' program; staged load sequences are not batched",
+                            None,
+                        ),
+                        false,
+                    );
+                }
+            }
+        };
+        let (items, _) = match outcome {
+            Ok(v) => v,
+            Err(e) => return (Self::error_frame(id, e.code, e.message, None), false),
+        };
+        let mut frames = Vec::with_capacity(items.len());
+        for item in items {
+            let BatchResultItem {
+                case_id,
+                result,
+                timing_ms,
+                load_epoch,
+            } = item;
+            let result_id = self.next_result_id();
+            let columns_desc: Vec<Value> = result
+                .columns
+                .iter()
+                .map(|(name, col)| {
+                    let mut desc = json!({"name": name, "dtype": col.dtype(), "length": col.len()});
+                    if let Some(shape) = result.shape_of(name) {
+                        desc["shape"] = json!(shape);
+                    }
+                    desc
+                })
+                .collect();
+            let analysis = result.analysis.clone();
+            frames.push(json!({
+                // 每个批量结果本身就是一个 `result.open` 帧；批量外壳只是
+                // `results.open` 包了一层数组，客户端可复用单结果解析器。
+                "type": "result.open",
+                "caseId": case_id,
+                "resultId": result_id,
+                "analysis": analysis,
+                "kernelVersion": fem_core::KERNEL_VERSION,
+                "timingMs": timing_ms,
+                "columns": columns_desc,
+                "meta": result.meta,
+            }));
+            self.results.insert(
+                result_id,
+                ResultEntry {
+                    columns: result.columns,
+                    analysis: result.analysis,
+                    model_id: Some(model_id.clone()),
+                    load_epoch: Some(load_epoch),
+                },
+            );
+        }
+        let total_ms = t0.elapsed().as_secs_f64() * 1e3;
+        (
+            json!({
+                "type": "results.open",
+                "id": id,
+                "kernelVersion": fem_core::KERNEL_VERSION,
+                "timingMs": total_ms,
+                "results": frames,
+            }),
+            false,
+        )
+    }
+
     fn handle_result_read(&mut self, id: Option<String>, rest: Value) -> (Value, bool) {
         let req: ResultReadReq = match serde_json::from_value(rest) {
             Ok(r) => r,
@@ -1502,6 +1843,80 @@ impl Session {
             Err(e) => (Self::error_frame(id, e.code, e.message, None), false),
         }
     }
+}
+
+fn batch_op_error(case_id: &str, op: &str, e: ops::OpError) -> results::SolveError {
+    results::SolveError::new(
+        e.code,
+        format!("solve.batch case '{case_id}' op '{op}': {}", e.message),
+    )
+}
+
+/// 在一个 `ModelState` 上执行完整的线性批量：清空荷载后按各工况 op 重放、
+/// 一次矩阵回代、再逐工况恢复结果。调用方负责在成功时更新 `load_epoch`。
+fn solve_batch_for_model(
+    state: &mut ModelState,
+    cases: &[ParsedBatchCase],
+    starting_epoch: u64,
+) -> Result<(Vec<BatchResultItem>, u64), results::SolveError> {
+    let mut epoch = starting_epoch;
+    let mut case_epochs = Vec::with_capacity(cases.len());
+    let mut items = Vec::with_capacity(cases.len());
+    let outcome: Result<(), results::SolveError> = (|| {
+        let system = assemble_and_factor_for_cases(&state.model, FactorSolver::Direct)
+            .map_err(results::kernel_error)?;
+        let mut batch = system.linear_batch().map_err(results::kernel_error)?;
+
+        for case in cases {
+            apply_model_op(state, "clearLoads", &json!({}))
+                .map_err(|e| batch_op_error(&case.case_id, "clearLoads", e))?;
+            for (name, args) in &case.ops {
+                apply_model_op(state, name, args)
+                    .map_err(|e| batch_op_error(&case.case_id, name, e))?;
+            }
+            epoch = epoch.saturating_add(1);
+            case_epochs.push(epoch);
+            let linear_case = LinearCase {
+                loads: &state.loads,
+                gravity: case.gravity,
+                gravity_elements: case.gravity_elements.as_deref(),
+            };
+            batch
+                .push_case(&state.model, &linear_case)
+                .map_err(results::kernel_error)?;
+        }
+        batch.solve().map_err(results::kernel_error)?;
+
+        for (index, case) in cases.iter().enumerate() {
+            apply_model_op(state, "clearLoads", &json!({}))
+                .map_err(|e| batch_op_error(&case.case_id, "clearLoads", e))?;
+            for (name, args) in &case.ops {
+                apply_model_op(state, name, args)
+                    .map_err(|e| batch_op_error(&case.case_id, name, e))?;
+            }
+            let linear_case = LinearCase {
+                loads: &state.loads,
+                gravity: case.gravity,
+                gravity_elements: case.gravity_elements.as_deref(),
+            };
+            let t_case = Instant::now();
+            let linear_result = batch
+                .recover_case(index, &state.model, &linear_case)
+                .map_err(results::kernel_error)?;
+            let timing_ms = t_case.elapsed().as_secs_f64() * 1e3;
+            let result = results::linear_built_result(state, linear_result);
+            items.push(BatchResultItem {
+                case_id: case.case_id.clone(),
+                result,
+                timing_ms,
+                load_epoch: case_epochs[index],
+            });
+        }
+        Ok(())
+    })();
+    state.drop_stale_prepared();
+    outcome?;
+    Ok((items, epoch))
 }
 
 /// 把一个 op 拆成 `(op 名, args)`；只允许 `op` / `args` 两个键。

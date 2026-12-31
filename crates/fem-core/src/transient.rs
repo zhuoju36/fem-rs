@@ -550,7 +550,7 @@ pub fn solve_transient(
         }
 
         // 求解（复用回代 scratch）
-        factors.solve_with_scratch(&mut u_next, &mut solve_scratch)?;
+        factors.solve_with_scratch(&mut u_next, 1, &mut solve_scratch)?;
 
         // 更新加速度与速度
         for i in 0..nf {

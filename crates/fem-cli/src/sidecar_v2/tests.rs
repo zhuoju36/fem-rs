@@ -178,12 +178,17 @@ fn handshake_reports_version_capabilities_and_session() {
         ready["capabilities"]["limits"]["maxResultValuesPerRead"],
         MAX_RESULT_VALUES_PER_READ
     );
+    assert_eq!(
+        ready["capabilities"]["limits"]["maxBatchOpsPerCase"],
+        MAX_BATCH_OPS_PER_CASE
+    );
     // 能力是稳定字符串 tags；位掩码不出现。
     let features = ready["capabilities"]["features"].as_array().unwrap();
     assert!(features.iter().any(|f| f == "modal.participation"));
     assert!(features.iter().any(|f| f == "result.element-forces"));
     assert!(features.iter().any(|f| f == "query.solid-stresses"));
     assert!(features.iter().any(|f| f == "query.catenary-shape"));
+    assert!(features.iter().any(|f| f == "linear.batch-rhs"));
     // Bio 的 23 类元素全部声明；内核额外的 truss/frame2d 不在 elements 里。
     assert_eq!(BIO_ELEMENTS.len(), 23);
     assert!(BIO_ELEMENTS.contains(&"shell3-corotational"));
@@ -4066,4 +4071,112 @@ fn sidecar_v2_rejects_invalid_modal_options_and_stale_query_after_model_update()
             .to_string(),
     );
     assert_eq!(rd["type"], "result.data", "{rd}");
+}
+
+// ===========================================================================
+// 线性静力矩阵 RHS 批量（solve.batch）
+// ===========================================================================
+
+#[test]
+fn solve_batch_returns_per_case_results_matching_single_solve() {
+    let (mut session, model_id) = cantilever_model();
+    let cases = vec![
+        (
+            "A",
+            vec![
+                json!({"op":"clearLoads","args":{}}),
+                json!({"op":"addLoad","args":{"node":2,"comp":1,"value":-2500.0}}),
+            ],
+            0.0_f64,
+        ),
+        (
+            "B",
+            vec![
+                json!({"op":"clearLoads","args":{}}),
+                json!({"op":"setFrameLoad","args":{"id":1,"comp":"y","q1":-100.0,"q2":-200.0}}),
+                json!({"op":"addLoad","args":{"node":2,"comp":2,"value":500.0}}),
+            ],
+            9.81_f64,
+        ),
+    ];
+
+    // 旧路径：逐工况 model.update + 单工况 solve，作为逐位基准。
+    let mut expected = Vec::new();
+    for (case_id, ops, gravity) in &cases {
+        let updated = update_model(&mut session, &model_id, ops.clone());
+        assert_eq!(updated["type"], "model.updated", "{updated}");
+        let opts = if *gravity == 0.0 {
+            None
+        } else {
+            Some(json!({"gravity": gravity}))
+        };
+        let open = solve(&mut session, &model_id, "linear", opts);
+        assert_eq!(open["type"], "result.open", "{open}");
+        expected.push((*case_id, open));
+    }
+
+    let batch_cases: Vec<Value> = cases
+        .iter()
+        .map(|(case_id, ops, gravity)| {
+            json!({
+                "caseId": case_id,
+                "gravity": gravity,
+                "ops": ops,
+            })
+        })
+        .collect();
+    let (batch, _) = session.handle_line(
+        &json!({
+            "type": "solve.batch",
+            "id": "batch",
+            "modelId": model_id,
+            "analysis": "linear",
+            "cases": batch_cases,
+        })
+        .to_string(),
+    );
+    assert_eq!(batch["type"], "results.open", "{batch}");
+    let frames = batch["results"].as_array().expect("results array");
+    assert_eq!(frames.len(), expected.len());
+    for ((case_id, expected_open), actual) in expected.iter().zip(frames) {
+        assert_eq!(actual["caseId"], *case_id, "{actual}");
+        assert_eq!(actual["analysis"], "linear", "{actual}");
+        assert_same_linear_columns(&mut session, actual, expected_open, case_id);
+    }
+}
+
+#[test]
+fn solve_batch_rejects_structural_op_and_duplicate_case_id() {
+    let (mut session, model_id) = cantilever_model();
+
+    for (id, case_id, ops, expect_code) in [
+        (
+            "bad-op",
+            "A",
+            vec![json!({"op":"addNode","args":{"id":99,"x":0.0,"y":0.0,"z":0.0}})],
+            "unsupported_feature",
+        ),
+        ("dup-id", "A", vec![], "invalid_options"),
+    ] {
+        let cases = if id == "dup-id" {
+            vec![
+                json!({"caseId": case_id, "ops": ops}),
+                json!({"caseId": "A", "ops": []}),
+            ]
+        } else {
+            vec![json!({"caseId": case_id, "ops": ops})]
+        };
+        let (resp, _) = session.handle_line(
+            &json!({
+                "type": "solve.batch",
+                "id": id,
+                "modelId": model_id,
+                "analysis": "linear",
+                "cases": cases,
+            })
+            .to_string(),
+        );
+        assert_eq!(resp["type"], "error", "{resp}");
+        assert_eq!(resp["code"], expect_code, "{resp}");
+    }
 }

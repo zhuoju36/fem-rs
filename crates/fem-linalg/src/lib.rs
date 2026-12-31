@@ -74,7 +74,7 @@ pub enum Coarsening {
 ///     let scaled: Vec<f64> = values.iter().map(|v| v * scale).collect();
 ///     solver.factorize(&col_ptr, &row_idx, &scaled).unwrap(); // 每个 Newton 迭代 / 载荷步
 ///     let mut rhs = [3.0 * scale, 5.0 * scale];
-///     solver.solve(&mut rhs).unwrap();                        // 原地求解
+///     solver.solve(&mut rhs, 1).unwrap();                    // 原地求解（nrhs = 1）
 ///     assert!((rhs[0] - 0.8).abs() < 1e-12);
 ///     assert!((rhs[1] - 1.4).abs() < 1e-12);
 /// }
@@ -123,18 +123,30 @@ impl SparseSolver {
             .map_err(|e| LinError::Sparse(format!("{e:?}")))
     }
 
-    /// 求解 `A x = b`（`b` 原地被 `x` 覆盖）。
-    pub fn solve(&self, b: &mut [f64]) -> Result<()> {
-        if b.len() != self.n {
+    /// 求解 `A X = B`（`B` 原地被 `X` 覆盖）。
+    ///
+    /// `nrhs` 是右端项列数，`b` 按**列主序**存放：第 `j` 列位于
+    /// `b[j * n .. (j + 1) * n]`。单列解就是 `nrhs = 1`；没有单独的单列
+    /// 签名，避免两套同义接口和两条实现路径。
+    pub fn solve(&self, b: &mut [f64], nrhs: usize) -> Result<()> {
+        let expected = self.n.checked_mul(nrhs).ok_or_else(|| {
+            LinError::Dimension(format!("rhs 行列规模溢出：n = {} × nrhs = {nrhs}", self.n))
+        })?;
+        if b.len() != expected {
             return Err(LinError::Dimension(format!(
-                "rhs length {} != n = {}",
+                "rhs length {} != n × nrhs = {} × {nrhs} = {expected}",
                 b.len(),
                 self.n
             )));
         }
-        self.lu
-            .solve(b)
-            .map_err(|e| LinError::Sparse(format!("{e:?}")))
+        for j in 0..nrhs {
+            let start = j * self.n;
+            let column = &mut b[start..start + self.n];
+            self.lu
+                .solve(column)
+                .map_err(|e| LinError::Sparse(format!("{e:?}")))?;
+        }
+        Ok(())
     }
 
     /// 上游统计（填充率、分解耗时等），用于性能诊断。
@@ -173,7 +185,7 @@ impl SparseSolver {
 ///     1,
 ///     Coarsening::RugeStuben,
 /// ).unwrap();
-/// let (iters, residual) = solver.solve(KrylovMethod::Cg, &rhs, &mut x, 1e-8, 500).unwrap();
+/// let (iters, residual) = solver.solve(KrylovMethod::Cg, &rhs, &mut x, 1, 1e-8, 500).unwrap();
 /// assert!(residual < 1e-8 && iters > 0);
 /// for xi in x {
 ///     assert!((xi - 1.0).abs() < 1e-6);
@@ -332,42 +344,77 @@ impl AmgSolver {
         })
     }
 
-    /// 求解 `A x = rhs`（`x` 原地被覆盖）。
+    /// 求解 `A X = B`（`x` 原地被解 `X` 覆盖；`x` 的初值作为迭代初值）。
     ///
-    /// 返回 `(迭代次数, 达到的相对残差)`。
+    /// `rhs` / `x` 按**列主序**存放，各含 `nrhs` 列，长度均为 `n × nrhs`。
+    /// 单列解就是 `nrhs = 1`；没有单独的单列签名，避免两套同义接口和两条
+    /// 实现路径。返回 `(最大迭代次数, 最大相对残差)`（逐列求解后取最坏值）。
     pub fn solve(
         &mut self,
         method: KrylovMethod,
         rhs: &[f64],
         x: &mut [f64],
+        nrhs: usize,
         tolerance: f64,
         max_iterations: usize,
     ) -> Result<(usize, f64)> {
-        if rhs.len() != self.n || x.len() != self.n {
+        let expected = self.n.checked_mul(nrhs).ok_or_else(|| {
+            LinError::Dimension(format!(
+                "AMG: rhs 行列规模溢出：n = {} × nrhs = {nrhs}",
+                self.n
+            ))
+        })?;
+        if rhs.len() != expected || x.len() != expected {
             return Err(LinError::Dimension(format!(
-                "AMG: rhs {} / x {} 与矩阵阶数 {} 不符",
+                "AMG: rhs {} / x {} 与 n × nrhs = {} × {nrhs} = {expected} 不符",
                 rhs.len(),
                 x.len(),
                 self.n
             )));
         }
-        match &mut self.backend {
-            AmgBackend::Identity {
-                row_ptr,
-                col_idx,
-                values,
-            } => unpreconditioned_cg(row_ptr, col_idx, values, rhs, x, tolerance, max_iterations),
-            AmgBackend::Amg(amg) => {
-                let params = SolverParams {
-                    max_iterations,
+        if nrhs == 0 {
+            return Ok((0, 0.0));
+        }
+        let n = self.n;
+        let mut max_iters = 0usize;
+        let mut max_resid = 0.0f64;
+        for j in 0..nrhs {
+            let start = j * n;
+            let rhs_col = &rhs[start..start + n];
+            let x_col = &mut x[start..start + n];
+            let (iters, resid) = match &mut self.backend {
+                AmgBackend::Identity {
+                    row_ptr,
+                    col_idx,
+                    values,
+                } => unpreconditioned_cg(
+                    row_ptr,
+                    col_idx,
+                    values,
+                    rhs_col,
+                    x_col,
                     tolerance,
-                    ..Default::default()
-                };
-                let report = krylov_solve(method, amg, rhs, x, params)
-                    .map_err(|e| LinError::Dense(format!("{e:?}")))?;
-                Ok((report.iterations, report.relative_residual))
+                    max_iterations,
+                )?,
+                AmgBackend::Amg(amg) => {
+                    let params = SolverParams {
+                        max_iterations,
+                        tolerance,
+                        ..Default::default()
+                    };
+                    let report = krylov_solve(method, amg, rhs_col, x_col, params)
+                        .map_err(|e| LinError::Dense(format!("{e:?}")))?;
+                    (report.iterations, report.relative_residual)
+                }
+            };
+            if iters > max_iters {
+                max_iters = iters;
+            }
+            if resid > max_resid {
+                max_resid = resid;
             }
         }
+        Ok((max_iters, max_resid))
     }
 }
 
@@ -405,10 +452,43 @@ mod tests {
         solver.factorize(&col_ptr, &row_idx, &values).unwrap();
 
         let mut rhs = [3.0, 5.0];
-        solver.solve(&mut rhs).unwrap();
+        solver.solve(&mut rhs, 1).unwrap();
 
         assert!((rhs[0] - 0.8).abs() < 1e-12, "x0 = {}", rhs[0]);
         assert!((rhs[1] - 1.4).abs() < 1e-12, "x1 = {}", rhs[1]);
+    }
+
+    #[test]
+    fn solves_multiple_rhs_columns_in_place() {
+        // 同一分解上解两列：K⁻¹ [3,5] = [0.8,1.4]，K⁻¹ [1,0] = [0.6,-0.2]。
+        let col_ptr = [0usize, 2, 4];
+        let row_idx = [0usize, 1, 0, 1];
+        let values = [2.0, 1.0, 1.0, 3.0];
+        let mut solver = SparseSolver::analyze(2, &col_ptr, &row_idx).unwrap();
+        solver.factorize(&col_ptr, &row_idx, &values).unwrap();
+
+        let mut rhs = [3.0, 5.0, 1.0, 0.0];
+        solver.solve(&mut rhs, 2).unwrap();
+        let expect = [0.8, 1.4, 0.6, -0.2];
+        for (i, (got, exp)) in rhs.iter().zip(expect).enumerate() {
+            assert!((got - exp).abs() < 1e-12, "第 {i} 项：{got} vs {exp}");
+        }
+
+        // 逐列求解与多列一次求解走同一因子；结果必须逐位一致。
+        let mut single0 = [3.0, 5.0];
+        let mut single1 = [1.0, 0.0];
+        solver.solve(&mut single0, 1).unwrap();
+        solver.solve(&mut single1, 1).unwrap();
+        assert_eq!(rhs[0].to_bits(), single0[0].to_bits());
+        assert_eq!(rhs[1].to_bits(), single0[1].to_bits());
+        assert_eq!(rhs[2].to_bits(), single1[0].to_bits());
+        assert_eq!(rhs[3].to_bits(), single1[1].to_bits());
+
+        // 单列/多列签名都按 n × nrhs 校验。
+        assert!(matches!(
+            solver.solve(&mut [1.0, 2.0], 2),
+            Err(LinError::Dimension(_))
+        ));
     }
 
     /// 符号分解可复用：结构不变、只改数值，重复 factorize + solve 结果正确。
@@ -422,7 +502,7 @@ mod tests {
             let values = [2.0 * scale, 1.0 * scale, 1.0 * scale, 3.0 * scale];
             solver.factorize(&col_ptr, &row_idx, &values).unwrap();
             let mut rhs = [3.0 * scale, 5.0 * scale];
-            solver.solve(&mut rhs).unwrap();
+            solver.solve(&mut rhs, 1).unwrap();
             assert!((rhs[0] - 0.8).abs() < 1e-10, "x0 = {}", rhs[0]);
             assert!((rhs[1] - 1.4).abs() < 1e-10, "x1 = {}", rhs[1]);
         }
@@ -456,11 +536,11 @@ mod tests {
 
         // solve: b.len() != n
         assert!(matches!(
-            solver.solve(&mut [1.0]),
+            solver.solve(&mut [1.0], 1),
             Err(LinError::Dimension(_))
         ));
         assert!(matches!(
-            solver.solve(&mut [1.0, 2.0, 3.0]),
+            solver.solve(&mut [1.0, 2.0, 3.0], 1),
             Err(LinError::Dimension(_))
         ));
     }
@@ -471,7 +551,7 @@ mod tests {
         let mut s1 = SparseSolver::analyze(1, &[0, 1], &[0]).unwrap();
         s1.factorize(&[0, 1], &[0], &[4.0]).unwrap();
         let mut rhs1 = [10.0];
-        s1.solve(&mut rhs1).unwrap();
+        s1.solve(&mut rhs1, 1).unwrap();
         assert!((rhs1[0] - 2.5).abs() < 1e-12);
 
         // Zero pivot matrix [[0, 0], [0, 1]]
@@ -527,7 +607,7 @@ mod tests {
                 AmgSolver::setup(n, &row_ptr, &col_idx, &values, 1, coarsening).unwrap();
             let mut x = vec![0.0; n];
             let (iters, rel_resid) = solver
-                .solve(KrylovMethod::Cg, &rhs, &mut x, 1e-9, 500)
+                .solve(KrylovMethod::Cg, &rhs, &mut x, 1, 1e-9, 500)
                 .unwrap();
             assert!(
                 iters > 0 && rel_resid < 1e-9,
@@ -540,6 +620,36 @@ mod tests {
     }
 
     #[test]
+    fn amg_solver_solves_multiple_rhs_columns() {
+        let n = 16;
+        let (row_ptr, col_idx, values) = laplacian_csr(n);
+        // 第一列 [1,0,…,0,1] 的精确解是全 1；第二列仅末项 = n+1，精确解为
+        // [1,2,…,n]（tridiagonal Laplacian 的边界行）。两列一起解，验证结果不会互串。
+        let mut rhs = vec![0.0; 2 * n];
+        rhs[0] = 1.0;
+        rhs[n - 1] = 1.0;
+        rhs[2 * n - 1] = (n + 1) as f64;
+        let mut x = vec![0.0; 2 * n];
+        let mut solver =
+            AmgSolver::setup(n, &row_ptr, &col_idx, &values, 1, Coarsening::RugeStuben).unwrap();
+        let (iters, rel_resid) = solver
+            .solve(KrylovMethod::Cg, &rhs, &mut x, 2, 1e-9, 500)
+            .unwrap();
+        assert!(
+            iters > 0 && rel_resid < 1e-9,
+            "iters={iters}, rel_resid={rel_resid}"
+        );
+        for i in 0..n {
+            assert!((x[i] - 1.0).abs() < 1e-6, "第一列 x[{i}] = {}", x[i]);
+            assert!(
+                (x[n + i] - (i + 1) as f64).abs() < 1e-6,
+                "第二列 x[{i}] = {}",
+                x[n + i]
+            );
+        }
+    }
+
+    #[test]
     fn amg_solver_rejects_dimension_mismatch() {
         let n = 8;
         let (row_ptr, col_idx, values) = laplacian_csr(n);
@@ -548,12 +658,12 @@ mod tests {
 
         let mut x = vec![0.0; n];
         assert!(matches!(
-            solver.solve(KrylovMethod::Cg, &[1.0; 7], &mut x, 1e-8, 50),
+            solver.solve(KrylovMethod::Cg, &[1.0; 7], &mut x, 1, 1e-8, 50),
             Err(LinError::Dimension(_))
         ));
         let mut bad_x = vec![0.0; 9];
         assert!(matches!(
-            solver.solve(KrylovMethod::Cg, &[1.0; 8], &mut bad_x, 1e-8, 50),
+            solver.solve(KrylovMethod::Cg, &[1.0; 8], &mut bad_x, 1, 1e-8, 50),
             Err(LinError::Dimension(_))
         ));
         assert!(matches!(
@@ -641,7 +751,7 @@ mod tests {
         let mut s0 = SparseSolver::analyze(0, &[0], &[]).unwrap();
         s0.factorize(&[0], &[], &[]).unwrap();
         let mut b0: [f64; 0] = [];
-        s0.solve(&mut b0).unwrap();
+        s0.solve(&mut b0, 1).unwrap();
 
         // NaN / Inf values rejected cleanly
         let mut s_nan = SparseSolver::analyze(1, &[0, 1], &[0]).unwrap();

@@ -235,14 +235,43 @@ impl Ldlt {
         self.nnz_l
     }
 
-    /// 求解 `A x = b`（`b` 原地被覆盖）。
-    pub fn solve(&self, b: &mut [f64]) -> Result<(), LinError> {
+    /// 求解 `A X = B`（`B` 原地被 `X` 覆盖）。
+    ///
+    /// `nrhs` 是右端项列数，`b` 按**列主序**存放：第 `j` 列位于
+    /// `b[j * n .. (j + 1) * n]`。单列解就是 `nrhs = 1`；因子只分解一次。
+    pub fn solve(&self, b: &mut [f64], nrhs: usize) -> Result<(), LinError> {
         let mut scratch = Vec::new();
-        self.solve_with_scratch(b, &mut scratch)
+        self.solve_with_scratch(b, nrhs, &mut scratch)
     }
 
-    /// 求解 `A x = b`（`b` 原地被覆盖），复用调用方提供的 `scratch` 缓冲区以避免重复堆分配。
+    /// 求解 `A X = B`（`B` 原地被 `X` 覆盖），复用调用方提供的 `scratch`
+    /// 缓冲区；同一因子上的多列会逐列复用同一份 scratch。
     pub fn solve_with_scratch(
+        &self,
+        b: &mut [f64],
+        nrhs: usize,
+        scratch: &mut Vec<f64>,
+    ) -> Result<(), LinError> {
+        let n = self.n;
+        let expected = n.checked_mul(nrhs).ok_or_else(|| {
+            LinError::Dimension(format!("LDL^T: rhs 行列规模溢出（n = {n}，nrhs = {nrhs}）"))
+        })?;
+        if b.len() != expected {
+            return Err(LinError::Dimension(format!(
+                "LDL^T: 右端项长度 {} != n × nrhs = {n} × {nrhs} = {expected}",
+                b.len()
+            )));
+        }
+        for j in 0..nrhs {
+            let start = j * n;
+            let column = &mut b[start..start + n];
+            self.solve_column_with_scratch(column, scratch)?;
+        }
+        Ok(())
+    }
+
+    /// 求解单列；只做前代/回代。多列路径逐列调用它，因子不重新分解。
+    fn solve_column_with_scratch(
         &self,
         b: &mut [f64],
         scratch: &mut Vec<f64>,
@@ -939,7 +968,7 @@ mod tests {
 
         // A * [1.0, 2.0, 3.0] = [2.0, 4.0, 10.0]
         let mut b = [2.0, 4.0, 10.0];
-        ldlt.solve(&mut b).unwrap();
+        ldlt.solve(&mut b, 1).unwrap();
         let expect_x = [1.0, 2.0, 3.0];
         for i in 0..n {
             assert!(
@@ -949,6 +978,30 @@ mod tests {
                 expect_x[i]
             );
         }
+    }
+
+    #[test]
+    fn solves_multiple_rhs_columns_in_place() {
+        let n = 2;
+        let a = [2.0, 1.0, 1.0, 3.0];
+        let (col_ptr, row_idx, values) = lower_csc(n, &a);
+        let ldlt = Ldlt::factorize(n, &col_ptr, &row_idx, &values, None).unwrap();
+
+        let mut rhs = [3.0, 5.0, 1.0, 0.0];
+        ldlt.solve(&mut rhs, 2).unwrap();
+        let expect = [0.8, 1.4, 0.6, -0.2];
+        for (i, (got, exp)) in rhs.iter().zip(expect).enumerate() {
+            assert!((*got - exp).abs() < 1e-12, "第 {i} 项：{got} vs {exp}");
+        }
+
+        let mut single0 = [3.0, 5.0];
+        let mut single1 = [1.0, 0.0];
+        ldlt.solve(&mut single0, 1).unwrap();
+        ldlt.solve(&mut single1, 1).unwrap();
+        assert_eq!(rhs[0].to_bits(), single0[0].to_bits());
+        assert_eq!(rhs[1].to_bits(), single0[1].to_bits());
+        assert_eq!(rhs[2].to_bits(), single1[0].to_bits());
+        assert_eq!(rhs[3].to_bits(), single1[1].to_bits());
     }
 
     /// 重建检验：由超节点 L、D 重构的矩阵必须等于原矩阵（逐项）
@@ -1017,7 +1070,7 @@ mod tests {
 
         let mut b: Vec<f64> = (0..n).map(|i| (i as f64 + 1.0) * 0.5).collect();
         let expect = dense_solve_for_test(&a, n, &b);
-        ldlt.solve(&mut b).unwrap();
+        ldlt.solve(&mut b, 1).unwrap();
         for i in 0..n {
             assert!(
                 (b[i] - expect[i]).abs() <= 1e-10 * (1.0 + expect[i].abs()),
@@ -1071,7 +1124,7 @@ mod tests {
         for (pi, perm) in perms.iter().enumerate() {
             let ldlt = Ldlt::factorize(n, &col_ptr, &row_idx, &values, perm.as_deref()).unwrap();
             let mut b = rhs.clone();
-            ldlt.solve_with_scratch(&mut b, &mut scratch).unwrap();
+            ldlt.solve_with_scratch(&mut b, 1, &mut scratch).unwrap();
             for i in 0..n {
                 assert!(
                     (b[i] - expect[i]).abs() <= 1e-9 * (1.0 + expect[i].abs()),
@@ -1086,7 +1139,7 @@ mod tests {
             let ldlt2 = Ldlt::factorize_numeric(&sym, &values).unwrap();
             assert_eq!(ldlt2.nnz_l(), ldlt.nnz_l());
             let mut b2 = rhs.clone();
-            ldlt2.solve_with_scratch(&mut b2, &mut scratch).unwrap();
+            ldlt2.solve_with_scratch(&mut b2, 1, &mut scratch).unwrap();
             for i in 0..n {
                 assert_eq!(
                     b2[i].to_bits(),
@@ -1161,7 +1214,7 @@ mod tests {
         let rhs: Vec<f64> = (0..n).map(|i| (i as f64 + 1.0) * 0.25).collect();
         let expect = dense_solve_for_test(&a, n, &rhs);
         let mut x = rhs.clone();
-        ldlt.solve(&mut x).unwrap();
+        ldlt.solve(&mut x, 1).unwrap();
         for i in 0..n {
             assert!(
                 (x[i] - expect[i]).abs() <= 1e-10 * (1.0 + expect[i].abs()),
@@ -1212,11 +1265,11 @@ mod tests {
         // solve: b.len() != n
         let ldlt = Ldlt::factorize(2, &col_ptr, &row_idx, &values, None).unwrap();
         assert!(matches!(
-            ldlt.solve(&mut [1.0]),
+            ldlt.solve(&mut [1.0], 1),
             Err(LinError::Dimension(_))
         ));
         assert!(matches!(
-            ldlt.solve(&mut [1.0, 2.0, 3.0]),
+            ldlt.solve(&mut [1.0, 2.0, 3.0], 1),
             Err(LinError::Dimension(_))
         ));
     }
@@ -1226,7 +1279,7 @@ mod tests {
         // n = 1
         let ldlt1 = Ldlt::factorize(1, &[0, 1], &[0], &[5.0], None).unwrap();
         let mut b1 = [10.0];
-        ldlt1.solve(&mut b1).unwrap();
+        ldlt1.solve(&mut b1, 1).unwrap();
         assert!((b1[0] - 2.0).abs() < 1e-12);
 
         // Zero diagonal pivot [[0, 0], [0, 1]]

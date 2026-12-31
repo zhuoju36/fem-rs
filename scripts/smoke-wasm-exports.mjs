@@ -9,9 +9,11 @@
 //   5. `PDeltaResultJs.iterationHistory`（长度 = iterations、单调收敛）；
 //   6. `ArcLengthResultJs.{limitPoints, totalMs}`（浅拱跳跃屈曲路径）；
 //   7. `parse_influence_responses` / `parse_convoy` 非法字段（null/undefined/非数字/负数/小数/越界）
-//      的 `INVALID_MODEL` 显式报错。
+//      的 `INVALID_MODEL` 显式报错；
+//   8. `FemStaticBatch`：两个 `FemModel` 一次多列 RHS 批量求解，结果与各自
+//      `solveStatic()` 逐位一致；批量对象一次性使用。
 
-import { FemModel, version } from "../crates/fem-wasm/pkg/femrs.js";
+import { FemModel, FemStaticBatch, version } from "../crates/fem-wasm/pkg/femrs.js";
 
 let failures = 0;
 
@@ -303,6 +305,53 @@ function expectError(name, fn, code) {
   expectError("7. solveStaticWithGravity(NaN) → INVALID_MODEL", () => m.solveStaticWithGravity(NaN), "INVALID_MODEL");
   expectError("7. solveInfluenceLines(gravity=NaN) → INVALID_MODEL", () => m.solveInfluenceLines(path, 1, -1, okResp, NaN), "INVALID_MODEL");
   expectError("7. solveMovingEnvelope(gravity=Infinity) → INVALID_MODEL", () => m.solveMovingEnvelope(path, 1, -1, [[0, 1]], okResp, Infinity), "INVALID_MODEL");
+}
+
+
+// ============================================================================
+// 8. FemStaticBatch：多工况线性静力批量（一次分解、多列 RHS）
+// ============================================================================
+{
+  const make = (load) => {
+    const m = new FemModel(3);
+    m.addNode(1, 0, 0, 0);
+    m.addNode(2, 2, 0, 0);
+    m.addFrame2D(1, 1, 2, 200e9, 0.01, 1e-4, false, false);
+    m.fixNode(1, [0, 1, 2]);
+    m.addLoad(2, 1, load);
+    return m;
+  };
+  const bitHex = (values) =>
+    Buffer.from(values.buffer, values.byteOffset, values.byteLength).toString("hex");
+
+  const batch = new FemStaticBatch();
+  batch.addCase(make(-1000), 0);
+  batch.addCase(make(500), 0);
+  ok("8. FemStaticBatch.caseCount 记录工况数", batch.caseCount === 2, `caseCount=${batch.caseCount}`);
+  const results = batch.solve();
+  ok("8. FemStaticBatch 返回两个结果", results.length === 2, `len=${results.length}`);
+
+  const singles = [make(-1000).solveStatic(), make(500).solveStatic()];
+  for (let index = 0; index < 2; index += 1) {
+    const got = results[index];
+    const expected = singles[index];
+    ok(
+      `8. 工况 ${index + 1} displacements 与 solveStatic 逐位一致`,
+      bitHex(got.displacements) === bitHex(expected.displacements),
+    );
+    ok(
+      `8. 工况 ${index + 1} reactions 与 solveStatic 逐位一致`,
+      bitHex(got.reactions) === bitHex(expected.reactions),
+    );
+    ok(
+      `8. 工况 ${index + 1} elementForces 与 solveStatic 逐位一致`,
+      bitHex(got.elementForces) === bitHex(expected.elementForces),
+    );
+  }
+  expectError("8. 批量对象只能 solve 一次", () => batch.solve(), "INVALID_MODEL");
+
+  const empty = new FemStaticBatch();
+  ok("8. 空批量返回空数组", empty.solve().length === 0);
 }
 
 console.log(failures === 0 ? "\n全部通过" : `\n${failures} 项失败`);

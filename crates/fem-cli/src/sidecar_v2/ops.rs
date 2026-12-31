@@ -335,6 +335,31 @@ pub fn is_load_only_op(op: &str) -> bool {
     )
 }
 
+/// `solve.batch` 每个工况允许的 op：只改**本工况的线性静力荷载状态**。
+///
+/// 包含节点荷载、单元荷载与逐工况清荷载；不包含质量、荷载模式、地面运动或
+/// 悬链线索荷载——线性的批量矩阵 RHS 不消费它们，静默忽略会比拒绝更危险。
+pub fn is_linear_batch_op(op: &str) -> bool {
+    matches!(
+        op,
+        "addLoad"
+            | "setLoad"
+            | "clearLoads"
+            | "clearElementLoad"
+            | "setFrameLoad"
+            | "setShellMembraneLoad"
+            | "setElementPressure"
+            | "setHex8FacePressure"
+            | "setTet4FacePressure"
+            | "setElementTemperature"
+            | "setFrameTemperature"
+            | "setShellTemperature"
+            | "setSolidTemperature"
+            | "setElementInitialStrain"
+            | "setElementInitialStrain2D"
+    )
+}
+
 /// 逐单元类型 / 端力口径记录（结果里随 `elementIds` 一起下发 `elementTypes` / `elementBases`）。
 #[derive(Debug, Clone)]
 pub struct ElemRecord {

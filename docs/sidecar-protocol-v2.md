@@ -58,12 +58,13 @@ v2 是**破坏性协议**：`hello.protocolVersion` 必须等于 `2`，否则回
 | `model.commit {modelId}` | `model.committed {counts:{ops,nodes,elements,stages}}` | 成功后模型才可求解 |
 | `model.release {modelId}` | `model.released` | 同时释放该模型上的全部结果（含查询结果） |
 | `solve {modelId, analysis, options?}` | `result.open` | 见 §4 |
+| `solve.batch {modelId, analysis, options?, cases}` | `results.open` | 线性静力一次分解、多列 RHS 回代；每个 case 独立荷载 op，见 §4.4 |
 | `result.read {resultId, column, offset, count}` | `result.data` | 见 §5 |
 | `result.release {resultId}` | `result.released` | |
 | `query {modelId, fromResultId, kind}` | `result.open` | `kind`: `solid-stresses` / `tension-membrane` |
 | `shutdown` | `bye` | 优雅退出 |
 | `cancel` | `error unsupported_feature` | v2 **不承诺**协作取消（见 §7） |
-| `batch_solve` / `bench` | `error unsupported_feature` | 仅 v1；v2 用逐次 `solve` + `result.read` |
+| `batch_solve` / `bench` | `error unsupported_feature` | 仅 v1 命令；v2 的多工况线性批量是 `solve.batch`（§4.4），其余用逐次 `solve` + `result.read` |
 
 模型构建是**分块、顺序执行**的：`model.extend` 里 op 按数组顺序施加，
 服务端不重排（`setFrameLoad` 必须在对应 `addFrame3D` 之后）。
@@ -86,8 +87,8 @@ v2 是**破坏性协议**：`hello.protocolVersion` 必须等于 `2`，否则回
    "features":["gravity","modal.participation","staged","result.element-forces",
                "frame3d.releases","shell4.pressure","mpc","node-local-axes",
                "springs","prescribed-displacement","query.solid-stresses", "..."],
-   "limits":{"ndfMax":6,"maxOpsPerChunk":10000,"maxResultValuesPerRead":1048576,
-             "maxModels":8,"maxResults":16},
+   "limits":{"ndfMax":6,"maxOpsPerChunk":10000,"maxBatchOpsPerCase":100000,
+             "maxResultValuesPerRead":1048576,"maxModels":8,"maxResults":16},
    "notes":{"response-spectrum":"...","bioAnalysisAliases":{...}}
  }}
 ```
@@ -103,7 +104,7 @@ v2 是**破坏性协议**：`hello.protocolVersion` 必须等于 `2`，否则回
   `kernel-element.frame2d` / `kernel-element.truss-bimodular` 标注。
 - `features` 是跨分析/跨单元特性的**稳定字符串标签**（非位掩码）。未声明 = 不可用。
   完整清单见 `crates/fem-cli/src/sidecar_v2/mod.rs` 的 `FEATURES`。
-  **求解选项 / 批量与结果能力**：`linear.reuse-factor`（`solve` 的 `linear.reuseFactor`，一次分解逐工况复用）、`model.load-update`（已提交模型通过 `model.update` 原地清/加荷载，注意每次修改会推进模型荷载代次，使旧 `resultId` 不可再用于派生 `query`）、`modal.participation`（模态参与系数与逐阶累计参与比）、
+  **求解选项 / 批量与结果能力**：`linear.reuse-factor`（`solve` 的 `linear.reuseFactor`，一次分解逐工况复用）、`linear.batch-rhs`（`solve.batch` 多工况矩阵 RHS，见 §4.4）、`model.load-update`（已提交模型通过 `model.update` 原地清/加荷载，注意每次修改会推进模型荷载代次，使旧 `resultId` 不可再用于派生 `query`）、`modal.participation`（模态参与系数与逐阶累计参与比）、
   `modal.mode-forces`（`includeModeForces` + 逐模端力/反力，ADR-0075）、
   `modal.mode-forces.max-scalars`（`maxForceScalars` 逐模端力/反力单表上限选项，B-08）、
   `modal.solver-options`（`subspaceExtra` 等模态收敛选项，B-06）。
@@ -124,7 +125,7 @@ v2 是**破坏性协议**：`hello.protocolVersion` 必须等于 `2`，否则回
   与 `response-spectrum` 的说明。
 - `kernelVersion` **只用于溯源/日志**，不用于推断能力；能力只认 `capabilities`。
 - `threads`：进程可用并行度。**单次求解内核是单线程**；多线程只出现在 v1 的
-  `batch_solve`（v2 不提供）。不要据此承诺单解加速比。
+  `batch_solve`（v1 命令，v2 不提供；v2 的多工况批量是 `solve.batch`，仍是一次分解 + 多列 RHS，不改变单线程语义）。不要据此承诺单解加速比。
 
 ## 4. 求解与结果列
 
@@ -430,6 +431,64 @@ sidecar 侧用 `linear` 的 `reuseFactor:true` 表达同一能力，首次带
 `setElementPressure` / `clearElementLoad` ↔ 同名 WASM 方法。Phase 1 两侧都
 不支持 `gravityElements`（按单元过滤自重），需要时回退逐工况求解。
 
+### 4.4 线性静力矩阵 RHS 批量（`solve.batch`）
+
+`linear.reuse-factor` 仍是「一次分解 + 逐工况一次 `solve`」；`solve.batch` 则把
+多个线性静力工况的 RHS 排成列主序矩阵，**一次回代全部列**，再逐工况恢复端力等
+结果。适合大型模型同时计算多个荷载工况（比如 6 个静力工况）；能力位
+`linear.batch-rhs`，单工况 op 上限为握手 `limits.maxBatchOpsPerCase`（当前
+100000，与 `model.extend` 的分块上限分开）。
+
+请求：
+
+```json
+{"type":"solve.batch","id":"batch-1","modelId":"m-1","analysis":"linear",
+ "options":{"solver":"direct"},
+ "cases":[
+   {"caseId":"D","gravity":9.81,"gravityElements":[1,2],
+    "ops":[
+      {"op":"addLoad","args":{"node":2,"comp":1,"value":-1000}},
+      {"op":"setFrameLoad","args":{"id":1,"comp":"y","q1":-100,"q2":-200}}
+    ]},
+   {"caseId":"L","ops":[{"op":"addLoad","args":{"node":2,"comp":1,"value":500}}]}
+ ]}
+```
+
+- `analysis` 只能是 `linear` / `linear-static`；`options.solver` 只能是
+  `direct` / `lu`。`cases` 至少 1 个，`caseId` 非空且必须唯一。
+- 结构由已提交的 `model` 提供；`cases[].ops` **只重放荷载**。服务端对每个 case
+  先执行一次 `clearLoads`，再按顺序重放 `ops`，因此每个 case 都从干净荷载
+  状态开始。允许的 op：`addLoad`、`setLoad`、`clearLoads`、`clearElementLoad`、
+  `setFrameLoad`、`setShellMembraneLoad`、`setElementPressure`、
+  `setHex8FacePressure`、`setTet4FacePressure`、`setElementTemperature` /
+  `setFrameTemperature` / `setShellTemperature` / `setSolidTemperature`、
+  `setElementInitialStrain`、`setElementInitialStrain2D`。质量 / 荷载模式 /
+  地面运动 / 悬链线索荷载与任何结构 op 不在批量白名单里，服务端
+  `unsupported_feature`，不会静默忽略。
+- `gravity` 为重力加速度（m/s²，缺省 0）；`gravityElements` 为参与自重/集中
+  质量的单元 id。基模型保留全部密度，过滤由内核 `LinearCase.gravity_elements`
+  在逐工况装配时完成。
+- 响应是 `results.open`，其中每一项都是一个 `result.open` 帧并额外带
+  `caseId`；`results` 的顺序与请求 `cases` 一致。每项都会登记一个 `resultId`，
+  但 **只有最后一个工况** 的 `resultId` 仍与模型当前 `load_epoch` 匹配，可用于
+  `query`；批量主要用于线性结果列恢复，需要实体应力 / 悬链线查询的模型应使用
+  逐工况 `solve`。
+- 结果句柄总数仍受 `maxResults`（16）限制；批量是一次全成或全败：任一工况
+  准备 / 施加 / 求解失败，不会返回部分结果，已登记结果以外的模型状态可能已按
+  前序 case 改变（与 `model.update` 相同）。
+- 数值上与逐工况 `solve` 逐位一致；`result.open` 的 `timingMs` 是该工况结果
+  恢复时间，外层 `results.open.timingMs` 是整批耗时。
+- 该命令一次分解 + 一次多列回代，不重建结构；含 MPC / 悬链线索的模型仍会被
+  内核拒绝，调用方应保留逐工况路径。`model.update` + `reuseFactor` 的用法不受
+  影响。
+
+**WASM 侧对应**：`FemStaticBatch`（`addCase(model, gravity, gravityElements?)` +
+`solve()`）。它不重放荷载 op，而是要求调用方为每个工况各提供一个**结构相同、
+荷载不同**的 `FemModel`；`solve()` 取第一个模型的刚度基分解，用多列 RHS 一次
+回代，并按工况恢复结果。`addCase` 会消费 `FemModel`；批量对象一次性使用。
+这条路径主要用于 WASM 侧验证与批量 API；大型模型的原生路径优先用 sidecar
+`solve.batch`。
+
 ## 5. 结果分块读取
 
 ```json
@@ -485,7 +544,7 @@ sidecar 侧用 `linear` 的 `reuseFactor:true` 表达同一能力，首次带
   **当前不校验版本**的问题在 v2 的接线里需要补齐：v2 客户端应在握手时校验
   `protocolVersion === 2`（并拒绝缺省/未知版本），把 `kernelVersion` 写入
   provenance；服务端侧已按上表失败关闭并有测试。
-- **`threads`**：只与 v1 `batch_solve` 有关；单次求解单线程。v2 的句柄/结果
+- **`threads`**：只与 v1 `batch_solve` 有关；单次求解单线程（v2 的 `solve.batch` 也是单线程多列 RHS 回代）。v2 的句柄/结果
   不跨会话，也不承诺并发。
 
 ## 8. 与设计的偏离（需要 Bio 侧配合的点）
@@ -513,7 +572,7 @@ sidecar 侧用 `linear` 的 `reuseFactor:true` 表达同一能力，首次带
 8. **元素类型/口径**额外以 `meta.elementTypes` / `meta.elementBases` 下发
    （阶段结果另给 `elementForceTypes/Bases` 别名），便于直接构建
    `ElementLocalEndForces`。
-9. v2 不实现 `batch_solve`/`bench`/`cancel`；`threads` 语义见 §7。
+9. v2 不实现 v1 的 `batch_solve`/`bench`/`cancel`；多工况线性批量用 `solve.batch`（§4.4）；`threads` 语义见 §7。
 10. 版本的**客户端侧**校验与服务端无关，仍需 Bio v2 客户端实现（见 §7）。
 
 ## 8.1 与 Bio v2 客户端（S1）的对齐核对

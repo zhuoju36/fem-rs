@@ -294,7 +294,7 @@ pub fn solve_steady_state(
         let mut rhs = vec![0.0; 2 * nf];
         rhs[..nf].copy_from_slice(&fr);
         rhs[nf..].copy_from_slice(&fi);
-        solver.solve(&mut rhs)?;
+        solver.solve(&mut rhs, 1)?;
 
         let mut d_r = vec![0.0; n_full];
         let mut d_i = vec![0.0; n_full];

@@ -569,7 +569,7 @@ impl CachedLdlt {
         factors: &fem_linalg::ldlt::Ldlt,
         rhs: &mut [f64],
     ) -> std::result::Result<(), fem_linalg::LinError> {
-        factors.solve_with_scratch(rhs, &mut self.scratch)
+        factors.solve_with_scratch(rhs, 1, &mut self.scratch)
     }
 
     pub(crate) fn negative_pivots(&mut self, k: CooAssembler, nf: usize) -> Option<usize> {

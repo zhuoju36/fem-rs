@@ -304,8 +304,8 @@ impl ModalFactors {
         scratch: &mut Vec<f64>,
     ) -> std::result::Result<(), fem_linalg::LinError> {
         match self {
-            ModalFactors::Current(f) => f.solve_with_scratch(b, scratch),
-            ModalFactors::Legacy(f) => f.solve_with_scratch(b, scratch),
+            ModalFactors::Current(f) => f.solve_with_scratch(b, 1, scratch),
+            ModalFactors::Legacy(f) => f.solve_with_scratch(b, 1, scratch),
         }
     }
 }

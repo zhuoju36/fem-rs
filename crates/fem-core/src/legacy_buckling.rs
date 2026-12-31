@@ -157,7 +157,7 @@ pub(crate) fn solve_buckling_with_displacements_legacy(
             for v in tmp.iter_mut() {
                 *v = -*v;
             }
-            kfac.solve(&mut tmp)?;
+            kfac.solve(&mut tmp, 1)?;
             w.push(tmp);
         }
         // K-正交化

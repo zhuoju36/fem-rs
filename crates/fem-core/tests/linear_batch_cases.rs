@@ -51,11 +51,27 @@ fn assert_case_bits_eq(actual: &LinearResult, expected: &LinearResult, what: &st
         actual.n_system_dofs, expected.n_system_dofs,
         "{what}: n_system_dofs"
     );
-    assert_bits_eq(&actual.displacements, &expected.displacements, what);
-    assert_bits_eq(&actual.reactions, &expected.reactions, what);
-    assert_bits_eq(&actual.spring_forces, &expected.spring_forces, what);
-    assert_bits_eq(&actual.mpc_forces, &expected.mpc_forces, what);
-    assert_bits_eq(&actual.mass, &expected.mass, what);
+    assert_bits_eq(
+        &actual.displacements,
+        &expected.displacements,
+        &format!("{what}: displacements"),
+    );
+    assert_bits_eq(
+        &actual.reactions,
+        &expected.reactions,
+        &format!("{what}: reactions"),
+    );
+    assert_bits_eq(
+        &actual.spring_forces,
+        &expected.spring_forces,
+        &format!("{what}: spring_forces"),
+    );
+    assert_bits_eq(
+        &actual.mpc_forces,
+        &expected.mpc_forces,
+        &format!("{what}: mpc_forces"),
+    );
+    assert_bits_eq(&actual.mass, &expected.mass, &format!("{what}: mass"));
     assert_eq!(
         actual.auto_constrained, expected.auto_constrained,
         "{what}: auto_constrained"
@@ -74,8 +90,15 @@ fn assert_case_bits_eq(actual: &LinearResult, expected: &LinearResult, what: &st
         .iter()
         .zip(expected.element_forces.iter())
     {
-        assert_eq!(a.element_id, b.element_id, "{what}: element_id");
-        assert_bits_eq(&a.local, &b.local, what);
+        assert_eq!(
+            a.element_id, b.element_id,
+            "{what}: element_forces element_id"
+        );
+        assert_bits_eq(
+            &a.local,
+            &b.local,
+            &format!("{what}: element_forces[{}]", a.element_id),
+        );
     }
     assert_eq!(
         actual.element_end_displacements.len(),
@@ -87,8 +110,15 @@ fn assert_case_bits_eq(actual: &LinearResult, expected: &LinearResult, what: &st
         .iter()
         .zip(expected.element_end_displacements.iter())
     {
-        assert_eq!(a.element_id, b.element_id, "{what}: element_id");
-        assert_bits_eq(&a.local, &b.local, what);
+        assert_eq!(
+            a.element_id, b.element_id,
+            "{what}: element_end_displacements element_id"
+        );
+        assert_bits_eq(
+            &a.local,
+            &b.local,
+            &format!("{what}: element_end_displacements[{}]", a.element_id),
+        );
     }
 }
 
@@ -1202,4 +1232,104 @@ fn batch_cases_match_independent_analytic_oracles() {
         1e-12,
         "Frame2D 集中质量总和",
     );
+}
+
+// ======================================================================
+// 13. 矩阵 RHS：一个分解 + 一次多列回代，逐工况结果与 solve_case 逐位一致
+// ======================================================================
+
+#[test]
+fn matrix_batch_matches_individual_solve_case_for_direct_and_ldlt() {
+    let loads0 = loads_with(&[(2, 1, -1000.0)]);
+    let loads1 = loads_with(&[(3, 0, 250.0)]);
+    let loads2 = Loads::new();
+    let states = [
+        FrameState::default(),
+        FrameState {
+            udl: [-2000.0, 0.0],
+            density: [RHO, RHO],
+            ..FrameState::default()
+        },
+        FrameState {
+            temp: [Some((60.0, 0.0)), Some((20.0, 35.0))],
+            ..FrameState::default()
+        },
+    ];
+    let cases = [
+        LinearCase {
+            loads: &loads0,
+            gravity: 0.0,
+            gravity_elements: None,
+        },
+        LinearCase {
+            loads: &loads1,
+            gravity: 9.81,
+            gravity_elements: None,
+        },
+        LinearCase {
+            loads: &loads2,
+            gravity: 0.0,
+            gravity_elements: None,
+        },
+    ];
+
+    for solver in [FactorSolver::Direct, FactorSolver::Ldlt] {
+        let mut model = frame_model();
+        let system = assemble_and_factor_for_cases(&model, solver).unwrap();
+
+        // 基准：逐工况改荷载后各调用一次 solve_case。
+        let mut expected = Vec::new();
+        for (index, case) in cases.iter().enumerate() {
+            set_frame_state(&mut model, &states[index]);
+            expected.push(system.solve_case(&model, case).unwrap());
+        }
+
+        // 批处理：一个 RHS 矩阵，回调负责把模型置为该工况的完整单元荷载状态。
+        set_frame_state(&mut model, &FrameState::default());
+        let mut apply_log = Vec::new();
+        let actual = system
+            .solve_cases(&mut model, &cases, |index, m| {
+                apply_log.push(index);
+                set_frame_state(m, &states[index]);
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(
+            apply_log,
+            vec![0, 1, 2, 0, 1, 2],
+            "装配与恢复两遍都必须施加各工况荷载"
+        );
+        assert_eq!(actual.len(), cases.len());
+        for (index, expected_case) in expected.iter().enumerate() {
+            assert_case_bits_eq(
+                &actual[index],
+                expected_case,
+                &format!("{solver:?} 工况 {index} 矩阵批量解"),
+            );
+        }
+        assert_eq!(
+            system.n_factorizations(),
+            1,
+            "三个工况必须只分解一次（{solver:?}）"
+        );
+        assert_eq!(
+            system.n_solves(),
+            cases.len() * 2,
+            "逐工况基准 + 批量回代共 2N 次回代（{solver:?}）"
+        );
+    }
+}
+
+#[test]
+fn empty_matrix_batch_is_a_noop() {
+    let mut model = frame_model();
+    let system = assemble_and_factor_for_cases(&model, FactorSolver::Direct).unwrap();
+    let none: [LinearCase<'_>; 0] = [];
+    let results = system
+        .solve_cases(&mut model, &none, |_, _| Ok(()))
+        .unwrap();
+    assert!(results.is_empty());
+    assert_eq!(system.n_factorizations(), 1);
+    assert_eq!(system.n_solves(), 0);
 }

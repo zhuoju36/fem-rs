@@ -255,7 +255,7 @@ pub fn solve_buckling_with_displacements(
                             for v in tmp.iter_mut() {
                                 *v = -*v;
                             }
-                            if let Err(e) = kfac_ref.solve_with_scratch(tmp, &mut scratch) {
+                            if let Err(e) = kfac_ref.solve_with_scratch(tmp, 1, &mut scratch) {
                                 let mut guard = err_ref.lock().unwrap();
                                 if guard.is_none() {
                                     *guard = Some(e);
@@ -275,7 +275,7 @@ pub fn solve_buckling_with_displacements(
                 for v in tmp.iter_mut() {
                     *v = -*v;
                 }
-                kfac.solve_with_scratch(tmp, &mut solve_scratch)?;
+                kfac.solve_with_scratch(tmp, 1, &mut solve_scratch)?;
             }
         }
         #[cfg(target_arch = "wasm32")]
@@ -284,7 +284,7 @@ pub fn solve_buckling_with_displacements(
             for v in tmp.iter_mut() {
                 *v = -*v;
             }
-            kfac.solve_with_scratch(tmp, &mut solve_scratch)?;
+            kfac.solve_with_scratch(tmp, 1, &mut solve_scratch)?;
         }
 
         // K-正交化（缓存 K·z[b]，将矩阵乘从 O(p²) 降至 O(p)）

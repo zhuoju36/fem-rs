@@ -3060,11 +3060,11 @@ fn solve_with_ldlt(model: &Model, assembly: &Assembly) -> Result<LinearResult> {
         &row_idx,
         &values,
         !legacy,
-        &mut |b| factors.solve(b),
+        &mut |b| factors.solve(b, 1),
     )?;
     let t4 = Instant::now();
     let mut sol = rhs;
-    factors.solve(&mut sol)?;
+    factors.solve(&mut sol, 1)?;
     let solve_ms = t4.elapsed().as_secs_f64() * 1e3;
 
     // 与旧口径一致：按完整对称非零数 `nnz_full` 计填充率（每条严格下三角项计 2，对角计 1）
@@ -3134,11 +3134,11 @@ enum Factors {
 }
 
 impl Factors {
-    fn solve(&self, b: &mut [f64]) -> std::result::Result<(), fem_linalg::LinError> {
+    fn solve(&self, b: &mut [f64], nrhs: usize) -> std::result::Result<(), fem_linalg::LinError> {
         match self {
-            Factors::Ldlt(f) => f.solve(b),
-            Factors::LdltLegacy(f) => f.solve(b),
-            Factors::Direct(f) => f.solve(b),
+            Factors::Ldlt(f) => f.solve(b, nrhs),
+            Factors::LdltLegacy(f) => f.solve(b, nrhs),
+            Factors::Direct(f) => f.solve(b, nrhs),
         }
     }
 }
@@ -3150,10 +3150,10 @@ enum LdltFactors {
 }
 
 impl LdltFactors {
-    fn solve(&self, b: &mut [f64]) -> std::result::Result<(), fem_linalg::LinError> {
+    fn solve(&self, b: &mut [f64], nrhs: usize) -> std::result::Result<(), fem_linalg::LinError> {
         match self {
-            LdltFactors::Current(f) => f.solve(b),
-            LdltFactors::Legacy(f) => f.solve(b),
+            LdltFactors::Current(f) => f.solve(b, nrhs),
+            LdltFactors::Legacy(f) => f.solve(b, nrhs),
         }
     }
 
@@ -3341,6 +3341,16 @@ pub struct FactoredSystem {
     factorizations: std::cell::Cell<usize>,
 }
 
+/// 单工况在**求解前**准备好的结果恢复数据与约束后右端项。
+///
+/// 多工况批处理时，每个工况先装配出 `rhs` 列；全部列一次回代之后，再用
+/// 这里保存的 `f_applied` / `mass` 做逐工况结果恢复。
+struct PreparedCase {
+    f_applied: Vec<f64>,
+    mass: Vec<f64>,
+    rhs: Vec<f64>,
+}
+
 impl std::fmt::Debug for FactoredSystem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FactoredSystem")
@@ -3434,13 +3444,35 @@ impl FactoredSystem {
             f_applied[d] += *e;
         }
         let load_rhs = self.assembly.load_rhs(&extra)?;
-        self.solve_with_rhs(
-            model,
-            &f_applied,
-            &load_rhs,
-            &self.assembly.mass,
+        let rhs = build_constrained_rhs_with_prescribed(
+            &self.assembly,
             &self.assembly.prescribed,
-            t_total,
+            |gi| load_rhs[gi],
+        );
+        let t_solve = Instant::now();
+        let mut sol = rhs;
+        self.factors.solve(&mut sol, 1)?;
+        let solve_ms = t_solve.elapsed().as_secs_f64() * 1e3;
+        let solution = expand_system_solution(&self.assembly, &sol);
+        self.solves.set(self.solves.get() + 1);
+        finalize_linear_result(
+            model,
+            &self.assembly,
+            &f_applied,
+            &self.assembly.mass,
+            solution,
+            Timing {
+                assembly_ms: 0.0,
+                csc_ms: 0.0,
+                symbolic_ms: 0.0,
+                numeric_ms: 0.0,
+                solve_ms,
+                total_ms: t_total.elapsed().as_secs_f64() * 1e3,
+                nnz: self.factor_nnz,
+                fill_ratio: self.fill_ratio,
+                iterations: 0,
+                relative_residual: 0.0,
+            },
         )
     }
 
@@ -3464,66 +3496,109 @@ impl FactoredSystem {
     ///   旧 [`assemble_and_factor`] 可能固化了 `gravity` 基准荷载，调用本方法
     ///   会显式 `NOT_IMPLEMENTED`（避免静默丢掉基准荷载）。
     pub fn solve_case(&self, model: &Model, case: &LinearCase<'_>) -> Result<LinearResult> {
-        if !self.case_mode {
-            return Err(FemError::NotImplementedOwned(
-                "本 FactoredSystem 由旧 assemble_and_factor 构造：它可能在装配时固化了\
-                 gravity 基准荷载，solve_case 不会叠加该基准荷载，继续求解会静默算错。\
-                 请改用 assemble_and_factor_for_cases 重新构造纯刚度基系统，\
-                 或继续使用旧 solve 接口"
-                    .into(),
-            ));
-        }
+        self.ensure_case_mode()?;
         let t_total = Instant::now();
-        // ---- 0. 不支持的结构状态：显式拒绝，调用方回退逐工况 solve_linear_with
-        self.ensure_case_supported(model)?;
-        // ---- 1. 结构 / 约束集合必须与分解时一致
-        self.verify_case_structure(model)?;
-        // ---- 2. 从当前模型重建荷载向量（不碰刚度）
-        validate_load_inputs(case.loads, case.gravity)?;
-        let mut loads = LoadVectors::zeros(self.n);
-        add_nodal_loads(model, case.loads, &self.dof_in_system, &mut loads.f_applied)?;
-        assemble_case_element_loads(model, case.gravity, case.gravity_elements, &mut loads)?;
-        // ---- 3. 局部轴旋转（与装配层 2c 同口径）
-        let (f_applied_local, f_equiv_local) = if self.assembly.has_axes {
-            let fa = rotate_dof_to_local(&self.assembly.rot, self.assembly.ndf, &loads.f_applied);
-            let fe = rotate_dof_to_local(&self.assembly.rot, self.assembly.ndf, &loads.f_equiv);
-            for (d, v) in fa.iter().enumerate() {
-                if *v != 0.0 && !self.dof_in_system[d] {
-                    let pos = d / self.assembly.ndf;
-                    return Err(FemError::Invalid(format!(
-                        "荷载旋转到结点局部系后落在无效自由度上（节点 {} 局部分量 {}）：\
-                         该自由度被端部释放或无任何单元使用。请检查局部轴方向与单元覆盖的分量",
-                        model.node(pos).id,
-                        d % self.assembly.ndf
-                    )));
-                }
-            }
-            (fa, fe)
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        // ---- 4. 自动约束自由度上的荷载检查（复现旧路径错误）
-        self.check_case_auto_constrained_loads(model, &loads, &f_applied_local, &f_equiv_local)?;
-        // ---- 5. 当前约束值（固定集合已校验不变，值可以变）
-        let prescribed = self.case_prescribed(model)?;
-        // ---- 6. 荷载右端项（无 MPC / 无悬链线偏移：两者已显式拒绝）
-        let load_rhs: Vec<f64> = if self.assembly.has_axes {
-            (0..self.n)
-                .map(|gi| f_applied_local[gi] + f_equiv_local[gi])
-                .collect()
-        } else {
-            (0..self.n)
-                .map(|gi| loads.f_applied[gi] + loads.f_equiv[gi])
-                .collect()
-        };
-        self.solve_with_rhs(
+        let PreparedCase {
+            f_applied,
+            mass,
+            rhs,
+        } = self.prepare_case(model, case)?;
+        let t_solve = Instant::now();
+        let mut sol = rhs;
+        self.factors.solve(&mut sol, 1)?;
+        let solve_ms = t_solve.elapsed().as_secs_f64() * 1e3;
+
+        let solution = expand_system_solution(&self.assembly, &sol);
+        self.solves.set(self.solves.get() + 1);
+
+        finalize_linear_result(
             model,
-            &loads.f_applied,
-            &load_rhs,
-            &loads.mass,
-            &prescribed,
-            t_total,
+            &self.assembly,
+            &f_applied,
+            &mass,
+            solution,
+            Timing {
+                // 本次调用没有装配/分解；只有回代 + 恢复
+                assembly_ms: 0.0,
+                csc_ms: 0.0,
+                symbolic_ms: 0.0,
+                numeric_ms: 0.0,
+                solve_ms,
+                total_ms: t_total.elapsed().as_secs_f64() * 1e3,
+                nnz: self.factor_nnz,
+                fill_ratio: self.fill_ratio,
+                iterations: 0,
+                relative_residual: 0.0,
+            },
         )
+    }
+
+    /// 在同一个已分解的线性系统上求解多个工况（RHS 列矩阵一次回代）。
+    ///
+    /// `cases` 按顺序对应 RHS 的列。每列的右端项由**当前模型**的单元荷载状态与
+    /// `case.loads` / `case.gravity` / `case.gravity_elements` 共同决定；因子只在
+    /// 构造 `FactoredSystem` 时分解一次。
+    ///
+    /// `apply_case_loads(i, &mut model)` 负责把模型设为第 `i` 个工况的**完整**
+    /// 单元荷载状态（节点荷载/自重由 `LinearCase` 传入，不在回调里设置）：
+    /// 第一遍用于装配各列 RHS，第二遍在矩阵回代之后用于恢复端力/端位移等
+    /// 逐工况结果。因此回调必须可重复调用、且两遍施加同一状态。第二遍还会
+    /// 重新执行荷载装配，以刷新单元内部由荷载派生的恢复缓存（例如 Frame2D
+    /// 的自重端力缓存）。
+    ///
+    /// # 错误与状态
+    ///
+    /// * 任一工况预检或荷载装配失败时整批不求解，返回该错误；
+    /// * 第二遍无法恢复某一工况时整批返回错误（已经完成回代，`n_solves` 已计数）；
+    /// * 成功返回后模型停留在最后一个工况的荷载状态；
+    /// * 与 [`solve_case`](Self::solve_case) 相同，只适用于纯刚度基系统，且结构 /
+    ///   固定自由度集合不得改变；MPC / 悬链线索整批显式拒绝。
+    /// * 结果中的 `timing.solve_ms` 是**整批**回代时间（每个结果重复同一个值，
+    ///   不要跨工况求和）；`timing.total_ms` 是整批总时间。
+    pub fn solve_cases<F>(
+        &self,
+        model: &mut Model,
+        cases: &[LinearCase<'_>],
+        mut apply_case_loads: F,
+    ) -> Result<Vec<LinearResult>>
+    where
+        F: FnMut(usize, &mut Model) -> Result<()>,
+    {
+        let mut batch = self.linear_batch()?;
+        for (index, case) in cases.iter().enumerate() {
+            apply_case_loads(index, model)?;
+            batch.push_case(model, case)?;
+        }
+        batch.solve()?;
+
+        let mut results = Vec::with_capacity(cases.len());
+        for (index, case) in cases.iter().enumerate() {
+            // 端力/端位移恢复依赖本工况的单元荷载状态，以及单元在荷载装配时
+            // 留下的内部缓存（如 Frame2D 的自重端力）：再施加一次荷载并重跑
+            // prepare_case，顺便复核结构未被改动。
+            apply_case_loads(index, model)?;
+            results.push(batch.recover_case(index, model, case)?);
+        }
+        Ok(results)
+    }
+
+    /// 创建一个可增量加入工况的线性批量求解器。
+    ///
+    /// 这是多列 RHS 的底层构建入口：调用方先逐工况设置模型荷载并
+    /// [`LinearCaseBatch::push_case`]，再 [`LinearCaseBatch::solve`] 一次回代，
+    /// 最后按需重新设置各工况荷载并 [`LinearCaseBatch::recover_case`]。
+    /// 它适合已经持有可变模型 / 荷载状态的宿主（sidecar、WASM）；只想要一次性
+    /// 批量调用的 Rust 调用方可用 [`FactoredSystem::solve_cases`]。
+    pub fn linear_batch(&self) -> Result<LinearCaseBatch<'_>> {
+        self.ensure_case_mode()?;
+        Ok(LinearCaseBatch {
+            system: self,
+            rhs: Vec::new(),
+            nrhs: 0,
+            started: Instant::now(),
+            solve_ms: 0.0,
+            solved: false,
+        })
     }
 
     /// 检查 `model` 是否仍与本次分解的**结构**一致（不重新装配、不求解）。
@@ -3762,42 +3837,168 @@ impl FactoredSystem {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn solve_with_rhs(
-        &self,
-        model: &Model,
-        f_applied: &[f64],
-        load_rhs: &[f64],
-        mass: &[f64],
-        prescribed: &[Option<f64>],
-        t_total: Instant,
-    ) -> Result<LinearResult> {
+    /// 纯刚度基系统校验；旧 `assemble_and_factor` 会固化基准荷载，不能走逐工况接口。
+    fn ensure_case_mode(&self) -> Result<()> {
+        if self.case_mode {
+            return Ok(());
+        }
+        Err(FemError::NotImplementedOwned(
+            "本 FactoredSystem 由旧 assemble_and_factor 构造：它可能在装配时固化了\
+             gravity 基准荷载，多工况逐列求解不会叠加该基准荷载，继续求解会静默算错。\
+             请改用 assemble_and_factor_for_cases 重新构造纯刚度基系统，或继续使用旧 solve 接口"
+                .into(),
+        ))
+    }
+
+    /// 校验结构、重建本工况的荷载向量与约束后 RHS，但**不分解、不回代**。
+    fn prepare_case(&self, model: &Model, case: &LinearCase<'_>) -> Result<PreparedCase> {
+        // ---- 0. 不支持的结构状态：显式拒绝，调用方回退逐工况 solve_linear_with
+        self.ensure_case_supported(model)?;
+        // ---- 1. 结构 / 约束集合必须与分解时一致
+        self.verify_case_structure(model)?;
+        // ---- 2. 从当前模型重建荷载向量（不碰刚度）
+        validate_load_inputs(case.loads, case.gravity)?;
+        let mut loads = LoadVectors::zeros(self.n);
+        add_nodal_loads(model, case.loads, &self.dof_in_system, &mut loads.f_applied)?;
+        assemble_case_element_loads(model, case.gravity, case.gravity_elements, &mut loads)?;
+        // ---- 3. 局部轴旋转（与装配层 2c 同口径）
+        let (f_applied_local, f_equiv_local) = if self.assembly.has_axes {
+            let fa = rotate_dof_to_local(&self.assembly.rot, self.assembly.ndf, &loads.f_applied);
+            let fe = rotate_dof_to_local(&self.assembly.rot, self.assembly.ndf, &loads.f_equiv);
+            for (d, v) in fa.iter().enumerate() {
+                if *v != 0.0 && !self.dof_in_system[d] {
+                    let pos = d / self.assembly.ndf;
+                    return Err(FemError::Invalid(format!(
+                        "荷载旋转到结点局部系后落在无效自由度上（节点 {} 局部分量 {}）：\
+                         该自由度被端部释放或无任何单元使用。请检查局部轴方向与单元覆盖的分量",
+                        model.node(pos).id,
+                        d % self.assembly.ndf
+                    )));
+                }
+            }
+            (fa, fe)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        // ---- 4. 自动约束自由度上的荷载检查（复现旧路径错误）
+        self.check_case_auto_constrained_loads(model, &loads, &f_applied_local, &f_equiv_local)?;
+        // ---- 5. 当前约束值（固定集合已校验不变，值可以变）
+        let prescribed = self.case_prescribed(model)?;
+        // ---- 6. 荷载右端项（无 MPC / 无悬链线偏移：两者已显式拒绝）
+        let load_rhs: Vec<f64> = if self.assembly.has_axes {
+            (0..self.n)
+                .map(|gi| f_applied_local[gi] + f_equiv_local[gi])
+                .collect()
+        } else {
+            (0..self.n)
+                .map(|gi| loads.f_applied[gi] + loads.f_equiv[gi])
+                .collect()
+        };
         let rhs =
-            build_constrained_rhs_with_prescribed(&self.assembly, prescribed, |gi| load_rhs[gi]);
+            build_constrained_rhs_with_prescribed(&self.assembly, &prescribed, |gi| load_rhs[gi]);
+        Ok(PreparedCase {
+            f_applied: loads.f_applied,
+            mass: loads.mass,
+            rhs,
+        })
+    }
+}
+
+/// 多工况矩阵 RHS 的增量构建器（[`FactoredSystem::linear_batch`] 的返回值）。
+///
+/// 生命周期内复用 `FactoredSystem` 的同一份分解：每个工况只装配一列 RHS；
+/// [`solve`](Self::solve) 一次回代全部列；结果恢复仍需逐工况提供当时的单元荷载
+/// 状态（[`recover_case`](Self::recover_case) 会重跑荷载装配以刷新单元内部缓存）。
+/// 构建器和 `solve_cases` 不需要同时使用；前者适合 sidecar / WASM 这类持有
+/// 可变模型状态的宿主，后者适合一次性 Rust 调用。
+pub struct LinearCaseBatch<'a> {
+    system: &'a FactoredSystem,
+    /// 列主序 RHS 矩阵；已加入的工况数为 `nrhs`。
+    rhs: Vec<f64>,
+    nrhs: usize,
+    started: Instant,
+    solve_ms: f64,
+    solved: bool,
+}
+
+impl<'a> LinearCaseBatch<'a> {
+    /// 把当前 `model` 的单元荷载状态和 `case` 的节点荷载 / 自重加入为下一列。
+    ///
+    /// `model` 必须已经处于该工况的荷载状态；`case.loads` / `gravity` /
+    /// `gravity_elements` 与 [`FactoredSystem::solve_case`] 同义。
+    pub fn push_case(&mut self, model: &Model, case: &LinearCase<'_>) -> Result<()> {
+        if self.solved {
+            return Err(FemError::Invalid(
+                "线性批量已经完成回代，不能再加入工况；请重新创建 linear_batch".into(),
+            ));
+        }
+        let prepared = self.system.prepare_case(model, case)?;
+        self.rhs.extend_from_slice(&prepared.rhs);
+        self.nrhs += 1;
+        Ok(())
+    }
+
+    /// 一次性回代所有已加入工况；只调用一次。
+    pub fn solve(&mut self) -> Result<()> {
+        if self.solved {
+            return Err(FemError::Invalid(
+                "线性批量已经完成回代，不能重复求解".into(),
+            ));
+        }
+        if self.nrhs == 0 {
+            self.solved = true;
+            return Ok(());
+        }
         let t_solve = Instant::now();
-        let mut sol = rhs;
-        self.factors.solve(&mut sol)?;
-        let solve_ms = t_solve.elapsed().as_secs_f64() * 1e3;
+        self.system.factors.solve(&mut self.rhs, self.nrhs)?;
+        self.solve_ms = t_solve.elapsed().as_secs_f64() * 1e3;
+        self.system.solves.set(self.system.solves.get() + self.nrhs);
+        self.solved = true;
+        Ok(())
+    }
 
-        let solution = expand_system_solution(&self.assembly, &sol);
-        self.solves.set(self.solves.get() + 1);
-
+    /// 恢复第 `index` 个工况的结果。
+    ///
+    /// 调用前必须把 `model` 重新置为该工况的完整单元荷载状态；这里会重跑
+    /// `prepare_case`，既刷新单元内部缓存（如 Frame2D 的自重端力），也再次校验
+    /// 结构没有被改变。`case` 必须与加入批次时相同。
+    pub fn recover_case(
+        &self,
+        index: usize,
+        model: &Model,
+        case: &LinearCase<'_>,
+    ) -> Result<LinearResult> {
+        if !self.solved {
+            return Err(FemError::Invalid(
+                "线性批量尚未完成回代，不能恢复结果".into(),
+            ));
+        }
+        if index >= self.nrhs {
+            return Err(FemError::Invalid(format!(
+                "线性批量工况下标 {index} 越界（已加入 {} 个工况）",
+                self.nrhs
+            )));
+        }
+        let refreshed = self.system.prepare_case(model, case)?;
+        let start = index * self.system.ns;
+        let sol = &self.rhs[start..start + self.system.ns];
+        let solution = expand_system_solution(&self.system.assembly, sol);
         finalize_linear_result(
             model,
-            &self.assembly,
-            f_applied,
-            mass,
+            &self.system.assembly,
+            &refreshed.f_applied,
+            &refreshed.mass,
             solution,
             Timing {
-                // 本次调用没有装配/分解；只有回代 + 恢复
+                // 批量调用没有装配/分解；solve_ms 是整批共享回代时间。
                 assembly_ms: 0.0,
                 csc_ms: 0.0,
                 symbolic_ms: 0.0,
                 numeric_ms: 0.0,
-                solve_ms,
-                total_ms: t_total.elapsed().as_secs_f64() * 1e3,
-                nnz: self.factor_nnz,
-                fill_ratio: self.fill_ratio,
+                solve_ms: self.solve_ms,
+                total_ms: self.started.elapsed().as_secs_f64() * 1e3,
+                nnz: self.system.factor_nnz,
+                fill_ratio: self.system.fill_ratio,
                 iterations: 0,
                 relative_residual: 0.0,
             },
@@ -3886,7 +4087,7 @@ fn factorize_assembly(
         &row_idx,
         &values,
         lower_only,
-        &mut |b| factors.solve(b),
+        &mut |b| factors.solve(b, 1),
     )?;
     let n = assembly.n;
     let dof_in_system = assembly.dof_in_system.clone();
@@ -4078,7 +4279,7 @@ fn solve_with_block_amg(
 
     let t3 = Instant::now();
     let mut x = vec![0.0f64; ns];
-    let (iters, resid) = amg.solve_pcg(&rhs, &mut x, opts.tolerance, opts.max_iterations)?;
+    let (iters, resid) = amg.solve_pcg(&rhs, &mut x, 1, opts.tolerance, opts.max_iterations)?;
     let solve_ms = t3.elapsed().as_secs_f64() * 1e3;
     if resid > opts.tolerance {
         return Err(FemError::Invalid(format!(
@@ -4377,11 +4578,11 @@ fn solve_with_assembly(
                 &row_idx,
                 &values,
                 false,
-                &mut |b| solver.solve(b),
+                &mut |b| solver.solve(b, 1),
             )?;
 
             let t4 = Instant::now();
-            solver.solve(&mut rhs)?;
+            solver.solve(&mut rhs, 1)?;
             solve_ms = t4.elapsed().as_secs_f64() * 1e3;
 
             for (si, &gi) in sys_to_dof.iter().enumerate() {
@@ -4447,6 +4648,7 @@ fn solve_with_assembly(
                 fem_linalg::KrylovMethod::Cg,
                 &rhs_free,
                 &mut x,
+                1,
                 opts.tolerance,
                 opts.max_iterations,
             )?;

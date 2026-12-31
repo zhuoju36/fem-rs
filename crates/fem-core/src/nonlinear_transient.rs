@@ -473,7 +473,7 @@ pub fn solve_nonlinear_transient(
             };
             let mut du = r.clone();
             if factors
-                .solve_with_scratch(&mut du, &mut Vec::with_capacity(nf))
+                .solve_with_scratch(&mut du, 1, &mut Vec::with_capacity(nf))
                 .is_err()
             {
                 break;

@@ -19,7 +19,7 @@
 已支持：**桁架 / 2D 框架 / 3D 空间刚架 / 平面单元(Quad4,Tri3) / 实体单元(Hex8,Tet4)**，
 **静力线性 · 模态分析 · 瞬态动力（Newmark）· 非线性瞬态（HHT-α + Newton）· 稳态谐波 · 材料非线性（1D 塑性 / 3D J2 塑性 / Link 本构）· 几何非线性（共旋 / Total Lagrangian）· 弧长法 · P-Δ · 施工阶段 · 屈曲分析**，
 单元覆盖 **杆、索/悬链线、框架、平面、实体、板壳**，
-含端部释放（**frame3d 每端 6 个独立开关，共 12 个**，见 [docs/frame3d-releases.md](./docs/frame3d-releases.md)）、均布荷载、自重、指定位移（支座沉降）、**节点弹簧支座**、**Link（线性扩展 + 非线性本构：多线弹性/塑性、Gap、Hook、Damper、Wen、橡胶/摩擦摆隔震器）**、集中质量，内置自研**左视超节点 `LDLᵀ` + 商图 AMD 降填充排序**，原生可作高速计算引擎，亦可直接编译为轻量 WASM 在浏览器内运行十万自由度分析（详见 [ADR-0002](./docs/adr/0002-link-suite-and-nonlinear-dynamics.md)）。
+含端部释放（**frame3d 每端 6 个独立开关，共 12 个**，见 [docs/frame3d-releases.md](./docs/frame3d-releases.md)）、均布荷载、自重、指定位移（支座沉降）、**节点弹簧支座**、**Link（线性扩展 + 非线性本构：多线弹性/塑性、Gap、Hook、Damper、Wen、橡胶/摩擦摆隔震器）**、集中质量，内置自研**左视超节点 `LDLᵀ` + 商图 AMD 降填充排序**，并支持**线性静力多工况批量求解**（一次分解 + 多列 RHS：WASM `FemStaticBatch` / sidecar `solve.batch`，见 [ADR-0003](./docs/adr/0003-linear-multi-rhs-batch.md)）；原生可作高速计算引擎，亦可直接编译为轻量 WASM 在浏览器内运行十万自由度分析（详见 [ADR-0002](./docs/adr/0002-link-suite-and-nonlinear-dynamics.md)）。
 
 用 Rust 编写的一个范围收敛的结构有限元内核，可编译为 WebAssembly，供 JS/TS 直接调用，亦可编译为本地使用的高性能有限元分析内核。
 
@@ -90,7 +90,7 @@ wasm-pack build crates/fem-wasm --target web --release     # 产出 .wasm（当�
 
 ## 测试算例与基准验证结果
 
-当前全仓自动化测试基线：`cargo test --workspace` **737 passed / 0 ignored**，另含 `fem-wasm` `wasm32` 测试（`cargo test -p fem-wasm --target wasm32-unknown-unknown`，13 个 `#[wasm_bindgen_test]` + 19 个原生 `#[test]`）与 **32 个** Node.js WASM 端到端冒烟脚本（`scripts/smoke-*.mjs`）。以下汇总各专业分析路径与单元类型的代表性解析解 / 参考解验证结果：
+当前全仓自动化测试基线：`cargo test --workspace` **1037 passed / 0 ignored**，另含 `fem-wasm` `wasm32` 测试（`cargo test -p fem-wasm --target wasm32-unknown-unknown`，21 个 wasm32 测试）与 **32 个** Node.js WASM 端到端冒烟脚本（`scripts/smoke-*.mjs`）。以下汇总各专业分析路径与单元类型的代表性解析解 / 参考解验证结果：
 
 ### 1. 线性静力、框架端部释放、弹簧、指定位移与 Link
 

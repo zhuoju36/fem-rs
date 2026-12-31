@@ -30,7 +30,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use super::base64;
-use super::ops::{ElemRecord, ProgramState};
+use super::ops::{ElemRecord, ModelState, ProgramState};
 
 /// 求解失败（带稳定错误码，供协议层直接回 `error` 帧）。
 #[derive(Debug, Clone)]
@@ -51,7 +51,7 @@ impl SolveError {
     }
 }
 
-fn kernel_error(e: FemError) -> SolveError {
+pub(super) fn kernel_error(e: FemError) -> SolveError {
     let code = match &e {
         FemError::NotImplemented(_) | FemError::NotImplementedOwned(_) => "unsupported_feature",
         FemError::InvalidOptions(_) => "invalid_options",
@@ -686,8 +686,15 @@ fn solve_linear_entry(
         .map_err(kernel_error)?
     };
 
+    Ok(linear_built_result(state, result))
+}
+
+/// 把内核的线性结果装进协议结果列。单工况 `solve` 与 `solve.batch` 共用。
+pub(super) fn linear_built_result(
+    state: &ModelState,
+    r: fem_core::analysis::LinearResult,
+) -> BuiltResult {
     let mut out = BuiltResult::new("linear");
-    let r = result;
     out.f64("displacements", r.displacements)
         .f64("reactions", r.reactions)
         .f64("springForces", r.spring_forces)
@@ -716,7 +723,7 @@ fn solve_linear_entry(
     out.meta("ndf", json!(state.model.ndf))
         .meta("nDofs", json!(r.n_dofs))
         .meta("nSystemDofs", json!(r.n_system_dofs));
-    Ok(out)
+    out
 }
 
 fn auto_axes_flat(axes: &[fem_core::analysis::AutoLocalAxis]) -> Vec<f64> {

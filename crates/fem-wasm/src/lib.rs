@@ -41,6 +41,7 @@ mod bench;
 mod helpers;
 mod results;
 mod staged;
+mod static_batch;
 
 #[cfg(test)]
 mod tests;
@@ -51,6 +52,7 @@ pub use results::{
     NonlinearResultJs, PDeltaResultJs, StaticResult, SteadyStateResultJs, TransientResultJs,
 };
 pub use staged::{StagedFemModel, StagedNonlinearResultJs};
+pub use static_batch::FemStaticBatch;
 
 use helpers::{
     auto_axes_flat, check_load_dof, check_load_value, closed_form_series, influence_lines_to_js,
