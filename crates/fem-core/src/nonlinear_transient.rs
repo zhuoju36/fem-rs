@@ -294,17 +294,23 @@ pub fn solve_nonlinear_transient(
         }
     };
 
-    // ---- 初始状态
+    // ---- 初始状态（每次非线性瞬态从干净的未屈服状态开始）
+    for el in &model.elements {
+        el.reset();
+    }
     let mut u = vec![0.0f64; n_full];
     let mut v = vec![0.0f64; n_full];
     if let Some(iv) = &opts.initial_velocity {
         if iv.len() != n_full {
             return Err(FemError::Dimension("初始速度长度不符".into()));
         }
-        v.copy_from_slice(iv);
+        for &g in asm.free_global.iter().take(nf) {
+            v[g] = iv[g];
+        }
     }
     let mut a = vec![0.0f64; n_full];
-    let beta = (1.0 + opts.alpha) * (1.0 + opts.alpha) / 4.0;
+    // HHT-α（α ∈ [-1/3, 0]）无条件稳定参数：β = (1 − α)² / 4，γ = (1 − 2α) / 2。
+    let beta = (1.0 - opts.alpha) * (1.0 - opts.alpha) / 4.0;
     let gamma = 0.5 - opts.alpha;
 
     // t=0 帧开始前的已提交状态；初始 commit 之后的状态是下一帧的起点。
@@ -360,7 +366,7 @@ pub fn solve_nonlinear_transient(
     let mut cutbacks = 0usize;
     let mut total_cutbacks = 0usize;
 
-    while t < t_end - 1e-12 * t_end.max(1.0) {
+    while t < t_end - 1e-12 * t_end.max(opts.dt) {
         let target = (t + h).min(t_end);
         let step = target - t;
         // Newmark 系数（随子步长变化）
@@ -387,11 +393,11 @@ pub fn solve_nonlinear_transient(
         let mut a_try_full = vec![0.0; n_full];
         let mut v_try_full = vec![0.0; n_full];
         for iter in 0..=opts.max_iter {
-            // Newmark 运动学
-            for i in 0..n_full {
-                let du = u_try[i] - u_prev_full[i];
-                a_try_full[i] = c1_s * du - c2_s * v_prev_full[i] - c3_s * a_prev_full[i];
-                v_try_full[i] = c4_s * du + c5_s * v_prev_full[i] + c6_s * a_prev_full[i];
+            // Newmark 运动学（仅在自由自由度更新，约束自由度恒为 0）
+            for &g in &asm.free_global {
+                let du = u_try[g] - u_prev_full[g];
+                a_try_full[g] = c1_s * du - c2_s * v_prev_full[g] - c3_s * a_prev_full[g];
+                v_try_full[g] = c4_s * du + c5_s * v_prev_full[g] + c6_s * a_prev_full[g];
             }
             let sys = assemble_trial(model, &u_try, &v_try_full, &free_of, nf)?;
             let mut vf_try = vec![0.0; nf];
@@ -869,7 +875,13 @@ fn link_forces_step(model: &Model, u: &[f64]) -> Result<Vec<f64>> {
             u,
             dof_index: &dof_index,
         };
-        let (_, f_global) = el.tangent(&ctx)?;
+        let (_, mut f_global) = el.tangent(&ctx)?;
+        let f_damp = el.damping_force(&ctx)?;
+        if f_damp.len() == f_global.len() {
+            for (fg, &fd) in f_global.iter_mut().zip(f_damp.iter()) {
+                *fg += fd;
+            }
+        }
         let local = el.local_end_forces(&ctx, &f_global)?;
         out.extend_from_slice(&local);
         let def = el

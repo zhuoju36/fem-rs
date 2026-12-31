@@ -1508,14 +1508,9 @@ impl Session {
                     false,
                 );
             }
-            let starting_epoch = entry.load_epoch;
             match &mut entry.state {
                 ProgramState::Model(state) => {
-                    let outcome = solve_batch_for_model(state, &parsed_cases, starting_epoch);
-                    if let Ok((_, final_epoch)) = &outcome {
-                        entry.load_epoch = *final_epoch;
-                    }
-                    outcome
+                    solve_batch_for_model(state, &parsed_cases, &mut entry.load_epoch)
                 }
                 ProgramState::Staged(_) => {
                     return (
@@ -1854,17 +1849,25 @@ fn batch_op_error(case_id: &str, op: &str, e: ops::OpError) -> results::SolveErr
     )
 }
 
-/// 在一个 `ModelState` 上执行完整的线性批量：清空荷载后按各工况 op 重放、
-/// 一次矩阵回代、再逐工况恢复结果。调用方负责在成功时更新 `load_epoch`。
+/// 在一个 `ModelState` 上执行完整的线性批量：先清空荷载并推进 `load_epoch`，
+/// 在清荷载后的干净基态上分解刚度矩阵，再按各工况 op 重放、一次矩阵回代、
+/// 逐工况恢复结果。即便中途失败，`load_epoch` 也已推进，避免旧结果 `query`
+/// 误用已被改写的荷载/温度/初应变状态。
 fn solve_batch_for_model(
     state: &mut ModelState,
     cases: &[ParsedBatchCase],
-    starting_epoch: u64,
+    load_epoch: &mut u64,
 ) -> Result<(Vec<BatchResultItem>, u64), results::SolveError> {
-    let mut epoch = starting_epoch;
     let mut case_epochs = Vec::with_capacity(cases.len());
     let mut items = Vec::with_capacity(cases.len());
     let outcome: Result<(), results::SolveError> = (|| {
+        // 先清荷载再分解：若已提交的基模型带有预张拉索（eps0 != 0）或旧荷载，
+        // 避免 case 0 clearLoads 导致刚度签名变化。
+        if let Some(first) = cases.first() {
+            apply_model_op(state, "clearLoads", &json!({}))
+                .map_err(|e| batch_op_error(&first.case_id, "clearLoads", e))?;
+            *load_epoch = load_epoch.saturating_add(1);
+        }
         let system = assemble_and_factor_for_cases(&state.model, FactorSolver::Direct)
             .map_err(results::kernel_error)?;
         let mut batch = system.linear_batch().map_err(results::kernel_error)?;
@@ -1872,12 +1875,12 @@ fn solve_batch_for_model(
         for case in cases {
             apply_model_op(state, "clearLoads", &json!({}))
                 .map_err(|e| batch_op_error(&case.case_id, "clearLoads", e))?;
+            *load_epoch = load_epoch.saturating_add(1);
             for (name, args) in &case.ops {
                 apply_model_op(state, name, args)
                     .map_err(|e| batch_op_error(&case.case_id, name, e))?;
             }
-            epoch = epoch.saturating_add(1);
-            case_epochs.push(epoch);
+            case_epochs.push(*load_epoch);
             let linear_case = LinearCase {
                 loads: &state.loads,
                 gravity: case.gravity,
@@ -1918,7 +1921,7 @@ fn solve_batch_for_model(
     })();
     state.drop_stale_prepared();
     outcome?;
-    Ok((items, epoch))
+    Ok((items, *load_epoch))
 }
 
 /// 把一个 op 拆成 `(op 名, args)`；只允许 `op` / `args` 两个键。

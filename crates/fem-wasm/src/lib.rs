@@ -3620,6 +3620,8 @@ impl FemModel {
             spring_forces: to_arr(&r.spring_forces),
             energy: Float64Array::from(&r.energy[..]),
             link_forces: js_sys::Array::new(),
+            link_element_ids: Uint32Array::new_with_length(0),
+            link_kinds: js_sys::Array::new(),
             cutbacks: 0,
         })
     }
@@ -3665,6 +3667,10 @@ impl FemModel {
             }
             arr
         };
+        let link_kinds = js_sys::Array::new();
+        for kind in &r.link_kinds {
+            link_kinds.push(&JsValue::from_str(kind));
+        }
         Ok(TransientResultJs {
             time: Float64Array::from(&r.time[..]),
             displacements: to_arr(&r.displacements),
@@ -3673,6 +3679,8 @@ impl FemModel {
             spring_forces: to_arr(&r.spring_forces),
             energy: Float64Array::from(&r.energy[..]),
             link_forces: to_arr(&r.link_forces),
+            link_element_ids: Uint32Array::from(&r.link_element_ids[..]),
+            link_kinds,
             cutbacks: r.cutbacks as u32,
         })
     }
@@ -3698,19 +3706,33 @@ impl FemModel {
                     "稳态谐波 optionsJson 解析失败：{e}"
                 )))
             })?;
-            if let Some(x) = v.get("rayleighMass") {
-                opts.rayleigh_mass = x.as_f64().ok_or_else(|| {
-                    to_js_error(fem_core::FemError::InvalidOptions(
-                        "rayleighMass 必须为数字".into(),
-                    ))
-                })?;
-            }
-            if let Some(x) = v.get("rayleighStiffness") {
-                opts.rayleigh_stiffness = x.as_f64().ok_or_else(|| {
-                    to_js_error(fem_core::FemError::InvalidOptions(
-                        "rayleighStiffness 必须为数字".into(),
-                    ))
-                })?;
+            let obj = v.as_object().ok_or_else(|| {
+                to_js_error(fem_core::FemError::InvalidOptions(
+                    "稳态谐波 optionsJson 必须是 JSON 对象".into(),
+                ))
+            })?;
+            for (k, val) in obj {
+                match k.as_str() {
+                    "rayleighMass" => {
+                        opts.rayleigh_mass = val.as_f64().ok_or_else(|| {
+                            to_js_error(fem_core::FemError::InvalidOptions(
+                                "rayleighMass 必须为数字".into(),
+                            ))
+                        })?;
+                    }
+                    "rayleighStiffness" => {
+                        opts.rayleigh_stiffness = val.as_f64().ok_or_else(|| {
+                            to_js_error(fem_core::FemError::InvalidOptions(
+                                "rayleighStiffness 必须为数字".into(),
+                            ))
+                        })?;
+                    }
+                    other => {
+                        return Err(to_js_error(fem_core::FemError::InvalidOptions(format!(
+                            "稳态谐波 optionsJson 包含未知字段 '{other}'（仅支持 rayleighMass / rayleighStiffness）"
+                        ))));
+                    }
+                }
             }
         }
         let r = solve_steady_state(

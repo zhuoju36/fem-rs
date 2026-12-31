@@ -233,11 +233,14 @@ impl LinkEx {
                 self.id, self.rot_inertia
             )));
         }
-        if !self.weight.is_finite() {
+        if !self.weight.is_finite() || self.weight < 0.0 {
             return Err(FemError::Invalid(format!(
-                "link {} 的 weight 必须有限，实际 {}",
+                "link {} 的 weight 必须为有限非负值，实际 {}",
                 self.id, self.weight
             )));
+        }
+        if let Some(ax) = self.axes {
+            validate_axes_frame(self.id, &ax)?;
         }
         if let Some(fd) = &self.frequency_dependent {
             if fd.frequencies.is_empty()
@@ -269,7 +272,8 @@ impl LinkEx {
         Ok(())
     }
 
-    fn frame(&self, ctx: &ElemCtx) -> [[f64; 3]; 3] {
+    /// 返回当前 Link 的 3×3 局部坐标基 `[u, v, w]`（行向量，右手正交）。
+    pub(crate) fn local_frame(&self, p1: [f64; 3], p2: [f64; 3]) -> [[f64; 3]; 3] {
         if let Some(ax) = self.axes {
             if self.beta == 0.0 {
                 return ax;
@@ -289,8 +293,6 @@ impl LinkEx {
             ];
             return [ax[0], v2, w2];
         }
-        let p1 = ctx.coords[0];
-        let p2 = ctx.coords[1];
         let d = [p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]];
         if norm3(d) <= SAP_VERTICAL_TOLERANCE {
             // 零长：缺省全局轴，beta 绕全局 X（SAP Link Angle）
@@ -301,6 +303,10 @@ impl LinkEx {
             return [[1.0, 0.0, 0.0], [0.0, c, s], [0.0, -s, c]];
         }
         sap_link_axes(p1, p2, self.beta)
+    }
+
+    fn frame(&self, ctx: &ElemCtx) -> [[f64; 3]; 3] {
+        self.local_frame(ctx.coords[0], ctx.coords[1])
     }
 
     /// 6×6 局部刚度（固定自由度行/列清零）。
@@ -405,6 +411,37 @@ fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
         a[2] * b[0] - a[0] * b[2],
         a[0] * b[1] - a[1] * b[0],
     ]
+}
+
+fn validate_axes_frame(id: u32, ax: &[[f64; 3]; 3]) -> Result<()> {
+    for (i, row) in ax.iter().enumerate() {
+        if row.iter().any(|v| !v.is_finite()) {
+            return Err(FemError::Invalid(format!(
+                "link {id} 的局部轴 axes[{i}] 包含非有限值"
+            )));
+        }
+        let n = norm3(*row);
+        if (n - 1.0).abs() > 1e-5 {
+            return Err(FemError::Invalid(format!(
+                "link {id} 的局部轴 axes[{i}] 必须为单位向量，实际范数 {n}"
+            )));
+        }
+    }
+    for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+        let d = dot(ax[a], ax[b]);
+        if d.abs() > 1e-5 {
+            return Err(FemError::Invalid(format!(
+                "link {id} 的局部轴 axes[{a}] 与 axes[{b}] 不正交（点积 {d}）"
+            )));
+        }
+    }
+    let det = dot(cross(ax[0], ax[1]), ax[2]);
+    if det <= 0.999 {
+        return Err(FemError::Invalid(format!(
+            "link {id} 的局部轴 axes 必须构成右手正交基（行列式 {det}）"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_matrix(id: u32, what: &str, m: &[f64; 36]) -> Result<()> {
@@ -581,10 +618,16 @@ impl Element for LinkEx {
             }
         }
         if self.rot_inertia.iter().any(|&v| v != 0.0) {
-            for c in 0..3 {
-                let half = 0.5 * self.rot_inertia[c];
-                m[3 + c] += half;
-                m[9 + c] += half;
+            // rot_inertia 为绕局部轴 (1, 2, 3) 的转动惯量；转到全局坐标取 Rᵀ diag(I) R 对角项
+            let r = self.frame(ctx);
+            for g in 0..3 {
+                let mut ig = 0.0;
+                for a in 0..3 {
+                    ig += r[a][g] * r[a][g] * self.rot_inertia[a];
+                }
+                let half = 0.5 * ig;
+                m[3 + g] += half;
+                m[9 + g] += half;
             }
         }
         Ok(m)

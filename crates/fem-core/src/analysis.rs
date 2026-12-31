@@ -243,6 +243,78 @@ pub fn recover_element_end_displacements(
 /// `f_applied` 是**本次荷载工况**的真实外荷载（集中 + 自重），显式传入而不是
 /// 从 `assembly` 读取：复用分解的多右端项求解（[`FactoredSystem`]）每个工况的
 /// 外荷载不同，但共享同一套 `assembly`（刚度 / 约束 / 弹簧）。
+/// 线性静力专用的单元内力恢复：对 [`Element::is_nonlinear_link`] 始终使用
+/// [`Element::elastic_stiffness`]（有效刚度），防止先做过非线性求解后 `trial_active`
+/// 残留导致后续 `solve_linear` 用带历史塑性状态的非线性本构算反力与端力。
+/// 其它单元仍调用 `tangent`，与既有逐位结果完全一致。
+fn recover_linear_element_forces(
+    model: &Model,
+    u: &[f64],
+) -> Result<(Vec<f64>, Vec<ElementForces>)> {
+    if !model.elements.iter().any(|el| el.is_nonlinear_link()) {
+        return recover_element_forces(model, u);
+    }
+    let n = model.n_dofs();
+    if u.len() != n {
+        return Err(FemError::Dimension(format!(
+            "位移向量长度 {} 与模型自由度数 {n} 不符",
+            u.len()
+        )));
+    }
+    let mut f_internal = vec![0.0f64; n];
+    let mut element_forces = Vec::with_capacity(model.elements.len());
+    for element in &model.elements {
+        let coords = model.element_coords(element.as_ref())?;
+        let dof_index = model.element_dof_indices(element.as_ref())?;
+        let ctx = ElemCtx {
+            coords: &coords,
+            u,
+            dof_index: &dof_index,
+        };
+        let f_global = if element.is_nonlinear_link() {
+            let k = element.elastic_stiffness(&ctx)?;
+            let nl = dof_index.len();
+            if k.len() != nl * nl {
+                return Err(FemError::Dimension(format!(
+                    "element {} returned {} elastic stiffness entries, expected {}",
+                    element.id(),
+                    k.len(),
+                    nl * nl
+                )));
+            }
+            let u_loc = ctx.local_u();
+            let mut f = vec![0.0; nl];
+            for i in 0..nl {
+                let mut s = 0.0;
+                for j in 0..nl {
+                    s += k[i * nl + j] * u_loc[j];
+                }
+                f[i] = s;
+            }
+            f
+        } else {
+            element.tangent(&ctx)?.1
+        };
+        for (a, &d) in dof_index.iter().enumerate() {
+            f_internal[d] += f_global[a];
+        }
+        let local = element.local_end_forces(&ctx, &f_global)?;
+        if local.len() != dof_index.len() {
+            return Err(FemError::Dimension(format!(
+                "element {} returned {} local end forces, expected {}",
+                element.id(),
+                local.len(),
+                dof_index.len()
+            )));
+        }
+        element_forces.push(ElementForces {
+            element_id: element.id(),
+            local,
+        });
+    }
+    Ok((f_internal, element_forces))
+}
+
 #[allow(clippy::type_complexity)]
 fn recover_results(
     model: &Model,
@@ -256,7 +328,7 @@ fn recover_results(
     Vec<f64>,
     Vec<ElementEndDisplacements>,
 )> {
-    let (f_internal, element_forces) = recover_element_forces(model, solution)?;
+    let (f_internal, element_forces) = recover_linear_element_forces(model, solution)?;
     let element_end_displacements = recover_element_end_displacements(model, solution)?;
     let n = assembly.n;
     let ndf = model.ndf;
@@ -2049,7 +2121,7 @@ fn assemble_with_reference(
             u: reference_u.unwrap_or(&u_zero),
             dof_index: &dof_index,
         };
-        let (k_global, _) = element.tangent(&ctx)?;
+        let k_global = element.elastic_stiffness(&ctx)?;
         let nl = dof_index.len();
         if k_global.len() != nl * nl {
             return Err(FemError::Dimension(format!(
@@ -3594,10 +3666,12 @@ impl FactoredSystem {
         Ok(LinearCaseBatch {
             system: self,
             rhs: Vec::new(),
+            rhs_hashes: Vec::new(),
             nrhs: 0,
             started: Instant::now(),
             solve_ms: 0.0,
             solved: false,
+            poisoned: false,
         })
     }
 
@@ -3915,24 +3989,41 @@ pub struct LinearCaseBatch<'a> {
     system: &'a FactoredSystem,
     /// 列主序 RHS 矩阵；已加入的工况数为 `nrhs`。
     rhs: Vec<f64>,
+    /// 每个工况在第一遍 `push_case` 时的 RHS 校验指纹，用于 `recover_case` 核对一致。
+    rhs_hashes: Vec<u64>,
     nrhs: usize,
     started: Instant,
     solve_ms: f64,
     solved: bool,
+    poisoned: bool,
 }
 
 impl<'a> LinearCaseBatch<'a> {
+    fn rhs_fingerprint(rhs: &[f64]) -> u64 {
+        let mut h = crate::element::signature::SigHasher::new().usize(rhs.len());
+        for &v in rhs {
+            h = h.f64(v);
+        }
+        h.finish()
+    }
+
     /// 把当前 `model` 的单元荷载状态和 `case` 的节点荷载 / 自重加入为下一列。
     ///
     /// `model` 必须已经处于该工况的荷载状态；`case.loads` / `gravity` /
     /// `gravity_elements` 与 [`FactoredSystem::solve_case`] 同义。
     pub fn push_case(&mut self, model: &Model, case: &LinearCase<'_>) -> Result<()> {
+        if self.poisoned {
+            return Err(FemError::Invalid(
+                "线性批量回代已失败失效，请重新创建 linear_batch".into(),
+            ));
+        }
         if self.solved {
             return Err(FemError::Invalid(
                 "线性批量已经完成回代，不能再加入工况；请重新创建 linear_batch".into(),
             ));
         }
         let prepared = self.system.prepare_case(model, case)?;
+        self.rhs_hashes.push(Self::rhs_fingerprint(&prepared.rhs));
         self.rhs.extend_from_slice(&prepared.rhs);
         self.nrhs += 1;
         Ok(())
@@ -3940,6 +4031,11 @@ impl<'a> LinearCaseBatch<'a> {
 
     /// 一次性回代所有已加入工况；只调用一次。
     pub fn solve(&mut self) -> Result<()> {
+        if self.poisoned {
+            return Err(FemError::Invalid(
+                "线性批量回代已失败失效，不能重复求解".into(),
+            ));
+        }
         if self.solved {
             return Err(FemError::Invalid(
                 "线性批量已经完成回代，不能重复求解".into(),
@@ -3950,7 +4046,10 @@ impl<'a> LinearCaseBatch<'a> {
             return Ok(());
         }
         let t_solve = Instant::now();
-        self.system.factors.solve(&mut self.rhs, self.nrhs)?;
+        if let Err(e) = self.system.factors.solve(&mut self.rhs, self.nrhs) {
+            self.poisoned = true;
+            return Err(e.into());
+        }
         self.solve_ms = t_solve.elapsed().as_secs_f64() * 1e3;
         self.system.solves.set(self.system.solves.get() + self.nrhs);
         self.solved = true;
@@ -3961,14 +4060,14 @@ impl<'a> LinearCaseBatch<'a> {
     ///
     /// 调用前必须把 `model` 重新置为该工况的完整单元荷载状态；这里会重跑
     /// `prepare_case`，既刷新单元内部缓存（如 Frame2D 的自重端力），也再次校验
-    /// 结构没有被改变。`case` 必须与加入批次时相同。
+    /// 结构与 RHS 没有被改变。`case` 必须与加入批次时相同。
     pub fn recover_case(
         &self,
         index: usize,
         model: &Model,
         case: &LinearCase<'_>,
     ) -> Result<LinearResult> {
-        if !self.solved {
+        if !self.solved || self.poisoned {
             return Err(FemError::Invalid(
                 "线性批量尚未完成回代，不能恢复结果".into(),
             ));
@@ -3980,6 +4079,11 @@ impl<'a> LinearCaseBatch<'a> {
             )));
         }
         let refreshed = self.system.prepare_case(model, case)?;
+        if Self::rhs_fingerprint(&refreshed.rhs) != self.rhs_hashes[index] {
+            return Err(FemError::Invalid(format!(
+                "线性批量恢复第 {index} 个工况时荷载右端项与加入批次时不一致（请确保两次荷载准备幂等且工况匹配）"
+            )));
+        }
         let start = index * self.system.ns;
         let sol = &self.rhs[start..start + self.system.ns];
         let solution = expand_system_solution(&self.system.assembly, sol);
@@ -4281,7 +4385,7 @@ fn solve_with_block_amg(
     let mut x = vec![0.0f64; ns];
     let (iters, resid) = amg.solve_pcg(&rhs, &mut x, 1, opts.tolerance, opts.max_iterations)?;
     let solve_ms = t3.elapsed().as_secs_f64() * 1e3;
-    if resid > opts.tolerance {
+    if !resid.is_finite() || resid > opts.tolerance {
         return Err(FemError::Invalid(format!(
             "块 AMG 未收敛：{iters} 次迭代后相对残差 {resid:.3e} > {:.1e}",
             opts.tolerance
@@ -4422,6 +4526,10 @@ pub fn assemble_for_modal_with_reference(
     // 单元阻尼矩阵（仅当模型存在带阻尼单元时装配；无阻尼模型不进入额外循环，
     // 模态/时程数值与旧实现逐位一致）。
     let damping = if model.elements.iter().any(|e| e.has_damping()) {
+        let mut free_of_global = vec![usize::MAX; model.n_dofs()];
+        for (fi, &gi) in free_global.iter().enumerate() {
+            free_of_global[gi] = fi;
+        }
         let zero_u = vec![0.0f64; model.n_dofs()];
         let mut cff = CooAssembler::new(nf);
         for element in &model.elements {
@@ -4446,12 +4554,12 @@ pub fn assemble_for_modal_with_reference(
                 )));
             }
             for a in 0..nl {
-                let ra = sys_of_free[dof_index[a]];
+                let ra = free_of_global[dof_index[a]];
                 if ra == usize::MAX {
                     continue;
                 }
                 for b in 0..nl {
-                    let rb = sys_of_free[dof_index[b]];
+                    let rb = free_of_global[dof_index[b]];
                     if rb == usize::MAX {
                         continue;
                     }
@@ -4656,7 +4764,7 @@ fn solve_with_assembly(
             solve_ms = numeric_ms;
             iterations = iters;
             relative_residual = resid;
-            if resid > opts.tolerance {
+            if !resid.is_finite() || resid > opts.tolerance {
                 return Err(FemError::Invalid(format!(
                     "迭代法未收敛：{iters} 次迭代后相对残差 {resid:.3e} > {:.1e}",
                     opts.tolerance

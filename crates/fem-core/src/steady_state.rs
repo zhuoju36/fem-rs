@@ -2,16 +2,15 @@
 //! `(K(ω) − ω²M + iωC(ω)) U = F(ω)`。
 //!
 //! * 实/虚部约定：`u(t) = Re[U e^{iωt}]`，`ω = 2πf`；
-//! * 复矩阵用**实数增广系统** `[[A, −B],[B, A]]` 求解（复用 LDLᵀ，
-//!   无需复数线性代数）；
+//! * 复矩阵用**实数增广系统** `[[A, −B],[B, A]]` 求解（非对称，用通用稀疏 LU）；
 //! * 单元属性：默认 `K = Element::elastic_stiffness`、`C = Element::damping`；
 //!   若单元 `frequency_response(ctx, f)` 返回 `Some((K,C))`（Link 的
 //!   `frequencyDependent`）则使用该频率的 6×6 矩阵；
 //! * 可选 Rayleigh 阻尼：`C += α_M M + β_R K(ω)`；
 //! * 荷载：`loads` 为同相位（实部）节点荷载幅值；`patterns` 中
-//!   `Constant(v)` 在任意频率取实幅值 `v`，`Trig{amp,period,phase}` 只在其
-//!   自振频率 `1/period` 处取复幅值 `amp·e^{iφ}`（余弦约定）；其它波形不是
-//!   简谐荷载，显式拒绝；
+//!   `Constant(v)` 在任意频率取实幅值 `v`，`Trig{amp,period,phase}`（与时程同口径
+//!   `amp·sin(2πt/T + φ) = Re[amp·e^{i(φ−π/2)}·e^{iωt}]`）只在其自振频率 `1/period`
+//!   处取复幅值 `(amp·sin φ, −amp·cos φ)`；其它波形不是简谐荷载，显式拒绝；
 //! * 地面运动：同样解释为基底加速度复幅值 `A_g(ω)`，荷载 `−M r A_g`。
 
 use web_time::Instant;
@@ -92,8 +91,17 @@ pub fn solve_steady_state(
         ));
     }
     let t0 = Instant::now();
+    // 与时程/非线性时程口径一致：纯板/膜与实体单元暂未做频域动力基准，显式拒绝。
+    model.ensure_no_plate_or_membrane("稳态谐波分析")?;
+    model.ensure_no_tension_membrane("稳态谐波分析")?;
+    model.ensure_no_any_solid("稳态谐波分析")?;
     // 复用模态装配的自由自由度/集中质量口径（同时拒绝 MPC / 节点局部轴）。
     let asm = assemble_for_modal_with_reference(model, None)?;
+    if asm.rot.iter().any(|r| r.is_some()) {
+        return Err(FemError::NotImplementedOwned(
+            "稳态谐波暂不支持带自动局部基的倾斜节点".into(),
+        ));
+    }
     let n_full = model.n_dofs();
     let nf = asm.n_free;
     if nf == 0 {
@@ -169,6 +177,7 @@ pub fn solve_steady_state(
         }
     };
 
+    let zero_u = vec![0.0; n_full];
     let mut points = Vec::with_capacity(frequencies.len());
     for &f in frequencies {
         let omega = 2.0 * std::f64::consts::PI * f;
@@ -178,7 +187,6 @@ pub fn solve_steady_state(
         for el in &model.elements {
             let coords = model.element_coords(el.as_ref())?;
             let dof_index = model.element_dof_indices(el.as_ref())?;
-            let zero_u = vec![0.0; n_full];
             let ctx = ElemCtx {
                 coords: &coords,
                 u: &zero_u,
@@ -258,8 +266,8 @@ pub fn solve_steady_state(
             }
         }
         for (p, dof) in patterns.iter().zip(pat_dof.iter()) {
+            let (re, im) = series_complex(&p.series, f)?;
             if let Some(i) = dof {
-                let (re, im) = series_complex(&p.series, f)?;
                 fr[*i] += re;
                 fi[*i] += im;
             }
@@ -273,14 +281,22 @@ pub fn solve_steady_state(
         }
 
         // 组装增广系统 [[A,-B],[B,A]]（A=K-ω²M, B=ωC）
+        // 注意：kcoo.entries 未去重，必须把 -ω²M 独立按每个自由度减一次，
+        // 避免多单元共享节点被重复减去 deg(r) 次质量，或无刚度对角项节点漏减质量。
         let mut aug = CooAssembler::new(2 * nf);
         for &(r, c, v) in kcoo.entries.iter() {
-            let mut a = v;
-            if r == c {
-                a -= omega * omega * asm.mass[r];
+            aug.add(r, c, v);
+            aug.add(nf + r, nf + c, v);
+        }
+        if omega != 0.0 {
+            let w2 = omega * omega;
+            for (r, &m) in asm.mass.iter().enumerate() {
+                if m != 0.0 {
+                    let inertia = -w2 * m;
+                    aug.add(r, r, inertia);
+                    aug.add(nf + r, nf + r, inertia);
+                }
             }
-            aug.add(r, c, a);
-            aug.add(nf + r, nf + c, a);
         }
         for &(r, c, v) in ccoo.entries.iter() {
             let b = omega * v;
@@ -335,14 +351,29 @@ pub fn solve_steady_state(
     })
 }
 
-/// 时间序列在频率 `f` 处的复幅值（余弦约定 `Re[A e^{iωt}]`）。
+/// 时间序列在频率 `f` 处的复幅值（与 `u(t) = Re[U e^{iωt}]` 一致）。
+///
+/// `TimeSeries::Trig` 在时域定义为 `amp·sin(2πt/T + φ) = Re[amp·e^{i(φ−π/2)}·e^{iωt}]`，
+/// 因此其复幅值为 `(amp·sin φ, −amp·cos φ)`。
 fn series_complex(s: &TimeSeries, f: f64) -> Result<(f64, f64)> {
     match s {
-        TimeSeries::Constant(v) => Ok((*v, 0.0)),
+        TimeSeries::Constant(v) => {
+            if !v.is_finite() {
+                return Err(FemError::InvalidOptions(
+                    "稳态谐波：Constant 荷载幅值必须有限".into(),
+                ));
+            }
+            Ok((*v, 0.0))
+        }
         TimeSeries::Trig { amp, period, phase } => {
+            if !amp.is_finite() || !period.is_finite() || *period <= 0.0 || !phase.is_finite() {
+                return Err(FemError::InvalidOptions(format!(
+                    "稳态谐波：Trig 参数无效（amp={amp}, period={period}, phase={phase}，要求全有限且 period > 0）"
+                )));
+            }
             let fs = 1.0 / period;
             if (f - fs).abs() <= 1e-9 * fs.max(1.0) {
-                Ok((amp * phase.cos(), amp * phase.sin()))
+                Ok((amp * phase.sin(), -amp * phase.cos()))
             } else {
                 Ok((0.0, 0.0))
             }

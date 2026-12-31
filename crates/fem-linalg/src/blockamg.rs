@@ -387,7 +387,7 @@ impl NodalBlockAmg {
             if iters > max_iters {
                 max_iters = iters;
             }
-            if resid > max_resid {
+            if !resid.is_finite() || (max_resid.is_finite() && resid > max_resid) {
                 max_resid = resid;
             }
         }

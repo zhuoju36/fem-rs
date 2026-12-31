@@ -283,19 +283,33 @@ impl DirectionSpec {
             }
         }
         if !self.curve.is_empty() {
-            validate_curve(
-                id,
-                name,
-                &self.curve,
-                matches!(law, LinkLawType::MultiLinearElastic),
-            )?;
+            validate_curve(id, name, &self.curve)?;
+        }
+        // 摩擦摆 U1 轴向参数（无论 dirs[0].nonlinear 是否为 true 都会在竖向提离/受拉中使用）
+        if dof == 0 && law.is_friction() {
+            for (label, v) in [
+                ("tensionStiffness", self.tension_stiffness.unwrap_or(0.0)),
+                (
+                    "tensionYieldStrength",
+                    self.tension_yield_strength.unwrap_or(0.0),
+                ),
+                ("upliftClearance", self.uplift_clearance),
+            ] {
+                if !v.is_finite() || v < 0.0 {
+                    return Err(FemError::Invalid(format!(
+                        "link {id} {name} 的 {label} 必须为有限非负值，实际 {v}"
+                    )));
+                }
+            }
         }
         if !self.fixed && self.nonlinear {
             match law {
                 LinkLawType::MultiLinearElastic => {
-                    if self.curve.is_empty() && self.law_stiffness() < 0.0 {
+                    if self.curve.is_empty()
+                        && (!self.law_stiffness().is_finite() || self.law_stiffness() < 0.0)
+                    {
                         return Err(FemError::Invalid(format!(
-                            "link {id} {name}：multi-linear-elastic 需要非负刚度或 curve"
+                            "link {id} {name}：multi-linear-elastic 需要有限非负刚度或 curve"
                         )));
                     }
                 }
@@ -312,56 +326,75 @@ impl DirectionSpec {
                              请用 2 点双线性曲线或改用 multi-linear-elastic"
                         )));
                     }
-                    if self.curve.len() < 2 && self.yield_strength.is_none() {
-                        return Err(FemError::Invalid(format!(
-                            "link {id} {name}：multi-linear-plastic 需要 curve（≥2 点）或 yieldStrength"
-                        )));
+                    if self.curve.len() < 2 {
+                        let fy = self.yield_strength.unwrap_or(0.0);
+                        if !fy.is_finite() || fy <= 0.0 {
+                            return Err(FemError::Invalid(format!(
+                                "link {id} {name}：multi-linear-plastic 需要 curve（≥2 点）或有限正 yieldStrength"
+                            )));
+                        }
+                        let r = self.post_yield_ratio.unwrap_or(0.0);
+                        if !r.is_finite() || !(0.0..1.0).contains(&r) {
+                            return Err(FemError::Invalid(format!(
+                                "link {id} {name}：multi-linear-plastic 的 postYieldStiffnessRatio 必须在 [0,1)，实际 {r}"
+                            )));
+                        }
                     }
                 }
                 LinkLawType::Gap | LinkLawType::Hook => {}
                 LinkLawType::Damper => {
-                    if self.damping.unwrap_or(0.0) <= 0.0 {
+                    let c = self.damping.unwrap_or(0.0);
+                    if !c.is_finite() || c <= 0.0 {
                         return Err(FemError::Invalid(format!(
-                            "link {id} {name}：damper 需要正的 damping 系数"
+                            "link {id} {name}：damper 需要有限正 damping 系数"
                         )));
                     }
                 }
                 LinkLawType::PlasticWen => {
-                    if self.law_stiffness() <= 0.0 || self.yield_strength.unwrap_or(0.0) <= 0.0 {
+                    let k = self.law_stiffness();
+                    let fy = self.yield_strength.unwrap_or(0.0);
+                    if !k.is_finite() || k <= 0.0 || !fy.is_finite() || fy <= 0.0 {
                         return Err(FemError::Invalid(format!(
-                            "link {id} {name}：plastic-wen 需要正 stiffness 与 yieldStrength"
+                            "link {id} {name}：plastic-wen 需要有限正 stiffness 与 yieldStrength"
                         )));
                     }
                     let a = self.post_yield_ratio.unwrap_or(0.0);
-                    if !(0.0..1.0).contains(&a) {
+                    if !a.is_finite() || !(0.0..1.0).contains(&a) {
                         return Err(FemError::Invalid(format!(
                             "link {id} {name}：plastic-wen 的 postYieldStiffnessRatio 必须在 [0,1)，实际 {a}"
                         )));
                     }
-                    if self.yield_exponent.unwrap_or(1.0) <= 0.0 {
+                    let n = self.yield_exponent.unwrap_or(1.0);
+                    if !n.is_finite() || n <= 0.0 {
                         return Err(FemError::Invalid(format!(
-                            "link {id} {name}：plastic-wen 的 yieldExponent 必须为正"
+                            "link {id} {name}：plastic-wen 的 yieldExponent 必须为有限正数"
                         )));
                     }
                 }
                 LinkLawType::RubberIsolator | LinkLawType::HighDampingRubberIsolator => {
-                    if self.law_stiffness() <= 0.0 || self.yield_strength.unwrap_or(0.0) <= 0.0 {
+                    let k = self.law_stiffness();
+                    let fy = self.yield_strength.unwrap_or(0.0);
+                    if !k.is_finite() || k <= 0.0 || !fy.is_finite() || fy <= 0.0 {
                         return Err(FemError::Invalid(format!(
-                            "link {id} {name}：隔震器需要正 stiffness 与 yieldStrength"
+                            "link {id} {name}：隔震器需要有限正 stiffness 与 yieldStrength"
                         )));
                     }
                     let r = self.post_yield_ratio.unwrap_or(0.0);
-                    if !(0.0..1.0).contains(&r) {
+                    if !r.is_finite() || !(0.0..1.0).contains(&r) {
                         return Err(FemError::Invalid(format!(
                             "link {id} {name}：postYieldStiffnessRatio 必须在 [0,1)，实际 {r}"
                         )));
                     }
                 }
                 LinkLawType::FrictionIsolator | LinkLawType::TcFrictionIsolator => {
-                    if self.radius.unwrap_or(0.0) <= 0.0 {
-                        return Err(FemError::Invalid(format!(
-                            "link {id} {name}：摩擦摆需要正 radius"
-                        )));
+                    // 仅剪力/水平方向（非 U1）要求正摆半径 radius；U1 为轴向竖向承载方向
+                    if dof != 0 {
+                        let rad = self.radius.unwrap_or(0.0);
+                        if !rad.is_finite() || rad <= 0.0 {
+                            return Err(FemError::Invalid(format!(
+                                "link {id} {name}：摩擦摆需要有限正 radius"
+                            )));
+                        }
                     }
                     for (label, v) in [
                         ("frictionCoefficientSlow", self.friction_slow.unwrap_or(0.0)),
@@ -379,9 +412,10 @@ impl DirectionSpec {
                             )));
                         }
                     }
-                    if self.law_stiffness() <= 0.0 {
+                    let k = self.law_stiffness();
+                    if !k.is_finite() || k <= 0.0 {
                         return Err(FemError::Invalid(format!(
-                            "link {id} {name}：摩擦摆需要正 stiffness（或 effectiveStiffness）"
+                            "link {id} {name}：摩擦摆需要有限正 stiffness（或 effectiveStiffness）"
                         )));
                     }
                 }
@@ -395,12 +429,7 @@ fn dof_name(dof: usize) -> &'static str {
     ["U1", "U2", "U3", "R1", "R2", "R3"][dof]
 }
 
-fn validate_curve(
-    id: u32,
-    name: &str,
-    curve: &[CurvePoint],
-    require_non_decreasing_slope: bool,
-) -> Result<()> {
+fn validate_curve(id: u32, name: &str, curve: &[CurvePoint]) -> Result<()> {
     if curve.len() < 2 {
         return Err(FemError::Invalid(format!(
             "link {id} {name} 的 curve 至少需要 2 点"
@@ -415,22 +444,15 @@ fn validate_curve(
             )));
         }
     }
-    let mut prev_slope = f64::NEG_INFINITY;
     for i in 1..curve.len() {
         let dx = curve[i].displacement - curve[i - 1].displacement;
         let df = curve[i].force - curve[i - 1].force;
         let slope = df / dx;
-        if require_non_decreasing_slope && slope + 1e-12 < prev_slope {
+        if !slope.is_finite() || slope < 0.0 {
             return Err(FemError::Invalid(format!(
-                "link {id} {name} 的 curve 斜率必须非降：第 {i} 段斜率 {slope} < 前一段 {prev_slope}"
+                "link {id} {name} 的 curve 斜率必须有限且非负：第 {i} 段斜率 {slope}"
             )));
         }
-        if slope < 0.0 {
-            return Err(FemError::Invalid(format!(
-                "link {id} {name} 的 curve 斜率必须非负：第 {i} 段斜率 {slope}"
-            )));
-        }
-        prev_slope = slope;
     }
     Ok(())
 }
@@ -498,7 +520,7 @@ fn bilinear_params(spec: &DirectionSpec, id: u32, dof: usize) -> Result<(f64, f6
             "link {id} {name}：双线性塑性需要正屈服强度，实际 {fy}"
         )));
     }
-    if post < 0.0 || post >= k {
+    if !post.is_finite() || post < 0.0 || post >= k {
         return Err(FemError::Invalid(format!(
             "link {id} {name}：屈服后刚度 {post} 必须在 [0, 初始刚度 {k}) 内"
         )));
@@ -535,6 +557,14 @@ fn kinematic_scalar(
     Ok((q, tangent, p))
 }
 
+/// 标准 Bouc-Wen（β = γ = 0.5）隐式向后欧拉更新与一致切线：
+/// `dz/du = (1/dy)·[1 − |z|^n · (0.5 + 0.5·sgn(z·du))]`。
+///
+/// * `du == 0`：返回 `(z0, (1 − |z0|^n)/dy)`（初始态 `z0 = 0` 时切线为弹性刚度 `k`，不奇异）；
+/// * 卸载段（`z_lin·du ≤ 0`，全步满足 `z·du ≤ 0`）：线性弹性卸载 `z = z0 + du/dy`；
+/// * 加载段（含初始加载 `z0 = 0` 与过零反向加载）：若 `z0·du < 0` 先线性卸到 `z = 0`，
+///   余量按向后欧拉 `g(a) = a − a0 − |c_load|·(1 − a^n) = 0` 在 `[a0, 1]` 上带区间保护
+///   Newton-二分求解，并输出精确隐式导数 `dz/du`。
 fn wen_scalar(spec: &DirectionSpec, committed: &ScalarState, d: f64) -> (f64, f64, f64) {
     let k = spec.law_stiffness();
     let fy = spec.yield_strength.unwrap_or(1.0);
@@ -542,50 +572,78 @@ fn wen_scalar(spec: &DirectionSpec, committed: &ScalarState, d: f64) -> (f64, f6
     let n = spec.yield_exponent.unwrap_or(1.0);
     let dy = fy / k;
     let du = d - committed.d_prev_of_state();
-    let z0 = committed.z;
+    let z0 = committed.z.clamp(-1.0, 1.0);
     let (z, dzdd) = if du == 0.0 {
-        (z0, 0.0)
-    } else if z0 * du > 0.0 {
-        let c = du / dy;
-        let mut z = (z0 + c).clamp(-1.0, 1.0);
-        for _ in 0..40 {
-            let az = z.abs();
-            if az == 0.0 {
-                break;
-            }
-            let f = z - z0 - c * (1.0 - az.powf(n));
-            let df = 1.0 + c * n * az.powf(n - 1.0) * z.signum();
-            if df.abs() < 1e-30 {
-                break;
-            }
-            let step = f / df;
-            z -= step;
-            z = z.clamp(-1.0, 1.0);
-            if step.abs() < 1e-14 {
-                break;
-            }
-        }
-        let az = z.abs().min(1.0);
-        let df = 1.0 + c * n * az.powf(n - 1.0) * z.signum();
-        let dzdd = if df.abs() > 1e-30 {
-            (1.0 / dy) * (1.0 - az.powf(n)) / df
-        } else {
-            0.0
-        };
-        (z, dzdd)
+        let a0 = z0.abs().min(1.0);
+        (z0, (1.0 - a0.powf(n)) / dy)
     } else {
-        let z1 = z0 + du / dy;
-        if z1.abs() <= 1.0 {
-            (z1, 1.0 / dy)
+        let c = du / dy;
+        let z_lin = z0 + c;
+        if z_lin * du <= 0.0 {
+            // 整步处于卸载侧（z 与 du 异号或到达零点）
+            if z_lin.abs() <= 1.0 {
+                (z_lin, 1.0 / dy)
+            } else {
+                (z_lin.signum(), 0.0)
+            }
         } else {
-            (z1.signum(), 0.0)
+            // 加载段（包含从 z0 = 0 的初始加载，以及 z0·du < 0 过零后的反向加载）
+            let (a0, dc) = if z0 * du < 0.0 {
+                (0.0, z_lin.abs())
+            } else {
+                (z0.abs().min(1.0), c.abs())
+            };
+            let sign = du.signum();
+            let mut lo = a0;
+            let mut hi = 1.0f64;
+            let mut a = (a0 + dc).min(0.5 * (a0 + 1.0));
+            for _ in 0..60 {
+                let ap = a.powf(n);
+                let g = a - a0 - dc * (1.0 - ap);
+                if g.abs() < 1e-14 {
+                    break;
+                }
+                if g < 0.0 {
+                    lo = a;
+                } else {
+                    hi = a;
+                }
+                let dg = if a > 0.0 || n >= 1.0 {
+                    1.0 + dc * n * a.powf(n - 1.0)
+                } else {
+                    f64::INFINITY
+                };
+                let next = if dg.is_finite() && dg > 0.0 {
+                    a - g / dg
+                } else {
+                    0.5 * (lo + hi)
+                };
+                a = if next > lo && next < hi {
+                    next
+                } else {
+                    0.5 * (lo + hi)
+                };
+                if (hi - lo) < 1e-14 {
+                    break;
+                }
+            }
+            let ap = a.powf(n);
+            let dg = if a > 0.0 || n >= 1.0 {
+                1.0 + dc * n * a.powf(n - 1.0)
+            } else {
+                f64::INFINITY
+            };
+            let dzdd = if dg.is_finite() && dg > 0.0 {
+                (1.0 / dy) * (1.0 - ap) / dg
+            } else {
+                0.0
+            };
+            (sign * a, dzdd)
         }
     };
     let q = alpha * k * d + (1.0 - alpha) * fy * z;
     let tangent = alpha * k + (1.0 - alpha) * fy * dzdd;
-    let mut new = committed.clone();
-    new.z = z;
-    (q, tangent, new.z)
+    (q, tangent, z)
 }
 
 impl ScalarState {
@@ -658,36 +716,38 @@ fn eval_scalar(
         | LinkLawType::FrictionIsolator
         | LinkLawType::TcFrictionIsolator => {
             if law.is_friction() {
-                let mu = friction_coeff(spec, v);
-                let fy = mu * normal_force.max(0.0);
-                let k = spec.law_stiffness();
-                let radius = spec.radius.unwrap_or(0.0);
-                let k_post = if radius > 0.0 {
-                    normal_force.max(0.0) / radius
+                let n_eff = normal_force.max(0.0);
+                if n_eff <= 0.0 {
+                    // 提离 / 零轴压：无摩擦阻力与摆回复力
+                    new.p = d;
+                    (0.0, 0.0)
                 } else {
-                    0.0
-                };
-                if fy <= 0.0 {
-                    (k * d, k)
-                } else {
-                    // 以随动硬化实现「屈服力 fy + 屈服后刚度 k_post」
-                    let h = if k > k_post && k_post > 0.0 {
-                        k * k_post / (k - k_post)
+                    let mu = friction_coeff(spec, v);
+                    let k = spec.law_stiffness();
+                    let radius = spec.radius.unwrap_or(0.0);
+                    let k_pend = if radius > 0.0 { n_eff / radius } else { 0.0 };
+                    if k_pend >= k {
+                        new.p = d;
+                        (k_pend * d, k_pend)
                     } else {
-                        0.0
-                    };
-                    let p_old = committed.p;
-                    let q_trial = k * (d - p_old);
-                    let xi = q_trial - h * p_old;
-                    if xi.abs() <= fy {
-                        (q_trial, k)
-                    } else {
-                        let dgamma = (xi.abs() - fy) / (k + h);
-                        let s = xi.signum();
-                        new.p = p_old + dgamma * s;
-                        let q = q_trial - k * dgamma * s;
-                        let kt = if h == 0.0 { 0.0 } else { k * h / (k + h) };
-                        (q, kt)
+                        // 并联分解：摆回复力 F_pend = (N/R)·d + 理想弹塑性摩擦滑块（h = 0）
+                        // 恒定轴力下与双线性随动硬化完全等价；变轴力下避免 h(N)·p_old 跳变
+                        let k_fric = k - k_pend;
+                        let fy_fric = mu * n_eff * (k_fric / k);
+                        let p_old = committed.p;
+                        let q_trial = k_fric * (d - p_old);
+                        if fy_fric <= 0.0 {
+                            new.p = d;
+                            (k_pend * d, k_pend)
+                        } else if q_trial.abs() <= fy_fric {
+                            (k_pend * d + q_trial, k)
+                        } else {
+                            let s = q_trial.signum();
+                            let dgamma = (q_trial.abs() - fy_fric) / k_fric;
+                            new.p = p_old + dgamma * s;
+                            let q_fric = fy_fric * s;
+                            (k_pend * d + q_fric, k_pend)
+                        }
                     }
                 }
             } else {
@@ -718,6 +778,9 @@ fn eval_plane(
     fy: f64,
     h: f64,
 ) -> ([f64; 2], [f64; 4], [f64; 2]) {
+    if fy <= 0.0 && h == 0.0 {
+        return ([0.0, 0.0], [0.0; 4], d);
+    }
     let p_old = committed.p;
     let q_trial = [k * (d[0] - p_old[0]), k * (d[1] - p_old[1])];
     let xi = [q_trial[0] - h * p_old[0], q_trial[1] - h * p_old[1]];
@@ -732,12 +795,16 @@ fn eval_plane(
         q_trial[0] - k * dgamma * n[0],
         q_trial[1] - k * dgamma * n[1],
     ];
-    let coeff = if k + h > 0.0 { k * k / (k + h) } else { 0.0 };
+    // 一致算法切线：∂q/∂d = k·I − [k²/(k+h)](n⊗n) − [k²·Δγ/‖ξ‖](I − n⊗n)
+    let c_n = if k + h > 0.0 { k * k / (k + h) } else { 0.0 };
+    let c_t = k * k * dgamma / xi_norm;
+    let k_iso = k - c_t;
+    let c_aniso = c_n - c_t;
     let kt = [
-        k - coeff * n[0] * n[0],
-        -coeff * n[0] * n[1],
-        -coeff * n[1] * n[0],
-        k - coeff * n[1] * n[1],
+        k_iso - c_aniso * n[0] * n[0],
+        -c_aniso * n[0] * n[1],
+        -c_aniso * n[1] * n[0],
+        k_iso - c_aniso * n[1] * n[1],
     ];
     (q, kt, p)
 }
@@ -927,19 +994,94 @@ impl NonlinearLink {
                 self.id
             )));
         }
-        if !self.weight.is_finite() {
+        if !self.weight.is_finite() || self.weight < 0.0 {
             return Err(FemError::Invalid(format!(
-                "nonlinear link {} 的 weight 必须有限，实际 {}",
+                "nonlinear link {} 的 weight 必须为有限非负值，实际 {}",
                 self.id, self.weight
             )));
+        }
+        if let Some(ax) = self.axes {
+            for (i, row) in ax.iter().enumerate() {
+                if row.iter().any(|v| !v.is_finite()) {
+                    return Err(FemError::Invalid(format!(
+                        "nonlinear link {} 的局部轴 axes[{i}] 包含非有限值",
+                        self.id
+                    )));
+                }
+                let n = norm3(*row);
+                if (n - 1.0).abs() > 1e-5 {
+                    return Err(FemError::Invalid(format!(
+                        "nonlinear link {} 的局部轴 axes[{i}] 必须为单位向量，实际范数 {n}",
+                        self.id
+                    )));
+                }
+            }
+            let dot3 = |u: [f64; 3], v: [f64; 3]| u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+            let cross3 = |u: [f64; 3], v: [f64; 3]| {
+                [
+                    u[1] * v[2] - u[2] * v[1],
+                    u[2] * v[0] - u[0] * v[2],
+                    u[0] * v[1] - u[1] * v[0],
+                ]
+            };
+            for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+                let d = dot3(ax[a], ax[b]);
+                if d.abs() > 1e-5 {
+                    return Err(FemError::Invalid(format!(
+                        "nonlinear link {} 的局部轴 axes[{a}] 与 axes[{b}] 不正交（点积 {d}）",
+                        self.id
+                    )));
+                }
+            }
+            let det = dot3(cross3(ax[0], ax[1]), ax[2]);
+            if det <= 0.999 {
+                return Err(FemError::Invalid(format!(
+                    "nonlinear link {} 的局部轴 axes 必须构成右手正交基（行列式 {det}）",
+                    self.id
+                )));
+            }
         }
         for (dof, spec) in self.dirs.iter().enumerate() {
             spec.validate(self.id, self.law_type, dof)?;
         }
+        // 双轴隔震器 U2/U3 同时非线性时，当前各向同性径向回映要求两向参数一致（不静默丢弃 U3）
+        if self.law_type.is_plane_capable()
+            && self.dirs[1].nonlinear
+            && self.dirs[2].nonlinear
+            && !self.fixed[1]
+            && !self.fixed[2]
+        {
+            let d1 = &self.dirs[1];
+            let d2 = &self.dirs[2];
+            let eq = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0);
+            let same_opt = |a: Option<f64>, b: Option<f64>| match (a, b) {
+                (Some(x), Some(y)) => eq(x, y),
+                (None, None) => true,
+                _ => false,
+            };
+            let mismatch = if self.law_type.is_friction() {
+                !eq(d1.law_stiffness(), d2.law_stiffness())
+                    || !same_opt(d1.radius, d2.radius)
+                    || !same_opt(d1.friction_slow, d2.friction_slow)
+                    || !same_opt(d1.friction_fast, d2.friction_fast)
+                    || !same_opt(d1.rate_parameter, d2.rate_parameter)
+            } else {
+                !eq(d1.law_stiffness(), d2.law_stiffness())
+                    || !same_opt(d1.yield_strength, d2.yield_strength)
+                    || !same_opt(d1.post_yield_ratio, d2.post_yield_ratio)
+            };
+            if mismatch {
+                return Err(FemError::NotImplementedOwned(format!(
+                    "nonlinear link {}：双轴隔震器 U2/U3 非对称本构参数尚未实现（请使 U2/U3 参数一致）",
+                    self.id
+                )));
+            }
+        }
         Ok(())
     }
 
-    fn frame(&self, ctx: &ElemCtx) -> [[f64; 3]; 3] {
+    /// 返回当前 NonlinearLink 的 3×3 局部坐标基 `[u, v, w]`（行向量，右手正交）。
+    pub(crate) fn local_frame(&self, p1: [f64; 3], p2: [f64; 3]) -> [[f64; 3]; 3] {
         if let Some(ax) = self.axes {
             if self.beta == 0.0 {
                 return ax;
@@ -961,8 +1103,6 @@ impl NonlinearLink {
                 ],
             ];
         }
-        let p1 = ctx.coords[0];
-        let p2 = ctx.coords[1];
         let d = [p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]];
         if norm3(d) <= SAP_VERTICAL_TOLERANCE {
             if self.beta == 0.0 {
@@ -972,6 +1112,10 @@ impl NonlinearLink {
             return [[1.0, 0.0, 0.0], [0.0, c, s], [0.0, -s, c]];
         }
         sap_link_axes(p1, p2, self.beta)
+    }
+
+    fn frame(&self, ctx: &ElemCtx) -> [[f64; 3]; 3] {
+        self.local_frame(ctx.coords[0], ctx.coords[1])
     }
 
     fn local_deformation(&self, ctx: &ElemCtx) -> [f64; 6] {
@@ -1097,23 +1241,44 @@ impl NonlinearLink {
             }
             if i == 0 && law.is_friction() {
                 let k_v = self.dirs[0].law_stiffness();
-                let mut k_use = k_v;
-                let mut q0 = k_use * d[0];
-                if matches!(law, LinkLawType::TcFrictionIsolator) && d[0] > 0.0 {
-                    if let Some(kt) = self.dirs[0].tension_stiffness {
-                        k_use = kt;
-                        q0 = k_use * d[0];
-                    }
-                    if let Some(ty) = self.dirs[0].tension_yield_strength {
-                        if q0 > ty {
-                            q0 = ty;
-                            k_use = 0.0;
+                let clearance = self.dirs[0].uplift_clearance.max(0.0);
+                let (q0, k_use) = if d[0] <= 0.0 {
+                    // 受压侧：弹性受压刚度
+                    (k_v * d[0], k_v)
+                } else if matches!(law, LinkLawType::TcFrictionIsolator) {
+                    // TC 摩擦摆受拉侧：超过间隙后按 tensionStiffness 抗拉并受 tensionYieldStrength 截断
+                    if d[0] <= clearance {
+                        (0.0, 0.0)
+                    } else {
+                        let kt = self.dirs[0]
+                            .tension_stiffness
+                            .unwrap_or(if self.dirs[0].uplift { 0.0 } else { k_v });
+                        let raw = kt * (d[0] - clearance);
+                        if let Some(ty) = self.dirs[0].tension_yield_strength {
+                            if raw > ty {
+                                (ty, 0.0)
+                            } else {
+                                (raw, kt)
+                            }
+                        } else {
+                            (raw, kt)
                         }
                     }
-                }
+                } else if self.dirs[0].uplift {
+                    // 标准摩擦摆允许提离：受拉侧释放（不提供拉力）
+                    (0.0, 0.0)
+                } else {
+                    (k_v * d[0], k_v)
+                };
                 q[0] = q0;
                 k[0] = k_use;
-                n_force = self.weight - q0;
+                // 滑移面有效轴压力（N）：仅受压有效；若发生提离（位移超过 uplift_clearance，单位 m）则轴压归零
+                let lifted = self.dirs[0].uplift && d[0] > clearance;
+                n_force = if lifted {
+                    0.0
+                } else {
+                    (self.weight - q0).max(0.0)
+                };
                 trial.n_vertical = n_force;
                 continue;
             }
@@ -1145,39 +1310,34 @@ impl NonlinearLink {
         trial.plane_active = plane_active;
         if plane_active {
             let d2 = [d[1], d[2]];
-            let (k_e, fy, h) = if law.is_friction() {
-                let n_eff = if n_force < 0.0 {
-                    if let Some(ty) = self.dirs[0].tension_yield_strength {
-                        ty
-                    } else if self.dirs[0].uplift {
-                        0.0
+            let (qp, kt, p) = if law.is_friction() {
+                let n_eff = n_force.max(0.0);
+                if n_eff <= 0.0 {
+                    ([0.0, 0.0], [0.0; 4], d2)
+                } else {
+                    let spec = &self.dirs[1];
+                    let kv = spec.law_stiffness();
+                    let radius = spec.radius.unwrap_or(0.0);
+                    let k_pend = if radius > 0.0 { n_eff / radius } else { 0.0 };
+                    let mu = friction_coeff(spec, velocity[1].hypot(velocity[2]));
+                    if k_pend >= kv {
+                        (
+                            [k_pend * d2[0], k_pend * d2[1]],
+                            [k_pend, 0.0, 0.0, k_pend],
+                            d2,
+                        )
                     } else {
-                        n_force.max(0.0)
+                        // 并联分解：摆回复力 (N/R)·d + 理想弹塑性双轴摩擦滑块（h = 0）
+                        let k_fric = kv - k_pend;
+                        let fy_fric = mu * n_eff * (k_fric / kv);
+                        let (qf, ktf, pf) = eval_plane(&committed.plane, d2, k_fric, fy_fric, 0.0);
+                        (
+                            [k_pend * d2[0] + qf[0], k_pend * d2[1] + qf[1]],
+                            [ktf[0] + k_pend, ktf[1], ktf[2], ktf[3] + k_pend],
+                            pf,
+                        )
                     }
-                } else {
-                    n_force
-                };
-                let n_eff = if self.dirs[0].uplift && n_eff <= self.dirs[0].uplift_clearance {
-                    0.0
-                } else {
-                    n_eff
-                };
-                let spec = &self.dirs[1];
-                let kv = spec.law_stiffness();
-                let radius = spec.radius.unwrap_or(0.0);
-                let k_post = if n_eff > 0.0 && radius > 0.0 {
-                    n_eff / radius
-                } else {
-                    0.0
-                };
-                let mu = friction_coeff(spec, velocity[1].hypot(velocity[2]));
-                let fy = mu * n_eff.max(0.0);
-                let h = if kv > k_post && k_post > 0.0 {
-                    kv * k_post / (kv - k_post)
-                } else {
-                    0.0
-                };
-                (kv, fy, h)
+                }
             } else {
                 let spec = &self.dirs[1];
                 let kv = spec.law_stiffness();
@@ -1189,9 +1349,8 @@ impl NonlinearLink {
                 } else {
                     0.0
                 };
-                (kv, fy, h)
+                eval_plane(&committed.plane, d2, kv, fy, h)
             };
-            let (qp, kt, p) = eval_plane(&committed.plane, [d2[0], d2[1]], k_e, fy, h);
             q[1] = qp[0];
             q[2] = qp[1];
             k[7] = kt[0];
@@ -1233,6 +1392,15 @@ impl Element for NonlinearLink {
             .f64(self.beta)
             .f64(self.mass)
             .f64(self.weight);
+        for &f in &self.fixed {
+            h = h.bool(f);
+        }
+        h = h.bool(self.axes.is_some());
+        if let Some(ax) = self.axes {
+            for row in ax {
+                h = h.array_f64(&row);
+            }
+        }
         for spec in &self.dirs {
             h = h
                 .f64(spec.effective_stiffness)
@@ -1538,10 +1706,15 @@ impl Element for NonlinearLink {
             }
         }
         if self.rot_inertia.iter().any(|&v| v != 0.0) {
-            for c in 0..3 {
-                let half = 0.5 * self.rot_inertia[c];
-                m[3 + c] += half;
-                m[9 + c] += half;
+            let r = self.frame(ctx);
+            for g in 0..3 {
+                let mut ig = 0.0;
+                for a in 0..3 {
+                    ig += r[a][g] * r[a][g] * self.rot_inertia[a];
+                }
+                let half = 0.5 * ig;
+                m[3 + g] += half;
+                m[9 + g] += half;
             }
         }
         Ok(m)
@@ -1656,12 +1829,181 @@ mod tests {
         let coords = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
         let dof: Vec<usize> = (0..12).collect();
         let mut u = vec![0.0; 12];
+        // du = 0 初始态：切线必须等于弹性刚度 k = 1000（即便 alpha = 0 也不奇异）
+        let c0 = ctx(&coords, &u, &dof);
+        link.set_trial(&c0).unwrap();
+        let (k0, f0) = link.tangent(&c0).unwrap();
+        assert!(f0[6].abs() < 1e-12);
+        assert!(
+            (k0[6 * 12 + 6] - 1000.0).abs() < 1e-9,
+            "k0={}",
+            k0[6 * 12 + 6]
+        );
+
+        // 单步大位移 d = 0.05（dc = 5, n = 1）：向后欧拉精确解 z = 5/6
         u[6] = 0.05;
         let c = ctx(&coords, &u, &dof);
         link.set_trial(&c).unwrap();
-        let (_, f) = link.tangent(&c).unwrap();
-        // Fy=10, alpha=0.2, k=1000, d=0.05 => F=0.2*1000*0.05 + 0.8*10 = 18
-        assert!((f[6] - 18.0).abs() < 1e-9, "wen f={}", f[6]);
+        let (k1, f) = link.tangent(&c).unwrap();
+        let expected_1step = 0.2 * 1000.0 * 0.05 + 0.8 * 10.0 * (5.0 / 6.0);
+        assert!(
+            (f[6] - expected_1step).abs() < 1e-9,
+            "wen 1-step f={} expected={expected_1step}",
+            f[6]
+        );
+        // 有限差分校验一致切线
+        let eps = 1e-7;
+        u[6] = 0.05 + eps;
+        let (_, fp) = link.tangent(&ctx(&coords, &u, &dof)).unwrap();
+        u[6] = 0.05 - eps;
+        let (_, fm) = link.tangent(&ctx(&coords, &u, &dof)).unwrap();
+        let fd_kt = (fp[6] - fm[6]) / (2.0 * eps);
+        assert!(
+            (k1[6 * 12 + 6] - fd_kt).abs() < 1e-5,
+            "wen kt={} fd={fd_kt}",
+            k1[6 * 12 + 6]
+        );
+
+        // 多子步收敛至连续 ODE 解析解 z(5·dy) = 1 - e^-5 ≈ 0.99326
+        link.reset();
+        for s in 1..=200 {
+            u[6] = 0.05 * (s as f64 / 200.0);
+            let cs = ctx(&coords, &u, &dof);
+            link.set_trial(&cs).unwrap();
+            link.commit();
+        }
+        let (_, f_multi) = link.tangent(&ctx(&coords, &u, &dof)).unwrap();
+        let analytic = 0.2 * 1000.0 * 0.05 + 0.8 * 10.0 * (1.0 - (-5.0f64).exp());
+        assert!(
+            (f_multi[6] - analytic).abs() < 0.05,
+            "wen multi-step f={f_multi:?} analytic={analytic}"
+        );
+    }
+
+    #[test]
+    fn eval_plane_tangent_matches_finite_difference() {
+        let mut spec = spec_elastic(1000.0);
+        spec.yield_strength = Some(10.0);
+        spec.post_yield_ratio = Some(0.1);
+        let link = make_link(LinkLawType::RubberIsolator, spec);
+        let coords = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
+        let dof: Vec<usize> = (0..12).collect();
+        let mut u = vec![0.0; 12];
+        // 先沿 U2 屈服并 commit，再施加非径向 U2+U3 加载
+        u[7] = 0.03;
+        link.set_trial(&ctx(&coords, &u, &dof)).unwrap();
+        link.commit();
+        u[7] = 0.04;
+        u[8] = 0.05;
+        link.set_trial(&ctx(&coords, &u, &dof)).unwrap();
+        let (kt, _) = link.tangent(&ctx(&coords, &u, &dof)).unwrap();
+        let eps = 1e-7;
+        for (j, dof_j) in [7usize, 8usize].iter().enumerate() {
+            let mut up = u.clone();
+            let mut um = u.clone();
+            up[*dof_j] += eps;
+            um[*dof_j] -= eps;
+            let (_, fp) = link.tangent(&ctx(&coords, &up, &dof)).unwrap();
+            let (_, fm) = link.tangent(&ctx(&coords, &um, &dof)).unwrap();
+            for (i, dof_i) in [7usize, 8usize].iter().enumerate() {
+                let fd = (fp[*dof_i] - fm[*dof_i]) / (2.0 * eps);
+                let an = kt[dof_i * 12 + dof_j];
+                assert!(
+                    (an - fd).abs() < 1e-4,
+                    "plane tangent ({i},{j}) an={an} fd={fd}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn friction_isolator_uplift_releases_tension_and_shear() {
+        let mut plane = spec_elastic(10000.0);
+        plane.radius = Some(2.0);
+        plane.friction_slow = Some(0.2);
+        plane.friction_fast = Some(0.2);
+        let mut dirs: [DirectionSpec; 6] = std::array::from_fn(|_| DirectionSpec::default());
+        dirs[0].effective_stiffness = 1000.0;
+        dirs[0].stiffness = Some(1000.0);
+        dirs[0].uplift = true;
+        dirs[0].uplift_clearance = 0.002;
+        dirs[1] = plane.clone();
+        dirs[2] = plane;
+        let link =
+            NonlinearLink::new(1, 1, 2, LinkLawType::FrictionIsolator, dirs).with_weight(1000.0);
+        let coords = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
+        let dof: Vec<usize> = (0..12).collect();
+        let mut u = vec![0.0; 12];
+        // 提离超过 clearance=0.002m：竖向拉力为 0，水平剪切力与切线均为 0
+        u[6] = 0.005;
+        u[7] = 0.05;
+        link.set_trial(&ctx(&coords, &u, &dof)).unwrap();
+        let (k, f) = link.tangent(&ctx(&coords, &u, &dof)).unwrap();
+        assert!(f[6].abs() < 1e-12, "uplift vertical f6={}", f[6]);
+        assert!(f[7].abs() < 1e-12, "uplift shear f7={}", f[7]);
+        assert!(
+            k[7 * 12 + 7].abs() < 1e-12,
+            "uplift tangent k77={}",
+            k[7 * 12 + 7]
+        );
+    }
+
+    #[test]
+    fn multi_linear_elastic_accepts_symmetric_stiffening_and_softening() {
+        for pts in [
+            vec![
+                CurvePoint {
+                    displacement: -2.0,
+                    force: -30.0,
+                },
+                CurvePoint {
+                    displacement: -1.0,
+                    force: -10.0,
+                },
+                CurvePoint {
+                    displacement: 0.0,
+                    force: 0.0,
+                },
+                CurvePoint {
+                    displacement: 1.0,
+                    force: 10.0,
+                },
+                CurvePoint {
+                    displacement: 2.0,
+                    force: 30.0,
+                },
+            ],
+            vec![
+                CurvePoint {
+                    displacement: -2.0,
+                    force: -15.0,
+                },
+                CurvePoint {
+                    displacement: -1.0,
+                    force: -10.0,
+                },
+                CurvePoint {
+                    displacement: 0.0,
+                    force: 0.0,
+                },
+                CurvePoint {
+                    displacement: 1.0,
+                    force: 10.0,
+                },
+                CurvePoint {
+                    displacement: 2.0,
+                    force: 15.0,
+                },
+            ],
+        ] {
+            let spec = DirectionSpec {
+                nonlinear: true,
+                curve: pts,
+                ..Default::default()
+            };
+            let link = make_link(LinkLawType::MultiLinearElastic, spec);
+            link.validate().unwrap();
+        }
     }
 
     #[test]

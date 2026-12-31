@@ -683,6 +683,10 @@ pub struct TransientResultJs {
     pub(crate) energy: Float64Array,
     /// 非线性时程的 Link 局部端力/局部位移（每步扁平数组）；线性时程为空
     pub(crate) link_forces: js_sys::Array,
+    /// 非线性时程的 Link 单元 ID 列表（与 `linkForces` 顺序一致）；线性时程为空
+    pub(crate) link_element_ids: Uint32Array,
+    /// 非线性时程的 Link 类型列表（与 `linkForces` 顺序一致）；线性时程为空
+    pub(crate) link_kinds: js_sys::Array,
     /// 非线性时程的累计时间子步二分次数（线性时程为 0）
     pub(crate) cutbacks: u32,
 }
@@ -725,6 +729,16 @@ impl TransientResultJs {
     #[wasm_bindgen(getter, js_name = linkForces)]
     pub fn link_forces(&self) -> js_sys::Array {
         self.link_forces.clone()
+    }
+    /// 非线性时程的 Link 单元 ID 列表（顺序与 `linkForces` 对应）
+    #[wasm_bindgen(getter, js_name = linkElementIds)]
+    pub fn link_element_ids(&self) -> Uint32Array {
+        self.link_element_ids.clone()
+    }
+    /// 非线性时程的 Link 类型列表（顺序与 `linkForces` 对应）
+    #[wasm_bindgen(getter, js_name = linkKinds)]
+    pub fn link_kinds(&self) -> js_sys::Array {
+        self.link_kinds.clone()
     }
     /// 非线性时程累计时间子步二分次数（线性时程恒为 0）
     #[wasm_bindgen(getter)]

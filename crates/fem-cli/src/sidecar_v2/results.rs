@@ -582,14 +582,16 @@ pub fn solve(
         };
     }
     let normalized = match analysis {
-        "linear" => "linear",
+        "linear" | "linear-static" => "linear",
         "modal" => "modal",
         "buckling" => "buckling",
         "pdelta" | "p-delta" => "pdelta",
         "nonlinear" | "nonlinear-static" => "nonlinear",
         "arc-length" => "arc-length",
         "transient" | "time-history" => "transient",
-        "nonlinear-transient" | "time-history-nonlinear" => "nonlinear-transient",
+        "nonlinear-transient" | "time-history-nonlinear" | "nonlinear-time-history" => {
+            "nonlinear-transient"
+        }
         "steady-state" | "harmonic" => "steady-state",
         "staged" | "staged-nonlinear" => "staged",
         "response-spectrum" => {
@@ -1366,16 +1368,22 @@ fn solve_nonlinear_transient_entry(
     }
     let tolerance =
         resolve_tolerance("nonlinear-transient", opts.tol, opts.tolerance)?.unwrap_or(1e-8);
+    let max_iter = match opts.max_iter {
+        Some(0) => {
+            return Err(SolveError::options(
+                "nonlinear-transient.maxIter must be >= 1".to_string(),
+            ));
+        }
+        Some(n) => n,
+        None => 30,
+    };
     let to = NonlinearTransientOptions {
         dt: opts.dt,
         steps: opts.steps,
         rayleigh_mass: opts.rayleigh_mass,
         rayleigh_stiffness: opts.rayleigh_stiffness,
         alpha: opts.alpha.unwrap_or(-0.05),
-        max_iter: match opts.max_iter {
-            Some(n) if n > 0 => n,
-            _ => 30,
-        },
+        max_iter,
         tolerance,
         ground_motion: state.ground_motion.clone(),
         ..Default::default()
