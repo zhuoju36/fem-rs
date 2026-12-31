@@ -269,7 +269,8 @@ impl LinkEx {
         Ok(())
     }
 
-    fn frame(&self, ctx: &ElemCtx) -> [[f64; 3]; 3] {
+    /// 返回当前 Link 的 3×3 局部坐标基 `[u, v, w]`（行向量，右手正交）。
+    pub(crate) fn local_frame(&self, p1: [f64; 3], p2: [f64; 3]) -> [[f64; 3]; 3] {
         if let Some(ax) = self.axes {
             if self.beta == 0.0 {
                 return ax;
@@ -289,8 +290,6 @@ impl LinkEx {
             ];
             return [ax[0], v2, w2];
         }
-        let p1 = ctx.coords[0];
-        let p2 = ctx.coords[1];
         let d = [p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]];
         if norm3(d) <= SAP_VERTICAL_TOLERANCE {
             // 零长：缺省全局轴，beta 绕全局 X（SAP Link Angle）
@@ -301,6 +300,10 @@ impl LinkEx {
             return [[1.0, 0.0, 0.0], [0.0, c, s], [0.0, -s, c]];
         }
         sap_link_axes(p1, p2, self.beta)
+    }
+
+    fn frame(&self, ctx: &ElemCtx) -> [[f64; 3]; 3] {
+        self.local_frame(ctx.coords[0], ctx.coords[1])
     }
 
     /// 6×6 局部刚度（固定自由度行/列清零）。

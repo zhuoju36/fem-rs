@@ -360,3 +360,258 @@ fn link_ex_params_json_builds_and_validates() {
     let nl = np.build(8, 1, 2, LinkLawType::MultiLinearPlastic).unwrap();
     assert!((nl.mass - 2.0).abs() < 1e-12);
 }
+
+#[test]
+fn hht_alpha_default_is_unconditionally_stable_on_stiff_mode() {
+    // ω = sqrt(1e6 / 1.0) = 1000 rad/s, dt = 0.02 ⇒ ω·dt = 20 >> 1
+    // 旧公式 β=(1+α)²/4 在默认 α=-0.05 下谱半径 ≈ 2.318，40 步会爆到 >1e12。
+    let model = build_sdof_model(1.0, 1.0e6, true);
+    let mut v0 = vec![0.0; model.n_dofs()];
+    v0[0] = 1.0;
+    // 同时给约束自由度赋非零初速度，验证被清零不污染求解。
+    v0[6] = 999.0;
+    let r = solve_nonlinear_transient(
+        &model,
+        &[],
+        &NonlinearTransientOptions {
+            dt: 0.02,
+            steps: 50,
+            alpha: -0.05,
+            initial_velocity: Some(v0),
+            tolerance: 1e-10,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let max_u = r
+        .displacements
+        .iter()
+        .map(|u| u[0].abs())
+        .fold(0.0f64, f64::max);
+    assert!(
+        max_u.is_finite() && max_u < 0.05,
+        "HHT-α 默认参数在刚性模态下必须无条件稳定，max_u={max_u}"
+    );
+    // 约束自由度速度始终为 0
+    for v in &r.velocities {
+        assert_eq!(v[6], 0.0);
+    }
+}
+
+#[test]
+fn steady_state_multi_element_node_does_not_double_subtract_mass_and_trig_phase_matches_sin() {
+    // 两条并联 LinkEx + 节点弹簧共享同一自由度，验证 -ω²M 只减一次
+    let (k1, k2, ks, m1, m2, c1, force) = (400.0, 600.0, 200.0, 1.5, 0.5, 5.0, 10.0);
+    let mut model = Model::new(6);
+    model.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    model.add_node(2, [0.0, 0.0, 0.0]).unwrap();
+    model
+        .add_element(Box::new(
+            LinkEx::new(1, 1, 2, [k1, 0.0, 0.0, 0.0, 0.0, 0.0])
+                .with_damping([c1, 0.0, 0.0, 0.0, 0.0, 0.0])
+                .with_mass(2.0 * m1),
+        ))
+        .unwrap();
+    model
+        .add_element(Box::new(
+            LinkEx::new(2, 1, 2, [k2, 0.0, 0.0, 0.0, 0.0, 0.0]).with_mass(2.0 * m2),
+        ))
+        .unwrap();
+    model.add_spring(1, 0, ks).unwrap();
+    model.fix(1, &[1, 2, 3, 4, 5]).unwrap();
+    model.fix(2, &[0, 1, 2, 3, 4, 5]).unwrap();
+
+    let f = 2.0;
+    let omega = 2.0 * std::f64::consts::PI * f;
+    let k_tot = k1 + k2 + ks;
+    let m_tot = m1 + m2;
+    let patterns = vec![LoadPattern {
+        node: 1,
+        comp: 0,
+        // sin(2πft + 0) = Re[-i · e^{iωt}] ⇒ F_re = 0, F_im = -force
+        series: TimeSeries::Trig {
+            amp: force,
+            period: 1.0 / f,
+            phase: 0.0,
+        },
+    }];
+    let r = solve_steady_state(
+        &model,
+        &Loads::new(),
+        &patterns,
+        None,
+        &[f],
+        &SteadyStateOptions::default(),
+    )
+    .unwrap();
+    // U = (-i * force) / (de + i * im) = (-force * im - i * force * de) / (de² + im²)
+    let de = k_tot - omega * omega * m_tot;
+    let im = omega * c1;
+    let denom = de * de + im * im;
+    let expected_re = -force * im / denom;
+    let expected_im = -force * de / denom;
+    let p = &r.points[0];
+    assert!(
+        (p.displacement_real[0] - expected_re).abs() < 1e-11,
+        "re={} expected={expected_re}",
+        p.displacement_real[0]
+    );
+    assert!(
+        (p.displacement_imag[0] - expected_im).abs() < 1e-11,
+        "im={} expected={expected_im}",
+        p.displacement_imag[0]
+    );
+}
+
+#[test]
+fn damped_link_with_eliminated_dofs_assembles_without_panic() {
+    // 节点 1（未连单元 ⇒ 全局 DOF 0..6 被消元，ns < n_dofs）+ 节点 2/3 连带阻尼 LinkEx
+    let mut m = Model::new(6);
+    m.add_node(1, [10.0, 0.0, 0.0]).unwrap();
+    m.add_node(2, [0.0, 0.0, 0.0]).unwrap();
+    m.add_node(3, [0.0, 0.0, 0.0]).unwrap();
+    m.add_element(Box::new(
+        LinkEx::new(1, 2, 3, [1000.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+            .with_damping([5.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+            .with_mass(4.0),
+    ))
+    .unwrap();
+    m.fix(2, &[1, 2, 3, 4, 5]).unwrap();
+    m.fix(3, &[0, 1, 2, 3, 4, 5]).unwrap();
+    let mut v0 = vec![0.0; m.n_dofs()];
+    v0[6] = 1.0; // node 2, comp 0
+    let r = solve_transient(
+        &m,
+        &[],
+        &TransientOptions {
+            dt: 0.002,
+            steps: 200,
+            initial_velocity: Some(v0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(r.displacements.last().unwrap()[6].abs() < 0.8);
+}
+
+#[test]
+fn link_ex_fixed_dof_constrains_local_axis_for_vertical_and_inclined_links() {
+    // 1) 竖向 Link（局部 U1 = 全局 +Z），fixed U1 应锁死全局 Z，而全局 X 仍由局部 U2 弹簧控制
+    let mut mv = Model::new(6);
+    mv.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    mv.add_node(2, [0.0, 0.0, 1.0]).unwrap();
+    let link_v = LinkEx::new(1, 1, 2, [0.0, 2000.0, 3000.0, 0.0, 0.0, 0.0])
+        .with_fixed([true, false, false, false, false, false]);
+    mv.add_link_ex(link_v).unwrap();
+    mv.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+    mv.fix(2, &[3, 4, 5]).unwrap();
+    let mut loads = Loads::new();
+    loads.insert((2, 0), 100.0); // 全局 X = 局部 U2（或 U3）
+    loads.insert((2, 2), 500.0); // 全局 Z = 局部 U1（被 MPC 锁死）
+    let rv = solve_linear(&mv, &loads).unwrap();
+    // 节点 2 全局 Z 位移必须为 0
+    assert!(
+        rv.displacements[8].abs() < 1e-12,
+        "uz={}",
+        rv.displacements[8]
+    );
+    // 节点 2 全局 X 位移必须为 100 / 2000 = 0.05（SAP 竖向构件局部 2 = 全局 -X，局部 3 = 全局 +Y）
+    assert!(
+        (rv.displacements[6] - 100.0 / 2000.0).abs() < 1e-12,
+        "ux={}",
+        rv.displacements[6]
+    );
+
+    // 2) 45° 倾斜 Link（XY 平面），fixed U1 约束沿 (1/√2, 1/√2, 0) 的相对位移为 0
+    let mut mi = Model::new(6);
+    mi.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    mi.add_node(2, [1.0, 1.0, 0.0]).unwrap();
+    let link_i = LinkEx::new(1, 1, 2, [0.0, 1000.0, 1000.0, 0.0, 0.0, 0.0])
+        .with_fixed([true, false, false, false, false, false]);
+    mi.add_link_ex(link_i).unwrap();
+    mi.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+    mi.fix(2, &[2, 3, 4, 5]).unwrap();
+    let mut li = Loads::new();
+    // 纯局部 U2 方向荷载 (-1/√2, +1/√2, 0) * 100 + 轴向荷载 (1/√2, 1/√2, 0) * 500
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    li.insert((2, 0), 500.0 * s - 100.0 * s);
+    li.insert((2, 1), 500.0 * s + 100.0 * s);
+    let ri = solve_linear(&mi, &li).unwrap();
+    let ux = ri.displacements[6];
+    let uy = ri.displacements[7];
+    // 沿局部 U1 投影为 0
+    assert!(
+        (ux * s + uy * s).abs() < 1e-12,
+        "u_local1={}",
+        ux * s + uy * s
+    );
+    // 沿局部 U2 投影为 100 / 1000 = 0.1
+    assert!(
+        ((-ux * s + uy * s) - 0.1).abs() < 1e-12,
+        "u_local2={}",
+        -ux * s + uy * s
+    );
+}
+
+#[test]
+#[allow(clippy::field_reassign_with_default)]
+fn solve_linear_after_nonlinear_transient_uses_effective_stiffness_without_stale_state() {
+    let mut m = Model::new(6);
+    m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    m.add_node(2, [0.0, 0.0, 0.0]).unwrap();
+    let mut spec = DirectionSpec::default();
+    spec.effective_stiffness = 1000.0;
+    spec.nonlinear = true;
+    spec.stiffness = Some(1000.0);
+    spec.yield_strength = Some(10.0);
+    spec.post_yield_ratio = Some(0.05);
+    let mut dirs: [DirectionSpec; 6] = std::array::from_fn(|_| DirectionSpec::default());
+    dirs[0] = spec;
+    m.add_element(Box::new(
+        NonlinearLink::new(1, 1, 2, LinkLawType::MultiLinearPlastic, dirs).with_mass(2.0),
+    ))
+    .unwrap();
+    m.fix(1, &[1, 2, 3, 4, 5]).unwrap();
+    m.fix(2, &[0, 1, 2, 3, 4, 5]).unwrap();
+
+    // 先跑非线性时程进入塑性屈服（留下已提交塑性内变量与 trial_active=true）
+    let pat = vec![LoadPattern {
+        node: 1,
+        comp: 0,
+        series: TimeSeries::Constant(50.0),
+    }];
+    let r1 = solve_nonlinear_transient(
+        &m,
+        &pat,
+        &NonlinearTransientOptions {
+            dt: 0.01,
+            steps: 20,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // 再跑一次非线性时程，应重置状态得到完全一致的结果
+    let r2 = solve_nonlinear_transient(
+        &m,
+        &pat,
+        &NonlinearTransientOptions {
+            dt: 0.01,
+            steps: 20,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(r1.displacements, r2.displacements);
+
+    // 紧接着直接跑线性静力（不手动 reset_state）：端力与反力必须与有效刚度平衡
+    let mut loads = Loads::new();
+    loads.insert((1, 0), 50.0);
+    let rl = solve_linear(&m, &loads).unwrap();
+    assert!((rl.displacements[0] - 0.05).abs() < 1e-12);
+    // 支座反力（node 2, comp 0）应精确平衡外荷载 -50.0，而非被塑性上限 10 截断
+    assert!(
+        (rl.reactions[6] + 50.0).abs() < 1e-10,
+        "reaction={} expected=-50.0",
+        rl.reactions[6]
+    );
+}

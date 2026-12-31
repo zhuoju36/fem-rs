@@ -243,6 +243,78 @@ pub fn recover_element_end_displacements(
 /// `f_applied` 是**本次荷载工况**的真实外荷载（集中 + 自重），显式传入而不是
 /// 从 `assembly` 读取：复用分解的多右端项求解（[`FactoredSystem`]）每个工况的
 /// 外荷载不同，但共享同一套 `assembly`（刚度 / 约束 / 弹簧）。
+/// 线性静力专用的单元内力恢复：对 [`Element::is_nonlinear_link`] 始终使用
+/// [`Element::elastic_stiffness`]（有效刚度），防止先做过非线性求解后 `trial_active`
+/// 残留导致后续 `solve_linear` 用带历史塑性状态的非线性本构算反力与端力。
+/// 其它单元仍调用 `tangent`，与既有逐位结果完全一致。
+fn recover_linear_element_forces(
+    model: &Model,
+    u: &[f64],
+) -> Result<(Vec<f64>, Vec<ElementForces>)> {
+    if !model.elements.iter().any(|el| el.is_nonlinear_link()) {
+        return recover_element_forces(model, u);
+    }
+    let n = model.n_dofs();
+    if u.len() != n {
+        return Err(FemError::Dimension(format!(
+            "位移向量长度 {} 与模型自由度数 {n} 不符",
+            u.len()
+        )));
+    }
+    let mut f_internal = vec![0.0f64; n];
+    let mut element_forces = Vec::with_capacity(model.elements.len());
+    for element in &model.elements {
+        let coords = model.element_coords(element.as_ref())?;
+        let dof_index = model.element_dof_indices(element.as_ref())?;
+        let ctx = ElemCtx {
+            coords: &coords,
+            u,
+            dof_index: &dof_index,
+        };
+        let f_global = if element.is_nonlinear_link() {
+            let k = element.elastic_stiffness(&ctx)?;
+            let nl = dof_index.len();
+            if k.len() != nl * nl {
+                return Err(FemError::Dimension(format!(
+                    "element {} returned {} elastic stiffness entries, expected {}",
+                    element.id(),
+                    k.len(),
+                    nl * nl
+                )));
+            }
+            let u_loc = ctx.local_u();
+            let mut f = vec![0.0; nl];
+            for i in 0..nl {
+                let mut s = 0.0;
+                for j in 0..nl {
+                    s += k[i * nl + j] * u_loc[j];
+                }
+                f[i] = s;
+            }
+            f
+        } else {
+            element.tangent(&ctx)?.1
+        };
+        for (a, &d) in dof_index.iter().enumerate() {
+            f_internal[d] += f_global[a];
+        }
+        let local = element.local_end_forces(&ctx, &f_global)?;
+        if local.len() != dof_index.len() {
+            return Err(FemError::Dimension(format!(
+                "element {} returned {} local end forces, expected {}",
+                element.id(),
+                local.len(),
+                dof_index.len()
+            )));
+        }
+        element_forces.push(ElementForces {
+            element_id: element.id(),
+            local,
+        });
+    }
+    Ok((f_internal, element_forces))
+}
+
 #[allow(clippy::type_complexity)]
 fn recover_results(
     model: &Model,
@@ -256,7 +328,7 @@ fn recover_results(
     Vec<f64>,
     Vec<ElementEndDisplacements>,
 )> {
-    let (f_internal, element_forces) = recover_element_forces(model, solution)?;
+    let (f_internal, element_forces) = recover_linear_element_forces(model, solution)?;
     let element_end_displacements = recover_element_end_displacements(model, solution)?;
     let n = assembly.n;
     let ndf = model.ndf;
@@ -2049,7 +2121,7 @@ fn assemble_with_reference(
             u: reference_u.unwrap_or(&u_zero),
             dof_index: &dof_index,
         };
-        let (k_global, _) = element.tangent(&ctx)?;
+        let k_global = element.elastic_stiffness(&ctx)?;
         let nl = dof_index.len();
         if k_global.len() != nl * nl {
             return Err(FemError::Dimension(format!(
@@ -4422,6 +4494,10 @@ pub fn assemble_for_modal_with_reference(
     // 单元阻尼矩阵（仅当模型存在带阻尼单元时装配；无阻尼模型不进入额外循环，
     // 模态/时程数值与旧实现逐位一致）。
     let damping = if model.elements.iter().any(|e| e.has_damping()) {
+        let mut free_of_global = vec![usize::MAX; model.n_dofs()];
+        for (fi, &gi) in free_global.iter().enumerate() {
+            free_of_global[gi] = fi;
+        }
         let zero_u = vec![0.0f64; model.n_dofs()];
         let mut cff = CooAssembler::new(nf);
         for element in &model.elements {
@@ -4446,12 +4522,12 @@ pub fn assemble_for_modal_with_reference(
                 )));
             }
             for a in 0..nl {
-                let ra = sys_of_free[dof_index[a]];
+                let ra = free_of_global[dof_index[a]];
                 if ra == usize::MAX {
                     continue;
                 }
                 for b in 0..nl {
-                    let rb = sys_of_free[dof_index[b]];
+                    let rb = free_of_global[dof_index[b]];
                     if rb == usize::MAX {
                         continue;
                     }

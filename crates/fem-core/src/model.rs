@@ -467,85 +467,164 @@ impl Model {
         Ok(())
     }
 
-    /// 添加**扩展线性 Link**（[`crate::element::link_extended::LinkEx`]）。
-    ///
-    /// 除 [`Model::add_element`] 的校验外，`fixed[d] = true` 的方向通过
-    /// **模型 MPC** 约束 `u[node2,d] = u[node1,d]`（不是大刚度），并同时把该
-    /// 方向的相对刚度清零。MPC 只在线性静力 / 施工阶段等支持 MPC 的路径可用；
-    /// 模态 / 瞬态 / 非线性路径会因模型含 MPC 而显式 `NOT_IMPLEMENTED`。
-    /// 若添加 MPC 失败（例如从自由度已被约束），本方法回滚刚加入的单元。
-    pub fn add_link_ex(&mut self, link: crate::element::link_extended::LinkEx) -> Result<()> {
-        link.validate()?;
-        let id = link.id;
-        let fixed: Vec<usize> = link.fixed_dofs();
-        let nodes = link.nodes;
-        self.add_element(Box::new(link))?;
+    /// 为 Link 的**局部**固定自由度添加等价的全局 MPC 约束：
+    /// `e_d · (u2 - u1) = 0`（对平动 `U1..U3` 和转动 `R1..R3` 分别做 Gauss-Jordan RREF
+    /// 选主元，使任意倾角 / 竖向 / `beta != 0` / 自定义 `axes` 的 Link 都在局部轴上精确锁死，
+    /// 且轴对齐时退化为单一项 `u2[p] = u1[p]`）。失败时回滚刚加入的单元与已加 MPC。
+    fn add_link_local_fixed_mpcs(
+        &mut self,
+        nodes: [u32; 2],
+        fixed: &[usize],
+        frame: [[f64; 3]; 3],
+    ) -> Result<()> {
+        if fixed.is_empty() {
+            return Ok(());
+        }
         let mut added_slaves = Vec::new();
-        for c in fixed {
-            let slave_dof = self.dof_index(self.node_pos(nodes[1])?, c);
-            let r = self.add_mpc(
-                DofRef {
-                    node: nodes[1],
-                    comp: c,
-                },
-                &[(
+        for (offset, group_rows) in [
+            (
+                0usize,
+                fixed
+                    .iter()
+                    .copied()
+                    .filter(|&d| d < 3)
+                    .map(|d| frame[d])
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                3usize,
+                fixed
+                    .iter()
+                    .copied()
+                    .filter(|&d| (3..6).contains(&d))
+                    .map(|d| frame[d - 3])
+                    .collect::<Vec<_>>(),
+            ),
+        ] {
+            if group_rows.is_empty() {
+                continue;
+            }
+            let m = group_rows.len();
+            let mut mat = group_rows;
+            let mut pivot_cols = Vec::with_capacity(m);
+            let mut used_cols = [false; 3];
+            for row in 0..m {
+                // 全主元选取（对当前及后续行与未使用列找最大幅值）
+                let mut best_r = row;
+                let mut best_c = 0usize;
+                let mut best_val = -1.0f64;
+                for (r_idx, r_vec) in mat.iter().enumerate().skip(row) {
+                    for (c_idx, &v) in r_vec.iter().enumerate() {
+                        if !used_cols[c_idx] && v.abs() > best_val {
+                            best_val = v.abs();
+                            best_r = r_idx;
+                            best_c = c_idx;
+                        }
+                    }
+                }
+                mat.swap(row, best_r);
+                let piv = mat[row][best_c];
+                for val in &mut mat[row] {
+                    *val /= piv;
+                }
+                for r_idx in 0..m {
+                    if r_idx == row {
+                        continue;
+                    }
+                    let factor = mat[r_idx][best_c];
+                    if factor != 0.0 {
+                        let pivot_row = mat[row];
+                        for c_idx in 0..3 {
+                            mat[r_idx][c_idx] -= factor * pivot_row[c_idx];
+                        }
+                    }
+                }
+                used_cols[best_c] = true;
+                pivot_cols.push(best_c);
+            }
+            for (row, &p) in pivot_cols.iter().enumerate() {
+                let mut terms = vec![(
                     DofRef {
                         node: nodes[0],
-                        comp: c,
+                        comp: offset + p,
                     },
                     1.0,
-                )],
-                0.0,
-            );
-            if let Err(e) = r {
-                // 回滚刚加入的单元与已经添加的 MPC，保持全有或全无
-                self.elements.retain(|el| el.id() != id);
-                self.mpcs.retain(|m| !added_slaves.contains(&m.slave));
-                return Err(e);
+                )];
+                for (q, &cq) in mat[row].iter().enumerate() {
+                    if q == p {
+                        continue;
+                    }
+                    if cq.abs() > 1e-14 {
+                        terms.push((
+                            DofRef {
+                                node: nodes[0],
+                                comp: offset + q,
+                            },
+                            cq,
+                        ));
+                        terms.push((
+                            DofRef {
+                                node: nodes[1],
+                                comp: offset + q,
+                            },
+                            -cq,
+                        ));
+                    }
+                }
+                let slave_dof = self.dof_index(self.node_pos(nodes[1])?, offset + p);
+                let r = self.add_mpc(
+                    DofRef {
+                        node: nodes[1],
+                        comp: offset + p,
+                    },
+                    &terms,
+                    0.0,
+                );
+                if let Err(e) = r {
+                    self.elements.pop();
+                    self.mpcs.retain(|m| !added_slaves.contains(&m.slave));
+                    return Err(e);
+                }
+                added_slaves.push(slave_dof);
             }
-            added_slaves.push(slave_dof);
         }
         Ok(())
     }
 
+    /// 添加**扩展线性 Link**（[`crate::element::link_extended::LinkEx`]）。
+    ///
+    /// 除 [`Model::add_element`] 的校验外，`fixed[d] = true` 的**局部**方向通过
+    /// **模型 MPC** 约束 `e_d · (u[node2] − u[node1]) = 0`（不是大刚度），并同时把该
+    /// 局部方向的相对刚度清零。MPC 只在线性静力 / 施工阶段等支持 MPC 的路径可用；
+    /// 模态 / 瞬态 / 非线性路径会因模型含 MPC 而显式 `NOT_IMPLEMENTED`。
+    /// 若添加 MPC 失败（例如从自由度已被约束），本方法回滚刚加入的单元。
+    pub fn add_link_ex(&mut self, link: crate::element::link_extended::LinkEx) -> Result<()> {
+        link.validate()?;
+        let fixed: Vec<usize> = link.fixed_dofs();
+        let nodes = link.nodes;
+        let p1 = self.node(self.node_pos(nodes[0])?).xyz;
+        let p2 = self.node(self.node_pos(nodes[1])?).xyz;
+        let frame = link.local_frame(p1, p2);
+        self.add_element(Box::new(link))?;
+        self.add_link_local_fixed_mpcs(nodes, &fixed, frame)
+    }
+
     /// 添加**非线性 Link**（[`crate::element::link_nonlinear::NonlinearLink`]）。
     ///
-    /// 与 [`Model::add_link_ex`] 相同：`fixed` 方向用模型 MPC（`u[node2,d] =
-    /// u[node1,d]`）实现，失败时回滚。非线性时程等不支持 MPC 的路径会显式拒绝。
+    /// 与 [`Model::add_link_ex`] 相同：`fixed` 局部方向用模型 MPC 实现，失败时回滚。
+    /// 非线性时程等不支持 MPC 的路径会显式拒绝。
     pub fn add_nonlinear_link(
         &mut self,
         link: crate::element::link_nonlinear::NonlinearLink,
     ) -> Result<()> {
         link.validate()?;
-        let id = link.id;
         let fixed: Vec<usize> = link.fixed_dofs();
         let nodes = link.nodes;
+        let p1 = self.node(self.node_pos(nodes[0])?).xyz;
+        let p2 = self.node(self.node_pos(nodes[1])?).xyz;
+        let frame = link.local_frame(p1, p2);
         self.add_element(Box::new(link))?;
-        let mut added_slaves = Vec::new();
-        for c in fixed {
-            let slave_dof = self.dof_index(self.node_pos(nodes[1])?, c);
-            let r = self.add_mpc(
-                DofRef {
-                    node: nodes[1],
-                    comp: c,
-                },
-                &[(
-                    DofRef {
-                        node: nodes[0],
-                        comp: c,
-                    },
-                    1.0,
-                )],
-                0.0,
-            );
-            if let Err(e) = r {
-                self.elements.retain(|el| el.id() != id);
-                self.mpcs.retain(|m| !added_slaves.contains(&m.slave));
-                return Err(e);
-            }
-            added_slaves.push(slave_dof);
-        }
-        Ok(())
+        self.add_link_local_fixed_mpcs(nodes, &fixed, frame)
     }
 
     /// 添加 **J2 弹塑性六面体** `hex8_j2`（P5.2b，小应变材料非线性）。
