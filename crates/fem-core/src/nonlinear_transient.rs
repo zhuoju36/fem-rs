@@ -683,7 +683,13 @@ fn link_forces_step(model: &Model, u: &[f64]) -> Result<Vec<f64>> {
             u,
             dof_index: &dof_index,
         };
-        let (_, f_global) = el.tangent(&ctx)?;
+        let (_, mut f_global) = el.tangent(&ctx)?;
+        let f_damp = el.damping_force(&ctx)?;
+        if f_damp.len() == f_global.len() {
+            for (fg, &fd) in f_global.iter_mut().zip(f_damp.iter()) {
+                *fg += fd;
+            }
+        }
         let local = el.local_end_forces(&ctx, &f_global)?;
         out.extend_from_slice(&local);
         let def = el

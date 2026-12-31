@@ -198,6 +198,7 @@ impl LinkExParams {
         }
         if let Some(ax) = self.axes {
             let rows = ax.rows();
+            validate_axes_rows_3(&rows)?;
             link = link.with_axes(rows[0], rows[1])?;
         }
         if let Some(fd) = self.frequency_dependent {
@@ -406,11 +407,53 @@ impl NonlinearLinkParams {
         }
         if let Some(ax) = self.axes {
             let rows = ax.rows();
+            validate_axes_rows_3(&rows)?;
             link = link.with_axes(rows[0], rows[1])?;
         }
         link.validate()?;
         Ok(link)
     }
+}
+
+/// 校验 JSON 传入的 3×3 局部轴矩阵（不静默丢弃第 3 行）：
+/// 所有分量必须有限、3 行均为非零向量且构成右手系（第 3 行与前两行叉积同向）。
+fn validate_axes_rows_3(rows: &[[f64; 3]; 3]) -> Result<()> {
+    for (i, row) in rows.iter().enumerate() {
+        if row.iter().any(|v| !v.is_finite()) {
+            return Err(FemError::Invalid(format!(
+                "link 局部轴 axes[{i}] 包含非有限值"
+            )));
+        }
+    }
+    let norm = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let nu = norm(rows[0]);
+    let nv = norm(rows[1]);
+    let nw = norm(rows[2]);
+    if nu <= 1e-300 || nv <= 1e-300 || nw <= 1e-300 {
+        return Err(FemError::Invalid("link 局部轴 axes 包含零向量".into()));
+    }
+    let u = [rows[0][0] / nu, rows[0][1] / nu, rows[0][2] / nu];
+    let v = [rows[1][0] / nv, rows[1][1] / nv, rows[1][2] / nv];
+    let w = [rows[2][0] / nw, rows[2][1] / nw, rows[2][2] / nw];
+    let cross = [
+        u[1] * v[2] - u[2] * v[1],
+        u[2] * v[0] - u[0] * v[2],
+        u[0] * v[1] - u[1] * v[0],
+    ];
+    let nc = norm(cross);
+    if nc <= 1e-12 {
+        return Err(FemError::Invalid(
+            "link 局部轴 axes[0] 与 axes[1] 共线".into(),
+        ));
+    }
+    let w_expected = [cross[0] / nc, cross[1] / nc, cross[2] / nc];
+    let align = w_expected[0] * w[0] + w_expected[1] * w[1] + w_expected[2] * w[2];
+    if align < 0.999 {
+        return Err(FemError::Invalid(format!(
+            "link 局部轴 axes[2] 与 axes[0]×axes[1] 不一致或为左手系（对齐度 {align}）"
+        )));
+    }
+    Ok(())
 }
 
 /// 供 sidecar/wasm 统一检查 direction 对象中的未知字段等（保留公开类型）。

@@ -98,6 +98,12 @@ impl Link {
                 )));
             }
         }
+        if !self.beta.is_finite() {
+            return Err(FemError::Invalid(format!(
+                "link {} 的 beta 必须有限，实际 {}",
+                self.id, self.beta
+            )));
+        }
         Ok(())
     }
     fn is_identity_frame(&self, ctx: &ElemCtx) -> bool {
