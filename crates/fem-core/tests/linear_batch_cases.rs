@@ -1333,3 +1333,27 @@ fn empty_matrix_batch_is_a_noop() {
     assert_eq!(system.n_factorizations(), 1);
     assert_eq!(system.n_solves(), 0);
 }
+
+#[test]
+fn recover_case_rejects_mismatched_pass2_rhs() {
+    let model = frame_model();
+    let system = assemble_and_factor_for_cases(&model, FactorSolver::Direct).unwrap();
+    let mut batch = system.linear_batch().unwrap();
+    let loads_a = loads_with(&[(2, 1, -1000.0)]);
+    let loads_b = loads_with(&[(2, 1, -2000.0)]);
+    let case_a = LinearCase {
+        loads: &loads_a,
+        gravity: 0.0,
+        gravity_elements: None,
+    };
+    let case_b = LinearCase {
+        loads: &loads_b,
+        gravity: 0.0,
+        gravity_elements: None,
+    };
+    batch.push_case(&model, &case_a).unwrap();
+    batch.solve().unwrap();
+    let err = batch.recover_case(0, &model, &case_b).unwrap_err();
+    assert_eq!(err.code(), "INVALID_MODEL");
+    assert!(err.to_string().contains("荷载右端项"));
+}

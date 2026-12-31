@@ -3666,10 +3666,12 @@ impl FactoredSystem {
         Ok(LinearCaseBatch {
             system: self,
             rhs: Vec::new(),
+            rhs_hashes: Vec::new(),
             nrhs: 0,
             started: Instant::now(),
             solve_ms: 0.0,
             solved: false,
+            poisoned: false,
         })
     }
 
@@ -3987,24 +3989,41 @@ pub struct LinearCaseBatch<'a> {
     system: &'a FactoredSystem,
     /// 列主序 RHS 矩阵；已加入的工况数为 `nrhs`。
     rhs: Vec<f64>,
+    /// 每个工况在第一遍 `push_case` 时的 RHS 校验指纹，用于 `recover_case` 核对一致。
+    rhs_hashes: Vec<u64>,
     nrhs: usize,
     started: Instant,
     solve_ms: f64,
     solved: bool,
+    poisoned: bool,
 }
 
 impl<'a> LinearCaseBatch<'a> {
+    fn rhs_fingerprint(rhs: &[f64]) -> u64 {
+        let mut h = crate::element::signature::SigHasher::new().usize(rhs.len());
+        for &v in rhs {
+            h = h.f64(v);
+        }
+        h.finish()
+    }
+
     /// 把当前 `model` 的单元荷载状态和 `case` 的节点荷载 / 自重加入为下一列。
     ///
     /// `model` 必须已经处于该工况的荷载状态；`case.loads` / `gravity` /
     /// `gravity_elements` 与 [`FactoredSystem::solve_case`] 同义。
     pub fn push_case(&mut self, model: &Model, case: &LinearCase<'_>) -> Result<()> {
+        if self.poisoned {
+            return Err(FemError::Invalid(
+                "线性批量回代已失败失效，请重新创建 linear_batch".into(),
+            ));
+        }
         if self.solved {
             return Err(FemError::Invalid(
                 "线性批量已经完成回代，不能再加入工况；请重新创建 linear_batch".into(),
             ));
         }
         let prepared = self.system.prepare_case(model, case)?;
+        self.rhs_hashes.push(Self::rhs_fingerprint(&prepared.rhs));
         self.rhs.extend_from_slice(&prepared.rhs);
         self.nrhs += 1;
         Ok(())
@@ -4012,6 +4031,11 @@ impl<'a> LinearCaseBatch<'a> {
 
     /// 一次性回代所有已加入工况；只调用一次。
     pub fn solve(&mut self) -> Result<()> {
+        if self.poisoned {
+            return Err(FemError::Invalid(
+                "线性批量回代已失败失效，不能重复求解".into(),
+            ));
+        }
         if self.solved {
             return Err(FemError::Invalid(
                 "线性批量已经完成回代，不能重复求解".into(),
@@ -4022,7 +4046,10 @@ impl<'a> LinearCaseBatch<'a> {
             return Ok(());
         }
         let t_solve = Instant::now();
-        self.system.factors.solve(&mut self.rhs, self.nrhs)?;
+        if let Err(e) = self.system.factors.solve(&mut self.rhs, self.nrhs) {
+            self.poisoned = true;
+            return Err(e.into());
+        }
         self.solve_ms = t_solve.elapsed().as_secs_f64() * 1e3;
         self.system.solves.set(self.system.solves.get() + self.nrhs);
         self.solved = true;
@@ -4033,14 +4060,14 @@ impl<'a> LinearCaseBatch<'a> {
     ///
     /// 调用前必须把 `model` 重新置为该工况的完整单元荷载状态；这里会重跑
     /// `prepare_case`，既刷新单元内部缓存（如 Frame2D 的自重端力），也再次校验
-    /// 结构没有被改变。`case` 必须与加入批次时相同。
+    /// 结构与 RHS 没有被改变。`case` 必须与加入批次时相同。
     pub fn recover_case(
         &self,
         index: usize,
         model: &Model,
         case: &LinearCase<'_>,
     ) -> Result<LinearResult> {
-        if !self.solved {
+        if !self.solved || self.poisoned {
             return Err(FemError::Invalid(
                 "线性批量尚未完成回代，不能恢复结果".into(),
             ));
@@ -4052,6 +4079,11 @@ impl<'a> LinearCaseBatch<'a> {
             )));
         }
         let refreshed = self.system.prepare_case(model, case)?;
+        if Self::rhs_fingerprint(&refreshed.rhs) != self.rhs_hashes[index] {
+            return Err(FemError::Invalid(format!(
+                "线性批量恢复第 {index} 个工况时荷载右端项与加入批次时不一致（请确保两次荷载准备幂等且工况匹配）"
+            )));
+        }
         let start = index * self.system.ns;
         let sol = &self.rhs[start..start + self.system.ns];
         let solution = expand_system_solution(&self.system.assembly, sol);
@@ -4353,7 +4385,7 @@ fn solve_with_block_amg(
     let mut x = vec![0.0f64; ns];
     let (iters, resid) = amg.solve_pcg(&rhs, &mut x, 1, opts.tolerance, opts.max_iterations)?;
     let solve_ms = t3.elapsed().as_secs_f64() * 1e3;
-    if resid > opts.tolerance {
+    if !resid.is_finite() || resid > opts.tolerance {
         return Err(FemError::Invalid(format!(
             "块 AMG 未收敛：{iters} 次迭代后相对残差 {resid:.3e} > {:.1e}",
             opts.tolerance
@@ -4732,7 +4764,7 @@ fn solve_with_assembly(
             solve_ms = numeric_ms;
             iterations = iters;
             relative_residual = resid;
-            if resid > opts.tolerance {
+            if !resid.is_finite() || resid > opts.tolerance {
                 return Err(FemError::Invalid(format!(
                     "迭代法未收敛：{iters} 次迭代后相对残差 {resid:.3e} > {:.1e}",
                     opts.tolerance

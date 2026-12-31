@@ -4180,3 +4180,129 @@ fn solve_batch_rejects_structural_op_and_duplicate_case_id() {
         assert_eq!(resp["code"], expect_code, "{resp}");
     }
 }
+
+#[test]
+fn add_link_ex_pdelta_maps_not_implemented_to_unsupported_feature_and_aliases_work() {
+    // 1) addLinkEx 非零 pDelta 必须映射为 unsupported_feature（而非 invalid_model）
+    let mut session = Session::new();
+    let (ready, _) = session.handle_line(&hello().to_string());
+    assert_eq!(ready["type"], "ready");
+    let (beg, _) = session
+        .handle_line(&json!({"type":"model.begin","id":"b","ndf":6,"program":"model"}).to_string());
+    let mid = beg["modelId"].as_str().unwrap().to_string();
+    let (ext, _) = session.handle_line(
+        &json!({
+            "type": "model.extend",
+            "id": "e",
+            "modelId": mid,
+            "index": 0,
+            "ops": [
+                {"op": "addNode", "args": {"id": 1, "x": 0.0, "y": 0.0, "z": 0.0}},
+                {"op": "addNode", "args": {"id": 2, "x": 1.0, "y": 0.0, "z": 0.0}},
+                {"op": "addLinkEx", "args": {
+                    "id": 1, "n1": 1, "n2": 2,
+                    "params": {"k": [1000.0, 0.0, 0.0, 0.0, 0.0, 0.0], "pDelta": [0.5, 0.0, 0.0, 0.0]}
+                }}
+            ]
+        })
+        .to_string(),
+    );
+    assert_eq!(ext["type"], "error", "{ext}");
+    assert_eq!(ext["code"], "unsupported_feature", "{ext}");
+
+    // 2) "linear-static" 与 "nonlinear-time-history" 别名必须被单工况 solve 接受，且 maxIter=0 被拒绝
+    let (mut s2, m2, _) = build_model(
+        6,
+        None,
+        "model",
+        vec![
+            json!({"op":"addNode","args":{"id":1,"x":0.0,"y":0.0,"z":0.0}}),
+            json!({"op":"addNode","args":{"id":2,"x":0.0,"y":0.0,"z":0.0}}),
+            json!({"op":"addLinkEx","args":{"id":1,"n1":1,"n2":2,"params":{"k":[1000.0,0.0,0.0,0.0,0.0,0.0],"mass":4.0}}}),
+            json!({"op":"fixNode","args":{"node":1,"comps":[1,2,3,4,5]}}),
+            json!({"op":"fixNode","args":{"node":2,"comps":[0,1,2,3,4,5]}}),
+            json!({"op":"addLoad","args":{"node":1,"comp":0,"value":10.0}}),
+        ],
+    );
+    let lin = solve(&mut s2, &m2, "linear-static", None);
+    assert_eq!(lin["type"], "result.open", "{lin}");
+    let nlth = solve(
+        &mut s2,
+        &m2,
+        "nonlinear-time-history",
+        Some(json!({"dt": 0.01, "steps": 2, "rayleighMass": 0.0, "rayleighStiffness": 0.0})),
+    );
+    assert_eq!(nlth["type"], "result.open", "{nlth}");
+    let bad_iter = solve(
+        &mut s2,
+        &m2,
+        "nonlinear-time-history",
+        Some(
+            json!({"dt": 0.01, "steps": 2, "rayleighMass": 0.0, "rayleighStiffness": 0.0, "maxIter": 0}),
+        ),
+    );
+    assert_eq!(bad_iter["type"], "error", "{bad_iter}");
+    assert_eq!(bad_iter["code"], "invalid_options", "{bad_iter}");
+}
+
+#[test]
+fn solve_batch_advances_load_epoch_even_on_mid_batch_failure() {
+    // 含一个已算完的线性结果 res-1；随后 solve.batch 在 case 0 改荷载、case 1 失败。
+    // 之后对 res-1 做需要匹配 load_epoch 的 query 必须被 stale_query 拦截（不静默用脏模型状态）。
+    let ops = vec![
+        json!({"op":"addNode","args":{"id":1,"x":0.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":2,"x":1.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":3,"x":1.0,"y":1.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":4,"x":0.0,"y":1.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":5,"x":0.0,"y":0.0,"z":1.0}}),
+        json!({"op":"addNode","args":{"id":6,"x":1.0,"y":0.0,"z":1.0}}),
+        json!({"op":"addNode","args":{"id":7,"x":1.0,"y":1.0,"z":1.0}}),
+        json!({"op":"addNode","args":{"id":8,"x":0.0,"y":1.0,"z":1.0}}),
+        json!({"op":"addHex8","args":{"id":1,"nodes":[1,2,3,4,5,6,7,8],"e":30e9,"nu":0.2,"density":0.0}}),
+        json!({"op":"fixNode","args":{"node":1,"comps":[0,1,2]}}),
+        json!({"op":"fixNode","args":{"node":2,"comps":[0,1,2]}}),
+        json!({"op":"fixNode","args":{"node":3,"comps":[0,1,2]}}),
+        json!({"op":"fixNode","args":{"node":4,"comps":[0,1,2]}}),
+        json!({"op":"addLoad","args":{"node":5,"comp":2,"value":-1000.0}}),
+    ];
+    let (mut session, model_id, _) = build_model(3, None, "model", ops);
+    let r1 = solve(&mut session, &model_id, "linear", None);
+    assert_eq!(r1["type"], "result.open", "{r1}");
+    let res_id = r1["resultId"].as_str().unwrap().to_string();
+
+    // case 0 成功修改荷载，case 1 试图引用不存在节点触发中途失败
+    let (batch_err, _) = session.handle_line(
+        &json!({
+            "type": "solve.batch",
+            "id": "b-fail",
+            "modelId": model_id,
+            "analysis": "linear",
+            "cases": [
+                {"caseId": "C1", "ops": [{"op": "addLoad", "args": {"node": 6, "comp": 2, "value": -500.0}}]},
+                {"caseId": "C2", "ops": [{"op": "addLoad", "args": {"node": 999, "comp": 2, "value": -500.0}}]},
+            ]
+        })
+        .to_string(),
+    );
+    assert_eq!(batch_err["type"], "error", "{batch_err}");
+
+    let (q, _) = session.handle_line(
+        &json!({
+            "type": "query",
+            "id": "q-stale",
+            "modelId": model_id,
+            "fromResultId": res_id,
+            "kind": "solid-stresses",
+        })
+        .to_string(),
+    );
+    assert_eq!(q["type"], "error", "{q}");
+    assert_eq!(q["code"], "invalid_query", "{q}");
+    assert!(
+        q["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("earlier load state"),
+        "{q}"
+    );
+}

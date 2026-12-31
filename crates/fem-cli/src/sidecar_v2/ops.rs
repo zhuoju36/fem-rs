@@ -1725,10 +1725,10 @@ pub fn apply_model_op(m: &mut ModelState, op: &str, args: &Value) -> Result<(), 
                 .map_err(|e| OpError::invalid_model(format!("addLinkEx({}): params: {e}", a.id)))?;
             let el = p
                 .build(a.id, a.n1, a.n2)
-                .map_err(|e| OpError::invalid_model(format!("addLinkEx({}): {e}", a.id)))?;
+                .map_err(|e| element_load_error("addLinkEx", a.id, e))?;
             m.model
                 .add_link_ex(el)
-                .map_err(|e| OpError::invalid_model(format!("addLinkEx({}): {e}", a.id)))?;
+                .map_err(|e| element_load_error("addLinkEx", a.id, e))?;
             m.records.push(ElemRecord {
                 id: a.id,
                 element_type: "link",
@@ -1738,16 +1738,16 @@ pub fn apply_model_op(m: &mut ModelState, op: &str, args: &Value) -> Result<(), 
         "addNonlinearLink" => {
             let a: AddNonlinearLinkArgs = parse_args(op, args)?;
             let law = LinkLawType::parse(&a.law_type)
-                .map_err(|e| OpError::invalid_model(format!("addNonlinearLink({}): {e}", a.id)))?;
+                .map_err(|e| element_load_error("addNonlinearLink", a.id, e))?;
             let p: NonlinearLinkParams = serde_json::from_value(a.params).map_err(|e| {
                 OpError::invalid_model(format!("addNonlinearLink({}): params: {e}", a.id))
             })?;
             let el = p
                 .build(a.id, a.n1, a.n2, law)
-                .map_err(|e| OpError::invalid_model(format!("addNonlinearLink({}): {e}", a.id)))?;
+                .map_err(|e| element_load_error("addNonlinearLink", a.id, e))?;
             m.model
                 .add_nonlinear_link(el)
-                .map_err(|e| OpError::invalid_model(format!("addNonlinearLink({}): {e}", a.id)))?;
+                .map_err(|e| element_load_error("addNonlinearLink", a.id, e))?;
             m.records.push(ElemRecord {
                 id: a.id,
                 element_type: "link",
