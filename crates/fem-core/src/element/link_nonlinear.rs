@@ -1650,8 +1650,9 @@ impl Element for NonlinearLink {
     fn self_weight(&self, ctx: &ElemCtx, g: f64) -> Result<Vec<f64>> {
         let mut f = vec![0.0; ctx.dof_index.len()];
         if g != 0.0 && self.weight != 0.0 {
-            f[2] -= 0.5 * self.weight;
-            f[8] -= 0.5 * self.weight;
+            let half = 0.5 * self.weight * g.signum();
+            f[2] -= half;
+            f[8] -= half;
         }
         Ok(f)
     }

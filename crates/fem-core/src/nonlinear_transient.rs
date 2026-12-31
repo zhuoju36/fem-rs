@@ -348,8 +348,17 @@ pub fn solve_nonlinear_transient(
     let mut h = opts.dt;
     let mut cutbacks = 0usize;
     let mut total_cutbacks = 0usize;
+    let max_total_substeps = opts.steps.saturating_mul(1024).max(10_000);
+    let mut total_substeps = 0usize;
 
     while t < t_end - 1e-12 * t_end.max(opts.dt) {
+        if total_substeps >= max_total_substeps {
+            return Err(FemError::Invalid(format!(
+                "非线性瞬态超过总子步上限 {max_total_substeps}（当前 t={t:.6e}/{t_end:.6e}，累计二分 {total_cutbacks} 次）；\
+                 请检查本构参数或适当增大容差/减小初始 dt"
+            )));
+        }
+        total_substeps += 1;
         let target = (t + h).min(t_end);
         let step = target - t;
         // Newmark 系数（随子步长变化）
@@ -371,7 +380,7 @@ pub fn solve_nonlinear_transient(
         let a_prev_full = a.clone();
         let mut u_try = u_prev_full.clone();
 
-        let mut converged = false;
+        let mut converged_sys = None;
         let mut last_dunorm = f64::INFINITY;
         let mut a_try_full = vec![0.0; n_full];
         let mut v_try_full = vec![0.0; n_full];
@@ -419,8 +428,8 @@ pub fn solve_nonlinear_transient(
             if !rnorm.is_finite() {
                 break;
             }
-            if rnorm <= tol_abs && last_dunorm <= opts.tolerance * unorm.max(1e-12) {
-                converged = true;
+            if rnorm <= tol_abs && (iter == 0 || last_dunorm <= opts.tolerance * unorm.max(1e-12)) {
+                converged_sys = Some(sys);
                 break;
             }
             if iter == opts.max_iter {
@@ -493,9 +502,8 @@ pub fn solve_nonlinear_transient(
             last_dunorm = max_du;
         }
 
-        if converged {
-            // 重新按最终 u,v 组装一次，得到一致的 fint/fdamp 与能量，然后提交
-            let sys = assemble_trial(model, &u_try, &v_try_full, &free_of, nf)?;
+        if let Some(sys) = converged_sys {
+            // 直接复用收敛迭代已按最终 (u_try, v_try_full) 组装好的 sys 与单元试算态，避免重复装配
             for el in &model.elements {
                 el.commit();
             }
