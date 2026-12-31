@@ -60,8 +60,14 @@
 
 use web_time::Instant;
 
-use crate::analysis::{spring_forces as spring_force_vector, ElementForces};
+use crate::analysis::{
+    assemble_for_modal_with_reference, spring_forces as spring_force_vector, ElementForces,
+};
 use crate::assembly::CooAssembler;
+use crate::dynamic_reactions::{
+    compose_dynamic_reactions, elastic_velocity_reactions, element_damping_matrix_reactions,
+    external_load_at, ground_motion_mass_reactions, support_masks,
+};
 use crate::error::{FemError, Result};
 use crate::model::Model;
 
@@ -633,11 +639,24 @@ pub struct TransientStepRecovery {
     pub accelerations: Vec<f64>,
     /// 该帧的弹簧力。
     pub spring_forces: Vec<f64>,
+    /// 该帧的支座反力（固定支座含内力和阻尼/地面惯性项；弹簧支座为 `−k·u`）。
+    pub reactions: Vec<f64>,
     /// 该帧的逐单元局部端力（顺序 = `Model::elements`）。
     pub element_forces: Vec<ElementForces>,
 }
 
-/// 从线性时程结果恢复某一帧的单元端力。
+/// 单帧恢复的底层输出（不重复保存位移/速度历程）。
+#[derive(Debug, Clone)]
+pub struct TransientStepForces {
+    /// 该帧的逐单元局部端力。
+    pub element_forces: Vec<ElementForces>,
+    /// 该帧的弹簧力（结构作用在弹簧/地面上）。
+    pub spring_forces: Vec<f64>,
+    /// 该帧的支座反力（固定支座 + 弹簧支座）。
+    pub reactions: Vec<f64>,
+}
+
+/// 从线性时程结果恢复某一帧的端力、反力与弹簧力。
 ///
 /// 线性时程不做**路径内变量**演化，因此这里**不调用** `set_trial`：保持单元
 /// 在线性/有效刚度状态（`NonlinearLink` 仍是有效线性本构），与求解时装配的
@@ -649,8 +668,12 @@ pub struct TransientStepRecovery {
 /// 拒绝，绝不按错误构形悄悄算出端力。
 pub fn recover_transient_step(
     model: &Model,
+    patterns: &[LoadPattern],
+    ground_motion: Option<&GroundMotion>,
     result: &TransientResult,
     frame: usize,
+    rayleigh_mass: f64,
+    rayleigh_stiffness: f64,
 ) -> Result<TransientStepRecovery> {
     if frame >= result.time.len() {
         return Err(FemError::Invalid(format!(
@@ -683,26 +706,49 @@ pub fn recover_transient_step(
             model.n_dofs()
         )));
     }
-    let element_forces = recover_transient_step_from_state(model, u)?;
+    let forces = recover_transient_step_from_state(
+        model,
+        patterns,
+        ground_motion,
+        result.time[frame],
+        u,
+        v,
+        rayleigh_mass,
+        rayleigh_stiffness,
+    )?;
     Ok(TransientStepRecovery {
         displacements: u.clone(),
         velocities: v.clone(),
         accelerations: result.accelerations[frame].clone(),
-        spring_forces: result.spring_forces[frame].clone(),
-        element_forces,
+        spring_forces: forces.spring_forces,
+        reactions: forces.reactions,
+        element_forces: forces.element_forces,
     })
 }
 
-/// [`recover_transient_step`] 的底层形式：只给该帧位移，恢复逐单元局部端力。
+/// [`recover_transient_step`] 的底层形式：给单帧位移/速度/时刻，恢复端力与反力。
 ///
 /// 与线性时程求解路径一致：不调用 `set_trial`，保留单元的线性/有效刚度；
-/// 含悬链线索时显式拒绝（见 [`recover_transient_step`]）。
-pub fn recover_transient_step_from_state(model: &Model, u: &[f64]) -> Result<Vec<ElementForces>> {
-    if u.len() != model.n_dofs() {
+/// 含悬链线索时显式拒绝（见 [`recover_transient_step`]）。本函数要求调用方给出
+/// 该帧的时刻、荷载模式、地面运动与 Rayleigh 系数，因为固定支座的动态反力
+/// 还包含阻尼耦合、Rayleigh 刚度项和地面运动惯性项。
+#[allow(clippy::too_many_arguments)]
+pub fn recover_transient_step_from_state(
+    model: &Model,
+    patterns: &[LoadPattern],
+    ground_motion: Option<&GroundMotion>,
+    time: f64,
+    u: &[f64],
+    v: &[f64],
+    _rayleigh_mass: f64,
+    rayleigh_stiffness: f64,
+) -> Result<TransientStepForces> {
+    let n = model.n_dofs();
+    if u.len() != n || v.len() != n {
         return Err(FemError::Dimension(format!(
-            "线性时程帧恢复：位移长度 {} 与模型自由度数 {} 不符",
+            "线性时程帧恢复：位移/速度长度 {} / {} 与模型自由度数 {n} 不符",
             u.len(),
-            model.n_dofs()
+            v.len()
         )));
     }
     if model.has_catenary_cable() {
@@ -712,6 +758,43 @@ pub fn recover_transient_step_from_state(model: &Model, u: &[f64]) -> Result<Vec
                 .into(),
         ));
     }
-    let (_fint, element_forces) = crate::analysis::recover_element_forces(model, u)?;
-    Ok(element_forces)
+    if !rayleigh_stiffness.is_finite() || !_rayleigh_mass.is_finite() {
+        return Err(FemError::InvalidOptions(
+            "线性时程帧恢复：Rayleigh 阻尼系数必须为有限数".into(),
+        ));
+    }
+
+    let (fixed, spring) = support_masks(model);
+    let (f_int, element_forces) = crate::analysis::recover_element_forces(model, u)?;
+    let spring_forces = spring_force_vector(model, u);
+    // 线性时程的 C 包含全部有阻尼单元（含 Link 的有效线性阻尼）。
+    let damping_matrix = element_damping_matrix_reactions(model, v, &fixed, true)?;
+    let k_velocity = elastic_velocity_reactions(model, v, &fixed)?;
+    let rayleigh_k_v: Vec<f64> = k_velocity
+        .into_iter()
+        .map(|value| value * rayleigh_stiffness)
+        .collect();
+    let f_external = external_load_at(model, patterns, time, &fixed)?;
+    let ground_mass = if ground_motion.is_some() {
+        let asm = assemble_for_modal_with_reference(model, None)?;
+        ground_motion_mass_reactions(model, ground_motion, time, &asm.mass_full, &fixed)?
+    } else {
+        vec![0.0; n]
+    };
+    let reactions = compose_dynamic_reactions(
+        &fixed,
+        &spring,
+        &f_int,
+        &damping_matrix,
+        &vec![0.0; n],
+        &rayleigh_k_v,
+        &ground_mass,
+        &f_external,
+        &spring_forces,
+    )?;
+    Ok(TransientStepForces {
+        element_forces,
+        spring_forces,
+        reactions,
+    })
 }

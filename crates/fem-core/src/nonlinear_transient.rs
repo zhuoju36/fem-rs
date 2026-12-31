@@ -22,11 +22,16 @@ use crate::analysis::{
     ElementForces,
 };
 use crate::assembly::CooAssembler;
+use crate::dynamic_reactions::{
+    compose_dynamic_reactions, elastic_velocity_reactions, element_damping_matrix_reactions,
+    external_load_at, ground_motion_mass_reactions, nonlinear_damping_force_reactions,
+    support_masks,
+};
 use crate::element::ElemCtx;
 use crate::error::{FemError, Result};
 use crate::model::Model;
 use crate::state::{capture_element_states, restore_element_states, ElementState};
-use crate::transient::{GroundMotion, LoadPattern, TimeSeries};
+use crate::transient::{GroundMotion, LoadPattern, TimeSeries, TransientStepForces};
 
 /// 非线性瞬态选项。
 #[derive(Debug, Clone)]
@@ -574,6 +579,8 @@ pub struct NonlinearTransientStepRecovery {
     pub accelerations: Vec<f64>,
     /// 该帧的弹簧力（口径同 [`NonlinearTransientResult::spring_forces`]）。
     pub spring_forces: Vec<f64>,
+    /// 该帧的支座反力（固定支座含阻尼/地面惯性项；弹簧支座为 `−k·u`）。
+    pub reactions: Vec<f64>,
     /// 该帧的逐单元局部端力（顺序 = `Model::elements`）。
     pub element_forces: Vec<ElementForces>,
 }
@@ -587,8 +594,12 @@ pub struct NonlinearTransientStepRecovery {
 /// 调用方必须传入**重新构造的初始模型**；函数内部会按模型编号恢复状态。
 pub fn recover_nonlinear_transient_step(
     model: &Model,
+    patterns: &[LoadPattern],
+    ground_motion: Option<&GroundMotion>,
     result: &NonlinearTransientResult,
     frame: usize,
+    rayleigh_mass: f64,
+    rayleigh_stiffness: f64,
 ) -> Result<NonlinearTransientStepRecovery> {
     if frame >= result.time.len() {
         return Err(FemError::Invalid(format!(
@@ -622,32 +633,63 @@ pub fn recover_nonlinear_transient_step(
         )));
     }
 
-    let element_forces =
-        recover_nonlinear_transient_step_from_state(model, &result.step_states[frame], u, v)?;
+    let forces = recover_nonlinear_transient_step_from_state(
+        model,
+        patterns,
+        ground_motion,
+        result.time[frame],
+        &result.step_states[frame],
+        u,
+        v,
+        rayleigh_mass,
+        rayleigh_stiffness,
+    )?;
     Ok(NonlinearTransientStepRecovery {
         displacements: u.clone(),
         velocities: v.clone(),
         accelerations: result.accelerations[frame].clone(),
-        spring_forces: result.spring_forces[frame].clone(),
-        element_forces,
+        spring_forces: forces.spring_forces,
+        reactions: forces.reactions,
+        element_forces: forces.element_forces,
     })
 }
 
 /// [`recover_nonlinear_transient_step`] 的底层形式：给该帧开始前的状态以及
-/// 该帧位移/速度，恢复逐单元局部端力。侧车/服务端在只有单帧数据时使用它。
+/// 该帧位移/速度、荷载模式、地面运动与 Rayleigh 系数，恢复端力与反力。
+/// 侧车/服务端在只有单帧数据时使用它。
+#[allow(clippy::too_many_arguments)]
 pub fn recover_nonlinear_transient_step_from_state(
     model: &Model,
+    patterns: &[LoadPattern],
+    ground_motion: Option<&GroundMotion>,
+    time: f64,
     previous_state: &[ElementState],
     u: &[f64],
     v: &[f64],
-) -> Result<Vec<ElementForces>> {
-    if u.len() != model.n_dofs() || v.len() != model.n_dofs() {
+    _rayleigh_mass: f64,
+    rayleigh_stiffness: f64,
+) -> Result<TransientStepForces> {
+    let n = model.n_dofs();
+    if u.len() != n || v.len() != n {
         return Err(FemError::Dimension(format!(
-            "非线性时程帧恢复：位移/速度长度与模型自由度数 {} 不符",
-            model.n_dofs()
+            "非线性时程帧恢复：位移/速度长度 {} / {} 与模型自由度数 {n} 不符",
+            u.len(),
+            v.len()
         )));
     }
+    if !rayleigh_stiffness.is_finite() || !_rayleigh_mass.is_finite() {
+        return Err(FemError::InvalidOptions(
+            "非线性时程帧恢复：Rayleigh 阻尼系数必须为有限数".into(),
+        ));
+    }
     restore_element_states(model, previous_state)?;
+    // 地面运动的固定支座惯性项需要全自由度质量。质量与路径状态无关，但装配
+    // 入口要求模型可线性化；这里在恢复当前试探前调用，等价于求解时的参考装配。
+    let mass_full = if ground_motion.is_some() {
+        Some(assemble_for_modal_with_reference(model, None)?.mass_full)
+    } else {
+        None
+    };
     for el in &model.elements {
         let coords = model.element_coords(el.as_ref())?;
         let dof_index = model.element_dof_indices(el.as_ref())?;
@@ -660,8 +702,40 @@ pub fn recover_nonlinear_transient_step_from_state(
         };
         el.set_trial(&ctx)?;
     }
-    let (_fint, element_forces) = crate::analysis::recover_element_forces(model, u)?;
-    Ok(element_forces)
+    let (fixed, spring) = support_masks(model);
+    let (f_int, element_forces) = crate::analysis::recover_element_forces(model, u)?;
+    let spring_forces = spring_force_vector(model, u);
+    // 非线性时程的 c0 排除非线性 Link；其阻尼力由 damping_force 提供。
+    let damping_matrix = element_damping_matrix_reactions(model, v, &fixed, false)?;
+    let nonlinear_damping = nonlinear_damping_force_reactions(model, u, v, &fixed)?;
+    let k_velocity = elastic_velocity_reactions(model, v, &fixed)?;
+    let rayleigh_k_v: Vec<f64> = k_velocity
+        .into_iter()
+        .map(|value| value * rayleigh_stiffness)
+        .collect();
+    let f_external = external_load_at(model, patterns, time, &fixed)?;
+    let ground_mass = match (&mass_full, ground_motion) {
+        (Some(mass), Some(gm)) => {
+            ground_motion_mass_reactions(model, Some(gm), time, mass, &fixed)?
+        }
+        _ => vec![0.0; n],
+    };
+    let reactions = compose_dynamic_reactions(
+        &fixed,
+        &spring,
+        &f_int,
+        &damping_matrix,
+        &nonlinear_damping,
+        &rayleigh_k_v,
+        &ground_mass,
+        &f_external,
+        &spring_forces,
+    )?;
+    Ok(TransientStepForces {
+        element_forces,
+        spring_forces,
+        reactions,
+    })
 }
 
 struct TrialSys {

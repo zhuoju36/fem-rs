@@ -310,9 +310,7 @@ impl Material1D for Plastic1D {
         }
         let eps_p = state[0];
         if !eps_p.is_finite() {
-            return Err(FemError::Invalid(
-                "Plastic1D 内变量状态含非有限值".into(),
-            ));
+            return Err(FemError::Invalid("Plastic1D 内变量状态含非有限值".into()));
         }
         self.committed_p = eps_p;
         self.trial_p = eps_p;

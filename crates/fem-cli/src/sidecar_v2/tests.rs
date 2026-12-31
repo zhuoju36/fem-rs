@@ -4241,7 +4241,13 @@ fn nonlinear_step_state_and_recovery_roundtrip_through_sidecar() {
     let last = steps - 1;
     let dofs = 12usize;
     let target_disp = step_disp[last * dofs..(last + 1) * dofs].to_vec();
-    let initial = state_frame(&state_frames, &state_ids, &state_value_offsets, &state_values, 0);
+    let initial = state_frame(
+        &state_frames,
+        &state_ids,
+        &state_value_offsets,
+        &state_values,
+        0,
+    );
     let previous = state_frame(
         &state_frames,
         &state_ids,
@@ -4275,4 +4281,58 @@ fn nonlinear_step_state_and_recovery_roundtrip_through_sidecar() {
     for (a, b) in recovered_reactions.iter().zip(final_reactions.iter()) {
         assert!(close(*a, *b, 1e-9), "恢复反力不一致: {a} vs {b}");
     }
+}
+
+#[test]
+fn transient_step_recovery_returns_reactions_through_sidecar() {
+    let ops = vec![
+        json!({"op":"addNode","args":{"id":1,"x":0.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":2,"x":5.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addTruss","args":{"id":1,"n1":1,"n2":2,"e":200e9,"a":0.01}}),
+        json!({"op":"fixNode","args":{"node":1,"comps":[0]}}),
+        json!({"op":"addNodalMass","args":{"node":2,"comp":0,"mass":1000.0}}),
+        json!({"op":"addPattern","args":{"node":2,"comp":0,"kind":"const","a":1000.0}}),
+    ];
+    let (mut session, model_id, _) = build_model(1, None, "model", ops);
+    let open = solve(
+        &mut session,
+        &model_id,
+        "transient",
+        Some(json!({"dt": 0.01, "steps": 10, "rayleighMass": 0.0, "rayleighStiffness": 0.0})),
+    );
+    assert_eq!(open["type"], "result.open", "{open}");
+    let time = read_f64(&mut session, &open, "time");
+    let disp = read_f64(&mut session, &open, "displacements");
+    let vel = read_f64(&mut session, &open, "velocities");
+    let frame = time.len() - 1;
+    let last_disp = disp[frame * 2..(frame + 1) * 2].to_vec();
+    let last_vel = vel[frame * 2..(frame + 1) * 2].to_vec();
+    let recovered = solve(
+        &mut session,
+        &model_id,
+        "step-recovery",
+        Some(json!({
+            "kind":"transient",
+            "displacements": last_disp,
+            "velocities": last_vel,
+            "time": time[frame],
+            "rayleighMass": 0.0,
+            "rayleighStiffness": 0.0,
+        })),
+    );
+    assert_eq!(recovered["type"], "result.open", "{recovered}");
+    let reactions = read_f64(&mut session, &recovered, "reactions");
+    assert_eq!(reactions.len(), 2);
+    let stiffness = 200e9 * 0.01 / 5.0;
+    assert!(
+        close(reactions[0], -stiffness * last_disp[1], 1e-9),
+        "固定端反力 {} 应等于杆端内力 {}",
+        reactions[0],
+        -stiffness * last_disp[1]
+    );
+    assert!(
+        close(reactions[1], 0.0, 1e-12),
+        "自由结点反力应为 0: {}",
+        reactions[1]
+    );
 }

@@ -449,7 +449,9 @@ impl Element for Hex8J2 {
         let mut imported = vec![J2State::default(); 8];
         for (g, point) in imported.iter_mut().enumerate() {
             point.eps_p = state[g * 7];
-            point.eps_p_tensor.copy_from_slice(&state[g * 7 + 1..g * 7 + 7]);
+            point
+                .eps_p_tensor
+                .copy_from_slice(&state[g * 7 + 1..g * 7 + 7]);
         }
         *self.committed.borrow_mut() = imported.clone();
         *self.trial.borrow_mut() = imported;

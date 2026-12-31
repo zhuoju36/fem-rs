@@ -1,0 +1,323 @@
+//! 时程分析的**支座反力恢复**。
+//!
+//! 静力支持反力的口径是“约束自由度上的内力 − 外力”。时程还多出阻尼/惯性
+//! 项，但固定支座上的**相对**速度、加速度恒为零；因此只需要在约束自由度上
+//! 取：
+//!
+//! ```text
+//!   R_d = f_int,d + f_damp,d + αM·v_d + βK·v_d + M_d·a_g,d − F_applied,d
+//! ```
+//!
+//! * `f_int` 来自恢复出的单元端力（含初应变/几何初力）；
+//! * `f_damp` 由非线性单元的 `damping_force` 与常数阻尼矩阵 `C·v` 两部分组成
+//!   （与求解器的 `fdamp + c0·v` 同口径）；
+//! * `βK·v` 用弹性/有效刚度的约束行计算（与求解器 Rayleigh 刚度阻尼同口径）；
+//! * `αM·v_d` 在固定自由度上 `v_d = 0`，但保留质量项给地基运动；
+//! * `M_d a_g` 是地面运动在固定自由度上的惯性力；求解器只把它施加到自由
+//!   自由度，但反力必须包含固定自由度上集中质量被地基带着加速的那一份；
+//! * 弹簧支座仍沿用静力口径 `R = −k·u`。
+//!
+//! 这里按“每个时间帧的瞬时平衡”恢复反力，不引入 HHT-α 的历史权重项。
+
+use crate::element::ElemCtx;
+use crate::error::{FemError, Result};
+use crate::model::Model;
+use crate::transient::{GroundMotion, LoadPattern};
+
+/// 固定约束与弹簧支座的自由度掩码（长度 = 总自由度数）。
+pub(crate) fn support_masks(model: &Model) -> (Vec<bool>, Vec<bool>) {
+    let n = model.n_dofs();
+    let mut fixed = vec![false; n];
+    let mut spring = vec![false; n];
+    for pos in 0..model.n_nodes() {
+        for c in 0..model.ndf {
+            let d = model.dof_index(pos, c);
+            if model.constraint_value(pos, c).is_some() {
+                fixed[d] = true;
+            }
+            if model.has_spring(pos, c) {
+                spring[d] = true;
+            }
+        }
+    }
+    (fixed, spring)
+}
+
+/// 计算目标自由度上的施加荷载 `F_applied`（不含地面运动等效惯性力）。
+pub(crate) fn external_load_at(
+    model: &Model,
+    patterns: &[LoadPattern],
+    time: f64,
+    target: &[bool],
+) -> Result<Vec<f64>> {
+    if !time.is_finite() {
+        return Err(FemError::Invalid(format!(
+            "反力恢复：时间 {time} 不是有限数"
+        )));
+    }
+    let mut force = vec![0.0; model.n_dofs()];
+    for (k, pattern) in patterns.iter().enumerate() {
+        let pos = model.node_pos(pattern.node).map_err(|error| {
+            FemError::Invalid(format!(
+                "反力恢复：第 {} 个荷载模式的节点 {} 不存在（{error}）",
+                k + 1,
+                pattern.node
+            ))
+        })?;
+        if pattern.comp >= model.ndf {
+            return Err(FemError::Dimension(format!(
+                "反力恢复：第 {} 个荷载模式的分量 {} 超出 ndf {}",
+                k + 1,
+                pattern.comp,
+                model.ndf
+            )));
+        }
+        let d = model.dof_index(pos, pattern.comp);
+        if target[d] {
+            force[d] += pattern.series.at(time);
+        }
+    }
+    Ok(force)
+}
+
+/// 常数单元阻尼矩阵在目标自由度上的 `C·v`。
+///
+/// `include_nonlinear_links`：非线性时程的 `c0` 明确排除非线性 Link（其阻尼由
+/// `damping_force` 提供），线性时程的 `C` 则包含 Link 的有效线性阻尼。
+pub(crate) fn element_damping_matrix_reactions(
+    model: &Model,
+    v: &[f64],
+    target: &[bool],
+    include_nonlinear_links: bool,
+) -> Result<Vec<f64>> {
+    let n = model.n_dofs();
+    if v.len() != n {
+        return Err(FemError::Dimension(format!(
+            "反力恢复：速度长度 {} 与模型自由度数 {n} 不符",
+            v.len()
+        )));
+    }
+    let zero_u = vec![0.0; n];
+    let mut out = vec![0.0; n];
+    for el in &model.elements {
+        if !el.has_damping() || (!include_nonlinear_links && el.is_nonlinear_link()) {
+            continue;
+        }
+        let coords = model.element_coords(el.as_ref())?;
+        let dof_index = model.element_dof_indices(el.as_ref())?;
+        let ctx = ElemCtx {
+            coords: &coords,
+            u: &zero_u,
+            dof_index: &dof_index,
+        };
+        let c = el.damping(&ctx)?;
+        let nl = dof_index.len();
+        if c.len() != nl * nl {
+            return Err(FemError::Dimension(format!(
+                "反力恢复：单元 {} 返回 {} 个阻尼矩阵元素，期望 {}",
+                el.id(),
+                c.len(),
+                nl * nl
+            )));
+        }
+        let vlocal: Vec<f64> = dof_index.iter().map(|&d| v[d]).collect();
+        for a in 0..nl {
+            let ga = dof_index[a];
+            if !target[ga] {
+                continue;
+            }
+            let mut s = 0.0;
+            for b in 0..nl {
+                s += c[a * nl + b] * vlocal[b];
+            }
+            out[ga] += s;
+        }
+    }
+    Ok(out)
+}
+
+/// 弹性/有效刚度在目标自由度上的 `K·v`（Rayleigh 刚度阻尼项）。
+///
+/// 在零位移上下文上调用 `elastic_stiffness`，与会话装配时取的参考弹性刚度
+/// 同口径；不使用当前构形下的切线（避免把几何/材料非线性混进阻尼项）。
+pub(crate) fn elastic_velocity_reactions(
+    model: &Model,
+    v: &[f64],
+    target: &[bool],
+) -> Result<Vec<f64>> {
+    let n = model.n_dofs();
+    if v.len() != n {
+        return Err(FemError::Dimension(format!(
+            "反力恢复：速度长度 {} 与模型自由度数 {n} 不符",
+            v.len()
+        )));
+    }
+    let zero_u = vec![0.0; n];
+    let mut out = vec![0.0; n];
+    for el in &model.elements {
+        let coords = model.element_coords(el.as_ref())?;
+        let dof_index = model.element_dof_indices(el.as_ref())?;
+        let ctx = ElemCtx {
+            coords: &coords,
+            u: &zero_u,
+            dof_index: &dof_index,
+        };
+        let k = el.elastic_stiffness(&ctx)?;
+        let nl = dof_index.len();
+        if k.len() != nl * nl {
+            return Err(FemError::Dimension(format!(
+                "反力恢复：单元 {} 返回 {} 个刚度矩阵元素，期望 {}",
+                el.id(),
+                k.len(),
+                nl * nl
+            )));
+        }
+        let vlocal: Vec<f64> = dof_index.iter().map(|&d| v[d]).collect();
+        for a in 0..nl {
+            let ga = dof_index[a];
+            if !target[ga] {
+                continue;
+            }
+            let mut s = 0.0;
+            for b in 0..nl {
+                s += k[a * nl + b] * vlocal[b];
+            }
+            out[ga] += s;
+        }
+    }
+    Ok(out)
+}
+
+/// 非线性单元在当前状态/速度下的阻尼力在目标自由度上的贡献。
+///
+/// 调用前单元必须已处于目标状态（`set_trial` 后的试探/已提交状态）与目标速度；
+/// 本函数按局部速度重新调用 `set_velocity`，再取 `damping_force`。
+pub(crate) fn nonlinear_damping_force_reactions(
+    model: &Model,
+    u: &[f64],
+    v: &[f64],
+    target: &[bool],
+) -> Result<Vec<f64>> {
+    let n = model.n_dofs();
+    if u.len() != n || v.len() != n {
+        return Err(FemError::Dimension(format!(
+            "反力恢复：位移/速度长度与模型自由度数 {n} 不符"
+        )));
+    }
+    let mut out = vec![0.0; n];
+    for el in &model.elements {
+        let coords = model.element_coords(el.as_ref())?;
+        let dof_index = model.element_dof_indices(el.as_ref())?;
+        let vlocal: Vec<f64> = dof_index.iter().map(|&d| v[d]).collect();
+        el.set_velocity(&vlocal);
+        let ctx = ElemCtx {
+            coords: &coords,
+            u,
+            dof_index: &dof_index,
+        };
+        let fd = el.damping_force(&ctx)?;
+        if fd.len() != dof_index.len() {
+            return Err(FemError::Dimension(format!(
+                "反力恢复：单元 {} 返回 {} 个阻尼力，期望 {}",
+                el.id(),
+                fd.len(),
+                dof_index.len()
+            )));
+        }
+        for (a, &d) in dof_index.iter().enumerate() {
+            if target[d] {
+                out[d] += fd[a];
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// 地面运动在目标自由度上由集中质量产生的惯性项 `M_d·a_g(t)`。
+///
+/// `mass_full` 是**全自由度**集中质量（含固定/弹簧自由度）；只有与地面运动
+/// 同平动分量、且质量非零的目标自由度才加。
+pub(crate) fn ground_motion_mass_reactions(
+    model: &Model,
+    ground_motion: Option<&GroundMotion>,
+    time: f64,
+    mass_full: &[f64],
+    target: &[bool],
+) -> Result<Vec<f64>> {
+    let n = model.n_dofs();
+    if mass_full.len() != n {
+        return Err(FemError::Dimension(format!(
+            "反力恢复：全质量长度 {} 与模型自由度数 {n} 不符",
+            mass_full.len()
+        )));
+    }
+    let mut out = vec![0.0; n];
+    let Some(gm) = ground_motion else {
+        return Ok(out);
+    };
+    if gm.comp > GroundMotion::MAX_TRANSLATIONAL_COMP {
+        return Err(FemError::InvalidOptions(format!(
+            "反力恢复：地面运动方向 comp={} 不是平动分量",
+            gm.comp
+        )));
+    }
+    if !time.is_finite() {
+        return Err(FemError::Invalid(format!(
+            "反力恢复：时间 {time} 不是有限数"
+        )));
+    }
+    let ag = gm.series.at(time);
+    for (d, &is_target) in target.iter().enumerate() {
+        if is_target && d % model.ndf == gm.comp && mass_full[d] != 0.0 {
+            out[d] += mass_full[d] * ag;
+        }
+    }
+    Ok(out)
+}
+
+/// 合成一个时间帧的支座反力向量。
+///
+/// 固定自由度用动态平衡；弹簧自由度仍用静力口径 `−k·u`；其余为 0。
+pub(crate) fn compose_dynamic_reactions(
+    fixed: &[bool],
+    spring: &[bool],
+    f_int: &[f64],
+    damping_matrix: &[f64],
+    nonlinear_damping: &[f64],
+    rayleigh_stiffness_v: &[f64],
+    ground_mass: &[f64],
+    f_external: &[f64],
+    spring_forces: &[f64],
+) -> Result<Vec<f64>> {
+    let n = fixed.len();
+    for (name, len) in [
+        ("spring", spring.len()),
+        ("f_int", f_int.len()),
+        ("damping_matrix", damping_matrix.len()),
+        ("nonlinear_damping", nonlinear_damping.len()),
+        ("rayleigh_stiffness_v", rayleigh_stiffness_v.len()),
+        ("ground_mass", ground_mass.len()),
+        ("f_external", f_external.len()),
+        ("spring_forces", spring_forces.len()),
+    ] {
+        if len != n {
+            return Err(FemError::Dimension(format!(
+                "反力恢复：{name} 长度 {len} 与总自由度数 {n} 不符"
+            )));
+        }
+    }
+    let mut reactions = vec![0.0; n];
+    for d in 0..n {
+        if fixed[d] {
+            reactions[d] = f_int[d]
+                + damping_matrix[d]
+                + nonlinear_damping[d]
+                + rayleigh_stiffness_v[d]
+                + ground_mass[d]
+                - f_external[d];
+        } else if spring[d] {
+            reactions[d] = -spring_forces[d];
+        }
+    }
+    Ok(reactions)
+}

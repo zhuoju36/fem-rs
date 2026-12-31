@@ -12,6 +12,7 @@ pub mod arclength;
 pub mod assembly;
 pub mod bench;
 pub mod buckling;
+mod dynamic_reactions;
 pub mod element;
 pub mod error;
 pub mod influence;
@@ -25,8 +26,8 @@ pub mod nonlinear;
 pub mod nonlinear_transient;
 pub mod pdelta;
 pub mod solid_stress;
-pub mod state;
 pub mod staged;
+pub mod state;
 pub mod steady_state;
 pub mod transient;
 
@@ -34,11 +35,11 @@ pub use error::{FemError, Result};
 pub use model::Model;
 pub use mpc::{DiaphragmPlane, MultiPointConstraint};
 pub use solid_stress::{SolidElementKind, SolidElementStress, SolidStressPoint};
-pub use state::{capture_element_states, restore_element_states, ElementState};
 pub use staged::{
     solve_staged_nonlinear, StagedNonlinearOptions, StagedNonlinearResult, StagedNonlinearStage,
     StagedNonlinearStageResult,
 };
+pub use state::{capture_element_states, restore_element_states, ElementState};
 
 /// 内核版本号，供 JS 侧做兼容性检查。
 pub const KERNEL_VERSION: &str = env!("CARGO_PKG_VERSION");

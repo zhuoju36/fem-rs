@@ -525,6 +525,13 @@ struct StepRecoveryOptionsDto {
     initial_state: Option<ElementStateDto>,
     #[serde(default)]
     previous_state: Option<ElementStateDto>,
+    /// 当前时间帧的时刻（时程反力/外部荷载求值所需）。
+    #[serde(default)]
+    time: Option<f64>,
+    #[serde(default)]
+    rayleigh_mass: Option<f64>,
+    #[serde(default)]
+    rayleigh_stiffness: Option<f64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -703,12 +710,10 @@ fn parse_element_state(
     }
     let mut out = Vec::with_capacity(dto.element_ids.len());
     for (i, id) in dto.element_ids.iter().enumerate() {
-        let start = usize::try_from(dto.value_offsets[i]).map_err(|_| {
-            SolveError::options(format!("step-recovery: {what}.valueOffsets 溢出"))
-        })?;
-        let end = usize::try_from(dto.value_offsets[i + 1]).map_err(|_| {
-            SolveError::options(format!("step-recovery: {what}.valueOffsets 溢出"))
-        })?;
+        let start = usize::try_from(dto.value_offsets[i])
+            .map_err(|_| SolveError::options(format!("step-recovery: {what}.valueOffsets 溢出")))?;
+        let end = usize::try_from(dto.value_offsets[i + 1])
+            .map_err(|_| SolveError::options(format!("step-recovery: {what}.valueOffsets 溢出")))?;
         if end < start || end > dto.values.len() {
             return Err(SolveError::options(format!(
                 "step-recovery: {what}.valueOffsets 区间 [{start}, {end}) 超出 values 长度 {}",
@@ -769,14 +774,38 @@ fn recover_step_entry(
             Ok(out)
         }
         "transient" => {
-            let element_forces =
-                fem_core::transient::recover_transient_step_from_state(
-                    &state.model,
-                    &opts.displacements,
-                )
-                .map_err(kernel_error)?;
-            out.f64("displacements", opts.displacements);
-            element_force_columns(&mut out, &element_forces, &state.records);
+            let velocities = opts
+                .velocities
+                .ok_or_else(|| SolveError::options("step-recovery: transient 需要 velocities"))?;
+            let time = opts
+                .time
+                .ok_or_else(|| SolveError::options("step-recovery: transient 需要 time"))?;
+            let rayleigh_mass = opts.rayleigh_mass.unwrap_or(0.0);
+            let rayleigh_stiffness = opts.rayleigh_stiffness.unwrap_or(0.0);
+            if !rayleigh_mass.is_finite() || !rayleigh_stiffness.is_finite() {
+                return Err(SolveError::options(
+                    "step-recovery: Rayleigh 阻尼系数必须是有限数",
+                ));
+            }
+            let forces = fem_core::transient::recover_transient_step_from_state(
+                &state.model,
+                &state.patterns,
+                state.ground_motion.as_ref(),
+                time,
+                &opts.displacements,
+                &velocities,
+                rayleigh_mass,
+                rayleigh_stiffness,
+            )
+            .map_err(kernel_error)?;
+            out.f64("displacements", opts.displacements)
+                .f64("velocities", velocities)
+                .f64("reactions", forces.reactions)
+                .f64("springForces", forces.spring_forces);
+            element_force_columns(&mut out, &forces.element_forces, &state.records);
+            out.meta("time", json!(time))
+                .meta("rayleighMass", json!(rayleigh_mass))
+                .meta("rayleighStiffness", json!(rayleigh_stiffness));
             Ok(out)
         }
         "nonlinear-transient" => {
@@ -784,17 +813,37 @@ fn recover_step_entry(
                 SolveError::options("step-recovery: nonlinear-transient 需要 velocities")
             })?;
             let previous = parse_element_state(opts.previous_state, "previousState")?;
-            let element_forces =
+            let time = opts.time.ok_or_else(|| {
+                SolveError::options("step-recovery: nonlinear-transient 需要 time")
+            })?;
+            let rayleigh_mass = opts.rayleigh_mass.unwrap_or(0.0);
+            let rayleigh_stiffness = opts.rayleigh_stiffness.unwrap_or(0.0);
+            if !rayleigh_mass.is_finite() || !rayleigh_stiffness.is_finite() {
+                return Err(SolveError::options(
+                    "step-recovery: Rayleigh 阻尼系数必须是有限数",
+                ));
+            }
+            let forces =
                 fem_core::nonlinear_transient::recover_nonlinear_transient_step_from_state(
                     &state.model,
+                    &state.patterns,
+                    state.ground_motion.as_ref(),
+                    time,
                     &previous,
                     &opts.displacements,
                     &velocities,
+                    rayleigh_mass,
+                    rayleigh_stiffness,
                 )
                 .map_err(kernel_error)?;
             out.f64("displacements", opts.displacements)
-                .f64("velocities", velocities);
-            element_force_columns(&mut out, &element_forces, &state.records);
+                .f64("velocities", velocities)
+                .f64("reactions", forces.reactions)
+                .f64("springForces", forces.spring_forces);
+            element_force_columns(&mut out, &forces.element_forces, &state.records);
+            out.meta("time", json!(time))
+                .meta("rayleighMass", json!(rayleigh_mass))
+                .meta("rayleighStiffness", json!(rayleigh_stiffness));
             Ok(out)
         }
         other => Err(SolveError::options(format!(

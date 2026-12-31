@@ -1427,8 +1427,7 @@ pub fn recover_nonlinear_step_from_state(
         el.set_trial(&ctx)?;
     }
 
-    let (f_int_all, element_forces) =
-        crate::analysis::recover_element_forces(model, u_global)?;
+    let (f_int_all, element_forces) = crate::analysis::recover_element_forces(model, u_global)?;
     // spring_forces_rotated 接收的是方程基（自动局部基）位移；step_history 存的是
     // 全局位移，这里先旋回局部方程基，避免有自动基的结点把弹簧力算错。
     let u_local: Vec<f64> = if rotation.has_any {

@@ -1,21 +1,20 @@
 //! 按步最小状态与恢复入口的集成测试。
 
-use fem_core::analysis::{solve_linear, Loads};
+use fem_core::analysis::{assemble_for_modal_with_reference, Loads};
 use fem_core::element::frame3d_plastic::Frame3DPlastic;
 use fem_core::element::hex8_j2::Hex8J2;
-use fem_core::element::link_nonlinear::{
-    CurvePoint, DirectionSpec, LinkLawType, NonlinearLink,
-};
+use fem_core::element::link_nonlinear::{CurvePoint, DirectionSpec, LinkLawType, NonlinearLink};
+use fem_core::element::truss::Truss;
 use fem_core::element::truss_plastic::TrussPlastic;
 use fem_core::material::Plastic1D;
 use fem_core::model::Model;
-use fem_core::nonlinear::{
-    recover_nonlinear_step, solve_static_nonlinear, NonlinearOptions,
-};
+use fem_core::nonlinear::{recover_nonlinear_step, solve_static_nonlinear, NonlinearOptions};
 use fem_core::nonlinear_transient::{
     recover_nonlinear_transient_step, solve_nonlinear_transient, NonlinearTransientOptions,
 };
-use fem_core::transient::{solve_transient, LoadPattern, TimeSeries, TransientOptions};
+use fem_core::transient::{
+    solve_transient, GroundMotion, LoadPattern, TimeSeries, TransientOptions,
+};
 
 const E: f64 = 200e9;
 const NU: f64 = 0.3;
@@ -95,8 +94,8 @@ fn nonlinear_static_final_step_recovery_matches_solver() {
 
 #[test]
 fn nonlinear_static_intermediate_step_recovery_matches_scaled_solve() {
-    let result = solve_static_nonlinear(&plastic_cantilever(), &plastic_loads(1.0), &opts(10))
-        .unwrap();
+    let result =
+        solve_static_nonlinear(&plastic_cantilever(), &plastic_loads(1.0), &opts(10)).unwrap();
     let step = result.steps / 2;
     let lambda = result.step_history[step].load_factor;
     let loads = plastic_loads(lambda);
@@ -184,7 +183,11 @@ fn truss_plastic_model() -> (Model, Loads) {
 fn nonlinear_static_j2_and_truss_step_recovery_matches_solver() {
     for (label, model, loads) in [
         ("j2", j2_uniaxial_model(), Loads::new()),
-        ("truss-plastic", truss_plastic_model().0, truss_plastic_model().1),
+        (
+            "truss-plastic",
+            truss_plastic_model().0,
+            truss_plastic_model().1,
+        ),
     ] {
         let result = solve_static_nonlinear(&model, &loads, &opts(10)).unwrap();
         let recovered = recover_nonlinear_step(&model, &loads, &result, result.steps - 1).unwrap();
@@ -209,11 +212,20 @@ fn elastic_cantilever() -> Model {
     let mut m = Model::new(6);
     m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
     m.add_node(2, [0.0, 0.0, H]).unwrap();
-    m.add_element(Box::new(
-        fem_core::element::frame3d::Frame3D::new(1, [1, 2], E, NU, A, IY, IZ, JJ),
-    ))
+    m.add_element(Box::new(fem_core::element::frame3d::Frame3D::new(
+        1,
+        [1, 2],
+        E,
+        NU,
+        A,
+        IY,
+        IZ,
+        JJ,
+    )))
     .unwrap();
     m.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+    // 给一个非零平动质量，避免退化到“逐时刻静力”而误把时程端力当成静力。
+    m.add_nodal_mass(2, 0, 100.0).unwrap();
     m
 }
 
@@ -225,8 +237,16 @@ fn pattern_force() -> Vec<LoadPattern> {
     }]
 }
 
+fn pattern_force_at_one() -> Vec<LoadPattern> {
+    vec![LoadPattern {
+        node: 1,
+        comp: 0,
+        series: TimeSeries::Constant(1000.0),
+    }]
+}
+
 #[test]
-fn linear_transient_step_recovery_matches_static_force() {
+fn linear_transient_step_recovery_matches_element_forces() {
     let opts = TransientOptions {
         dt: 0.01,
         steps: 4,
@@ -234,17 +254,25 @@ fn linear_transient_step_recovery_matches_static_force() {
     };
     let result = solve_transient(&elastic_cantilever(), &pattern_force(), &opts).unwrap();
     let frame = result.time.len() - 1;
-    let recovered =
-        fem_core::transient::recover_transient_step(&elastic_cantilever(), &result, frame).unwrap();
+    let patterns = pattern_force();
+    let recovered = fem_core::transient::recover_transient_step(
+        &elastic_cantilever(),
+        &patterns,
+        None,
+        &result,
+        frame,
+        0.0,
+        0.0,
+    )
+    .unwrap();
 
-    let mut static_loads = Loads::new();
-    static_loads.insert((2, 0), 1.0e4);
-    let linear = solve_linear(&elastic_cantilever(), &static_loads).unwrap();
-    for (actual, expected) in recovered
-        .element_forces
-        .iter()
-        .zip(linear.element_forces.iter())
-    {
+    let expected = fem_core::analysis::recover_element_forces(
+        &elastic_cantilever(),
+        &result.displacements[frame],
+    )
+    .unwrap()
+    .1;
+    for (actual, expected) in recovered.element_forces.iter().zip(expected.iter()) {
         for (i, (a, b)) in actual.local.iter().zip(expected.local.iter()).enumerate() {
             assert_rel(*a, *b, 1e-9, &format!("线性时程端力[{i}]"));
         }
@@ -289,10 +317,20 @@ fn nonlinear_transient_step_recovery_matches_link_force_history() {
         tolerance: 1e-11,
         ..Default::default()
     };
-    let result = solve_nonlinear_transient(&nonlinear_link_model(), &pattern_force(), &opts).unwrap();
+    let result =
+        solve_nonlinear_transient(&nonlinear_link_model(), &pattern_force_at_one(), &opts).unwrap();
     let frame = result.time.len() - 1;
-    let recovered =
-        recover_nonlinear_transient_step(&nonlinear_link_model(), &result, frame).unwrap();
+    let patterns = pattern_force_at_one();
+    let recovered = recover_nonlinear_transient_step(
+        &nonlinear_link_model(),
+        &patterns,
+        None,
+        &result,
+        frame,
+        0.0,
+        0.0,
+    )
+    .unwrap();
     let link = result
         .link_element_ids
         .iter()
@@ -306,5 +344,143 @@ fn nonlinear_transient_step_recovery_matches_link_force_history() {
             1e-9,
             &format!("Link 局部端力[{i}]"),
         );
+    }
+}
+
+fn truss_transient_model() -> Model {
+    let mut m = Model::new(1);
+    m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    m.add_node(2, [5.0, 0.0, 0.0]).unwrap();
+    m.add_element(Box::new(
+        Truss::new(1, [1, 2], 200e9, 0.01, 1).with_density(7850.0),
+    ))
+    .unwrap();
+    m.fix(1, &[0]).unwrap();
+    m
+}
+
+fn truss_pattern() -> Vec<LoadPattern> {
+    vec![LoadPattern {
+        node: 2,
+        comp: 0,
+        series: TimeSeries::Constant(1000.0),
+    }]
+}
+
+#[test]
+fn linear_transient_reaction_is_internal_force_at_fixed_support() {
+    let patterns = truss_pattern();
+    let result = solve_transient(
+        &truss_transient_model(),
+        &patterns,
+        &TransientOptions {
+            dt: 0.01,
+            steps: 10,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let frame = result.time.len() - 1;
+    let recovered = fem_core::transient::recover_transient_step(
+        &truss_transient_model(),
+        &patterns,
+        None,
+        &result,
+        frame,
+        0.0,
+        0.0,
+    )
+    .unwrap();
+    let stiffness = 200e9 * 0.01 / 5.0;
+    let u2 = result.displacements[frame][1];
+    assert_rel(
+        recovered.reactions[0],
+        -stiffness * u2,
+        1e-9,
+        "固定端反力 = 该帧杆端内力",
+    );
+}
+
+#[test]
+fn transient_ground_motion_adds_fixed_node_mass_inertia() {
+    let ag = 2.5;
+    let patterns = truss_pattern();
+    let ground = GroundMotion::new(0, TimeSeries::Constant(ag)).unwrap();
+    let opts = TransientOptions {
+        dt: 0.01,
+        steps: 2,
+        ground_motion: Some(ground),
+        ..Default::default()
+    };
+    let result = solve_transient(&truss_transient_model(), &patterns, &opts).unwrap();
+    let mass_full = assemble_for_modal_with_reference(&truss_transient_model(), None)
+        .unwrap()
+        .mass_full;
+    let recovered = fem_core::transient::recover_transient_step(
+        &truss_transient_model(),
+        &patterns,
+        opts.ground_motion.as_ref(),
+        &result,
+        0,
+        0.0,
+        0.0,
+    )
+    .unwrap();
+    // t=0、u=v=0：固定支座反力只剩固定结点上集中质量被地基带着加速的惯性项。
+    assert_rel(
+        recovered.reactions[0],
+        mass_full[0] * ag,
+        1e-9,
+        "固定结点地面惯性项",
+    );
+}
+
+#[test]
+fn nonlinear_and_linear_transient_reactions_agree_for_elastic_link() {
+    let patterns = pattern_force_at_one();
+    let linear_opts = TransientOptions {
+        dt: 0.01,
+        steps: 4,
+        ..Default::default()
+    };
+    let linear = solve_transient(&nonlinear_link_model(), &patterns, &linear_opts).unwrap();
+    let linear_frame = linear.time.len() - 1;
+    let linear_recovered = fem_core::transient::recover_transient_step(
+        &nonlinear_link_model(),
+        &patterns,
+        None,
+        &linear,
+        linear_frame,
+        0.0,
+        0.0,
+    )
+    .unwrap();
+
+    let nonlinear_opts = NonlinearTransientOptions {
+        dt: 0.01,
+        steps: 4,
+        alpha: 0.0,
+        tolerance: 1e-11,
+        ..Default::default()
+    };
+    let nonlinear =
+        solve_nonlinear_transient(&nonlinear_link_model(), &patterns, &nonlinear_opts).unwrap();
+    let nonlinear_frame = nonlinear.time.len() - 1;
+    let nonlinear_recovered = recover_nonlinear_transient_step(
+        &nonlinear_link_model(),
+        &patterns,
+        None,
+        &nonlinear,
+        nonlinear_frame,
+        0.0,
+        0.0,
+    )
+    .unwrap();
+    for (lin, nonlin) in linear_recovered
+        .reactions
+        .iter()
+        .zip(nonlinear_recovered.reactions.iter())
+    {
+        assert_rel(*nonlin, *lin, 1e-7, "弹性 Link 时程反力");
     }
 }
