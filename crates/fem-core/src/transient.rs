@@ -60,7 +60,7 @@
 
 use web_time::Instant;
 
-use crate::analysis::spring_forces as spring_force_vector;
+use crate::analysis::{spring_forces as spring_force_vector, ElementForces};
 use crate::assembly::CooAssembler;
 use crate::error::{FemError, Result};
 use crate::model::Model;
@@ -620,4 +620,98 @@ fn apply_ground(f: &mut [f64], ground: Option<&GroundTerm>, mass: &[f64], t: f64
     for &i in &g.dofs {
         f[i] -= mass[i] * ag;
     }
+}
+
+/// 按时间帧恢复的线性时程结果。
+#[derive(Debug, Clone)]
+pub struct TransientStepRecovery {
+    /// 该帧的全局位移。
+    pub displacements: Vec<f64>,
+    /// 该帧的全局速度。
+    pub velocities: Vec<f64>,
+    /// 该帧的全局加速度。
+    pub accelerations: Vec<f64>,
+    /// 该帧的弹簧力。
+    pub spring_forces: Vec<f64>,
+    /// 该帧的逐单元局部端力（顺序 = `Model::elements`）。
+    pub element_forces: Vec<ElementForces>,
+}
+
+/// 从线性时程结果恢复某一帧的单元端力。
+///
+/// 线性时程不做**路径内变量**演化，因此这里**不调用** `set_trial`：保持单元
+/// 在线性/有效刚度状态（`NonlinearLink` 仍是有效线性本构），与求解时装配的
+/// 线性刚度同口径；端力直接由该帧位移恢复。
+///
+/// 悬链线索的线性时程是在预加载参考构形上线性化的，`displacements` 是相对
+/// 参考构形的增量；当前内核结果没有把预加载构形与增量合并成可用于
+/// `recover_element_forces` 的绝对位移，因此本函数对含悬链线索的模型显式
+/// 拒绝，绝不按错误构形悄悄算出端力。
+pub fn recover_transient_step(
+    model: &Model,
+    result: &TransientResult,
+    frame: usize,
+) -> Result<TransientStepRecovery> {
+    if frame >= result.time.len() {
+        return Err(FemError::Invalid(format!(
+            "线性时程帧恢复：帧号 {} 越界（结果有 {} 帧）",
+            frame + 1,
+            result.time.len()
+        )));
+    }
+    if result.displacements.len() != result.time.len()
+        || result.velocities.len() != result.time.len()
+        || result.accelerations.len() != result.time.len()
+    {
+        return Err(FemError::Dimension(
+            "线性时程帧恢复：位移/速度/加速度与时间帧数不一致".into(),
+        ));
+    }
+    if model.has_catenary_cable() {
+        return Err(FemError::NotImplemented(
+            "线性时程含悬链线索：当前结果只给出相对预加载参考构形的增量位移，\
+             暂不能按帧恢复端力（需先把预加载构形与增量位移合并后再线性化）"
+                .into(),
+        ));
+    }
+    let u = &result.displacements[frame];
+    let v = &result.velocities[frame];
+    if u.len() != model.n_dofs() || v.len() != model.n_dofs() {
+        return Err(FemError::Dimension(format!(
+            "线性时程帧恢复：第 {} 帧位移/速度长度与模型自由度数 {} 不符",
+            frame + 1,
+            model.n_dofs()
+        )));
+    }
+    let element_forces = recover_transient_step_from_state(model, u)?;
+    Ok(TransientStepRecovery {
+        displacements: u.clone(),
+        velocities: v.clone(),
+        accelerations: result.accelerations[frame].clone(),
+        spring_forces: result.spring_forces[frame].clone(),
+        element_forces,
+    })
+}
+
+/// [`recover_transient_step`] 的底层形式：只给该帧位移，恢复逐单元局部端力。
+///
+/// 与线性时程求解路径一致：不调用 `set_trial`，保留单元的线性/有效刚度；
+/// 含悬链线索时显式拒绝（见 [`recover_transient_step`]）。
+pub fn recover_transient_step_from_state(model: &Model, u: &[f64]) -> Result<Vec<ElementForces>> {
+    if u.len() != model.n_dofs() {
+        return Err(FemError::Dimension(format!(
+            "线性时程帧恢复：位移长度 {} 与模型自由度数 {} 不符",
+            u.len(),
+            model.n_dofs()
+        )));
+    }
+    if model.has_catenary_cable() {
+        return Err(FemError::NotImplemented(
+            "线性时程含悬链线索：当前结果只给出相对预加载参考构形的增量位移，\
+             暂不能按帧恢复端力（需先把预加载构形与增量位移合并后再线性化）"
+                .into(),
+        ));
+    }
+    let (_fint, element_forces) = crate::analysis::recover_element_forces(model, u)?;
+    Ok(element_forces)
 }

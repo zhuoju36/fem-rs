@@ -136,6 +136,8 @@ pub const FEATURES: &[&str] = &[
     "result.time-history",
     "result.link-forces",
     "result.staged",
+    "result.step-state",
+    "step-recovery",
     // Link 扩展 / 非线性 / 频域
     "link.extended",
     "link.nonlinear",

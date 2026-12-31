@@ -4180,3 +4180,99 @@ fn solve_batch_rejects_structural_op_and_duplicate_case_id() {
         assert_eq!(resp["code"], expect_code, "{resp}");
     }
 }
+
+/// 从 `stepState*` 列里切出某一帧的独立状态 DTO，供 `step-recovery` 使用。
+fn state_frame(
+    frame_offsets: &[u32],
+    ids: &[u32],
+    value_offsets: &[u32],
+    values: &[f64],
+    frame: usize,
+) -> Value {
+    let start = frame_offsets[frame] as usize;
+    let end = frame_offsets[frame + 1] as usize;
+    let mut frame_ids = Vec::new();
+    let mut frame_offsets_out = vec![0u32];
+    let mut frame_values = Vec::new();
+    for entry in start..end {
+        frame_ids.push(ids[entry]);
+        let a = value_offsets[entry] as usize;
+        let b = value_offsets[entry + 1] as usize;
+        frame_values.extend_from_slice(&values[a..b]);
+        frame_offsets_out.push(frame_values.len() as u32);
+    }
+    json!({
+        "elementIds": frame_ids,
+        "valueOffsets": frame_offsets_out,
+        "values": frame_values,
+    })
+}
+
+#[test]
+fn nonlinear_step_state_and_recovery_roundtrip_through_sidecar() {
+    let my = 1.0e5;
+    let p = 1.5 * my / 4.0;
+    let ops = vec![
+        json!({"op":"addNode","args":{"id":1,"x":0.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":2,"x":0.0,"y":0.0,"z":4.0}}),
+        json!({"op":"addFrame3DPlastic","args":{"id":1,"n1":1,"n2":2,"e":200e9,"a":0.012,"iy":1.2e-4,"iz":1.2e-4,"j":2e-4,"nu":0.3,"myI":1e12,"mzI":my,"myJ":1e12,"mzJ":1e12,"alpha":0.02}}),
+        json!({"op":"fixNode","args":{"node":1,"comps":[0,1,2,3,4,5]}}),
+        json!({"op":"addLoad","args":{"node":2,"comp":0,"value":p}}),
+    ];
+    let (mut session, model_id, _) = build_model(6, None, "model", ops);
+    let open = solve(
+        &mut session,
+        &model_id,
+        "nonlinear",
+        Some(json!({"loadSteps": 10, "maxIter": 80, "tol": 1e-10})),
+    );
+    assert_eq!(open["type"], "result.open", "{open}");
+    assert_eq!(open["meta"]["stepStateFrames"], open["meta"]["steps"]);
+    let steps = open["meta"]["steps"].as_u64().unwrap() as usize;
+    let state_frames = read_u32(&mut session, &open, "stepStateFrameOffsets");
+    let state_ids = read_u32(&mut session, &open, "stepStateElementIds");
+    let state_value_offsets = read_u32(&mut session, &open, "stepStateValueOffsets");
+    let state_values = read_f64(&mut session, &open, "stepStateValues");
+    assert_eq!(state_frames.len(), steps + 1);
+    assert!(state_ids.contains(&1), "塑性铰单元应出现在最小状态里");
+
+    let step_disp = read_f64(&mut session, &open, "stepDisplacements");
+    let load_factors = read_f64(&mut session, &open, "stepLoadFactors");
+    let last = steps - 1;
+    let dofs = 12usize;
+    let target_disp = step_disp[last * dofs..(last + 1) * dofs].to_vec();
+    let initial = state_frame(&state_frames, &state_ids, &state_value_offsets, &state_values, 0);
+    let previous = state_frame(
+        &state_frames,
+        &state_ids,
+        &state_value_offsets,
+        &state_values,
+        last,
+    );
+    let recovered = solve(
+        &mut session,
+        &model_id,
+        "step-recovery",
+        Some(json!({
+            "kind":"nonlinear-static",
+            "displacements": target_disp,
+            "loadFactor": load_factors[last],
+            "initialState": initial,
+            "previousState": previous,
+        })),
+    );
+    assert_eq!(recovered["type"], "result.open", "{recovered}");
+    assert_eq!(recovered["analysis"], "step-recovery");
+
+    let final_forces = read_f64(&mut session, &open, "elementForces");
+    let recovered_forces = read_f64(&mut session, &recovered, "elementForces");
+    assert_eq!(recovered_forces.len(), final_forces.len());
+    for (a, b) in recovered_forces.iter().zip(final_forces.iter()) {
+        assert!(close(*a, *b, 1e-9), "恢复端力不一致: {a} vs {b}");
+    }
+    let final_reactions = read_f64(&mut session, &open, "reactions");
+    let recovered_reactions = read_f64(&mut session, &recovered, "reactions");
+    for (a, b) in recovered_reactions.iter().zip(final_reactions.iter()) {
+        assert!(close(*a, *b, 1e-9), "恢复反力不一致: {a} vs {b}");
+    }
+}

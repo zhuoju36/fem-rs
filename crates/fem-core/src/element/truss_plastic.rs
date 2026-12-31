@@ -249,6 +249,20 @@ impl Element for TrussPlastic {
         *self.strain.borrow_mut() = 0.0;
     }
 
+    /// 只搬运材料自身的已提交内变量；一维弹性材料返回 `None`。
+    fn export_stage_state(&self) -> Option<Vec<f64>> {
+        self.material.borrow().export_state()
+    }
+
+    fn import_stage_state(&self, state: &[f64]) -> Result<()> {
+        self.material.borrow_mut().import_state(state)?;
+        // 不要把上一轮的试探应力/应变带进下一阶段；下一次 set_trial 会按
+        // 当前位移重新计算它们。
+        *self.state.borrow_mut() = (0.0, 0.0);
+        *self.strain.borrow_mut() = 0.0;
+        Ok(())
+    }
+
     fn self_weight(&self, ctx: &ElemCtx, g: f64) -> Result<Vec<f64>> {
         self.validate()?;
         // 弹塑性桁架不参与自重（质量由其他单元/节点质量提供）

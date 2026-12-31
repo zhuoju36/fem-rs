@@ -87,6 +87,7 @@ use crate::assembly::CooAssembler;
 use crate::element::ElemCtx;
 use crate::error::{FemError, Result};
 use crate::model::{DofState, Model};
+use crate::state::{capture_element_states, restore_element_states, ElementState};
 
 /// 非线性求解选项。
 #[derive(Debug, Clone)]
@@ -234,6 +235,15 @@ pub struct NonlinearResult {
     ///
     /// 与 `step_iterations` 一一对应；失败/折半的试探步不记录。
     pub step_history: Vec<StepSnapshot>,
+    /// **每个成功步开始前的已提交单元内变量**（长度 = `steps`）。
+    ///
+    /// 只含有历史变量的单元；初始状态为零的单元在快照中省略。恢复第 `k`
+    /// 步的端力/应力时，先导入 `step_states[k]`，再用该步位移（及速度）做一次
+    /// `set_trial`，与求解时同口径。完整端力/应力场不在这里重复保存。
+    ///
+    /// 对无自由自由度/参考预平衡产生的合成步，仍给出一个与 `step_history`
+    /// 对齐的条目。
+    pub step_states: Vec<Vec<ElementState>>,
     /// **每个成功增量步的切线刚度负主元数**（长度 = `steps`；0 = 稳定）。
     ///
     /// 读取方式：每次增量步收敛后，对当前构型的**一致切线刚度** `K_t` 做
@@ -717,6 +727,10 @@ fn solve_static_nonlinear_impl(
             el.clear_staged_state();
         }
     }
+    // 本步求解前的最小内变量状态：恢复时先导入它，再按该步位移评估。
+    // 在初始切线诊断之前采集，是因为诊断的 set_trial/revert 不会改已提交状态。
+    let mut pre_state = capture_element_states(model);
+    let mut step_states: Vec<Vec<ElementState>> = Vec::new();
 
     // 结点局部坐标轴：Newton 装配/残差写在**全局**自由度上，局部轴目前只在线性
     // 静力里实现 —— 显式拒绝（fail-closed），绝不静默按全局轴算错。
@@ -835,6 +849,7 @@ fn solve_static_nonlinear_impl(
                         displacements: u,
                         iterations: 0,
                     }],
+                    step_states: vec![pre_state],
                     negative_pivots: Vec::new(),
                     instability_detected: false,
                     snap_through_suspected: false,
@@ -892,6 +907,7 @@ fn solve_static_nonlinear_impl(
                 displacements: u_global,
                 iterations: 0,
             }],
+            step_states: vec![pre_state],
             // 没有自由自由度 ⇒ 没有可分解的切线系统；稳定性诊断为空。
             negative_pivots: Vec::new(),
             instability_detected: false,
@@ -1140,9 +1156,13 @@ fn solve_static_nonlinear_impl(
             prev_du_norm = Some(du_norm);
             prev_u_converged.clone_from(&u);
 
+            // 先记下本步开始前的已提交状态，再提交本步；恢复这一步时用的
+            // 是更新前的状态。
+            step_states.push(pre_state);
             for el in &model.elements {
                 el.commit();
             }
+            pre_state = capture_element_states(model);
             applied = target;
             steps += 1;
             step_iterations.push(step_iters);
@@ -1271,11 +1291,168 @@ fn solve_static_nonlinear_impl(
         step_iterations,
         residual_history,
         step_history,
+        step_states,
         negative_pivots,
         instability_detected,
         snap_through_suspected,
         warning,
         converged: converged_flag,
         total_ms: t0.elapsed().as_secs_f64() * 1e3,
+    })
+}
+
+/// 按荷载步恢复的非线性静力结果。
+///
+/// 只包含恢复这一结果所需的输出；端力与最终结果同口径（[`ElementForces`]）。
+#[derive(Debug, Clone)]
+pub struct NonlinearStepRecovery {
+    /// 该步的总自由度位移（全局分量，与 `step_history[k].displacements` 相同）。
+    pub displacements: Vec<f64>,
+    /// 该步的支座反力（口径同 [`NonlinearResult::reactions`]）。
+    pub reactions: Vec<f64>,
+    /// 该步的弹簧力（口径同 [`NonlinearResult::spring_forces`]）。
+    pub spring_forces: Vec<f64>,
+    /// 该步的逐单元局部端力（顺序 = `Model::elements`）。
+    pub element_forces: Vec<ElementForces>,
+}
+
+/// 从保存的最小单元内变量恢复**某个非线性静力荷载步**的端力与反力。
+///
+/// `step` 是 **0 起的成功荷载步下标**（与 `result.step_history` 一致）。
+/// 端力由“该步开始前的已提交状态 + 该步位移”重做一次单元试探得到；因此
+/// 调用方不需要保存每个构件的逐步内力/应力场。
+///
+/// `model` 必须是本次分析同一份**初始模型**（`Model::reset_state()` 会在内部
+/// 调用，因此即使模型上残留上一轮求解状态也不会污染结果）。`loads` 是原分析
+/// 的荷载（不含载荷因子，因子取 `step_history[step].load_factor`）。
+///
+/// 反力/弹簧力的口径与 [`solve_static_nonlinear`] 的最终结果一致；含自动
+/// 局部坐标基时按整结点全局平衡输出。
+pub fn recover_nonlinear_step(
+    model: &Model,
+    loads: &crate::analysis::Loads,
+    result: &NonlinearResult,
+    step: usize,
+) -> Result<NonlinearStepRecovery> {
+    if step >= result.step_history.len() {
+        return Err(FemError::Invalid(format!(
+            "非线性步恢复：步号 {} 越界（结果有 {} 个成功步）",
+            step + 1,
+            result.step_history.len()
+        )));
+    }
+    if result.step_states.len() != result.step_history.len() {
+        return Err(FemError::Invalid(format!(
+            "非线性步恢复：结果缺少与 {} 个成功步对应的最小状态快照（实际 {} 份）",
+            result.step_history.len(),
+            result.step_states.len()
+        )));
+    }
+    let target = &result.step_history[step];
+    if target.displacements.len() != model.n_dofs() {
+        return Err(FemError::Dimension(format!(
+            "非线性步恢复：第 {} 步位移长度 {} 与模型自由度数 {} 不符",
+            step + 1,
+            target.displacements.len(),
+            model.n_dofs()
+        )));
+    }
+    recover_nonlinear_step_from_state(
+        model,
+        loads,
+        &result.step_states[0],
+        &result.step_states[step],
+        &target.displacements,
+        target.load_factor,
+    )
+}
+
+/// [`recover_nonlinear_step`] 的底层形式：直接给初始状态、该步开始前状态、
+/// 目标位移和载荷因子。侧车/服务端在没有完整 `NonlinearResult` 对象时使用它。
+///
+/// 不含“从结果里取第 k 步”的校验；调用方保证 `previous_state` 是该步开始前
+/// 的已提交状态，`initial_state` 是本次分析开始时的状态（用于判定自动局部基
+/// 与自动约束）。
+pub fn recover_nonlinear_step_from_state(
+    model: &Model,
+    loads: &crate::analysis::Loads,
+    initial_state: &[ElementState],
+    previous_state: &[ElementState],
+    displacements: &[f64],
+    load_factor: f64,
+) -> Result<NonlinearStepRecovery> {
+    if displacements.len() != model.n_dofs() {
+        return Err(FemError::Dimension(format!(
+            "非线性步恢复：位移长度 {} 与模型自由度数 {} 不符",
+            displacements.len(),
+            model.n_dofs()
+        )));
+    }
+    // 自动局部坐标基与自动约束是在“分析初始状态”上判定的，不是当前步状态。
+    // 先用分析初始状态重建它，再切换到目标步开始前的快照。
+    restore_element_states(model, initial_state)?;
+    let rotation = crate::analysis::nonlinear_rotation(model)?;
+    let ext = external_load(model, loads)?;
+    let f_ext_all = ext.total();
+    let auto_fixed_list =
+        crate::analysis::nonlinear_auto_constrained(model, &rotation, &f_ext_all)?;
+    let mut auto_fixed = vec![false; model.n_dofs()];
+    for dof in auto_fixed_list {
+        if dof >= auto_fixed.len() {
+            return Err(FemError::Dimension(format!(
+                "非线性步恢复：自动约束自由度 {dof} 超出模型自由度 {}",
+                auto_fixed.len()
+            )));
+        }
+        auto_fixed[dof] = true;
+    }
+
+    restore_element_states(model, previous_state)?;
+    let u_global = displacements;
+    for el in &model.elements {
+        el.set_velocity(&vec![0.0; el.n_local()]);
+        el.set_load_factor(load_factor);
+    }
+    // 与求解收敛时的最后一次 set_trial 同口径：从该步开始前的已提交状态，
+    // 对目标步位移做一次试探。J2 / 桁架塑性等把试探结果缓存在单元内部，
+    // 不能只调用 recover_element_forces（它只读 tangent 缓存）。
+    for el in &model.elements {
+        let coords = model.element_coords(el.as_ref())?;
+        let dof_index = model.element_dof_indices(el.as_ref())?;
+        let ctx = ElemCtx {
+            coords: &coords,
+            u: u_global,
+            dof_index: &dof_index,
+        };
+        el.set_trial(&ctx)?;
+    }
+
+    let (f_int_all, element_forces) =
+        crate::analysis::recover_element_forces(model, u_global)?;
+    // spring_forces_rotated 接收的是方程基（自动局部基）位移；step_history 存的是
+    // 全局位移，这里先旋回局部方程基，避免有自动基的结点把弹簧力算错。
+    let u_local: Vec<f64> = if rotation.has_any {
+        crate::analysis::rotate_dof_to_local(&rotation.rot, model.ndf, u_global)
+    } else {
+        u_global.to_vec()
+    };
+    let spring_forces =
+        crate::analysis::spring_forces_rotated(model, &rotation.rot, rotation.has_any, &u_local);
+    let reactions = crate::analysis::nonlinear_reactions(
+        model,
+        &rotation.rot,
+        rotation.has_any,
+        &auto_fixed,
+        &f_int_all,
+        &ext.applied,
+        load_factor,
+        &spring_forces,
+    );
+
+    Ok(NonlinearStepRecovery {
+        displacements: displacements.to_vec(),
+        reactions,
+        spring_forces,
+        element_forces,
     })
 }

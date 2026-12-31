@@ -140,6 +140,22 @@ pub trait Material1D: std::fmt::Debug {
     fn commit(&mut self);
     /// 回退试探状态。
     fn revert(&mut self);
+    /// 已提交的最小内变量状态（按荷载步恢复时使用）。
+    ///
+    /// 无路径依赖的材料返回 `None`；有内变量的材料只需交出**无法由当前应变
+    /// 重新算出**的那部分状态。默认实现既兼容第三方的无状态材料，也避免把
+    /// 弹性材料误判成"有状态的零向量单元"。
+    fn export_state(&self) -> Option<Vec<f64>> {
+        None
+    }
+    /// 导入 [`Material1D::export_state`] 的已提交状态。
+    ///
+    /// 默认显式失败，防止有状态材料忘记实现后被静默当成回到初始状态。
+    fn import_state(&mut self, _state: &[f64]) -> Result<()> {
+        Err(FemError::NotImplemented(
+            "该一维材料不支持内变量状态导入".into(),
+        ))
+    }
 }
 
 /// 一维线弹性。
@@ -278,6 +294,30 @@ impl Material1D for Plastic1D {
     fn revert(&mut self) {
         self.trial_p = self.committed_p;
         self.trial_sigma = 0.0;
+    }
+
+    /// 一维弹塑性只有 `ε_p` 是历史量；`trial_p` 由下一次 `trial` 从它重算。
+    fn export_state(&self) -> Option<Vec<f64>> {
+        Some(vec![self.committed_p])
+    }
+
+    fn import_state(&mut self, state: &[f64]) -> Result<()> {
+        if state.len() != 1 {
+            return Err(FemError::Dimension(format!(
+                "Plastic1D 内变量状态长度应为 1（ε_p），实际 {}",
+                state.len()
+            )));
+        }
+        let eps_p = state[0];
+        if !eps_p.is_finite() {
+            return Err(FemError::Invalid(
+                "Plastic1D 内变量状态含非有限值".into(),
+            ));
+        }
+        self.committed_p = eps_p;
+        self.trial_p = eps_p;
+        self.trial_sigma = 0.0;
+        Ok(())
     }
 }
 

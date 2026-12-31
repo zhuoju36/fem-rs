@@ -10,7 +10,7 @@
 //! 反应谱不在这里：它由 Bio 用 `modal` 的 `participation.*`（以及可选的
 //! `includeModeForces` 逐模端力 / 反力）在 TS 里组合。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use fem_core::analysis::{
     assemble_and_factor_for_cases, solve_linear_iterative, solve_linear_ldlt, solve_linear_with,
@@ -198,6 +198,41 @@ fn element_meta(ids: &[u32], records: &[ElemRecord]) -> (Vec<String>, Vec<String
         }
     }
     (types, bases)
+}
+
+/// 逐荷载步最小单元状态快照的紧凑列：
+/// `stepStateFrameOffsets` → 每帧在 `stepStateElementIds` 中的区间；
+/// `stepStateValueOffsets` → 每个条目的值区间。
+///
+/// 只保存“该步开始前”的已提交状态（见 fem-core `state` 模块），不逐帧保存
+/// 端力/应力场；恢复时按帧导入这些内变量即可。
+fn step_state_columns(
+    out: &mut BuiltResult,
+    snapshots: &[Vec<fem_core::state::ElementState>],
+) -> (usize, usize) {
+    let mut frame_offsets = Vec::with_capacity(snapshots.len() + 1);
+    let mut ids = Vec::new();
+    let mut value_offsets = vec![0u32];
+    let mut values = Vec::new();
+    frame_offsets.push(0u32);
+    for snapshot in snapshots {
+        for state in snapshot {
+            ids.push(state.element_id);
+            values.extend_from_slice(&state.values);
+            value_offsets.push(values.len() as u32);
+        }
+        frame_offsets.push(ids.len() as u32);
+    }
+    let element_count = ids.len();
+    let value_count = values.len();
+    out.f64("stepStateValues", values)
+        .u32("stepStateFrameOffsets", frame_offsets)
+        .u32("stepStateElementIds", ids)
+        .u32("stepStateValueOffsets", value_offsets);
+    out.meta("stepStateFrames", json!(snapshots.len()))
+        .meta("stepStateElementCount", json!(element_count))
+        .meta("stepStateValueCount", json!(value_count));
+    (element_count, value_count)
 }
 
 /// 逐模端力 / 反力列（ADR-0075 决策 3）。
@@ -463,6 +498,35 @@ struct NonlinearTransientOptionsDto {
     tol: Option<f64>,
 }
 
+/// 一帧的已提交单元内变量（由原结果列 `stepState*` 切出来）。
+///
+/// `valueOffsets.len() == elementIds.len() + 1`，与结果列同构。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ElementStateDto {
+    element_ids: Vec<u32>,
+    value_offsets: Vec<u32>,
+    values: Vec<f64>,
+}
+
+/// `analysis: "step-recovery"` 的选项：不重新求解，只从最小内变量恢复一帧/
+/// 一荷载步的端力（非线性静力另恢复反力与弹簧力）。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StepRecoveryOptionsDto {
+    /// `nonlinear-static` | `transient` | `nonlinear-transient`
+    kind: String,
+    displacements: Vec<f64>,
+    #[serde(default)]
+    velocities: Option<Vec<f64>>,
+    #[serde(default)]
+    load_factor: Option<f64>,
+    #[serde(default)]
+    initial_state: Option<ElementStateDto>,
+    #[serde(default)]
+    previous_state: Option<ElementStateDto>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SteadyStateOptionsDto {
@@ -499,6 +563,17 @@ pub fn solve(
     analysis: &str,
     options: Option<&Value>,
 ) -> Result<BuiltResult, SolveError> {
+    // 派生恢复：不重新求解，用持久化的最小内变量恢复某一帧/荷载步的端力
+    // （非线性静力另恢复反力）。模型程序必须与产出该结果的程序一致。
+    if analysis == "step-recovery" {
+        return match &*state {
+            ProgramState::Model(model) => recover_step_entry(model, options),
+            ProgramState::Staged(_) => Err(SolveError::new(
+                "unsupported_analysis",
+                "step-recovery is not available for a 'staged' program",
+            )),
+        };
+    }
     let normalized = match analysis {
         "linear" => "linear",
         "modal" => "modal",
@@ -593,6 +668,139 @@ pub fn solve(
                 _ => unreachable!("analysis names are filtered above"),
             }
         }
+    }
+}
+
+/// 解析一帧状态 DTO，做与列格式一致的长度/溢出检查。
+fn parse_element_state(
+    dto: Option<ElementStateDto>,
+    what: &str,
+) -> Result<Vec<fem_core::state::ElementState>, SolveError> {
+    let Some(dto) = dto else {
+        return Err(SolveError::options(format!(
+            "step-recovery: 缺少 {what}（非线性恢复必须显式给出，空的初始状态也要传空数组）"
+        )));
+    };
+    if dto.value_offsets.len() != dto.element_ids.len() + 1 {
+        return Err(SolveError::options(format!(
+            "step-recovery: {what}.valueOffsets 长度 {} 应为 elementIds+1 = {}",
+            dto.value_offsets.len(),
+            dto.element_ids.len() + 1
+        )));
+    }
+    if dto.value_offsets.first().copied() != Some(0) {
+        return Err(SolveError::options(format!(
+            "step-recovery: {what}.valueOffsets[0] 必须为 0"
+        )));
+    }
+    let mut seen = HashSet::with_capacity(dto.element_ids.len());
+    for id in &dto.element_ids {
+        if !seen.insert(*id) {
+            return Err(SolveError::options(format!(
+                "step-recovery: {what}.elementIds 出现重复单元 {id}"
+            )));
+        }
+    }
+    let mut out = Vec::with_capacity(dto.element_ids.len());
+    for (i, id) in dto.element_ids.iter().enumerate() {
+        let start = usize::try_from(dto.value_offsets[i]).map_err(|_| {
+            SolveError::options(format!("step-recovery: {what}.valueOffsets 溢出"))
+        })?;
+        let end = usize::try_from(dto.value_offsets[i + 1]).map_err(|_| {
+            SolveError::options(format!("step-recovery: {what}.valueOffsets 溢出"))
+        })?;
+        if end < start || end > dto.values.len() {
+            return Err(SolveError::options(format!(
+                "step-recovery: {what}.valueOffsets 区间 [{start}, {end}) 超出 values 长度 {}",
+                dto.values.len()
+            )));
+        }
+        out.push(fem_core::state::ElementState {
+            element_id: *id,
+            values: dto.values[start..end].to_vec(),
+        });
+    }
+    if dto.value_offsets.last().copied().map(|v| v as usize) != Some(dto.values.len()) {
+        return Err(SolveError::options(format!(
+            "step-recovery: {what}.valueOffsets 末项必须等于 values 长度 {}",
+            dto.values.len()
+        )));
+    }
+    Ok(out)
+}
+
+/// `analysis: "step-recovery"` 的实际入口。
+fn recover_step_entry(
+    state: &ModelState,
+    options: Option<&Value>,
+) -> Result<BuiltResult, SolveError> {
+    let value = options.ok_or_else(|| SolveError::options("step-recovery 需要 options"))?;
+    let opts: StepRecoveryOptionsDto = serde_json::from_value(value.clone())
+        .map_err(|e| SolveError::options(format!("invalid step-recovery options: {e}")))?;
+    let mut out = BuiltResult::new("step-recovery");
+    out.meta("kind", json!(opts.kind))
+        .meta("ndf", json!(state.model.ndf));
+    match opts.kind.as_str() {
+        "nonlinear-static" => {
+            let load_factor = opts.load_factor.ok_or_else(|| {
+                SolveError::options("step-recovery: nonlinear-static 需要 loadFactor")
+            })?;
+            if !load_factor.is_finite() {
+                return Err(SolveError::options(
+                    "step-recovery: loadFactor 必须是有限数",
+                ));
+            }
+            let initial = parse_element_state(opts.initial_state, "initialState")?;
+            let previous = parse_element_state(opts.previous_state, "previousState")?;
+            let recovered = fem_core::nonlinear::recover_nonlinear_step_from_state(
+                &state.model,
+                &state.loads,
+                &initial,
+                &previous,
+                &opts.displacements,
+                load_factor,
+            )
+            .map_err(kernel_error)?;
+            out.f64("displacements", recovered.displacements)
+                .f64("reactions", recovered.reactions)
+                .f64("springForces", recovered.spring_forces);
+            element_force_columns(&mut out, &recovered.element_forces, &state.records);
+            out.meta("loadFactor", json!(load_factor));
+            Ok(out)
+        }
+        "transient" => {
+            let element_forces =
+                fem_core::transient::recover_transient_step_from_state(
+                    &state.model,
+                    &opts.displacements,
+                )
+                .map_err(kernel_error)?;
+            out.f64("displacements", opts.displacements);
+            element_force_columns(&mut out, &element_forces, &state.records);
+            Ok(out)
+        }
+        "nonlinear-transient" => {
+            let velocities = opts.velocities.ok_or_else(|| {
+                SolveError::options("step-recovery: nonlinear-transient 需要 velocities")
+            })?;
+            let previous = parse_element_state(opts.previous_state, "previousState")?;
+            let element_forces =
+                fem_core::nonlinear_transient::recover_nonlinear_transient_step_from_state(
+                    &state.model,
+                    &previous,
+                    &opts.displacements,
+                    &velocities,
+                )
+                .map_err(kernel_error)?;
+            out.f64("displacements", opts.displacements)
+                .f64("velocities", velocities);
+            element_force_columns(&mut out, &element_forces, &state.records);
+            Ok(out)
+        }
+        other => Err(SolveError::options(format!(
+            "step-recovery: kind '{other}' 仅支持 \
+             nonlinear-static | transient | nonlinear-transient"
+        ))),
     }
 }
 
@@ -909,6 +1117,7 @@ fn solve_nonlinear_entry(
         .f64("reactions", r.reactions)
         .f64("springForces", r.spring_forces);
     element_force_columns(&mut out, &r.element_forces, &state.records);
+    step_state_columns(&mut out, &r.step_states);
     let mut residual_flat = Vec::new();
     let mut residual_offsets = Vec::with_capacity(r.residual_history.len() + 1);
     residual_offsets.push(0u32);
@@ -1135,6 +1344,7 @@ fn solve_nonlinear_transient_entry(
         .f64("accelerations", acc)
         .f64("springForces", spring)
         .f64("energy", r.energy);
+    step_state_columns(&mut out, &r.step_states);
     let mut link_width = 0usize;
     let mut link_flat = Vec::new();
     for step in &r.link_forces {

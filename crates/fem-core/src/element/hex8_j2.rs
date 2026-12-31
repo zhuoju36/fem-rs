@@ -418,6 +418,51 @@ impl Element for Hex8J2 {
         *self.stress.borrow_mut() = vec![[0.0; 6]; 8];
     }
 
+    /// 8 个 Gauss 点的 `(εp, εp_tensor[6])`，共 56 个 f64。
+    ///
+    /// 应力与切线是由总应变和这些内变量算出来的，不属于需要保存的状态；
+    /// 恢复时重新 `set_trial` 即可。
+    fn export_stage_state(&self) -> Option<Vec<f64>> {
+        let committed = self.committed.borrow();
+        let mut values = Vec::with_capacity(8 * 7);
+        for state in committed.iter() {
+            values.push(state.eps_p);
+            values.extend_from_slice(&state.eps_p_tensor);
+        }
+        Some(values)
+    }
+
+    fn import_stage_state(&self, state: &[f64]) -> Result<()> {
+        if state.len() != 8 * 7 {
+            return Err(FemError::Dimension(format!(
+                "hex8_j2 {} 的内变量状态长度应为 56（8 个 Gauss 点 × 7），实际 {}",
+                self.id,
+                state.len()
+            )));
+        }
+        if state.iter().any(|v| !v.is_finite()) {
+            return Err(FemError::Invalid(format!(
+                "hex8_j2 {} 的内变量状态含非有限值",
+                self.id
+            )));
+        }
+        let mut imported = vec![J2State::default(); 8];
+        for (g, point) in imported.iter_mut().enumerate() {
+            point.eps_p = state[g * 7];
+            point.eps_p_tensor.copy_from_slice(&state[g * 7 + 1..g * 7 + 7]);
+        }
+        *self.committed.borrow_mut() = imported.clone();
+        *self.trial.borrow_mut() = imported;
+        // 试探应力/切线缓存只对上一次 set_trial 的位移有效；导入后清空，
+        // 等下一次 set_trial 用同一份已提交状态重算。切线缓存仍保留弹性 D，
+        // 以维持"未 set_trial 时按弹性刚度做零刚度判定"的既有契约。
+        *self.stress.borrow_mut() = vec![[0.0; 6]; 8];
+        *self.strain_cache.borrow_mut() = vec![[0.0; 6]; 8];
+        let elastic = d_solid(self.material.e, self.material.nu);
+        *self.tangent_cache.borrow_mut() = vec![elastic; 8];
+        Ok(())
+    }
+
     fn self_weight(&self, ctx: &ElemCtx, g: f64) -> Result<Vec<f64>> {
         let mut f = vec![0.0; 24];
         if self.density <= 0.0 || g == 0.0 {

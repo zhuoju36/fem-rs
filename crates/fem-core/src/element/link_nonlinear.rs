@@ -1447,6 +1447,79 @@ impl Element for NonlinearLink {
         self.trial_active.set(false);
     }
 
+    /// 6 个局部方向各 5 个标量（`p/ z/ d_prev/ q_prev/ energy`）+ 双轴面状态 7 个
+    /// 标量，共 37 个 f64。
+    ///
+    /// `committed.d/q/k` 全部是当前构形的派生量（下一次 `set_trial` 会重算），
+    /// 不保存；速度由时程结果单独给出，也不属于路径状态。
+    fn export_stage_state(&self) -> Option<Vec<f64>> {
+        let st = self.state.borrow();
+        let committed = &st.committed;
+        let mut values = Vec::with_capacity(37);
+        for scalar in &committed.scalars {
+            values.push(scalar.p);
+            values.push(scalar.z);
+            values.push(scalar.d_prev);
+            values.push(scalar.q_prev);
+            values.push(scalar.energy);
+        }
+        values.extend_from_slice(&committed.plane.p);
+        values.extend_from_slice(&committed.plane.d_prev);
+        values.extend_from_slice(&committed.plane.q_prev);
+        values.push(committed.plane.energy);
+        Some(values)
+    }
+
+    fn import_stage_state(&self, state: &[f64]) -> Result<()> {
+        if state.len() != 37 {
+            return Err(FemError::Dimension(format!(
+                "nonlinear link {} 的内变量状态长度应为 37（6×5 标量 + 双轴面 7），实际 {}",
+                self.id,
+                state.len()
+            )));
+        }
+        if state.iter().any(|v| !v.is_finite()) {
+            return Err(FemError::Invalid(format!(
+                "nonlinear link {} 的内变量状态含非有限值",
+                self.id
+            )));
+        }
+        let mut scalars: [ScalarState; 6] = std::array::from_fn(|_| ScalarState::default());
+        for (i, scalar) in scalars.iter_mut().enumerate() {
+            let base = i * 5;
+            scalar.p = state[base];
+            scalar.z = state[base + 1];
+            scalar.d_prev = state[base + 2];
+            scalar.q_prev = state[base + 3];
+            scalar.energy = state[base + 4];
+        }
+        let plane_base = 30;
+        let plane = PlaneState {
+            p: [state[plane_base], state[plane_base + 1]],
+            d_prev: [state[plane_base + 2], state[plane_base + 3]],
+            q_prev: [state[plane_base + 4], state[plane_base + 5]],
+            energy: state[plane_base + 6],
+        };
+        let imported = TrialState {
+            has: true,
+            d: [0.0; 6],
+            q: [0.0; 6],
+            k: [0.0; 36],
+            scalars,
+            plane,
+            n_vertical: 0.0,
+            plane_active: false,
+        };
+        let mut st = self.state.borrow_mut();
+        st.committed = imported.clone();
+        st.trial = imported;
+        st.velocity = [0.0; 12];
+        // 导入的是已提交状态；下一次非线性求解/恢复会调用 set_trial，
+        // 若提前走 tangent 也应从这份状态重新评估，而不是误用线性有效刚度。
+        self.trial_active.set(true);
+        Ok(())
+    }
+
     fn clear_staged_state(&self) {
         self.reset();
     }

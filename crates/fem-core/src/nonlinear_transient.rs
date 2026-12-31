@@ -19,11 +19,13 @@ use web_time::Instant;
 
 use crate::analysis::{
     add_spring_terms, assemble_for_modal_with_reference, spring_forces as spring_force_vector,
+    ElementForces,
 };
 use crate::assembly::CooAssembler;
 use crate::element::ElemCtx;
 use crate::error::{FemError, Result};
 use crate::model::Model;
+use crate::state::{capture_element_states, restore_element_states, ElementState};
 use crate::transient::{GroundMotion, LoadPattern, TimeSeries};
 
 /// 非线性瞬态选项。
@@ -82,6 +84,12 @@ pub struct NonlinearTransientResult {
     pub accelerations: Vec<Vec<f64>>,
     /// 弹簧力历程
     pub spring_forces: Vec<Vec<f64>>,
+    /// **每个时程帧开始前的已提交单元内变量**（长度 = `time.len()`）。
+    ///
+    /// 与位移/速度历程一一对齐：恢复第 `s` 帧的端力/应力时，导入
+    /// `step_states[s]`，再按 `displacements[s]`、`velocities[s]` 做一次
+    /// `set_trial`。无自由共轭以外的完整内力/应力场不保存。
+    pub step_states: Vec<Vec<ElementState>>,
     /// 每步机械能 `½vᵀMv + ½uᵀf_int`（非线性时程为近似，含滞回耗能未分离）
     pub energy: Vec<f64>,
     /// **Link 局部端力 + 局部相对变形**：`link_forces[step]` 为扁平数组，每个
@@ -294,12 +302,15 @@ pub fn solve_nonlinear_transient(
     let beta = (1.0 + opts.alpha) * (1.0 + opts.alpha) / 4.0;
     let gamma = 0.5 - opts.alpha;
 
+    // t=0 帧开始前的已提交状态；初始 commit 之后的状态是下一帧的起点。
+    let initial_state = capture_element_states(model);
     let f0 = eval_external(patterns, &pat_dof, ground.as_ref(), &mass, 0.0, nf);
     // 初始内力/阻尼（u = 0）
     let sys0 = assemble_trial(model, &u, &v, &free_of, nf)?;
     for el in &model.elements {
         el.commit();
     }
+    let mut pre_state = capture_element_states(model);
     let mut vf = vec![0.0; nf];
     let mut af = vec![0.0; nf];
     for i in 0..nf {
@@ -330,6 +341,7 @@ pub fn solve_nonlinear_transient(
     let mut hist_a = vec![a.clone()];
     let mut hist_spring = vec![spring_force_vector(model, &u)];
     let mut hist_energy = vec![energy_of(&mass, &vf, &sys0.fint, &vec![0.0; nf])];
+    let mut hist_states = vec![initial_state];
     let (link_ids, link_kinds) = link_inventory(model);
     let mut hist_links = vec![link_forces_step(model, &u)?];
 
@@ -490,9 +502,13 @@ pub fn solve_nonlinear_transient(
         if converged {
             // 重新按最终 u,v 组装一次，得到一致的 fint/fdamp 与能量，然后提交
             let sys = assemble_trial(model, &u_try, &v_try_full, &free_of, nf)?;
+            // 先保存本帧开始前的状态，再提交本帧；恢复这一帧时用的是更新前
+            // 的内变量。
+            hist_states.push(pre_state);
             for el in &model.elements {
                 el.commit();
             }
+            pre_state = capture_element_states(model);
             u = u_try;
             v = v_try_full;
             a = a_try_full;
@@ -537,6 +553,7 @@ pub fn solve_nonlinear_transient(
         velocities: hist_v,
         accelerations: hist_a,
         spring_forces: hist_spring,
+        step_states: hist_states,
         energy: hist_energy,
         link_forces: hist_links,
         link_element_ids: link_ids,
@@ -544,6 +561,107 @@ pub fn solve_nonlinear_transient(
         cutbacks: total_cutbacks,
         total_ms: t0.elapsed().as_secs_f64() * 1e3,
     })
+}
+
+/// 按时间帧恢复的非线性时程结果。
+#[derive(Debug, Clone)]
+pub struct NonlinearTransientStepRecovery {
+    /// 该帧的全局位移。
+    pub displacements: Vec<f64>,
+    /// 该帧的全局速度。
+    pub velocities: Vec<f64>,
+    /// 该帧的全局加速度。
+    pub accelerations: Vec<f64>,
+    /// 该帧的弹簧力（口径同 [`NonlinearTransientResult::spring_forces`]）。
+    pub spring_forces: Vec<f64>,
+    /// 该帧的逐单元局部端力（顺序 = `Model::elements`）。
+    pub element_forces: Vec<ElementForces>,
+}
+
+/// 从保存的最小单元内变量恢复非线性时程某一帧的端力。
+///
+/// `frame` 是 0 起的帧下标（含 t=0）。恢复用该帧开始前的已提交状态、该帧
+/// 位移和速度重做一次单元试探；速度只参与本构（如摩擦系数、非线性阻尼），
+/// 不写入持久化状态（速度历程本来就在 [`NonlinearTransientResult`] 里）。
+///
+/// 调用方必须传入**重新构造的初始模型**；函数内部会按模型编号恢复状态。
+pub fn recover_nonlinear_transient_step(
+    model: &Model,
+    result: &NonlinearTransientResult,
+    frame: usize,
+) -> Result<NonlinearTransientStepRecovery> {
+    if frame >= result.time.len() {
+        return Err(FemError::Invalid(format!(
+            "非线性时程帧恢复：帧号 {} 越界（结果有 {} 帧）",
+            frame + 1,
+            result.time.len()
+        )));
+    }
+    if result.step_states.len() != result.time.len() {
+        return Err(FemError::Invalid(format!(
+            "非线性时程帧恢复：结果缺少与 {} 帧对应的最小状态快照（实际 {} 份）",
+            result.time.len(),
+            result.step_states.len()
+        )));
+    }
+    if result.step_states.len() != result.displacements.len()
+        || result.step_states.len() != result.velocities.len()
+        || result.step_states.len() != result.accelerations.len()
+    {
+        return Err(FemError::Dimension(
+            "非线性时程帧恢复：位移/速度/加速度与状态快照的帧数不一致".into(),
+        ));
+    }
+    let u = &result.displacements[frame];
+    let v = &result.velocities[frame];
+    if u.len() != model.n_dofs() || v.len() != model.n_dofs() {
+        return Err(FemError::Dimension(format!(
+            "非线性时程帧恢复：第 {} 帧位移/速度长度与模型自由度数 {} 不符",
+            frame + 1,
+            model.n_dofs()
+        )));
+    }
+
+    let element_forces =
+        recover_nonlinear_transient_step_from_state(model, &result.step_states[frame], u, v)?;
+    Ok(NonlinearTransientStepRecovery {
+        displacements: u.clone(),
+        velocities: v.clone(),
+        accelerations: result.accelerations[frame].clone(),
+        spring_forces: result.spring_forces[frame].clone(),
+        element_forces,
+    })
+}
+
+/// [`recover_nonlinear_transient_step`] 的底层形式：给该帧开始前的状态以及
+/// 该帧位移/速度，恢复逐单元局部端力。侧车/服务端在只有单帧数据时使用它。
+pub fn recover_nonlinear_transient_step_from_state(
+    model: &Model,
+    previous_state: &[ElementState],
+    u: &[f64],
+    v: &[f64],
+) -> Result<Vec<ElementForces>> {
+    if u.len() != model.n_dofs() || v.len() != model.n_dofs() {
+        return Err(FemError::Dimension(format!(
+            "非线性时程帧恢复：位移/速度长度与模型自由度数 {} 不符",
+            model.n_dofs()
+        )));
+    }
+    restore_element_states(model, previous_state)?;
+    for el in &model.elements {
+        let coords = model.element_coords(el.as_ref())?;
+        let dof_index = model.element_dof_indices(el.as_ref())?;
+        let vlocal: Vec<f64> = dof_index.iter().map(|&d| v[d]).collect();
+        el.set_velocity(&vlocal);
+        let ctx = ElemCtx {
+            coords: &coords,
+            u,
+            dof_index: &dof_index,
+        };
+        el.set_trial(&ctx)?;
+    }
+    let (_fint, element_forces) = crate::analysis::recover_element_forces(model, u)?;
+    Ok(element_forces)
 }
 
 struct TrialSys {
