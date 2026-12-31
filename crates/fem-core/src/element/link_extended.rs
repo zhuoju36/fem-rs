@@ -450,21 +450,76 @@ fn validate_matrix(id: u32, what: &str, m: &[f64; 36]) -> Result<()> {
             "link {id} 的 {what} 第 {i} 个元素非有限（{v}）"
         )));
     }
+    let mut a = [[0.0f64; 6]; 6];
+    let mut max_diag = 0.0f64;
     for i in 0..6 {
-        if m[i * 6 + i] < 0.0 {
+        let diag = m[i * 6 + i];
+        if diag < 0.0 {
             return Err(FemError::Invalid(format!(
-                "link {id} 的 {what} 对角元 [{i},{i}] 为负（{}）：要求对称半正定",
-                m[i * 6 + i]
+                "link {id} 的 {what} 对角元 [{i},{i}] 为负（{diag}）：要求对称半正定"
             )));
         }
+        a[i][i] = diag;
+        max_diag = max_diag.max(diag.abs());
         for j in (i + 1)..6 {
-            let a = m[i * 6 + j];
-            let b = m[j * 6 + i];
-            let scale = a.abs().max(b.abs()).max(1.0);
-            if (a - b).abs() > 1e-10 * scale {
+            let v1 = m[i * 6 + j];
+            let v2 = m[j * 6 + i];
+            let scale = v1.abs().max(v2.abs()).max(1.0);
+            if (v1 - v2).abs() > 1e-10 * scale {
                 return Err(FemError::Invalid(format!(
-                    "link {id} 的 {what} 必须对称：[{i},{j}]={a} ≠ [{j},{i}]={b}"
+                    "link {id} 的 {what} 必须对称：[{i},{j}]={v1} ≠ [{j},{i}]={v2}"
                 )));
+            }
+            let sym = 0.5 * (v1 + v2);
+            a[i][j] = sym;
+            a[j][i] = sym;
+        }
+    }
+    // 全主元 LDLᵀ / 高斯消元检验 6×6 对称半正定（PSD）：拒绝 [[1,10],[10,1]] 等不定阵，
+    // 允许半正定奇异阵（如秩 1 [[1,1],[1,1]] 或零矩阵）。
+    let tol = 1e-9 * max_diag.max(1.0);
+    for k in 0..6 {
+        let mut p = k;
+        let mut best = a[k][k];
+        for (i, row) in a.iter().enumerate().skip(k) {
+            if row[i] < -tol {
+                return Err(FemError::Invalid(format!(
+                    "link {id} 的 {what} 不是半正定矩阵（消元后主元为负：{:.6e}）",
+                    row[i]
+                )));
+            }
+            if row[i] > best {
+                best = row[i];
+                p = i;
+            }
+        }
+        if p != k {
+            a.swap(k, p);
+            for row in &mut a {
+                row.swap(k, p);
+            }
+        }
+        let piv = a[k][k];
+        if piv <= tol {
+            for row in a.iter().skip(k + 1) {
+                if row[k].abs() > tol {
+                    return Err(FemError::Invalid(format!(
+                        "link {id} 的 {what} 不是半正定矩阵（零主元行存在非零非对角项 {:.6e}）",
+                        row[k]
+                    )));
+                }
+            }
+            continue;
+        }
+        for i in (k + 1)..6 {
+            let factor = a[i][k] / piv;
+            if factor == 0.0 {
+                continue;
+            }
+            for j in i..6 {
+                let updated = a[i][j] - factor * a[k][j];
+                a[i][j] = updated;
+                a[j][i] = updated;
             }
         }
     }
@@ -636,9 +691,10 @@ impl Element for LinkEx {
     fn self_weight(&self, ctx: &ElemCtx, g: f64) -> Result<Vec<f64>> {
         let mut f = vec![0.0; ctx.dof_index.len()];
         if g != 0.0 && self.weight != 0.0 {
-            // weight 为总自重（N）；按竖向（全局 −Z）各半施加到两端。
-            f[2] -= 0.5 * self.weight;
-            f[8] -= 0.5 * self.weight;
+            // weight 为总自重（N）；按 g 符号沿竖向（g>0 为全局 −Z，g<0 为全局 +Z）各半施加到两端。
+            let half = 0.5 * self.weight * g.signum();
+            f[2] -= half;
+            f[8] -= half;
         }
         Ok(f)
     }
@@ -792,5 +848,52 @@ mod tests {
         let link = LinkEx::new(1, 1, 2, [1.0; 6]).with_p_delta([1.0, 0.0, 0.0, 0.0]);
         let e = link.validate().unwrap_err();
         assert_eq!(e.code(), "NOT_IMPLEMENTED");
+    }
+
+    #[test]
+    fn coupled_matrix_psd_is_validated() {
+        // 不定对称阵 [[1, 10], [10, 1]] 必须被拒绝
+        let mut indef = [0.0; 36];
+        indef[0] = 1.0;
+        indef[7] = 1.0;
+        indef[1] = 10.0;
+        indef[6] = 10.0;
+        let bad = LinkEx::new(1, 1, 2, [0.0; 6]).with_coupled_stiffness(indef);
+        assert!(bad.validate().is_err());
+
+        // 零对角带非零耦合 [[0, 1], [1, 0]] 也必须被拒绝
+        let mut zero_diag = [0.0; 36];
+        zero_diag[1] = 1.0;
+        zero_diag[6] = 1.0;
+        assert!(LinkEx::new(1, 1, 2, [0.0; 6])
+            .with_coupled_stiffness(zero_diag)
+            .validate()
+            .is_err());
+
+        // 半正定秩 1 矩阵 [[10, 10], [10, 10]] 应允许
+        let mut psd = [0.0; 36];
+        psd[0] = 10.0;
+        psd[7] = 10.0;
+        psd[1] = 10.0;
+        psd[6] = 10.0;
+        assert!(LinkEx::new(1, 1, 2, [0.0; 6])
+            .with_coupled_stiffness(psd)
+            .validate()
+            .is_ok());
+    }
+
+    #[test]
+    fn self_weight_respects_g_sign() {
+        let link = LinkEx::new(1, 1, 2, [100.0; 6]).with_weight(200.0);
+        let coords = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
+        let u = vec![0.0; 12];
+        let dof_index: Vec<usize> = (0..12).collect();
+        let c = ctx(&coords, &u, &dof_index);
+        let f_pos = link.self_weight(&c, 9.81).unwrap();
+        assert!((f_pos[2] + 100.0).abs() < 1e-12 && (f_pos[8] + 100.0).abs() < 1e-12);
+        let f_neg = link.self_weight(&c, -9.81).unwrap();
+        assert!((f_neg[2] - 100.0).abs() < 1e-12 && (f_neg[8] - 100.0).abs() < 1e-12);
+        let f_zero = link.self_weight(&c, 0.0).unwrap();
+        assert_eq!(f_zero[2], 0.0);
     }
 }

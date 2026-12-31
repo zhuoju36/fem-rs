@@ -72,7 +72,7 @@ pub fn min_degree_order(n_nodes: usize, adj: &[Vec<usize>]) -> Vec<usize> {
         let nbrs: Vec<usize> = adj[v].iter().copied().filter(|&u| !removed[u]).collect();
         // v 被消去 → 邻居度各减 1
         for &u in &nbrs {
-            degree[u] -= 1;
+            degree[u] = degree[u].saturating_sub(1);
         }
         // 邻居两两连边（产生填充）
         for a in 0..nbrs.len() {
