@@ -1265,8 +1265,8 @@ impl FemModel {
     ///
     /// * 每节点 6 自由度 `[u,v,w,θx,θy,θz]`，**转动自由度是旋转向量**（弧度）；
     /// * 内力/切线由"能量精确梯度 + 数值微分几何项"给出（见内核模块文档）；
-    /// * `elementForces` 的 `local` 是**全局节点分量**（共旋单元没有独立局部
-    ///   转角坐标，与 `addFrame3DCorotational` 同口径）。
+    /// * `elementForces` 的 `local` 是**全局节点分量**（共旋壳没有独立的局部
+    ///   转角坐标；注意共旋**梁柱/桁架**现在按目标构形局部轴输出，与此不同）。
     #[wasm_bindgen(js_name = addShell4Corotational)]
     #[allow(clippy::too_many_arguments)]
     pub fn add_shell4_corotational(
@@ -1956,6 +1956,10 @@ impl FemModel {
     /// * 单元内力/切线由**应变能数值微分**给出（见
     ///   `fem_core::element::frame3d_corotational` 的模块文档），客观性由
     ///   `solveNonlinear` 的刚体旋转验收保证。
+    /// * 结果里的 `elementForces` 为**目标构形（变形后）局部坐标系**下的 12
+    ///   元组（局部 `u` 轴沿当前弦，`v/w` 随共旋刚性三轴旋转），分量顺序和
+    ///   符号与线性 `addFrame3D` 相同（`N = −local[0] = +local[6]`，拉为正）；
+    ///   反向变换回全局为 `f_global = Tᵀ·f_local`（`T` 的每行是变形后局部轴）。
     /// ## 与其它入口的关系
     ///
     /// * `solveNonlinear` —— **唯一**正确的用法（当前构形上迭代）；
@@ -2064,6 +2068,10 @@ impl FemModel {
     ///   `dim` 未声明（`new FemModel(3)`）时按 3D 取 `[0,1,2]`。
     /// * `density` 目前**不支持**（报 `NOT_IMPLEMENTED`）：非线性求解没有重力项，
     ///   自重请用 `addLoad` 加等效节点力。
+    /// * 结果里的 `elementForces` 为**目标构形局部坐标系**下的 `2·ndim` 元组
+    ///   （局部 `u` 轴沿当前弦；`ndim=2/3` 的 `v/w` 见内核模块文档），轴向
+    ///   符号 `N = −local[0] = +local[ndim]`（拉为正）；共旋桁架在结果表中
+    ///   标 `local`（`elementForceBases`）。
     #[wasm_bindgen(js_name = addTrussCorotational)]
     pub fn add_truss_corotational(
         &mut self,
@@ -3827,8 +3835,9 @@ impl FemModel {
     /// 内力），按 `q_j = Γ_j·S_a(T_j)/ω_j²` 缩放后才得到物理响应。谱组合与方向
     /// 组合在 TS 侧完成，内核不做。
     ///
-    /// 单位 / 符号与 `solveStatic().elementForces` 相同；2D/3D 框架为局部坐标，
-    /// 桁架 / 共旋 / 壳 / 实体为全局节点分量（与静力结果 `bases` 同口径）。
+    /// 单位 / 符号与 `solveStatic().elementForces` 相同；2D/3D 框架（含共旋
+    /// 梁柱/共旋桁架）为局部坐标（共旋单元是目标构形局部系），线性桁架 / 索 /
+    /// 壳 / 实体为全局节点分量（与静力结果 `bases` 同口径）。
     /// 单张表（端力或反力）超过内核默认上限（20,000,000 个标量，B-08 后）
     /// 时整表省略并说明原因，模态位移结果仍完整返回。
     #[wasm_bindgen(js_name = solveModalWithForces)]

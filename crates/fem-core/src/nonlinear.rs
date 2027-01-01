@@ -209,8 +209,9 @@ pub struct NonlinearResult {
     pub spring_forces: Vec<f64>,
     /// **逐单元局部端力**（顺序 = `Model::elements`）
     ///
-    /// 与线性路径同口径（见 [`ElementForces`]）；对**共旋/其它非线性单元**，
-    /// 其局部坐标随构形变化，默认返回全局节点分量（未做局部变换）。
+    /// 与线性路径同口径（见 [`ElementForces`]）；共旋梁柱/共旋桁架按**目标
+    /// 构形局部坐标系**输出（变形后局部轴见 `Element::local_end_axes`），
+    /// 其余无局部转角坐标的单元（线性桁架/索/壳/实体）仍为全局节点分量。
     pub element_forces: Vec<ElementForces>,
     /// 最终达到的载荷因子
     pub load_factor: f64,

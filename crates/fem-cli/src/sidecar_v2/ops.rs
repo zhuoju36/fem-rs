@@ -1399,7 +1399,9 @@ pub fn apply_model_op(m: &mut ModelState, op: &str, args: &Value) -> Result<(), 
             m.add_element(
                 Box::new(el),
                 "frame3d-corotational",
-                "global",
+                // 共旋梁柱的 local_end_forces 按目标构形（变形后）局部轴输出，
+                // 6/12 元组口径与线性 frame3d 相同（见 Element::local_end_axes）。
+                "local",
                 "addFrame3DCorotational",
             )?;
         }
@@ -1431,7 +1433,9 @@ pub fn apply_model_op(m: &mut ModelState, op: &str, args: &Value) -> Result<(), 
             m.add_element(
                 Box::new(el),
                 "truss-corotational",
-                "global",
+                // 共旋桁架按目标构形局部轴输出 2·ndim 元组；轴向符号与
+                // Frame3D/线性桁架一致（N = −local[0] = +local[ndim]）。
+                "local",
                 "addTrussCorotational",
             )?;
         }
@@ -2387,10 +2391,11 @@ impl StagedElem {
     /// 端力参照系（与 wasm `StagedFemModel` 同一口径）。
     fn force_basis(&self) -> &'static str {
         match self {
-            StagedElem::Frame3D { .. } | StagedElem::Frame3DPlastic { .. } => "local",
-            StagedElem::Frame3DCorotational { .. }
-            | StagedElem::Truss { .. }
-            | StagedElem::TrussCorotational { .. }
+            StagedElem::Frame3D { .. }
+            | StagedElem::Frame3DPlastic { .. }
+            | StagedElem::Frame3DCorotational { .. }
+            | StagedElem::TrussCorotational { .. } => "local",
+            StagedElem::Truss { .. }
             | StagedElem::Cable { .. }
             | StagedElem::Shell3 { .. }
             | StagedElem::Shell4 { .. }

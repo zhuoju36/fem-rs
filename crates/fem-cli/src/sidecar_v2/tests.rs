@@ -1149,12 +1149,12 @@ fn nonlinear_and_arclength_entries_report_diagnostics_and_paths() {
     assert_eq!(*residual_off.last().unwrap() as usize, residual.len());
     let pivots = read_u32(&mut session, &open, "negativePivots");
     assert_eq!(pivots.len(), step_iters.len());
-    // 非线性端力是全局分量（共旋单元）
+    // 非线性端力是目标构形局部坐标系（共旋单元）
     assert_eq!(
         open["meta"]["elementTypes"],
         json!(["frame3d-corotational"])
     );
-    assert_eq!(open["meta"]["elementBases"], json!(["global"]));
+    assert_eq!(open["meta"]["elementBases"], json!(["local"]));
     let forces = read_f64(&mut session, &open, "elementForces");
     assert_eq!(forces.len(), 12);
     // 别名 nonlinear-static 走同一入口。
@@ -4630,6 +4630,167 @@ fn transient_step_recovery_returns_reactions_through_sidecar() {
         close(reactions[1], 0.0, 1e-12),
         "自由结点反力应为 0: {}",
         reactions[1]
+    );
+}
+
+/// 共旋梁柱在非线性静力结果与 `step-recovery` 中都必须标 `local`，且逐位一致
+/// （端力是目标构形局部坐标系下的 12 元组，不再是旧实现的全局节点分量）。
+#[test]
+fn corotational_nonlinear_step_recovery_is_local_and_matches_result() {
+    let ops = vec![
+        json!({"op":"addNode","args":{"id":1,"x":0.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":2,"x":4.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addFrame3DCorotational","args":{"id":1,"n1":1,"n2":2,"e":200e9,"a":0.01,"iy":2e-4,"iz":1e-4,"j":1e-4,"nu":0.3}}),
+        json!({"op":"fixNode","args":{"node":1,"comps":[0,1,2,3,4,5]}}),
+        json!({"op":"addLoad","args":{"node":2,"comp":2,"value":-5000.0}}),
+    ];
+    let (mut session, model_id, _) = build_model(6, None, "model", ops);
+    let open = solve(
+        &mut session,
+        &model_id,
+        "nonlinear",
+        Some(json!({"loadSteps": 4, "maxIter": 80, "tol": 1e-10})),
+    );
+    assert_eq!(open["type"], "result.open", "{open}");
+    assert_eq!(
+        open["meta"]["elementTypes"],
+        json!(["frame3d-corotational"])
+    );
+    assert_eq!(
+        open["meta"]["elementBases"],
+        json!(["local"]),
+        "共旋梁柱端力是目标构形局部坐标系"
+    );
+    let final_forces = read_f64(&mut session, &open, "elementForces");
+    assert_eq!(final_forces.len(), 12);
+    assert!(
+        final_forces.iter().any(|v| v.abs() > 1e-6),
+        "应产生非零端力"
+    );
+
+    let steps = open["meta"]["steps"].as_u64().unwrap() as usize;
+    let state_frames = read_u32(&mut session, &open, "stepStateFrameOffsets");
+    let state_ids = read_u32(&mut session, &open, "stepStateElementIds");
+    let state_value_offsets = read_u32(&mut session, &open, "stepStateValueOffsets");
+    let state_values = read_f64(&mut session, &open, "stepStateValues");
+    assert_eq!(state_frames.len(), steps + 1);
+    // 共旋梁柱无材料内变量：初始状态快照可以为空，但恢复仍必须给出局部端力。
+    let last = steps - 1;
+    let dofs = 12usize;
+    let step_disp = read_f64(&mut session, &open, "stepDisplacements");
+    let load_factors = read_f64(&mut session, &open, "stepLoadFactors");
+    let target_disp = step_disp[last * dofs..(last + 1) * dofs].to_vec();
+    let initial = state_frame(
+        &state_frames,
+        &state_ids,
+        &state_value_offsets,
+        &state_values,
+        0,
+    );
+    let previous = state_frame(
+        &state_frames,
+        &state_ids,
+        &state_value_offsets,
+        &state_values,
+        last,
+    );
+    let recovered = solve(
+        &mut session,
+        &model_id,
+        "step-recovery",
+        Some(json!({
+            "kind":"nonlinear-static",
+            "displacements": target_disp,
+            "loadFactor": load_factors[last],
+            "initialState": initial,
+            "previousState": previous,
+        })),
+    );
+    assert_eq!(recovered["type"], "result.open", "{recovered}");
+    assert_eq!(recovered["analysis"], "step-recovery");
+    assert_eq!(
+        recovered["meta"]["elementTypes"],
+        json!(["frame3d-corotational"])
+    );
+    assert_eq!(
+        recovered["meta"]["elementBases"],
+        json!(["local"]),
+        "step-recovery 与求解结果同口径（目标构形局部系）"
+    );
+    let recovered_forces = read_f64(&mut session, &recovered, "elementForces");
+    assert_eq!(recovered_forces.len(), final_forces.len());
+    for (a, b) in recovered_forces.iter().zip(final_forces.iter()) {
+        assert!(close(*a, *b, 1e-9), "恢复端力不一致: {a} vs {b}");
+    }
+}
+
+/// 非线性时程按帧恢复也必须返回目标构形局部端力（`elementBases = local`）。
+#[test]
+fn corotational_nonlinear_transient_step_recovery_is_local() {
+    let ops = vec![
+        json!({"op":"addNode","args":{"id":1,"x":0.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":2,"x":4.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addFrame3DCorotational","args":{"id":1,"n1":1,"n2":2,"e":200e9,"a":0.01,"iy":2e-4,"iz":1e-4,"j":1e-4,"nu":0.3}}),
+        json!({"op":"fixNode","args":{"node":1,"comps":[0,1,2,3,4,5]}}),
+        json!({"op":"addNodalMass","args":{"node":2,"comp":2,"mass":100.0}}),
+        json!({"op":"addPattern","args":{"node":2,"comp":2,"kind":"const","a":-1000.0}}),
+    ];
+    let (mut session, model_id, _) = build_model(6, None, "model", ops);
+    let open = solve(
+        &mut session,
+        &model_id,
+        "nonlinear-transient",
+        Some(json!({"dt":0.01,"steps":3,"rayleighMass":0.0,"rayleighStiffness":0.0,"alpha":0.0})),
+    );
+    assert_eq!(open["type"], "result.open", "{open}");
+    let time = read_f64(&mut session, &open, "time");
+    assert_eq!(time.len(), 4);
+    let disp = read_f64(&mut session, &open, "displacements");
+    let vel = read_f64(&mut session, &open, "velocities");
+    let state_frames = read_u32(&mut session, &open, "stepStateFrameOffsets");
+    let state_ids = read_u32(&mut session, &open, "stepStateElementIds");
+    let state_value_offsets = read_u32(&mut session, &open, "stepStateValueOffsets");
+    let state_values = read_f64(&mut session, &open, "stepStateValues");
+    let frame = time.len() - 1;
+    let dofs = 12usize;
+    let target_disp = disp[frame * dofs..(frame + 1) * dofs].to_vec();
+    let target_vel = vel[frame * dofs..(frame + 1) * dofs].to_vec();
+    let previous = state_frame(
+        &state_frames,
+        &state_ids,
+        &state_value_offsets,
+        &state_values,
+        frame,
+    );
+    let recovered = solve(
+        &mut session,
+        &model_id,
+        "step-recovery",
+        Some(json!({
+            "kind":"nonlinear-transient",
+            "displacements": target_disp,
+            "velocities": target_vel,
+            "time": time[frame],
+            "previousState": previous,
+            "rayleighMass": 0.0,
+            "rayleighStiffness": 0.0,
+        })),
+    );
+    assert_eq!(recovered["type"], "result.open", "{recovered}");
+    assert_eq!(
+        recovered["meta"]["elementTypes"],
+        json!(["frame3d-corotational"])
+    );
+    assert_eq!(
+        recovered["meta"]["elementBases"],
+        json!(["local"]),
+        "时程帧恢复端力应为目标构形局部系"
+    );
+    let forces = read_f64(&mut session, &recovered, "elementForces");
+    assert_eq!(forces.len(), 12);
+    assert!(
+        forces.iter().any(|v| v.abs() > 1e-6),
+        "恢复的局部端力不应全为零"
     );
 }
 

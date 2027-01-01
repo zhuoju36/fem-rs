@@ -124,7 +124,9 @@ impl StaticResult {
     ///   轴力 `N = −local[0]`（拉为正），左端弯矩图值 `M = −local[2]`、右端 `+local[5]`；
     /// * `addFrame3D` → 12 元组（局部 `[u,v,w,rx,ry,rz]×2`）；轴力 `N = −local[0]`，
     ///   扭矩 `T = −local[3]`；
-    /// * `addTruss*` / 壳 / 实体 / 共旋单元 → 全局节点分量下的端力（无局部转角坐标）。
+    /// * `addFrame3DCorotational` / `addTrussCorotational` → **目标构形（变形后）
+    ///   局部坐标系**下的端力（局部 `u` 轴沿当前弦，分量顺序/符号与线性框架相同）；
+    /// * `addTruss*`（线性）/ 壳 / 实体 → 全局节点分量下的端力（无局部转角坐标）。
     ///
     /// 详细分量表见 `fem_core::analysis::ElementForces`。
     #[wasm_bindgen(getter, js_name = elementForces)]
@@ -1196,9 +1198,11 @@ impl NonlinearResultJs {
     /// 第 `i` 个单元：`elementForces.slice(offsets[i], offsets[i+1])`，
     /// 长度 = 该单元自由度数，顺序与内核 `Element::local_u` 一致。
     ///
-    /// * 共旋梁柱 / 共旋桁架 / 其它无局部转角坐标的单元 → **全局节点分量**下的
-    ///   端力（`Σ相邻单元端力 = 外荷载`，符号约定见 `ElementForces`）；
-    /// * 线性 `addFrame3D` 混用时 → 该单元仍是**局部**端力（12 元组）。
+    /// * 共旋梁柱 / 共旋桁架 → **目标构形（变形后）局部坐标系**下的端力
+    ///   （12 元组 / `2·ndim` 元组，分量顺序与符号同线性框架；局部轴可由
+    ///   内核 `Element::local_end_axes` 取得）；
+    /// * 线性 `addFrame3D`（12 元组）/ `addFrame2D`（6 元组）→ 初始构形局部端力；
+    /// * 线性桁架 / 索 / 壳 / 实体 → **全局节点分量**下的端力。
     ///
     /// 端力是**当前（变形后）构形**下的内力，不是初始构形。
     #[wasm_bindgen(getter, js_name = elementForces)]

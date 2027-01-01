@@ -30,6 +30,15 @@
 //! 本实现采用**数值一致切线**（对共旋内力做中心差分），
 //! 由测试 `corotational_frame_tangent_matches_numeric` 守住正确性。
 //! 共旋几何项只涉及 6 个自由度，差分代价很小。
+//!
+//! ## 端力口径（目标构形局部坐标系）
+//!
+//! [`Element::local_end_forces`] 返回变形后局部坐标系 `(u, v, w)` 下的 6 元组
+//! `[u1,v1,θz1,u2,v2,θz2]`，与线性 [`Frame2D`](super::frame2d::Frame2D) 同口径：
+//! 局部 `u` 轴沿当前弦 `(x₂ − x₁)/l`，`v` 轴由 `u` 逆时针转 90°（`w = +Z`
+//! 不变）；平动与转角分量都按 `T·f_global` 旋转，符号与 "节点作用在单元上
+//! 的力" 一致；局部轴可用 [`Frame2DCorotational::deformed_triad`] /
+//! [`Element::local_end_axes`] 取得。
 
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
@@ -135,6 +144,34 @@ impl Element for Frame2DCorotational {
         Ok((k, f0.to_vec()))
     }
 
+    /// 端力在**目标构形局部坐标系**下（`f_local = T·f_global`，`T` 的行是
+    /// [`Self::deformed_triad`] 的三轴），6 元组顺序/符号与线性 `Frame2D` 相同。
+    fn local_end_forces(&self, ctx: &ElemCtx, f_global: &[f64]) -> Result<Vec<f64>> {
+        if f_global.len() != 6 {
+            return Err(FemError::Dimension(format!(
+                "frame2d_corot {} 端力长度 {}，期望 6",
+                self.id,
+                f_global.len()
+            )));
+        }
+        let t = self.deformed_triad(ctx)?;
+        let mut out = vec![0.0f64; 6];
+        for blk in 0..2 {
+            for i in 0..3 {
+                let mut s = 0.0;
+                for j in 0..3 {
+                    s += t[i][j] * f_global[blk * 3 + j];
+                }
+                out[blk * 3 + i] = s;
+            }
+        }
+        Ok(out)
+    }
+
+    fn local_end_axes(&self, ctx: &ElemCtx) -> Result<Option<[[f64; 3]; 3]>> {
+        Ok(Some(self.deformed_triad(ctx)?))
+    }
+
     fn self_weight(&self, ctx: &ElemCtx, g: f64) -> Result<Vec<f64>> {
         let _ = (ctx, g);
         Ok(vec![0.0; 6])
@@ -188,5 +225,24 @@ impl Frame2DCorotational {
             f[i] = b[0][i] * q[0] + b[1][i] * q[1] + b[2][i] * q[2];
         }
         Ok(f)
+    }
+
+    /// **目标构形（变形后）局部三轴**：行向量 `[u; v; w]` 为局部轴在全局坐标
+    /// 中的方向余弦；`u` 沿当前弦，`v = (-u_y, u_x, 0)`，`w = +Z`。
+    pub fn deformed_triad(&self, ctx: &ElemCtx) -> Result<[[f64; 3]; 3]> {
+        let u = ctx.local_u();
+        let p1 = ctx.coords[0];
+        let p2 = ctx.coords[1];
+        let dx = (p2[0] - p1[0]) + (u[3] - u[0]);
+        let dy = (p2[1] - p1[1]) + (u[4] - u[1]);
+        let l = (dx * dx + dy * dy).sqrt();
+        if l < 1e-300 {
+            return Err(FemError::DegenerateElement(format!(
+                "frame2d_corot {} 当前长度为零",
+                self.id
+            )));
+        }
+        let (c, s) = (dx / l, dy / l);
+        Ok([[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]])
     }
 }
