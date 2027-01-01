@@ -510,20 +510,22 @@ fn nonlinear_link_model() -> Model {
     let mut m = Model::new(6);
     m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
     m.add_node(2, [0.0, 0.0, 0.0]).unwrap();
-    let mut spec = DirectionSpec::default();
-    spec.effective_stiffness = 1000.0;
-    spec.nonlinear = true;
-    spec.stiffness = Some(1000.0);
-    spec.curve = vec![
-        CurvePoint {
-            displacement: 0.0,
-            force: 0.0,
-        },
-        CurvePoint {
-            displacement: 1.0,
-            force: 1000.0,
-        },
-    ];
+    let spec = DirectionSpec {
+        effective_stiffness: 1000.0,
+        nonlinear: true,
+        stiffness: Some(1000.0),
+        curve: vec![
+            CurvePoint {
+                displacement: 0.0,
+                force: 0.0,
+            },
+            CurvePoint {
+                displacement: 1.0,
+                force: 1000.0,
+            },
+        ],
+        ..Default::default()
+    };
     let mut dirs: [DirectionSpec; 6] = std::array::from_fn(|_| DirectionSpec::default());
     dirs[0] = spec;
     m.add_element(Box::new(

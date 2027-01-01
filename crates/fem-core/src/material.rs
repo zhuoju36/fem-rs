@@ -152,9 +152,7 @@ pub trait Material1D: std::fmt::Debug {
     ///
     /// 默认显式失败，防止有状态材料忘记实现后被静默当成回到初始状态。
     fn import_state(&mut self, _state: &[f64]) -> Result<()> {
-        Err(FemError::NotImplemented(
-            "该一维材料不支持内变量状态导入".into(),
-        ))
+        Err(FemError::NotImplemented("该一维材料不支持内变量状态导入"))
     }
 }
 

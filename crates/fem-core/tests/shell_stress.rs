@@ -296,8 +296,8 @@ fn q4_membrane_tension_and_shear_analytic() {
             }
             if kind.has_bending() {
                 let m = p.bending_moments.unwrap();
-                for i in 0..3 {
-                    assert_close(m[i], 0.0, 1e-8, &format!("{kind:?} M[{i}]"));
+                for (i, value) in m.iter().enumerate() {
+                    assert_close(*value, 0.0, 1e-8, &format!("{kind:?} M[{i}]"));
                 }
             } else {
                 assert!(p.bending_moments.is_none());
@@ -918,15 +918,13 @@ fn no_shell_model_does_not_return_empty_table() {
 
     // 位移长度不符 → DIMENSION_MISMATCH。
     let model = q4_model(Q4Kind::Shell4);
-    let err = model.shell_stresses(&vec![0.0; 23]).expect_err("长度不符");
+    let err = model.shell_stresses(&[0.0; 23]).expect_err("长度不符");
     assert_eq!(err.code(), "DIMENSION_MISMATCH", "{err}");
 }
 
 #[test]
 fn pure_plate_and_membrane_keep_missing_components_none() {
-    let s = q4_model(Q4Kind::Plate4)
-        .shell_stresses(&vec![0.0; 24])
-        .unwrap();
+    let s = q4_model(Q4Kind::Plate4).shell_stresses(&[0.0; 24]).unwrap();
     let s = &s[0];
     assert!(s.has_bending && !s.has_membrane);
     for p in s.points.iter().chain(std::iter::once(&s.centroid)) {
@@ -937,7 +935,7 @@ fn pure_plate_and_membrane_keep_missing_components_none() {
         assert_eq!(p.sigma_bottom, [0.0; 3]);
     }
     let s = q4_model(Q4Kind::Membrane4)
-        .shell_stresses(&vec![0.0; 24])
+        .shell_stresses(&[0.0; 24])
         .unwrap();
     let s = &s[0];
     assert!(s.has_membrane && !s.has_bending);

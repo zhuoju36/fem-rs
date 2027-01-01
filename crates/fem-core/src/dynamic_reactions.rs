@@ -369,6 +369,7 @@ pub(crate) fn ground_motion_mass_reactions(
 /// 合成一个时间帧的支座反力向量。
 ///
 /// 固定自由度用动态平衡；弹簧自由度仍用静力口径 `−k·u`；其余为 0。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compose_dynamic_reactions(
     fixed: &[bool],
     spring: &[bool],

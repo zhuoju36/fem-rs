@@ -614,12 +614,12 @@ fn truss_corotational_local_end_forces_use_deformed_axes() {
         m.add_element(Box::new(TrussCorotational::new(1, [1, 2], E, A, ndim)))
             .unwrap();
         m.fix(1, &(0..ndim).collect::<Vec<_>>()).unwrap();
-        let mut du = vec![0.2, 0.5, 0.1];
+        let mut du = [0.2, 0.5, 0.1];
         if ndim == 2 {
             du[2] = 0.0;
         }
-        for c in 0..ndim {
-            m.prescribe(2, c, du[c]).unwrap();
+        for (c, value) in du.iter().enumerate().take(ndim) {
+            m.prescribe(2, c, *value).unwrap();
         }
         let loads = Loads::new();
         let r = solve_static_nonlinear(&m, &loads, &opts(1)).unwrap();

@@ -4769,7 +4769,7 @@ fn staged_step_history_columns_and_recovery_roundtrip_through_sidecar() {
     }
 
     // 失败的恢复请求语义：阶段越界 / kind 不对 / 非法负载因子均显式 invalid_options。
-    let disp0 = step_disp[1 * dofs..2 * dofs].to_vec();
+    let disp0 = step_disp[dofs..2 * dofs].to_vec();
     let previous0 = state_frame(
         &step_state_frames,
         &step_state_ids,

@@ -120,7 +120,7 @@ fn arc_length_point_recovery_matches_all_path_points_with_spring_and_limit_point
         r.failure
     );
     assert!(r.converged, "测试路径应走完：{:?}", r.failure);
-    assert!(r.limit_points.len() >= 1, "应至少识别一个载荷极限点");
+    assert!(!r.limit_points.is_empty(), "应至少识别一个载荷极限点");
     let lp = r.limit_points[0];
     assert!(lp > 0, "极限点之前应有路径点");
     assert!(lp + 1 < r.path.len(), "极限点之后应有路径点");
