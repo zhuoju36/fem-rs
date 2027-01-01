@@ -108,6 +108,10 @@ v2 是**破坏性协议**：`hello.protocolVersion` 必须等于 `2`，否则回
   `modal.mode-forces`（`includeModeForces` + 逐模端力/反力，ADR-0075）、
   `modal.mode-forces.max-scalars`（`maxForceScalars` 逐模端力/反力单表上限选项，B-08）、
   `modal.solver-options`（`subspaceExtra` 等模态收敛选项，B-06）。
+  **逐点结果与按步恢复**：`result.arclength-point-results` 表示 `arc-length`
+  结果额外给出按路径点（含初始点）行主序扁平的 `reactions` / `springForces`，
+  并给出与路径点一一对齐的 `stepState*` 帧；`step-recovery.arc-length` 表示
+  `step-recovery` 接受 `kind:"arc-length"`（见 §4.5）。
   **正交各向异性相关标签（Stage 1–5）**：
   - `orthotropic-2d`：`add*` 的 `ortho` 字段 + `setElementOrthotropic2D`
     （Shell3/Shell4/Plate/Membrane/TensionMembrane4 及其共旋版）；
@@ -221,13 +225,20 @@ v2 是**破坏性协议**：`hello.protocolVersion` 必须等于 `2`，否则回
   `residualHistory`、`residualOffsets`、`negativePivots`；
   `meta`：`iterations`、`steps`（内核实际步数）、`loadFactor`、`converged`、
   `instabilityDetected`、`snapThroughSuspected`、`ndf`，可选 `warning`。
-- `arc-length`：`loadFactors`、`displacements`（点行主序扁平，行宽
-  `meta.dofsPerPoint`）、`displacementNorms`、`pointIterations`、
-  `negativePivots`、`arcLengths`、`limitPoints`、`finalDisplacements`、
-  `finalReactions`、`finalSpringForces`、末态端力三件套；
+- `arc-length`：`loadFactors`、`displacements`、`reactions`、`springForces`
+  （均按路径点行主序扁平，行宽 `meta.dofsPerPoint`，列描述带
+  `shape:[pointCount, dofsPerPoint]`；含初始点 `path[0]`、λ=0）、
+  `displacementNorms`、`pointIterations`、`negativePivots`、`arcLengths`、
+  `limitPoints`、`finalDisplacements`、`finalReactions`、
+  `finalSpringForces`、末态端力三件套、`stepState*` 帧（长度 = `pointCount`，
+  第 k 帧是求解 `path[k]` 那一步开始前的已提交最小内变量；`pointCount` 与
+  `stepStateFrames` 相等）；端力不逐点重复保存，按点恢复走 §4.5；
   `meta`：`pointCount`、`dofsPerPoint`、`steps`、`converged`、
   `instabilityDetected`、`failedAttempts`、`retriedSteps`、`iterations`、
-  `arcScale`、`initialRadius`、`ndf`，可选 `failure`。
+  `arcScale`、`initialRadius`、`ndf`、`stepStateFrames`、
+  `stepStateElementCount`、`stepStateValueCount`，可选 `failure`。
+  失败/未收敛时 `converged=false` 且 `failure` 给出原因；`path` 只包含**已收敛**
+  的点（含初始点），不暴露未收敛的尝试步，因此 `path.len() == steps + 1` 恒成立。
 - `transient`：`time`、`displacements`、`velocities`、`accelerations`、
   `springForces`（均按时间步行主序扁平，行宽 `meta.stateLength` 等）、`energy`；
   `meta`：`ndf`、`stateLength`、`velocityLength`、`accelerationLength`、
@@ -488,6 +499,29 @@ sidecar 侧用 `linear` 的 `reuseFactor:true` 表达同一能力，首次带
 回代，并按工况恢复结果。`addCase` 会消费 `FemModel`；批量对象一次性使用。
 这条路径主要用于 WASM 侧验证与批量 API；大型模型的原生路径优先用 sidecar
 `solve.batch`。
+
+### 4.5 派生恢复（`step-recovery`）
+
+`solve {analysis:"step-recovery", options:{...}}` 不重新求解，只从结果列
+`stepState*` 保存的最小单元内变量恢复某一帧/步/路径点的端力（以及反力/弹簧力）。
+模型程序必须与产出该结果的程序一致，且 `options` 必须显式给出 `initialState`
+与 `previousState`（空状态也要传 `{elementIds:[],valueOffsets:[0],values:[]}`）；
+每个状态对象与 `stepState*` 列同构，可从这些列按帧切出。
+
+| `kind` | 必填 options | 恢复输出 |
+|---|---|---|
+| `nonlinear-static` | `displacements`、`loadFactor`、`initialState`、`previousState` | `displacements`、`reactions`、`springForces`、端力三件套 |
+| `arc-length` | `displacements`、`loadFactor`、`initialState`、`previousState` | 同上 |
+| `transient` | `displacements`、`velocities`、`time`、可选 Rayleigh 系数 | `displacements`、`velocities`、`reactions`、`springForces`、端力三件套 |
+| `nonlinear-transient` | `displacements`、`velocities`、`time`、`previousState`、可选 Rayleigh 系数 | 同上 |
+
+`arc-length` 的帧口径：`initialState` 传 `stepState*` 的第 0 帧（分析初始状态，
+同时用于判定自动局部基/自动约束）；`previousState` 传目标路径点对应的第 k 帧
+（`path[k]` 开始前的状态；初始点 k=0 传第 0 帧）；`displacements`、
+`loadFactor` 取弧长结果的 `displacements` 第 k 行与 `loadFactors[k]`。恢复的是
+`path` 中实际存在的已收敛点；失败/未收敛的尝试步不在 `path`/`stepState*` 中，
+因此不会被恢复。`meta.kind` 回显 `"arc-length"`，`meta.loadFactor` 回显请求的
+载荷因子；列布局与 `nonlinear-static` 相同。
 
 ## 5. 结果分块读取
 
