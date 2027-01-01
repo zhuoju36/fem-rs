@@ -617,6 +617,15 @@ pub fn solve(
             ProgramState::Staged(staged) => recover_staged_step_entry(staged, options),
         };
     }
+    if analysis == "step-recovery-batch" {
+        return match &*state {
+            ProgramState::Model(model) => recover_step_batch_entry(model, options),
+            ProgramState::Staged(_) => Err(SolveError::new(
+                "unsupported_analysis",
+                "step-recovery-batch is not available for a 'staged' program",
+            )),
+        };
+    }
     let normalized = match analysis {
         "linear" | "linear-static" => "linear",
         "modal" => "modal",
@@ -998,6 +1007,137 @@ fn recover_step_entry(
     }
 }
 
+/// `analysis: "step-recovery-batch"` 的选项：一次恢复多个步/帧。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StepRecoveryBatchOptionsDto {
+    requests: Vec<Value>,
+}
+
+fn built_f64_column(res: &BuiltResult, name: &str) -> Option<Vec<f64>> {
+    match res.column(name) {
+        Some(Column::F64(values)) => Some(values.clone()),
+        _ => None,
+    }
+}
+
+fn built_u32_column(res: &BuiltResult, name: &str) -> Option<Vec<u32>> {
+    match res.column(name) {
+        Some(Column::U32(values)) => Some(values.clone()),
+        _ => None,
+    }
+}
+
+/// `analysis: "step-recovery-batch"` 的实际入口：在同一模型程序上顺序恢复
+/// 多个步/帧，结果按紧凑列返回（每项用 offsets 切分，与单步结果逐字段一致）。
+///
+/// 批量汇总公共结果字段（位移 / 速度 / 反力 / 弹簧力 / 端力）；应力查询、
+/// 加速度等单步附加列请逐项调用 `step-recovery`（或先从结果列取）。
+fn recover_step_batch_entry(
+    state: &ModelState,
+    options: Option<&Value>,
+) -> Result<BuiltResult, SolveError> {
+    let value = options.ok_or_else(|| SolveError::options("step-recovery-batch 需要 options"))?;
+    let opts: StepRecoveryBatchOptionsDto = serde_json::from_value(value.clone())
+        .map_err(|e| SolveError::options(format!("invalid step-recovery-batch options: {e}")))?;
+    if opts.requests.is_empty() {
+        return Err(SolveError::options(
+            "step-recovery-batch: requests 不能为空",
+        ));
+    }
+    let mut displacement_offsets = vec![0u32];
+    let mut displacements = Vec::new();
+    let mut velocity_offsets = vec![0u32];
+    let mut velocities = Vec::new();
+    let mut reaction_offsets = vec![0u32];
+    let mut reactions = Vec::new();
+    let mut spring_force_offsets = vec![0u32];
+    let mut spring_forces = Vec::new();
+    let mut element_force_item_offsets = vec![0u32];
+    let mut element_force_offsets = vec![0u32];
+    let mut element_forces = Vec::new();
+    let mut element_ids = Vec::new();
+    let mut kinds = Vec::with_capacity(opts.requests.len());
+    let mut items = Vec::with_capacity(opts.requests.len());
+
+    for (index, request) in opts.requests.iter().enumerate() {
+        let single = recover_step_entry(state, Some(request)).map_err(|e| {
+            SolveError::new(
+                e.code,
+                format!("step-recovery-batch 第 {} 项: {}", index + 1, e.message),
+            )
+        })?;
+        let kind = single
+            .meta
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+
+        displacements.extend(built_f64_column(&single, "displacements").unwrap_or_default());
+        displacement_offsets.push(displacements.len() as u32);
+        velocities.extend(built_f64_column(&single, "velocities").unwrap_or_default());
+        velocity_offsets.push(velocities.len() as u32);
+        reactions.extend(built_f64_column(&single, "reactions").unwrap_or_default());
+        reaction_offsets.push(reactions.len() as u32);
+        spring_forces.extend(built_f64_column(&single, "springForces").unwrap_or_default());
+        spring_force_offsets.push(spring_forces.len() as u32);
+
+        let single_forces = built_f64_column(&single, "elementForces").unwrap_or_default();
+        let single_offsets = built_u32_column(&single, "elementForceOffsets").unwrap_or_default();
+        let base = element_forces.len() as u32;
+        element_forces.extend_from_slice(&single_forces);
+        // 单步 offsets 以 0 起；批量按本项的全局值起点重基，每一项的每个单元
+        // 追加一条累计偏移（与 `elementForces` 的条目一一对应）。
+        for offset in single_offsets.iter().skip(1) {
+            element_force_offsets.push(base + *offset);
+        }
+        element_ids.extend(built_u32_column(&single, "elementIds").unwrap_or_default());
+        element_force_item_offsets.push(element_ids.len() as u32);
+
+        kinds.push(kind.clone());
+        let mut item = Map::new();
+        item.insert("kind".to_string(), json!(kind));
+        for key in [
+            "loadFactor",
+            "time",
+            "rayleighMass",
+            "rayleighStiffness",
+            "alpha",
+            "initialFrame",
+        ] {
+            if let Some(value) = single.meta.get(key) {
+                if !value.is_null() {
+                    item.insert(key.to_string(), value.clone());
+                }
+            }
+        }
+        items.push(Value::Object(item));
+    }
+
+    let (element_types, element_bases) = element_meta(&element_ids, &state.records);
+    let mut out = BuiltResult::new("step-recovery-batch");
+    out.f64("displacements", displacements)
+        .u32("displacementOffsets", displacement_offsets)
+        .f64("velocities", velocities)
+        .u32("velocityOffsets", velocity_offsets)
+        .f64("reactions", reactions)
+        .u32("reactionOffsets", reaction_offsets)
+        .f64("springForces", spring_forces)
+        .u32("springForceOffsets", spring_force_offsets)
+        .f64("elementForces", element_forces)
+        .u32("elementForceOffsets", element_force_offsets)
+        .u32("elementIds", element_ids)
+        .u32("elementForceItemOffsets", element_force_item_offsets);
+    out.meta("ndf", json!(state.model.ndf))
+        .meta("batchCount", json!(opts.requests.len()))
+        .meta("kinds", json!(kinds))
+        .meta("items", json!(items))
+        .meta("elementTypes", json!(element_types))
+        .meta("elementBases", json!(element_bases));
+    Ok(out)
+}
+
 /// `analysis: "step-recovery"` 的施工阶段入口：按阶段 + 成功步最小状态恢复。
 ///
 /// 与非线性静力的区别：stage/step 的模型是**该阶段活动子模型**，端力还要
@@ -1038,11 +1178,10 @@ fn recover_staged_step_entry(
     let previous = parse_element_state(opts.previous_state, "previousState")?;
     let u_act = parse_element_state(opts.u_act, "uAct")?;
     // 阶段程序在服务端保存定义，这里重放阶段 0..=stage 的活动子模型与增量荷载。
-    let models: Vec<(fem_core::model::Model, fem_core::analysis::Loads)> = (0..state
-        .stage_count())
-    .map(|k| state.build_stage(k))
-    .collect::<Result<Vec<_>, _>>()
-    .map_err(|e| SolveError::new("invalid_model", e.message))?;
+    let models: Vec<(fem_core::model::Model, fem_core::analysis::Loads)> = (0..state.stage_count())
+        .map(|k| state.build_stage(k))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| SolveError::new("invalid_model", e.message))?;
     let gravities = state.stage_gravities();
     let stages: Vec<StagedNonlinearStage<'_>> = models
         .iter()
@@ -1057,8 +1196,8 @@ fn recover_staged_step_entry(
         .into_iter()
         .map(|s| (s.element_id, s.values))
         .collect();
-    let context = fem_core::staged::staged_stage_context(&stages, stage, u_act_map)
-        .map_err(kernel_error)?;
+    let context =
+        fem_core::staged::staged_stage_context(&stages, stage, u_act_map).map_err(kernel_error)?;
     let target_model = &models[stage].0;
     let recovered = fem_core::staged::recover_staged_step_from_state(
         target_model,
@@ -1079,7 +1218,11 @@ fn recover_staged_step_entry(
     out.f64("displacements", recovered.displacements)
         .f64("reactions", recovered.reactions)
         .f64("springForces", recovered.spring_forces);
-    element_force_columns(&mut out, &recovered.element_forces, &state.element_records());
+    element_force_columns(
+        &mut out,
+        &recovered.element_forces,
+        &state.element_records(),
+    );
     Ok(out)
 }
 

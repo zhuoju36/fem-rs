@@ -107,11 +107,15 @@ v2 是**破坏性协议**：`hello.protocolVersion` 必须等于 `2`，否则回
   **求解选项 / 批量与结果能力**：`linear.reuse-factor`（`solve` 的 `linear.reuseFactor`，一次分解逐工况复用）、`linear.batch-rhs`（`solve.batch` 多工况矩阵 RHS，见 §4.4）、`model.load-update`（已提交模型通过 `model.update` 原地清/加荷载，注意每次修改会推进模型荷载代次，使旧 `resultId` 不可再用于派生 `query`）、`modal.participation`（模态参与系数与逐阶累计参与比）、
   `modal.mode-forces`（`includeModeForces` + 逐模端力/反力，ADR-0075）、
   `modal.mode-forces.max-scalars`（`maxForceScalars` 逐模端力/反力单表上限选项，B-08）、
-  `modal.solver-options`（`subspaceExtra` 等模态收敛选项，B-06）。
-  **逐点结果与按步恢复**：`result.arclength-point-results` 表示 `arc-length`
-  结果额外给出按路径点（含初始点）行主序扁平的 `reactions` / `springForces`，
-  并给出与路径点一一对齐的 `stepState*` 帧；`step-recovery.arc-length` 表示
-  `step-recovery` 接受 `kind:"arc-length"`（见 §4.5）。
+  `modal.solver-options`（`subspaceExtra` 等模态收敛选项，B-06）、
+  `result.step-state`（`nonlinear` / `nonlinear-transient` 结果携带逐荷载步/帧
+  最小单元状态列 `stepState*`）、`result.arclength-point-results`（弧长结果
+  额外给出路径点平铺的 `reactions` / `springForces` 与对齐的 `stepState*` 帧）、
+  `result.staged-steps`（施工阶段逐成功步结果列）、`step-recovery`
+  （`analysis:"step-recovery"` 单步恢复）、`step-recovery.batch`
+  （`analysis:"step-recovery-batch"` 批量恢复），以及 `step-recovery.*` 细项
+  （`arc-length` / `hht` / `accelerations` / `solid-stresses` /
+  `tension-membrane` / `catenary` / `catenary-shape` / `staged`，见 §4.5）。
   **正交各向异性相关标签（Stage 1–5）**：
   - `orthotropic-2d`：`add*` 的 `ortho` 字段 + `setElementOrthotropic2D`
     （Shell3/Shell4/Plate/Membrane/TensionMembrane4 及其共旋版）；
@@ -145,6 +149,8 @@ v2 是**破坏性协议**：`hello.protocolVersion` 必须等于 `2`，否则回
 | `arc-length` | `solve_arc_length` | `maxSteps?`, `maxIter?`, `tol?` / `tolerance?`, `psi?` |
 | `transient` / `time-history` | `solve_transient` | `dt`, `steps`, `rayleighMass`, `rayleighStiffness`（均必填） |
 | `staged-nonlinear`（别名 `staged`） | `solve_staged_nonlinear` | `maxIter?`, `tol?`/`tolerance?`, `substeps?` |
+| `step-recovery` | `recover_*_step_from_state`（不重新求解） | `kind`, `displacements`, `velocities?`, `loadFactor?`, `initialState?`, `previousState?`, `time?`, `rayleighMass?`, `rayleighStiffness?`（见 §4.5） |
+| `step-recovery-batch` | 同一模型上顺序多次 `recover_*_step_from_state` | `requests:[step-recovery options…]`（见 §4.5） |
 | `response-spectrum` | — | `unsupported_analysis`，文案提示用 `modal` + `participation.*` |
 
 - **`modal` 的收敛参数（B-06）**：`tol`（缺省 `1e-10`）、`maxIter`（缺省
@@ -505,20 +511,50 @@ sidecar 侧用 `linear` 的 `reuseFactor:true` 表达同一能力，首次带
 这条路径主要用于 WASM 侧验证与批量 API；大型模型的原生路径优先用 sidecar
 `solve.batch`。
 
-### 4.5 派生恢复（`step-recovery`）
+### 4.5 逐步状态与派生恢复（`step-recovery` / `step-recovery-batch`）
+
+#### 状态列
+
+带路径内变量的结果在适用时携带以下最小单元状态列；线性时程不保存路径内变量，
+因此这些列为空：
+
+| 列 | dtype | 说明 |
+|---|---|---|
+| `stepStateValues` | f64 | 各状态条目的值（只含带历史变量且非全零的单元） |
+| `stepStateFrameOffsets` | u32 | 长度 = 帧数 + 1；每帧在 `stepStateElementIds` 中的区间 |
+| `stepStateElementIds` | u32 | 各状态条目的单元编号 |
+| `stepStateValueOffsets` | u32 | 长度 = 条目数 + 1；每个条目在 `stepStateValues` 中的区间 |
+
+`meta` 另给 `stepStateFrames`（= `meta.steps` / 帧数）、`stepStateElementCount`、
+`stepStateValueCount`。第 `k` 帧状态是“该步/帧开始前”的已提交内变量；恢复
+非线性静力第 `k` 步时 `initialState` 取第 0 帧、`previousState` 取第 `k` 帧，
+非线性时程第 `k` 帧的 `previousState` 取第 `k` 帧。施工阶段里 `stepState*`
+按成功步展开，配合 `stageUAct*` 安装构形与阶段程序重建阶段上下文。
+
+#### 单步恢复
 
 `solve {analysis:"step-recovery", options:{...}}` 不重新求解，只从结果列
 `stepState*` 保存的最小单元内变量恢复某一帧/步/路径点的端力（以及反力/弹簧力）。
-模型程序必须与产出该结果的程序一致，且 `options` 必须显式给出 `initialState`
-与 `previousState`（空状态也要传 `{elementIds:[],valueOffsets:[0],values:[]}`）；
-每个状态对象与 `stepState*` 列同构，可从这些列按帧切出。
+模型程序必须与产出该结果的程序一致；状态对象与 `stepState*` 列同构，可从这些
+列按帧切出。
 
-| `kind` | 必填 options | 恢复输出 |
-|---|---|---|
-| `nonlinear-static` | `displacements`、`loadFactor`、`initialState`、`previousState` | `displacements`、`reactions`、`springForces`、端力三件套 |
-| `arc-length` | `displacements`、`loadFactor`、`initialState`、`previousState` | 同上 |
-| `transient` | `displacements`、`velocities`、`time`、可选 Rayleigh 系数 | `displacements`、`velocities`、`reactions`、`springForces`、端力三件套 |
-| `nonlinear-transient` | `displacements`、`velocities`、`time`、`previousState`、可选 Rayleigh 系数 | 同上 |
+| `kind` | 必填 options | 可选 options | 恢复输出 |
+|---|---|---|---|
+| `nonlinear-static` | `displacements`、`loadFactor`、`initialState`、`previousState` | `catenaryPointsPerElement` | 公共列 + 模型相关附加列（见下） |
+| `arc-length` | `displacements`、`loadFactor`、`initialState`、`previousState` | — | 公共列 |
+| `transient` | `displacements`、`velocities`、`time` | `rayleighMass`、`rayleighStiffness`、`accelerations` | 公共列 + `velocities` + 可选 `accelerations` |
+| `nonlinear-transient` | `displacements`、`velocities`、`time`、`previousState`、`alpha` | `initialFrame`、`previousFrame`、`rayleighMass`、`rayleighStiffness`、`accelerations` | 公共列 + `velocities` + 可选 `accelerations` |
+| `staged`（仅 staged 程序） | `stage`、`displacements`、`loadFactor`、`previousState`、`uAct` | `step` | 公共列 |
+
+“公共列”指 `displacements`、`reactions`、`springForces`、`elementForces` /
+`elementForceOffsets` / `elementIds`，以及 `meta.kind`、`meta.ndf`、
+`meta.elementTypes`、`meta.elementBases`。
+
+`nonlinear-static` 在模型含对应单元时附加：`solidStresses` /
+`solidStressesSkipped`（`hex8_tl` 应力未接通时显式标记跳过，而非补零）、
+`tensionMembraneForces`、`catenaryForces`、`catenaryShapes`（采样点数由
+`catenaryPointsPerElement` 控制，缺省 21，须 ≥ 2）。`meta.loadFactor` 回显请求
+载荷因子。
 
 `arc-length` 的帧口径：`initialState` 传 `stepState*` 的第 0 帧（分析初始状态，
 同时用于判定自动局部基/自动约束）；`previousState` 传目标路径点对应的第 k 帧
@@ -527,6 +563,54 @@ sidecar 侧用 `linear` 的 `reuseFactor:true` 表达同一能力，首次带
 `path` 中实际存在的已收敛点；失败/未收敛的尝试步不在 `path`/`stepState*` 中，
 因此不会被恢复。`meta.kind` 回显 `"arc-length"`，`meta.loadFactor` 回显请求的
 载荷因子；列布局与 `nonlinear-static` 相同。
+
+`nonlinear-transient` 按严格 HHT-α 算法恢复反力：`alpha` 必须在
+`[-1/3, 0]` 内且必须显式给出（`alpha=0` 为平均加速度 Newmark）；非首帧且
+`alpha ≠ 0` 必须给 `previousFrame`（含 `time` / `displacements` / `velocities` /
+`state`），`initialFrame:true` 表示首帧且不得再给上一帧历史。`meta` 额外回显
+`alpha`、`initialFrame`；`previousFrame` 的 `state` 与 `stepState*` 同构。
+
+`staged` 只对 `program:"staged"` 的程序可用，不能用于 `program:"model"`；它按
+`stage` 和阶段内成功步 `step`（仅用于 meta 回显）恢复，`uAct` 由
+`stageUAct*` 列切出（形状同 `ElementStateDto`，空阶段传空数组）。`meta` 含
+`kind`、`ndf`、`stage`、`loadFactor` 及可选 `step`；端力/反力/弹簧力口径与
+该阶段末结果一致。非 staged 程序上传 `kind:"staged"` 返回 `invalid_options`。
+
+选项/状态校验失败统一返回 `invalid_options`；未知字段、缺失必填项、越界状态偏移
+都显式失败，不静默补零。
+
+#### 批量恢复
+
+`solve {analysis:"step-recovery-batch", options:{requests:[<上述 options>…]}}`
+在同一模型程序上顺序执行多次单步恢复，一次请求复用模型：
+
+- 仅 `program:"model"` 可用；staged 程序直接返回 `unsupported_analysis`（在解析
+  `requests` 之前判定）。
+- `requests` 不能为空；每项与单步 `step-recovery` 的 options 同构，逐项校验。
+- 列按项展平，用 offsets 切分：`displacements` + `displacementOffsets`、
+  `velocities` + `velocityOffsets`、`reactions` + `reactionOffsets`、
+  `springForces` + `springForceOffsets`（各 offsets 长度 = 项数 + 1；
+  `nonlinear-static` 项的速度区间为空）；`elementForces` +
+  `elementForceOffsets`（逐单元全局值偏移）+ `elementIds` +
+  `elementForceItemOffsets`（长度 = 项数 + 1，项 → 单元条目区间）。
+- `meta`：`ndf`、`batchCount`、`kinds`、`items`（逐项 `{kind, loadFactor?,
+  time?, rayleighMass?, rayleighStiffness?, alpha?, initialFrame?}`）、
+  `elementTypes` / `elementBases`（与展平的 `elementIds` 对齐）。
+- 批量只汇总公共列；`accelerations`、应力、张拉膜、悬链线等单步附加列不会在批量
+  结果中展开，需要这些字段时请使用单步恢复或从原始结果列读取。
+- 第 `i` 项失败时返回对应错误码，`message` 带 `step-recovery-batch 第 i 项:` 前缀
+  （`i` 从 1 起）。
+
+**WASM 侧对应**：`NonlinearResultJs` 与（`solveNonlinearTransient` 返回的）
+`TransientResultJs` 暴露同名 `stepStateValues` / `stepStateFrameOffsets` /
+`stepStateElementIds` / `stepStateValueOffsets` 与 `stepStateFrames` /
+`stepStateElementCount` / `stepStateValueCount`（线性时程为空列，帧数 0）；
+`FemModel.stepRecovery(optionsJson)` 支持 `nonlinear-static` / `transient` /
+`nonlinear-transient`，接受与 native 相同的 camelCase 选项（`JSON.stringify`
+字符串），返回 `displacements`、`velocities`、`reactions`、`springForces`、
+`elementForces` / `elementForceOffsets` / `elementIds`、`kind`、`ndf`、
+`loadFactor`、`time`、`rayleighMass`、`rayleighStiffness`。WASM 侧当前不暴露
+`accelerations`、应力查询等额外列，也不支持 `arc-length` / `staged` / 批量恢复。
 
 ## 5. 结果分块读取
 

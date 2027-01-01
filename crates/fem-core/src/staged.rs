@@ -555,13 +555,7 @@ pub fn solve_staged_nonlinear(
             el.set_load_factor(1.0);
         }
         let (f_int_all, element_forces) = recover_staged(model, &u_prev, &act, &birth_gravity)?;
-        let reactions = staged_reactions(
-            model,
-            &f_int_all,
-            &u_prev,
-            &f_applied_cum,
-            mpc.as_ref(),
-        );
+        let reactions = staged_reactions(model, &f_int_all, &u_prev, &f_applied_cum, mpc.as_ref());
         let spring_forces = staged_spring_forces(model, &u_prev);
 
         // 阶段内步：非线性阶段用记录的成功步，最后一步强制对齐阶段末结果；
@@ -1445,13 +1439,7 @@ fn solve_stage(
                 for d in 0..n {
                     f_applied_step[d] = rec.f_applied_before[d] + target * rec.df_applied[d];
                 }
-                let reactions = staged_reactions(
-                    model,
-                    &f_int_all,
-                    &u,
-                    &f_applied_step,
-                    mpc,
-                );
+                let reactions = staged_reactions(model, &f_int_all, &u, &f_applied_step, mpc);
                 let spring_forces = staged_spring_forces(model, &u);
                 steps.push(StagedStepResult {
                     load_factor: target,

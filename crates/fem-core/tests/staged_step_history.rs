@@ -17,9 +17,7 @@ use fem_core::element::frame3d::Frame3D;
 use fem_core::element::frame3d_plastic::Frame3DPlastic;
 use fem_core::element::truss::Truss;
 use fem_core::model::Model;
-use fem_core::staged::{
-    recover_staged_step, solve_staged_nonlinear, StagedNonlinearStage,
-};
+use fem_core::staged::{recover_staged_step, solve_staged_nonlinear, StagedNonlinearStage};
 
 fn assert_vec_close(actual: &[f64], expected: &[f64], tol: f64, what: &str) {
     assert_eq!(actual.len(), expected.len(), "{what}: 长度不同");
@@ -140,7 +138,14 @@ fn nonlinear_stage_records_and_recovers_each_successful_step() {
         m.add_node(3, [6.0, 0.0, 0.0]).unwrap();
         m.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
         m.add_element(Box::new(Frame3D::new(
-            1, [1, 2], 200e9, 0.3, 0.02, 1e-4, 1e-4, 1e-4,
+            1,
+            [1, 2],
+            200e9,
+            0.3,
+            0.02,
+            1e-4,
+            1e-4,
+            1e-4,
         )))
         .unwrap();
         if stage >= 1 {
@@ -201,18 +206,8 @@ fn nonlinear_stage_records_and_recovers_each_successful_step() {
         let last = stage.steps.last().unwrap();
         assert_vec_close(&last.displacements, &stage.displacements, 0.0, "末步位移");
         assert_vec_close(&last.reactions, &stage.reactions, 0.0, "末步反力");
-        assert_vec_close(
-            &last.spring_forces,
-            &stage.spring_forces,
-            0.0,
-            "末步弹簧力",
-        );
-        assert_forces_close(
-            &last.element_forces,
-            &stage.element_forces,
-            0.0,
-            "末步端力",
-        );
+        assert_vec_close(&last.spring_forces, &stage.spring_forces, 0.0, "末步弹簧力");
+        assert_forces_close(&last.element_forces, &stage.element_forces, 0.0, "末步端力");
         // 每个成功步都能从最小状态恢复，且与求解时记录一致。
         for step in 0..stage.steps.len() {
             let recovered = recover_staged_step(model, stage, step).unwrap();
@@ -246,7 +241,11 @@ fn nonlinear_stage_records_and_recovers_each_successful_step() {
     let s1_mid = &s1.steps[0];
     assert!(s1_mid.load_factor < 1.0);
     assert!(
-        s1_mid.displacements.iter().zip(s1.displacements.iter()).any(|(a, b)| *a != *b),
+        s1_mid
+            .displacements
+            .iter()
+            .zip(s1.displacements.iter())
+            .any(|(a, b)| *a != *b),
         "阶段内首步位移不应等于阶段末位移"
     );
 }

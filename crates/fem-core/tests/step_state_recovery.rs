@@ -952,13 +952,8 @@ fn nonlinear_static_step_recovery_j2_solid_stresses_match_full_result() {
         "该位移应进入塑性，否则应力恢复没有覆盖路径相关状态"
     );
     for step in [0usize, steps / 2, steps - 1] {
-        let recovered = recover_nonlinear_step(
-            &j2_uniaxial_model(),
-            &Loads::new(),
-            &result,
-            step,
-        )
-        .unwrap();
+        let recovered =
+            recover_nonlinear_step(&j2_uniaxial_model(), &Loads::new(), &result, step).unwrap();
         let stresses = recovered
             .solid_stresses
             .as_ref()
@@ -1209,9 +1204,7 @@ fn nonlinear_static_step_recovery_catenary_forces_and_shapes_match_full_result()
             );
             assert_eq!(a.response.state, b.response.state);
         }
-        let expected_shapes = catenary_model()
-            .catenary_shapes_at(u, 21, lambda)
-            .unwrap();
+        let expected_shapes = catenary_model().catenary_shapes_at(u, 21, lambda).unwrap();
         assert_eq!(shapes.len(), expected_shapes.len());
         assert_eq!(shapes.len(), 2);
         for (a, b) in shapes.iter().zip(expected_shapes.iter()) {

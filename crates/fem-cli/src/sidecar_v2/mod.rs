@@ -149,6 +149,7 @@ pub const FEATURES: &[&str] = &[
     "step-recovery.catenary",
     "step-recovery.catenary-shape",
     "step-recovery.staged",
+    "step-recovery.batch",
     // Link 扩展 / 非线性 / 频域
     "link.extended",
     "link.nonlinear",

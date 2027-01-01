@@ -42,6 +42,7 @@ mod helpers;
 mod results;
 mod staged;
 mod static_batch;
+mod step_recovery;
 
 #[cfg(test)]
 mod tests;
@@ -53,6 +54,7 @@ pub use results::{
 };
 pub use staged::{StagedFemModel, StagedNonlinearResultJs};
 pub use static_batch::FemStaticBatch;
+pub use step_recovery::StepRecoveryResultJs;
 
 use helpers::{
     auto_axes_flat, check_load_dof, check_load_value, closed_form_series, influence_lines_to_js,
@@ -2519,6 +2521,54 @@ impl FemModel {
         Ok(nonlinear_to_js(r))
     }
 
+    /// **逐步恢复**：不重新求解，只从已保存的最小单元状态恢复某一步/帧的
+    /// 端力、反力与弹簧力。与 native sidecar 的 `analysis: "step-recovery"`
+    /// 同语义、同选项字段（camelCase JSON 字符串）。
+    ///
+    /// `optionsJson` 形如：
+    ///
+    /// ```js
+    /// // 非线性静力：第 k 步（步号 0 起；initialState 是结果第 0 帧，
+    /// // previousState 是该步开始前的状态帧，即第 k 帧）
+    /// m.stepRecovery(JSON.stringify({
+    ///   kind: "nonlinear-static",
+    ///   displacements: stepDisplacements.slice(k * ndof, (k + 1) * ndof),
+    ///   loadFactor: stepLoadFactors[k],
+    ///   initialState: sliceStateFrame(res, 0),
+    ///   previousState: sliceStateFrame(res, k),
+    /// }));
+    /// ```
+    ///
+    /// * `nonlinear-static`：需要 `loadFactor`、`initialState`、`previousState`；
+    ///   返回 `displacements` / `reactions` / `springForces` / 端力 CSR；
+    /// * `transient`：需要 `velocities`、`time`（可选 `rayleighMass` /
+    ///   `rayleighStiffness`，缺省 0）；返回上述字段 + `velocities`；
+    /// * `nonlinear-transient`：需要 `velocities`、`previousState`、`time`
+    ///   （可选 Rayleigh 系数）；返回上述字段 + `velocities`。
+    ///
+    /// `initialState` / `previousState` 是
+    /// `{elementIds, valueOffsets, values}` 对象，可直接由
+    /// `stepStateElementIds` / `stepStateValueOffsets` / `stepStateValues` 与
+    /// `stepStateFrameOffsets` 切出。错误码与 sidecar 一致（`INVALID_OPTIONS`
+    /// 等）。恢复会像 sidecar 一样把模型上的单元状态切到目标步（不改变模型
+    /// 几何/荷载），因此多次恢复按调用顺序覆盖模型状态。
+    #[wasm_bindgen(js_name = stepRecovery)]
+    pub fn step_recovery(
+        &self,
+        options_json: &str,
+    ) -> Result<StepRecoveryResultJs, wasm_bindgen::JsError> {
+        let opts = step_recovery::parse_step_recovery_options(options_json).map_err(to_js_error)?;
+        let outcome = step_recovery::recover_step(
+            &self.inner,
+            &self.loads,
+            &self.patterns,
+            self.ground_motion.as_ref(),
+            &opts,
+        )
+        .map_err(to_js_error)?;
+        Ok(outcome.into())
+    }
+
     /// **弧长法静力分析**（Crisfield 球面弧长）：跟踪越过极限点的**完整**平衡路径。
     ///
     /// ## 与 `solveNonlinear` 的本质区别
@@ -3631,6 +3681,11 @@ impl FemModel {
             link_element_ids: Uint32Array::new_with_length(0),
             link_kinds: js_sys::Array::new(),
             cutbacks: 0,
+            // 线性时程不做路径内变量演化，没有逐步状态快照。
+            step_state_values: Float64Array::new_with_length(0),
+            step_state_frame_offsets: Uint32Array::from(&[0u32][..]),
+            step_state_element_ids: Uint32Array::new_with_length(0),
+            step_state_value_offsets: Uint32Array::new_with_length(0),
         })
     }
 
@@ -3679,6 +3734,7 @@ impl FemModel {
         for kind in &r.link_kinds {
             link_kinds.push(&JsValue::from_str(kind));
         }
+        let step_states = crate::results::pack_step_states(&r.step_states);
         Ok(TransientResultJs {
             time: Float64Array::from(&r.time[..]),
             displacements: to_arr(&r.displacements),
@@ -3690,6 +3746,10 @@ impl FemModel {
             link_element_ids: Uint32Array::from(&r.link_element_ids[..]),
             link_kinds,
             cutbacks: r.cutbacks as u32,
+            step_state_values: Float64Array::from(&step_states.values[..]),
+            step_state_frame_offsets: Uint32Array::from(&step_states.frame_offsets[..]),
+            step_state_element_ids: Uint32Array::from(&step_states.element_ids[..]),
+            step_state_value_offsets: Uint32Array::from(&step_states.value_offsets[..]),
         })
     }
 
