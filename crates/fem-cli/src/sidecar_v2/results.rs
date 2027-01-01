@@ -510,11 +510,11 @@ struct ElementStateDto {
 }
 
 /// `analysis: "step-recovery"` 的选项：不重新求解，只从最小内变量恢复一帧/
-/// 一荷载步的端力（非线性静力另恢复反力与弹簧力）。
+/// 一荷载步/一个弧长路径点的端力（非线性静力与弧长法另恢复反力与弹簧力）。
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct StepRecoveryOptionsDto {
-    /// `nonlinear-static` | `transient` | `nonlinear-transient`
+    /// `nonlinear-static` | `arc-length` | `transient` | `nonlinear-transient`
     kind: String,
     displacements: Vec<f64>,
     #[serde(default)]
@@ -775,6 +775,33 @@ fn recover_step_entry(
             out.meta("loadFactor", json!(load_factor));
             Ok(out)
         }
+        "arc-length" => {
+            let load_factor = opts
+                .load_factor
+                .ok_or_else(|| SolveError::options("step-recovery: arc-length 需要 loadFactor"))?;
+            if !load_factor.is_finite() {
+                return Err(SolveError::options(
+                    "step-recovery: loadFactor 必须是有限数",
+                ));
+            }
+            let initial = parse_element_state(opts.initial_state, "initialState")?;
+            let previous = parse_element_state(opts.previous_state, "previousState")?;
+            let recovered = fem_core::arclength::recover_arc_length_point_from_state(
+                &state.model,
+                &state.loads,
+                &initial,
+                &previous,
+                &opts.displacements,
+                load_factor,
+            )
+            .map_err(kernel_error)?;
+            out.f64("displacements", recovered.displacements)
+                .f64("reactions", recovered.reactions)
+                .f64("springForces", recovered.spring_forces);
+            element_force_columns(&mut out, &recovered.element_forces, &state.records);
+            out.meta("loadFactor", json!(load_factor));
+            Ok(out)
+        }
         "transient" => {
             let velocities = opts
                 .velocities
@@ -850,7 +877,7 @@ fn recover_step_entry(
         }
         other => Err(SolveError::options(format!(
             "step-recovery: kind '{other}' 仅支持 \
-             nonlinear-static | transient | nonlinear-transient"
+             nonlinear-static | arc-length | transient | nonlinear-transient"
         ))),
     }
 }
@@ -1239,12 +1266,16 @@ fn solve_arclength_entry(
     let r = solve_arc_length(&state.model, &state.loads, &ao).map_err(kernel_error)?;
     let ndof = state.model.n_dofs();
     let mut flat = Vec::with_capacity(r.path.len() * ndof);
+    let mut point_reactions = Vec::with_capacity(r.path.len() * ndof);
+    let mut point_spring_forces = Vec::with_capacity(r.path.len() * ndof);
     let mut lams = Vec::with_capacity(r.path.len());
     let mut norms = Vec::with_capacity(r.path.len());
     let mut point_iters = Vec::with_capacity(r.path.len());
     let mut point_np = Vec::with_capacity(r.path.len());
     for p in &r.path {
         flat.extend_from_slice(&p.displacements);
+        point_reactions.extend_from_slice(&p.reactions);
+        point_spring_forces.extend_from_slice(&p.spring_forces);
         lams.push(p.load_factor);
         let n2: f64 = p.displacements.iter().map(|v| v * v).sum();
         norms.push(n2.sqrt());
@@ -1271,8 +1302,13 @@ fn solve_arclength_entry(
         )
         .f64("finalDisplacements", last.displacements.clone())
         .f64("finalReactions", last.reactions.clone())
-        .f64("finalSpringForces", r.final_spring_forces.clone());
+        .f64("finalSpringForces", r.final_spring_forces.clone())
+        // 按路径点（点行主序扁平，行宽 dofsPerPoint）：反力 / 弹簧力。
+        // 端力不逐点重复保存，按点恢复走 `step-recovery` + `stepState*` 帧。
+        .f64("reactions", point_reactions)
+        .f64("springForces", point_spring_forces);
     element_force_columns(&mut out, &last.element_forces, &state.records);
+    step_state_columns(&mut out, &r.step_states);
     out.meta("pointCount", json!(r.path.len()))
         .meta("dofsPerPoint", json!(ndof))
         .meta("steps", json!(r.steps))
@@ -1288,6 +1324,8 @@ fn solve_arclength_entry(
         out.meta("failure", json!(f));
     }
     out.shape("displacements", vec![r.path.len(), ndof]);
+    out.shape("reactions", vec![r.path.len(), ndof]);
+    out.shape("springForces", vec![r.path.len(), ndof]);
     Ok(out)
 }
 

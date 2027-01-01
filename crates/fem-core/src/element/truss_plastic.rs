@@ -244,7 +244,16 @@ impl Element for TrussPlastic {
 
     fn reset(&self) {
         // 重建材料（清空已提交的塑性状态）
-        self.material.borrow_mut().revert();
+        let mut material = self.material.borrow_mut();
+        match material.export_state() {
+            Some(state) => {
+                // 有历史变量的材料：把已提交状态显式归零（`revert` 只回到上次
+                // 提交值，并不清零，会让按步恢复/同一模型重复分析残留上一轮历史）。
+                let zeros = vec![0.0; state.len()];
+                let _ = material.import_state(&zeros);
+            }
+            None => material.revert(),
+        }
         *self.state.borrow_mut() = (0.0, 0.0);
         *self.strain.borrow_mut() = 0.0;
     }

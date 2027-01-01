@@ -209,6 +209,7 @@ use crate::element::ElemCtx;
 use crate::error::{FemError, Result};
 use crate::model::{DofState, Model};
 use crate::nonlinear::{external_load, CachedLdlt};
+use crate::state::{capture_element_states, restore_element_states, ElementState};
 
 /// 自适应目标迭代数：每步收敛后按 `sqrt(目标/实际)` 缩放弧长。
 pub const DESIRED_ITERATIONS: f64 = 5.0;
@@ -305,6 +306,18 @@ pub struct ArcLengthResult {
     /// 因此 `path.len() == steps + 1`。带初始点是为了让调用方**不必**自己补
     /// 原点就能直接画 `λ–u` 曲线，也让连续性判据覆盖"从 0 出发"的第一段。
     pub path: Vec<ArcLengthPoint>,
+    /// **每个路径点对应的最小单元内变量快照**（长度 = `path.len()`）。
+    ///
+    /// `step_states[k]` 是求解出 `path[k]` 的那一步**开始前**的已提交状态
+    /// （`k = 0` 为分析开始时的初始状态）。只含有历史变量的单元；初始状态为零
+    /// 的单元省略。恢复第 `k` 个路径点的端力/反力时，先导入 `step_states[k]`
+    /// （自动局部基与自动约束由 `step_states[0]` 判定），再按
+    /// `path[k].displacements`、`path[k].load_factor` 做一次 `set_trial`，与
+    /// 求解时同口径；完整端力/应力场不在这里重复保存。
+    ///
+    /// 失败/未收敛的尝试步不产生路径点，因此不会出现在这里；`path` 与
+    /// `step_states` 始终一一对齐（含初始点）。
+    pub step_states: Vec<Vec<ElementState>>,
     /// 是否完成了请求的 `max_steps` 步。
     ///
     /// 注意：**不是**"收敛到 λ = 1"——弧长法没有目标载荷因子，它只负责把路径
@@ -1118,6 +1131,9 @@ pub fn solve_arc_length(
     for el in &model.elements {
         el.clear_staged_state();
     }
+    // 每步开始前的最小内变量状态：恢复该路径点时先导入它，再按该点位移与
+    // 载荷因子评估。`path[0]`（λ=0）对应分析开始时的状态。
+    let mut pre_state = capture_element_states(model);
     struct ArcLengthLoadFactorGuard<'a>(&'a Model);
     impl Drop for ArcLengthLoadFactorGuard<'_> {
         fn drop(&mut self) {
@@ -1220,6 +1236,8 @@ pub fn solve_arc_length(
 
     let mut path: Vec<ArcLengthPoint> = Vec::with_capacity(opts.max_steps + 1);
     path.push(initial_point);
+    let mut step_states: Vec<Vec<ElementState>> = Vec::with_capacity(opts.max_steps + 1);
+    step_states.push(pre_state.clone());
     let mut arc_lengths: Vec<f64> = Vec::with_capacity(opts.max_steps);
     let mut residual_history: Vec<Vec<f64>> = Vec::with_capacity(opts.max_steps);
     let mut total_iters = 0usize;
@@ -1259,9 +1277,13 @@ pub fn solve_arc_length(
                         instability_detected = true;
                     }
                     previous_np = np;
+                    // 先记下本步开始前的已提交状态，再提交本步；恢复这一点时用
+                    // 更新前的状态（与 `nonlinear` 的 step_states 同口径）。
+                    step_states.push(pre_state.clone());
                     for el in &model.elements {
                         el.commit();
                     }
+                    pre_state = capture_element_states(model);
                     let dlam_step = data.lam - lam;
                     let du_step: Vec<f64> = free.iter().map(|&g| data.u[g] - u[g]).collect();
                     // 达成半径偏离请求值时提示（球面回退步）
@@ -1389,6 +1411,7 @@ pub fn solve_arc_length(
             .map(|p| p.spring_forces.clone())
             .unwrap_or_else(|| vec![0.0f64; n]),
         path,
+        step_states,
         steps,
         total_iterations: total_iters,
         total_ms: t0.elapsed().as_secs_f64() * 1e3,
@@ -1402,6 +1425,181 @@ pub fn solve_arc_length(
         retried_steps,
         fallback_steps,
         failure,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 按路径点恢复
+// ---------------------------------------------------------------------------
+
+/// 按路径点恢复的弧长法结果（某个已收敛点的完整输出）。
+///
+/// 位移/载荷因子来自路径点本身；反力、弹簧力与端力由该点开始前的最小单元
+/// 内变量快照 + 该点位移/载荷因子重新评估，口径与 [`solve_arc_length`] 一致。
+#[derive(Debug, Clone)]
+pub struct ArcLengthPointRecovery {
+    /// 该路径点的载荷因子 `λ`。
+    pub load_factor: f64,
+    /// 该路径点的总自由度位移（全局分量）。
+    pub displacements: Vec<f64>,
+    /// 该路径点的支座反力（口径同 [`ArcLengthPoint::reactions`]）。
+    pub reactions: Vec<f64>,
+    /// 该路径点的弹簧力（口径同 [`ArcLengthPoint::spring_forces`]）。
+    pub spring_forces: Vec<f64>,
+    /// 该路径点的逐单元局部端力（顺序 = `Model::elements`）。
+    pub element_forces: Vec<ElementForces>,
+}
+
+/// 从保存的最小单元内变量恢复**某个弧长路径点**的完整结果。
+///
+/// `point` 是 **0 起的已收敛路径点下标**（与 `result.path` 一致；`0` 是
+/// 初始点 `λ = 0`）。只恢复 `path` 中实际存在的已收敛点；失败/未收敛的尝试
+/// 步没有路径点，因此不会被暴露。
+///
+/// `model` 必须是本次分析同一份**初始模型**（内部会调用
+/// `restore_element_states`，先清掉模型上可能残留的上一轮求解状态）。
+/// `loads` 是原分析的参考荷载。
+pub fn recover_arc_length_point(
+    model: &Model,
+    loads: &Loads,
+    result: &ArcLengthResult,
+    point: usize,
+) -> Result<ArcLengthPointRecovery> {
+    if point >= result.path.len() {
+        return Err(FemError::Invalid(format!(
+            "弧长点恢复：点号 {} 越界（结果有 {} 个已收敛路径点）",
+            point,
+            result.path.len()
+        )));
+    }
+    if result.step_states.len() != result.path.len() {
+        return Err(FemError::Invalid(format!(
+            "弧长点恢复：结果缺少与 {} 个路径点对应的最小状态快照（实际 {} 份）",
+            result.path.len(),
+            result.step_states.len()
+        )));
+    }
+    let target = &result.path[point];
+    if target.displacements.len() != model.n_dofs() {
+        return Err(FemError::Dimension(format!(
+            "弧长点恢复：第 {} 个路径点位移长度 {} 与模型自由度数 {} 不符",
+            point + 1,
+            target.displacements.len(),
+            model.n_dofs()
+        )));
+    }
+    recover_arc_length_point_from_state(
+        model,
+        loads,
+        &result.step_states[0],
+        &result.step_states[point],
+        &target.displacements,
+        target.load_factor,
+    )
+}
+
+/// [`recover_arc_length_point`] 的底层形式：直接给初始状态、该点开始前状态、
+/// 目标位移和载荷因子。侧车/服务端在没有完整 `ArcLengthResult` 对象时使用它。
+///
+/// `initial_state` 是本次分析开始时的状态（用于判定自动局部基与自动约束）；
+/// `previous_state` 是求解该路径点那一步开始前的已提交状态（初始点传
+/// `initial_state` 即可）。两者都来自 [`ArcLengthResult::step_states`] 的对应帧。
+pub fn recover_arc_length_point_from_state(
+    model: &Model,
+    loads: &Loads,
+    initial_state: &[ElementState],
+    previous_state: &[ElementState],
+    displacements: &[f64],
+    load_factor: f64,
+) -> Result<ArcLengthPointRecovery> {
+    if displacements.len() != model.n_dofs() {
+        return Err(FemError::Dimension(format!(
+            "弧长点恢复：位移长度 {} 与模型自由度数 {} 不符",
+            displacements.len(),
+            model.n_dofs()
+        )));
+    }
+    if !load_factor.is_finite() {
+        return Err(FemError::Invalid(format!(
+            "弧长点恢复：载荷因子必须是有限数，实际 {load_factor}"
+        )));
+    }
+    // 自动局部坐标基与自动约束是在“分析初始状态”上判定的，不是当前步状态。
+    restore_element_states(model, initial_state)?;
+    let rotation = crate::analysis::nonlinear_rotation(model)?;
+    let ext = external_load(model, loads)?;
+    let f_ext_all = ext.total();
+    let auto_fixed_list =
+        crate::analysis::nonlinear_auto_constrained(model, &rotation, &f_ext_all)?;
+    let mut auto_fixed = vec![false; model.n_dofs()];
+    for dof in auto_fixed_list {
+        if dof >= auto_fixed.len() {
+            return Err(FemError::Dimension(format!(
+                "弧长点恢复：自动约束自由度 {dof} 超出模型自由度 {}",
+                auto_fixed.len()
+            )));
+        }
+        auto_fixed[dof] = true;
+    }
+
+    restore_element_states(model, previous_state)?;
+    // 静力速度恒为零；弧长法把 λ 作为未知量，单元内比例荷载必须按该点 λ 取值。
+    for el in &model.elements {
+        el.set_velocity(&vec![0.0; el.n_local()]);
+        el.set_load_factor(load_factor);
+    }
+    struct LoadFactorGuard<'a>(&'a Model);
+    impl Drop for LoadFactorGuard<'_> {
+        fn drop(&mut self) {
+            for el in &self.0.elements {
+                el.set_load_factor(1.0);
+            }
+        }
+    }
+    let _load_factor_guard = LoadFactorGuard(model);
+
+    let u_global = displacements;
+    // 与求解收敛时的最后一次 set_trial 同口径：从该点开始前的已提交状态，
+    // 对目标点位移做一次试探。有状态单元把试探结果缓存在单元内部，不能只
+    // 调用 recover_element_forces（它只读 tangent 缓存）。
+    for el in &model.elements {
+        let coords = model.element_coords(el.as_ref())?;
+        let dof_index = model.element_dof_indices(el.as_ref())?;
+        let ctx = ElemCtx {
+            coords: &coords,
+            u: u_global,
+            dof_index: &dof_index,
+        };
+        el.set_trial(&ctx)?;
+    }
+
+    let (f_int_all, element_forces) = crate::analysis::recover_element_forces(model, u_global)?;
+    // `spring_forces_rotated` 接收方程基（自动局部基）位移；路径点存的是全局
+    // 位移，先旋回局部方程基，避免有自动基的结点把弹簧力算错。
+    let u_local: Vec<f64> = if rotation.has_any {
+        crate::analysis::rotate_dof_to_local(&rotation.rot, model.ndf, u_global)
+    } else {
+        u_global.to_vec()
+    };
+    let spring_forces =
+        crate::analysis::spring_forces_rotated(model, &rotation.rot, rotation.has_any, &u_local);
+    let reactions = crate::analysis::nonlinear_reactions(
+        model,
+        &rotation.rot,
+        rotation.has_any,
+        &auto_fixed,
+        &f_int_all,
+        &ext.applied,
+        load_factor,
+        &spring_forces,
+    );
+
+    Ok(ArcLengthPointRecovery {
+        load_factor,
+        displacements: displacements.to_vec(),
+        reactions,
+        spring_forces,
+        element_forces,
     })
 }
 

@@ -1193,6 +1193,296 @@ fn nonlinear_and_arclength_entries_report_diagnostics_and_paths() {
 }
 
 #[test]
+fn arc_length_point_results_and_step_recovery_roundtrip_through_sidecar() {
+    // 两杆浅拱 + 顶点竖向弹簧：路径跨过载荷极限点，且逐点有非零反力/弹簧力。
+    let (a, h) = (10.0_f64, 1.0_f64);
+    let (e, area) = (200e9_f64, 0.01_f64);
+    let l0 = (a * a + h * h).sqrt();
+    let l_cr = (l0 * a * a).cbrt();
+    let x_cr = (l_cr * l_cr - a * a).sqrt();
+    let p_cr = 2.0 * e * area / l0 * x_cr * (l0 / l_cr - 1.0);
+    let k_spring = 1.0e5_f64;
+    let ops = vec![
+        json!({"op":"addNode","args":{"id":1,"x":-a,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":2,"x":a,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":3,"x":0.0,"y":h,"z":0.0}}),
+        json!({"op":"addTrussCorotational","args":{"id":1,"n1":1,"n2":3,"e":e,"a":area}}),
+        json!({"op":"addTrussCorotational","args":{"id":2,"n1":2,"n2":3,"e":e,"a":area}}),
+        json!({"op":"fixNode","args":{"node":1,"comps":[0,1,2]}}),
+        json!({"op":"fixNode","args":{"node":2,"comps":[0,1,2]}}),
+        json!({"op":"fixNode","args":{"node":3,"comps":[0,2]}}),
+        json!({"op":"addSpring","args":{"node":3,"comp":1,"k":k_spring}}),
+        json!({"op":"addLoad","args":{"node":3,"comp":1,"value":-p_cr}}),
+    ];
+    let (mut session, model_id, _) = build_model(3, None, "model", ops);
+    let open = solve(
+        &mut session,
+        &model_id,
+        "arc-length",
+        Some(json!({"maxSteps": 20, "maxIter": 30, "tol": 1e-8, "psi": 0.1})),
+    );
+    assert_eq!(open["type"], "result.open", "{open}");
+    let point_count = open["meta"]["pointCount"].as_u64().unwrap() as usize;
+    assert_eq!(point_count, 21);
+    assert_eq!(open["meta"]["dofsPerPoint"], 9);
+    assert_eq!(open["meta"]["stepStateFrames"], point_count);
+    assert_eq!(column_shape(&open, "displacements"), Some(vec![21, 9]));
+    assert_eq!(column_shape(&open, "reactions"), Some(vec![21, 9]));
+    assert_eq!(column_shape(&open, "springForces"), Some(vec![21, 9]));
+
+    let load_factors = read_f64(&mut session, &open, "loadFactors");
+    let disp = read_f64(&mut session, &open, "displacements");
+    let reactions = read_f64(&mut session, &open, "reactions");
+    let springs = read_f64(&mut session, &open, "springForces");
+    let final_disp = read_f64(&mut session, &open, "finalDisplacements");
+    let final_reactions = read_f64(&mut session, &open, "finalReactions");
+    let final_springs = read_f64(&mut session, &open, "finalSpringForces");
+    let final_forces = read_f64(&mut session, &open, "elementForces");
+    assert_eq!(final_disp.len(), 9);
+    assert_eq!(final_reactions.len(), 9);
+    assert_eq!(final_springs.len(), 9);
+    let dofs = 9usize;
+    let apex_dof = 7usize;
+    // 逐点弹簧力 = k·u；末态兼容列与点行末行一致。
+    for k in 0..point_count {
+        assert_eq!(load_factors.len(), point_count);
+        assert!(
+            close(
+                springs[k * dofs + apex_dof],
+                k_spring * disp[k * dofs + apex_dof],
+                1e-10
+            ),
+            "点 {k} 弹簧力不等于 k·u"
+        );
+    }
+    for d in 0..dofs {
+        assert!(close(
+            final_disp[d],
+            disp[(point_count - 1) * dofs + d],
+            1e-12
+        ));
+        assert!(close(
+            final_reactions[d],
+            reactions[(point_count - 1) * dofs + d],
+            1e-12
+        ));
+        assert!(close(
+            final_springs[d],
+            springs[(point_count - 1) * dofs + d],
+            1e-12
+        ));
+    }
+
+    let limit = read_u32(&mut session, &open, "limitPoints");
+    assert!(!limit.is_empty(), "路径应跨过载荷极限点");
+    let lp = limit[0] as usize;
+    assert!(lp > 0 && lp + 1 < point_count, "极限点前后都应有路径点");
+
+    // stepState 帧与路径点一一对齐（含初始点 λ=0）。
+    let state_frames = read_u32(&mut session, &open, "stepStateFrameOffsets");
+    let state_ids = read_u32(&mut session, &open, "stepStateElementIds");
+    let state_value_offsets = read_u32(&mut session, &open, "stepStateValueOffsets");
+    let state_values = read_f64(&mut session, &open, "stepStateValues");
+    assert_eq!(state_frames.len(), point_count + 1);
+    let initial = state_frame(
+        &state_frames,
+        &state_ids,
+        &state_value_offsets,
+        &state_values,
+        0,
+    );
+
+    // 1) 初始点（λ=0）：同帧作为 initialState/previousState，恢复结果全零。
+    let recovered0 = solve(
+        &mut session,
+        &model_id,
+        "step-recovery",
+        Some(json!({
+            "kind":"arc-length",
+            "displacements": disp[0..dofs].to_vec(),
+            "loadFactor": load_factors[0],
+            "initialState": initial.clone(),
+            "previousState": initial.clone(),
+        })),
+    );
+    assert_eq!(recovered0["type"], "result.open", "{recovered0}");
+    assert_eq!(recovered0["meta"]["kind"], "arc-length");
+    assert_eq!(recovered0["meta"]["loadFactor"], 0.0);
+    let rec0_reactions = read_f64(&mut session, &recovered0, "reactions");
+    let rec0_springs = read_f64(&mut session, &recovered0, "springForces");
+    let rec0_forces = read_f64(&mut session, &recovered0, "elementForces");
+    for d in 0..dofs {
+        assert!(close(rec0_reactions[d], reactions[d], 1e-12));
+        assert!(close(rec0_springs[d], springs[d], 1e-12));
+    }
+    assert!(
+        rec0_forces.iter().all(|v| v.abs() < 1e-12),
+        "{rec0_forces:?}"
+    );
+
+    // 2) 极限点之后的一个中间点：反力/弹簧力与点列一致。
+    let k = lp + 1;
+    let previous = state_frame(
+        &state_frames,
+        &state_ids,
+        &state_value_offsets,
+        &state_values,
+        k,
+    );
+    let recovered = solve(
+        &mut session,
+        &model_id,
+        "step-recovery",
+        Some(json!({
+            "kind":"arc-length",
+            "displacements": disp[k * dofs..(k + 1) * dofs].to_vec(),
+            "loadFactor": load_factors[k],
+            "initialState": initial,
+            "previousState": previous,
+        })),
+    );
+    assert_eq!(recovered["type"], "result.open", "{recovered}");
+    let rec_reactions = read_f64(&mut session, &recovered, "reactions");
+    let rec_springs = read_f64(&mut session, &recovered, "springForces");
+    for d in 0..dofs {
+        assert!(
+            close(rec_reactions[d], reactions[k * dofs + d], 1e-9),
+            "点 {k} 反力[{d}] 不一致"
+        );
+        assert!(
+            close(rec_springs[d], springs[k * dofs + d], 1e-9),
+            "点 {k} 弹簧力[{d}] 不一致"
+        );
+    }
+
+    // 3) 末点：端力与既有末态端力列一致。
+    let last = point_count - 1;
+    let previous_last = state_frame(
+        &state_frames,
+        &state_ids,
+        &state_value_offsets,
+        &state_values,
+        last,
+    );
+    let initial_last = state_frame(
+        &state_frames,
+        &state_ids,
+        &state_value_offsets,
+        &state_values,
+        0,
+    );
+    let recovered_last = solve(
+        &mut session,
+        &model_id,
+        "step-recovery",
+        Some(json!({
+            "kind":"arc-length",
+            "displacements": disp[last * dofs..(last + 1) * dofs].to_vec(),
+            "loadFactor": load_factors[last],
+            "initialState": initial_last,
+            "previousState": previous_last,
+        })),
+    );
+    assert_eq!(recovered_last["type"], "result.open", "{recovered_last}");
+    let last_forces = read_f64(&mut session, &recovered_last, "elementForces");
+    assert_eq!(last_forces.len(), final_forces.len());
+    for (a, b) in last_forces.iter().zip(final_forces.iter()) {
+        assert!(close(*a, *b, 1e-9), "末点恢复端力不一致: {a} vs {b}");
+    }
+
+    // 不存在的 kind 仍给出明确错误（旧调用兼容）。
+    let bad = solve(
+        &mut session,
+        &model_id,
+        "step-recovery",
+        Some(json!({"kind":"nope","displacements":[0.0]})),
+    );
+    assert_eq!(bad["type"], "error", "{bad}");
+    assert_eq!(bad["code"], "invalid_options", "{bad}");
+}
+
+#[test]
+fn arc_length_stateful_step_recovery_uses_point_aligned_state_frames() {
+    // 3D 塑性铰悬臂：弧长路径跨过屈服 ⇒ `stepState*` 帧里必须有真实历史变量，
+    // 按点恢复才能与求解时的端力/反力同口径。
+    let my = 1.0e5;
+    let p = 1.5 * my / 4.0;
+    let ops = vec![
+        json!({"op":"addNode","args":{"id":1,"x":0.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":2,"x":0.0,"y":0.0,"z":4.0}}),
+        json!({"op":"addFrame3DPlastic","args":{"id":1,"n1":1,"n2":2,"e":200e9,"a":0.012,"iy":1.2e-4,"iz":1.2e-4,"j":2e-4,"nu":0.3,"myI":1e12,"mzI":my,"myJ":1e12,"mzJ":1e12,"alpha":0.02}}),
+        json!({"op":"fixNode","args":{"node":1,"comps":[0,1,2,3,4,5]}}),
+        json!({"op":"addLoad","args":{"node":2,"comp":0,"value":p}}),
+    ];
+    let (mut session, model_id, _) = build_model(6, None, "model", ops);
+    let open = solve(
+        &mut session,
+        &model_id,
+        "arc-length",
+        Some(json!({"maxSteps": 12, "maxIter": 80, "tol": 1e-10, "psi": 0.1})),
+    );
+    assert_eq!(open["type"], "result.open", "{open}");
+    let point_count = open["meta"]["pointCount"].as_u64().unwrap() as usize;
+    assert_eq!(point_count, 13);
+    assert_eq!(open["meta"]["stepStateFrames"], point_count);
+    let state_frames = read_u32(&mut session, &open, "stepStateFrameOffsets");
+    let state_ids = read_u32(&mut session, &open, "stepStateElementIds");
+    let state_value_offsets = read_u32(&mut session, &open, "stepStateValueOffsets");
+    let state_values = read_f64(&mut session, &open, "stepStateValues");
+    assert_eq!(state_frames.len(), point_count + 1);
+    assert!(
+        state_ids.contains(&1),
+        "塑性铰单元应出现在弧长路径点的状态里"
+    );
+    assert!(!state_values.is_empty());
+    let initial = state_frame(
+        &state_frames,
+        &state_ids,
+        &state_value_offsets,
+        &state_values,
+        0,
+    );
+    let load_factors = read_f64(&mut session, &open, "loadFactors");
+    let disp = read_f64(&mut session, &open, "displacements");
+    let reactions = read_f64(&mut session, &open, "reactions");
+    let final_forces = read_f64(&mut session, &open, "elementForces");
+    let dofs = 12usize;
+    let last = point_count - 1;
+    let previous_last = state_frame(
+        &state_frames,
+        &state_ids,
+        &state_value_offsets,
+        &state_values,
+        last,
+    );
+    let recovered = solve(
+        &mut session,
+        &model_id,
+        "step-recovery",
+        Some(json!({
+            "kind":"arc-length",
+            "displacements": disp[last * dofs..(last + 1) * dofs].to_vec(),
+            "loadFactor": load_factors[last],
+            "initialState": initial,
+            "previousState": previous_last,
+        })),
+    );
+    assert_eq!(recovered["type"], "result.open", "{recovered}");
+    let rec_forces = read_f64(&mut session, &recovered, "elementForces");
+    assert_eq!(rec_forces.len(), final_forces.len());
+    for (a, b) in rec_forces.iter().zip(final_forces.iter()) {
+        assert!(close(*a, *b, 1e-8), "塑性末点恢复端力不一致: {a} vs {b}");
+    }
+    let rec_reactions = read_f64(&mut session, &recovered, "reactions");
+    for d in 0..dofs {
+        assert!(
+            close(rec_reactions[d], reactions[last * dofs + d], 1e-8),
+            "塑性末点恢复反力[{d}]不一致"
+        );
+    }
+}
+
+#[test]
 fn transient_entry_reports_time_history() {
     let ops = vec![
         json!({"op":"addNode","args":{"id":1,"x":0.0,"y":0.0,"z":0.0}}),
@@ -2305,6 +2595,9 @@ fn capabilities_cover_bio_analysis_and_result_features() {
         "result.element-forces",
         "result.element-end-displacements",
         "result.spring-forces",
+        "result.arclength-point-results",
+        "step-recovery",
+        "step-recovery.arc-length",
         "result.auto-constrained",
         "result.auto-local-axes",
         "result.chunked-read",
