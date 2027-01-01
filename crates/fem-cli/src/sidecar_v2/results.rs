@@ -1645,9 +1645,12 @@ fn arc_length_final_lambda(
     Ok(last)
 }
 
-/// 派生查询入口：`kind` = `solid-stresses` | `tension-membrane` | `catenary` |
-/// `catenary-shape`。`catenary-shape` 的采样参数放在 `args`
-/// `{catenaryElementIds, pointsPerElement}`，其它查询不接受 `args`。
+/// 派生查询入口：`kind` = `solid-stresses` | `tension-membrane` | `shell-stresses` |
+/// `catenary` | `catenary-shape`。`catenary-shape` 的采样参数放在 `args`
+/// `{catenaryElementIds, pointsPerElement}`；`shell-stresses` 的逐步选择参数放在
+/// `args` `{stepIndex}`（非线性静力的成功荷载步，0 起）或 `{frameIndex}`
+/// （时程/非线性时程的时间帧，0 起；`stepIndex` 也接受为同义）。其它查询不接受
+/// `args`。
 pub fn query(
     state: &ProgramState,
     kind: &str,
@@ -1683,6 +1686,15 @@ pub fn query(
                 .map_err(kernel_error)?;
             Ok(tension_membrane_result(&results))
         }
+        "shell-stresses" => {
+            let shell_disp =
+                shell_displacement_vector(&model_state.model, from_columns, analysis, args)?;
+            let results = model_state
+                .model
+                .shell_stresses(&shell_disp)
+                .map_err(kernel_error)?;
+            Ok(shell_stress_result(&results))
+        }
         "catenary" => {
             reject_query_args(kind, args)?;
             let results = model_state
@@ -1699,7 +1711,7 @@ pub fn query(
             "invalid_query",
             format!(
                 "unknown query kind '{other}'; expected \
-                 solid-stresses|tension-membrane|catenary|catenary-shape"
+                 solid-stresses|tension-membrane|shell-stresses|catenary|catenary-shape"
             ),
         )),
     }
@@ -1797,6 +1809,287 @@ fn catenary_shape_result(
     out.meta("pointsPerElement", json!(points_per_element))
         .meta("pointCount", json!(point_count));
     out.shape("points", vec![point_count, 3]);
+    out
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ShellStressArgs {
+    #[serde(default)]
+    step_index: Option<usize>,
+    #[serde(default)]
+    frame_index: Option<usize>,
+}
+
+/// 为 `shell-stresses` 取位移：支持完整结果、非线性静力的按步选择、时程的按帧选择。
+fn shell_displacement_vector(
+    model: &fem_core::model::Model,
+    columns: &[(String, Column)],
+    analysis: &str,
+    args: Option<&Value>,
+) -> Result<Vec<f64>, SolveError> {
+    let parsed: Option<ShellStressArgs> = match args {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| {
+            SolveError::new(
+                "invalid_query",
+                format!("shell-stresses args 无效（仅接受 stepIndex / frameIndex）: {e}"),
+            )
+        })?),
+    };
+    let (step_index, frame_index) = parsed
+        .map(|a| (a.step_index, a.frame_index))
+        .unwrap_or((None, None));
+    if step_index.is_some() && frame_index.is_some() {
+        return Err(SolveError::new(
+            "invalid_query",
+            "shell-stresses args 不能同时给 stepIndex 与 frameIndex",
+        ));
+    }
+    let n = model.n_dofs();
+    let col = |name: &str| -> Option<&Vec<f64>> {
+        columns.iter().find_map(|(n, c)| match c {
+            Column::F64(v) if n == name => Some(v),
+            _ => None,
+        })
+    };
+    let row_at = |name: &str, index: usize, what: &str| -> Result<Vec<f64>, SolveError> {
+        let v = col(name).ok_or_else(|| {
+            SolveError::new(
+                "invalid_query",
+                format!(
+                    "result of analysis '{analysis}' has no '{name}' column for shell-stresses"
+                ),
+            )
+        })?;
+        if n == 0 || v.len() % n != 0 || v.is_empty() {
+            return Err(SolveError::new(
+                "invalid_query",
+                format!(
+                    "column '{name}' length {} is not a whole number of displacement rows (nDofs = {n})",
+                    v.len()
+                ),
+            ));
+        }
+        let rows = v.len() / n;
+        if index >= rows {
+            return Err(SolveError::new(
+                "invalid_query",
+                format!("{what} {index} out of range (available rows: {rows})"),
+            ));
+        }
+        Ok(v[index * n..(index + 1) * n].to_vec())
+    };
+    match analysis {
+        "nonlinear" => {
+            if let Some(i) = step_index {
+                return row_at("stepDisplacements", i, "stepIndex");
+            }
+            if let Some(i) = frame_index {
+                return Err(SolveError::new(
+                    "invalid_query",
+                    format!("shell-stresses: 非线性静力按步请用 stepIndex（收到 frameIndex={i}）"),
+                ));
+            }
+            Ok(col("displacements")
+                .ok_or_else(|| {
+                    SolveError::new(
+                        "invalid_query",
+                        "result of analysis 'nonlinear' has no displacement column usable for a derived query",
+                    )
+                })?
+                .clone())
+        }
+        "transient" | "nonlinear-transient" => {
+            let idx = frame_index.or(step_index);
+            match idx {
+                Some(i) => row_at("displacements", i, "frameIndex"),
+                None => {
+                    let v = col("displacements").ok_or_else(|| {
+                        SolveError::new(
+                            "invalid_query",
+                            format!("result of analysis '{analysis}' has no displacement column"),
+                        )
+                    })?;
+                    if n == 0 || v.len() % n != 0 || v.is_empty() {
+                        return Err(SolveError::new(
+                            "invalid_query",
+                            format!(
+                                "displacement column length {} is not a whole number of rows (nDofs = {n})",
+                                v.len()
+                            ),
+                        ));
+                    }
+                    let last = v.len() / n - 1;
+                    row_at("displacements", last, "frameIndex")
+                }
+            }
+        }
+        _ => {
+            if step_index.is_some() || frame_index.is_some() {
+                return Err(SolveError::new(
+                    "invalid_query",
+                    format!(
+                        "shell-stresses: analysis '{analysis}' 不支持按步/按帧选择（仅 nonlinear / transient / nonlinear-transient）"
+                    ),
+                ));
+            }
+            Ok(col("displacements")
+                .ok_or_else(|| {
+                    SolveError::new(
+                        "invalid_query",
+                        format!(
+                            "result of analysis '{analysis}' has no displacement column usable for a derived query"
+                        ),
+                    )
+                })?
+                .clone())
+        }
+    }
+}
+
+fn shell_stress_result(stresses: &[fem_core::shell_stress::ShellElementStress]) -> BuiltResult {
+    use fem_core::shell_stress::ShellStressPoint;
+    let mut out = BuiltResult::new("query.shell-stresses");
+    let mut ids = Vec::with_capacity(stresses.len());
+    let mut kinds = Vec::with_capacity(stresses.len());
+    let mut thickness = Vec::with_capacity(stresses.len());
+    let mut axes = Vec::with_capacity(stresses.len() * 9);
+    let mut has_membrane = Vec::with_capacity(stresses.len());
+    let mut has_bending = Vec::with_capacity(stresses.len());
+    let mut point_offsets = Vec::with_capacity(stresses.len() + 1);
+    point_offsets.push(0u32);
+    let mut xi = Vec::new();
+    let mut eta = Vec::new();
+    let mut mem_stress = Vec::new();
+    let mut mem_force = Vec::new();
+    let mut moments = Vec::new();
+    let mut top = Vec::new();
+    let mut bottom = Vec::new();
+    let mut vm_top = Vec::new();
+    let mut vm_bottom = Vec::new();
+    let mut c_xi = Vec::with_capacity(stresses.len());
+    let mut c_eta = Vec::with_capacity(stresses.len());
+    let mut c_mem_stress = Vec::with_capacity(stresses.len() * 3);
+    let mut c_mem_force = Vec::with_capacity(stresses.len() * 3);
+    let mut c_moments = Vec::with_capacity(stresses.len() * 3);
+    let mut c_top = Vec::with_capacity(stresses.len() * 3);
+    let mut c_bottom = Vec::with_capacity(stresses.len() * 3);
+    let mut c_vm_top = Vec::with_capacity(stresses.len());
+    let mut c_vm_bottom = Vec::with_capacity(stresses.len());
+
+    let push_opt = |v: Option<[f64; 3]>, dst: &mut Vec<f64>| {
+        match v {
+            Some(a) => dst.extend_from_slice(&a),
+            // NaN 明确表示"该分量不适用"（纯板无膜 / 纯膜无弯曲），不是 0。
+            None => dst.extend_from_slice(&[f64::NAN; 3]),
+        }
+    };
+    let push_point = |p: &ShellStressPoint,
+                      xi: &mut Vec<f64>,
+                      eta: &mut Vec<f64>,
+                      mem_stress: &mut Vec<f64>,
+                      mem_force: &mut Vec<f64>,
+                      moments: &mut Vec<f64>,
+                      top: &mut Vec<f64>,
+                      bottom: &mut Vec<f64>,
+                      vm_top: &mut Vec<f64>,
+                      vm_bottom: &mut Vec<f64>| {
+        xi.push(p.xi);
+        eta.push(p.eta);
+        push_opt(p.membrane, mem_stress);
+        push_opt(p.membrane_forces, mem_force);
+        push_opt(p.bending_moments, moments);
+        top.extend_from_slice(&p.sigma_top);
+        bottom.extend_from_slice(&p.sigma_bottom);
+        vm_top.push(p.von_mises_top);
+        vm_bottom.push(p.von_mises_bottom);
+    };
+
+    for s in stresses {
+        ids.push(s.element);
+        kinds.push(s.kind.as_str().to_string());
+        thickness.push(s.thickness);
+        for row in &s.local_axes {
+            axes.extend_from_slice(row);
+        }
+        has_membrane.push(u32::from(s.has_membrane));
+        has_bending.push(u32::from(s.has_bending));
+        for p in &s.points {
+            push_point(
+                p,
+                &mut xi,
+                &mut eta,
+                &mut mem_stress,
+                &mut mem_force,
+                &mut moments,
+                &mut top,
+                &mut bottom,
+                &mut vm_top,
+                &mut vm_bottom,
+            );
+        }
+        point_offsets.push(xi.len() as u32);
+        c_xi.push(s.centroid.xi);
+        c_eta.push(s.centroid.eta);
+        push_opt(s.centroid.membrane, &mut c_mem_stress);
+        push_opt(s.centroid.membrane_forces, &mut c_mem_force);
+        push_opt(s.centroid.bending_moments, &mut c_moments);
+        c_top.extend_from_slice(&s.centroid.sigma_top);
+        c_bottom.extend_from_slice(&s.centroid.sigma_bottom);
+        c_vm_top.push(s.centroid.von_mises_top);
+        c_vm_bottom.push(s.centroid.von_mises_bottom);
+    }
+    let point_count = xi.len();
+    let element_count = ids.len();
+    out.u32("elementIds", ids)
+        .u32("pointOffsets", point_offsets)
+        .f64("xi", xi)
+        .f64("eta", eta)
+        .f64("membraneStresses", mem_stress)
+        .f64("membraneForces", mem_force)
+        .f64("bendingMoments", moments)
+        .f64("sigmaTop", top)
+        .f64("sigmaBottom", bottom)
+        .f64("vonMisesTop", vm_top)
+        .f64("vonMisesBottom", vm_bottom)
+        .u32("elementHasMembrane", has_membrane)
+        .u32("elementHasBending", has_bending)
+        .f64("elementThickness", thickness)
+        .f64("localAxes", axes)
+        .f64("centroidXi", c_xi)
+        .f64("centroidEta", c_eta)
+        .f64("centroidMembraneStresses", c_mem_stress)
+        .f64("centroidMembraneForces", c_mem_force)
+        .f64("centroidBendingMoments", c_moments)
+        .f64("centroidSigmaTop", c_top)
+        .f64("centroidSigmaBottom", c_bottom)
+        .f64("centroidVonMisesTop", c_vm_top)
+        .f64("centroidVonMisesBottom", c_vm_bottom);
+    out.meta("kinds", json!(kinds))
+        .meta("elementCount", json!(element_count))
+        .meta("pointCount", json!(point_count))
+        .meta(
+            "units",
+            json!({
+                "stress": "Pa",
+                "membraneForce": "N/m",
+                "bendingMoment": "N.m/m",
+                "length": "m",
+                "note": "membraneForces/bendingMoments 为 NaN 表示该单元无对应刚度；sigmaTop=+e3 侧，sigmaBottom=-e3 侧"
+            }),
+        );
+    out.shape("membraneStresses", vec![point_count, 3])
+        .shape("membraneForces", vec![point_count, 3])
+        .shape("bendingMoments", vec![point_count, 3])
+        .shape("sigmaTop", vec![point_count, 3])
+        .shape("sigmaBottom", vec![point_count, 3])
+        .shape("localAxes", vec![element_count, 9])
+        .shape("centroidMembraneStresses", vec![element_count, 3])
+        .shape("centroidMembraneForces", vec![element_count, 3])
+        .shape("centroidBendingMoments", vec![element_count, 3])
+        .shape("centroidSigmaTop", vec![element_count, 3])
+        .shape("centroidSigmaBottom", vec![element_count, 3]);
     out
 }
 

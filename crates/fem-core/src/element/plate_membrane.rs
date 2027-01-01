@@ -38,6 +38,7 @@ use super::shell4::{Shell4, ShellBehavior};
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
 use crate::material::Orthotropic2D;
+use crate::shell_stress::ShellElementStress;
 
 /// **纯板单元（P4.1）**：4 节点，每节点 6 自由度；只有弯曲 + 横向剪切。
 ///
@@ -131,6 +132,10 @@ impl Element for Plate4 {
     fn face_frame(&self, ctx: &ElemCtx) -> Result<Option<[[f64; 3]; 3]>> {
         self.inner.face_frame(ctx)
     }
+    fn recover_shell_stress(&self, ctx: &ElemCtx) -> Result<Option<ShellElementStress>> {
+        self.inner.recover_shell_stress(ctx)
+    }
+
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
         self.inner.tangent(ctx)
     }
@@ -296,6 +301,10 @@ impl Element for Membrane4 {
     fn face_frame(&self, ctx: &ElemCtx) -> Result<Option<[[f64; 3]; 3]>> {
         self.inner.face_frame(ctx)
     }
+    fn recover_shell_stress(&self, ctx: &ElemCtx) -> Result<Option<ShellElementStress>> {
+        self.inner.recover_shell_stress(ctx)
+    }
+
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
         self.inner.tangent(ctx)
     }
@@ -452,6 +461,10 @@ impl Element for Plate3 {
     fn face_frame(&self, ctx: &ElemCtx) -> Result<Option<[[f64; 3]; 3]>> {
         self.inner.face_frame(ctx)
     }
+    fn recover_shell_stress(&self, ctx: &ElemCtx) -> Result<Option<ShellElementStress>> {
+        self.inner.recover_shell_stress(ctx)
+    }
+
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
         self.inner.tangent(ctx)
     }
@@ -627,6 +640,10 @@ impl Element for Membrane3 {
     fn face_frame(&self, ctx: &ElemCtx) -> Result<Option<[[f64; 3]; 3]>> {
         self.inner.face_frame(ctx)
     }
+    fn recover_shell_stress(&self, ctx: &ElemCtx) -> Result<Option<ShellElementStress>> {
+        self.inner.recover_shell_stress(ctx)
+    }
+
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
         self.inner.tangent(ctx)
     }

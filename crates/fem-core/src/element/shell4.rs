@@ -187,6 +187,10 @@ use super::local_axes::sap_area_axes_with_normal;
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
 use crate::material::{rotate_strain_plane, Orthotropic2D, PlaneKind};
+use crate::shell_stress::{
+    assemble_shell_point, validate_shell_thickness, ShellElementKind, ShellElementStress,
+    ShellStressPoint,
+};
 
 const GP: f64 = 0.577_350_269_189_625_8;
 const SHEAR_FACTOR: f64 = 5.0 / 6.0;
@@ -1531,6 +1535,147 @@ impl Shell4 {
         }
         Ok(k)
     }
+
+    /// 本单元对应的结果类型标签（行为决定完整壳 / 纯板 / 纯膜）。
+    fn shell_kind(&self) -> ShellElementKind {
+        match self.behavior {
+            ShellBehavior::Shell => ShellElementKind::Shell4,
+            ShellBehavior::Plate => ShellElementKind::Plate4,
+            ShellBehavior::Membrane => ShellElementKind::Membrane4,
+        }
+    }
+
+    /// **由局部自由度位移恢复面内应力**（供线性壳与共旋壳共用）。
+    ///
+    /// `ul` 是本单元局部系下的位移（`[u,v,w,θx,θy,θz]` × 4 节点）。`local_axes`
+    /// 是结果应报告的局部轴（线性壳 = `local_frame`；共旋壳 = 当前 `R_c`）。
+    /// `ctx` 的坐标只需给出局部参考几何（共旋壳传参考局部坐标即可）。
+    pub(crate) fn shell_stress_from_local_u(
+        &self,
+        ctx: &ElemCtx,
+        ul: &[f64],
+        kind: ShellElementKind,
+        local_axes: [[f64; 3]; 3],
+    ) -> Result<ShellElementStress> {
+        self.validate_material()?;
+        validate_shell_thickness(self.id, kind, self.thickness)?;
+        if ul.len() != 24 {
+            return Err(FemError::Dimension(format!(
+                "shell4 {} 的局部自由度数 {} 与 24 不符",
+                self.id,
+                ul.len()
+            )));
+        }
+        let (lxy, _r) = self.local_xy(ctx)?;
+        let t = self.thickness;
+        let dp = self.d_plane()?;
+        let db = self.d_bend()?;
+        let has_membrane = self.behavior.has_membrane();
+        let has_bending = self.behavior.has_bending();
+        // 自由热应变 / 初始应变（与 membrane_stress 完全同口径）。
+        let e0_vec = if self.ortho.is_some() {
+            self.ortho_thermal_membrane_strain()
+        } else if self.alpha != 0.0 {
+            let e = self.alpha * self.dt_uniform;
+            [e, e, 0.0]
+        } else {
+            [0.0; 3]
+        };
+        let eps0 = match self.initial_strain {
+            Some(e) if has_membrane => e,
+            _ => [0.0f64; 3],
+        };
+        // 自由热曲率（梯度只影响弯曲）。
+        let k0_vec = if self.ortho.is_some() {
+            self.ortho_thermal_curvature(t)
+        } else if self.alpha != 0.0 {
+            let k0 = self.alpha * self.dt_gradient / t;
+            [k0, k0, 0.0]
+        } else {
+            [0.0; 3]
+        };
+        let has_k0 = k0_vec[0] != 0.0 || k0_vec[1] != 0.0 || k0_vec[2] != 0.0;
+
+        let point_at = |gx: f64, gy: f64| -> Result<ShellStressPoint> {
+            let (dnx, dny, _det) = Self::jac_at(&lxy, gx, gy)?;
+            let membrane = if has_membrane {
+                let mut eps = [0.0f64; 3];
+                for i in 0..4 {
+                    let c = 6 * i;
+                    eps[0] += dnx[i] * ul[c];
+                    eps[1] += dny[i] * ul[c + 1];
+                    eps[2] += dny[i] * ul[c] + dnx[i] * ul[c + 1];
+                }
+                let em = if eps0[0] != 0.0 || eps0[1] != 0.0 || eps0[2] != 0.0 {
+                    [
+                        eps[0] - e0_vec[0] - eps0[0],
+                        eps[1] - e0_vec[1] - eps0[1],
+                        eps[2] - e0_vec[2] - eps0[2],
+                    ]
+                } else if e0_vec[0] != 0.0 || e0_vec[1] != 0.0 || e0_vec[2] != 0.0 {
+                    [eps[0] - e0_vec[0], eps[1] - e0_vec[1], eps[2] - e0_vec[2]]
+                } else {
+                    eps
+                };
+                let mut sig = [0.0f64; 3];
+                for rr in 0..3 {
+                    for cc in 0..3 {
+                        sig[rr] += dp[rr * 3 + cc] * em[cc];
+                    }
+                }
+                Some(sig)
+            } else {
+                None
+            };
+            let moments = if has_bending {
+                // κ = [θy,x, −θx,y, θy,y − θx,x]（与 local_stiffness 的 Bb 同号）。
+                let mut kappa = [0.0f64; 3];
+                for i in 0..4 {
+                    let c = 6 * i;
+                    kappa[0] += dnx[i] * ul[c + 4];
+                    kappa[1] += -dny[i] * ul[c + 3];
+                    kappa[2] += dny[i] * ul[c + 4] - dnx[i] * ul[c + 3];
+                }
+                let km = if has_k0 {
+                    [
+                        kappa[0] - k0_vec[0],
+                        kappa[1] - k0_vec[1],
+                        kappa[2] - k0_vec[2],
+                    ]
+                } else {
+                    kappa
+                };
+                let mut m = [0.0f64; 3];
+                for rr in 0..3 {
+                    for cc in 0..3 {
+                        m[rr] += db[rr * 3 + cc] * km[cc];
+                    }
+                }
+                Some(m)
+            } else {
+                None
+            };
+            Ok(assemble_shell_point(gx, gy, t, membrane, moments))
+        };
+
+        let mut points = Vec::with_capacity(4);
+        for &gx in &[-GP, GP] {
+            for &gy in &[-GP, GP] {
+                points.push(point_at(gx, gy)?);
+            }
+        }
+        let centroid = point_at(0.0, 0.0)?;
+        Ok(ShellElementStress {
+            element: self.id,
+            kind,
+            thickness: t,
+            local_axes,
+            has_membrane,
+            has_bending,
+            points,
+            centroid,
+        })
+    }
 }
 
 impl Element for Shell4 {
@@ -1609,6 +1754,18 @@ impl Element for Shell4 {
         self.check_temperature_components(self.dt_uniform, self.dt_gradient)?;
         self.check_initial_strain_support()?;
         Ok(())
+    }
+
+    fn recover_shell_stress(&self, ctx: &ElemCtx) -> Result<Option<ShellElementStress>> {
+        let (lxy, r) = self.local_xy(ctx)?;
+        let _ = lxy;
+        let ul = Self::local_u_vector(&r, ctx);
+        Ok(Some(self.shell_stress_from_local_u(
+            ctx,
+            &ul,
+            self.shell_kind(),
+            r,
+        )?))
     }
 
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {

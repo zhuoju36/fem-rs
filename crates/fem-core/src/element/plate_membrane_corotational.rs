@@ -41,6 +41,7 @@ use super::shell4_corotational::Shell4Corotational;
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
 use crate::material::Orthotropic2D;
+use crate::shell_stress::ShellElementStress;
 
 /// **共旋纯板（P4.2）**：4 节点，每节点 6 自由度；几何非线性下只有弯曲 + 横向剪切
 /// （局部膜刚度为精确 0，由零刚度自动约束处理）。
@@ -125,6 +126,10 @@ impl Element for Plate4Corotational {
     fn validate_model(&self, model: &crate::model::Model) -> Result<()> {
         self.inner.check_pure_model(model)
     }
+    fn recover_shell_stress(&self, ctx: &ElemCtx) -> Result<Option<ShellElementStress>> {
+        self.inner.recover_shell_stress(ctx)
+    }
+
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
         self.inner.tangent(ctx)
     }
@@ -251,6 +256,10 @@ impl Element for Membrane4Corotational {
     fn validate_model(&self, model: &crate::model::Model) -> Result<()> {
         self.inner.check_pure_model(model)
     }
+    fn recover_shell_stress(&self, ctx: &ElemCtx) -> Result<Option<ShellElementStress>> {
+        self.inner.recover_shell_stress(ctx)
+    }
+
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
         self.inner.tangent(ctx)
     }
@@ -397,6 +406,10 @@ impl Element for Plate3Corotational {
     fn validate_model(&self, model: &crate::model::Model) -> Result<()> {
         self.inner.check_pure_model(model)
     }
+    fn recover_shell_stress(&self, ctx: &ElemCtx) -> Result<Option<ShellElementStress>> {
+        self.inner.recover_shell_stress(ctx)
+    }
+
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
         self.inner.tangent(ctx)
     }
@@ -522,6 +535,10 @@ impl Element for Membrane3Corotational {
     fn validate_model(&self, model: &crate::model::Model) -> Result<()> {
         self.inner.check_pure_model(model)
     }
+    fn recover_shell_stress(&self, ctx: &ElemCtx) -> Result<Option<ShellElementStress>> {
+        self.inner.recover_shell_stress(ctx)
+    }
+
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
         self.inner.tangent(ctx)
     }

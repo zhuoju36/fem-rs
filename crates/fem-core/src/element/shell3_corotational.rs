@@ -50,6 +50,7 @@ use super::shell4_corotational::{
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
 use crate::material::Orthotropic2D;
+use crate::shell_stress::{ShellElementKind, ShellElementStress};
 
 /// 单元自由度数（3 节点 × 6）。
 const NF: usize = 18;
@@ -536,6 +537,45 @@ fn transform18(k: &[f64], r: &[[f64; 3]; 3], forward: bool) -> Vec<f64> {
     out
 }
 
+impl Shell3Corotational {
+    /// 本单元对应的结果类型标签（含 `-corotational`）。
+    fn shell_kind(&self) -> ShellElementKind {
+        match self.behavior {
+            Shell3Behavior::Shell => ShellElementKind::Shell3Corotational,
+            Shell3Behavior::Plate => ShellElementKind::Plate3Corotational,
+            Shell3Behavior::Membrane => ShellElementKind::Membrane3Corotational,
+        }
+    }
+
+    /// **共旋三角面内应力恢复**：口径与
+    /// [`Shell4Corotational::shell_stress_result`](super::shell4_corotational::Shell4Corotational)
+    /// 相同（局部变形 → 局部 `Shell3`，分量在**当前共旋局部轴** `R_c`）。
+    pub(crate) fn shell_stress_result(&self, ctx: &ElemCtx) -> Result<ShellElementStress> {
+        let r = self.reference(ctx)?;
+        let u = ctx.local_u();
+        let dfm = self.local_deformation(ctx, &r, &u)?;
+        let mut cl = [[0.0f64; 3]; 3];
+        for i in 0..3 {
+            cl[i] = [r.a[i][0] - r.a[0][0], r.a[i][1] - r.a[0][1], 0.0];
+        }
+        cl[0] = [0.0, 0.0, 0.0];
+        let mut sh = Shell3::new(self.id, [1, 2, 3], self.e, self.nu, self.thickness)
+            .with_drilling_factor(self.drilling_factor)
+            .with_behavior(self.behavior);
+        if let Some((ortho, angle)) = self.ortho {
+            sh = sh.with_orthotropic(ortho, angle);
+        }
+        let u0 = [0.0f64; 18];
+        let dofs: Vec<usize> = (0..18).collect();
+        let cctx = ElemCtx {
+            coords: &cl,
+            u: &u0,
+            dof_index: &dofs,
+        };
+        sh.shell_stress_from_local_u(&cctx, &dfm.d, self.shell_kind(), dfm.rc)
+    }
+}
+
 impl Element for Shell3Corotational {
     fn stiffness_signature(&self) -> u64 {
         let h = crate::element::signature::SigHasher::new()
@@ -581,6 +621,10 @@ impl Element for Shell3Corotational {
 
     fn validate_model(&self, model: &crate::model::Model) -> Result<()> {
         self.check_pure_model(model)
+    }
+
+    fn recover_shell_stress(&self, ctx: &ElemCtx) -> Result<Option<ShellElementStress>> {
+        Ok(Some(self.shell_stress_result(ctx)?))
     }
 
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
