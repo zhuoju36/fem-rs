@@ -138,6 +138,20 @@ pub struct SolidStressSkip {
     pub kind: &'static str,
 }
 
+impl SolidStressSkip {
+    /// 人类可读的跳过原因说明（与 sidecar / WASM 统一口径）。
+    pub fn reason(&self) -> &'static str {
+        match self.kind {
+            "hex8-tl" => {
+                "hex8-tl 的应力恢复内核未接：总 Lagrangian 单元需要把第二 PK 应力 \
+push-forward 到当前构形（σ = F·S·Fᵀ/J）并按单元输出，内核 solidStresses 暂只覆盖\
+线性 hex8 / tet4 / hex8_j2。本单元没有应力结果，不是应力为零；需要大变形应力时请细化网格后用外部后处理。"
+            }
+            _ => "该实体单元暂未接通应力恢复内核；本单元没有应力结果，不是应力为零。",
+        }
+    }
+}
+
 /// von Mises 等效应力（Pa）。
 pub fn von_mises(sigma: &[f64; 6]) -> f64 {
     let (sx, sy, sz) = (sigma[0], sigma[1], sigma[2]);

@@ -781,10 +781,36 @@ fn parse_element_state(
     Ok(out)
 }
 
+/// 拒绝不属于当前 `step-recovery` `kind` 的跨类型字段，避免静默忽略调用方传错的选项。
+fn reject_step_recovery_extra_fields(
+    kind: &str,
+    forbidden: &[(&str, bool)],
+) -> Result<(), SolveError> {
+    let extras: Vec<&str> = forbidden
+        .iter()
+        .filter_map(|(name, present)| (*present).then_some(*name))
+        .collect();
+    if !extras.is_empty() {
+        return Err(SolveError::options(format!(
+            "step-recovery: kind '{kind}' 不接受无关选项字段: {}",
+            extras.join(", ")
+        )));
+    }
+    Ok(())
+}
+
 /// `analysis: "step-recovery"` 的实际入口。
 fn recover_step_entry(
     state: &ModelState,
     options: Option<&Value>,
+) -> Result<BuiltResult, SolveError> {
+    recover_step_entry_impl(state, options, true)
+}
+
+fn recover_step_entry_impl(
+    state: &ModelState,
+    options: Option<&Value>,
+    include_extras: bool,
 ) -> Result<BuiltResult, SolveError> {
     let value = options.ok_or_else(|| SolveError::options("step-recovery 需要 options"))?;
     let opts: StepRecoveryOptionsDto = serde_json::from_value(value.clone())
@@ -794,6 +820,22 @@ fn recover_step_entry(
         .meta("ndf", json!(state.model.ndf));
     match opts.kind.as_str() {
         "nonlinear-static" => {
+            reject_step_recovery_extra_fields(
+                "nonlinear-static",
+                &[
+                    ("velocities", opts.velocities.is_some()),
+                    ("time", opts.time.is_some()),
+                    ("rayleighMass", opts.rayleigh_mass.is_some()),
+                    ("rayleighStiffness", opts.rayleigh_stiffness.is_some()),
+                    ("alpha", opts.alpha.is_some()),
+                    ("initialFrame", opts.initial_frame.is_some()),
+                    ("previousFrame", opts.previous_frame.is_some()),
+                    ("accelerations", opts.accelerations.is_some()),
+                    ("stage", opts.stage.is_some()),
+                    ("step", opts.step.is_some()),
+                    ("uAct", opts.u_act.is_some()),
+                ],
+            )?;
             let load_factor = opts.load_factor.ok_or_else(|| {
                 SolveError::options("step-recovery: nonlinear-static 需要 loadFactor")
             })?;
@@ -812,19 +854,31 @@ fn recover_step_entry(
                     "step-recovery: catenaryPointsPerElement 必须在 2..={MAX_CATENARY_POINTS_PER_ELEMENT} 内，实际 {shape_points}"
                 )));
             }
-            let recovery_options = fem_core::nonlinear::NonlinearStepRecoveryOptions {
-                catenary_shape_points: shape_points,
+            let recovered = if include_extras {
+                let recovery_options = fem_core::nonlinear::NonlinearStepRecoveryOptions {
+                    catenary_shape_points: shape_points,
+                };
+                fem_core::nonlinear::recover_nonlinear_step_from_state_with_options(
+                    &state.model,
+                    &state.loads,
+                    &initial,
+                    &previous,
+                    &opts.displacements,
+                    load_factor,
+                    &recovery_options,
+                )
+                .map_err(kernel_error)?
+            } else {
+                fem_core::nonlinear::recover_nonlinear_step_forces_from_state(
+                    &state.model,
+                    &state.loads,
+                    &initial,
+                    &previous,
+                    &opts.displacements,
+                    load_factor,
+                )
+                .map_err(kernel_error)?
             };
-            let recovered = fem_core::nonlinear::recover_nonlinear_step_from_state_with_options(
-                &state.model,
-                &state.loads,
-                &initial,
-                &previous,
-                &opts.displacements,
-                load_factor,
-                &recovery_options,
-            )
-            .map_err(kernel_error)?;
             out.f64("displacements", recovered.displacements)
                 .f64("reactions", recovered.reactions)
                 .f64("springForces", recovered.spring_forces);
@@ -861,6 +915,26 @@ fn recover_step_entry(
             Ok(out)
         }
         "arc-length" => {
+            reject_step_recovery_extra_fields(
+                "arc-length",
+                &[
+                    ("velocities", opts.velocities.is_some()),
+                    ("time", opts.time.is_some()),
+                    ("rayleighMass", opts.rayleigh_mass.is_some()),
+                    ("rayleighStiffness", opts.rayleigh_stiffness.is_some()),
+                    ("alpha", opts.alpha.is_some()),
+                    ("initialFrame", opts.initial_frame.is_some()),
+                    ("previousFrame", opts.previous_frame.is_some()),
+                    ("accelerations", opts.accelerations.is_some()),
+                    (
+                        "catenaryPointsPerElement",
+                        opts.catenary_points_per_element.is_some(),
+                    ),
+                    ("stage", opts.stage.is_some()),
+                    ("step", opts.step.is_some()),
+                    ("uAct", opts.u_act.is_some()),
+                ],
+            )?;
             let load_factor = opts
                 .load_factor
                 .ok_or_else(|| SolveError::options("step-recovery: arc-length 需要 loadFactor"))?;
@@ -888,6 +962,24 @@ fn recover_step_entry(
             Ok(out)
         }
         "transient" => {
+            reject_step_recovery_extra_fields(
+                "transient",
+                &[
+                    ("loadFactor", opts.load_factor.is_some()),
+                    ("initialState", opts.initial_state.is_some()),
+                    ("previousState", opts.previous_state.is_some()),
+                    ("alpha", opts.alpha.is_some()),
+                    ("initialFrame", opts.initial_frame.is_some()),
+                    ("previousFrame", opts.previous_frame.is_some()),
+                    (
+                        "catenaryPointsPerElement",
+                        opts.catenary_points_per_element.is_some(),
+                    ),
+                    ("stage", opts.stage.is_some()),
+                    ("step", opts.step.is_some()),
+                    ("uAct", opts.u_act.is_some()),
+                ],
+            )?;
             let velocities = opts
                 .velocities
                 .ok_or_else(|| SolveError::options("step-recovery: transient 需要 velocities"))?;
@@ -929,6 +1021,20 @@ fn recover_step_entry(
             Ok(out)
         }
         "nonlinear-transient" => {
+            reject_step_recovery_extra_fields(
+                "nonlinear-transient",
+                &[
+                    ("loadFactor", opts.load_factor.is_some()),
+                    ("initialState", opts.initial_state.is_some()),
+                    (
+                        "catenaryPointsPerElement",
+                        opts.catenary_points_per_element.is_some(),
+                    ),
+                    ("stage", opts.stage.is_some()),
+                    ("step", opts.step.is_some()),
+                    ("uAct", opts.u_act.is_some()),
+                ],
+            )?;
             let velocities = opts.velocities.ok_or_else(|| {
                 SolveError::options("step-recovery: nonlinear-transient 需要 velocities")
             })?;
@@ -1081,7 +1187,7 @@ fn recover_step_batch_entry(
     let mut items = Vec::with_capacity(opts.requests.len());
 
     for (index, request) in opts.requests.iter().enumerate() {
-        let single = recover_step_entry(state, Some(request)).map_err(|e| {
+        let single = recover_step_entry_impl(state, Some(request), false).map_err(|e| {
             SolveError::new(
                 e.code,
                 format!("step-recovery-batch 第 {} 项: {}", index + 1, e.message),
@@ -1182,6 +1288,24 @@ fn recover_staged_step_entry(
             opts.kind
         )));
     }
+    reject_step_recovery_extra_fields(
+        "staged",
+        &[
+            ("velocities", opts.velocities.is_some()),
+            ("initialState", opts.initial_state.is_some()),
+            ("time", opts.time.is_some()),
+            ("rayleighMass", opts.rayleigh_mass.is_some()),
+            ("rayleighStiffness", opts.rayleigh_stiffness.is_some()),
+            ("alpha", opts.alpha.is_some()),
+            ("initialFrame", opts.initial_frame.is_some()),
+            ("previousFrame", opts.previous_frame.is_some()),
+            ("accelerations", opts.accelerations.is_some()),
+            (
+                "catenaryPointsPerElement",
+                opts.catenary_points_per_element.is_some(),
+            ),
+        ],
+    )?;
     let stage = opts
         .stage
         .ok_or_else(|| SolveError::options("step-recovery: staged 需要 stage（0 起）"))?
@@ -2206,11 +2330,20 @@ pub fn query(
         "solid-stresses" => {
             reject_query_args(kind, args)?;
             let disp = displacement_vector(from_columns, analysis)?;
-            let stresses = model_state
+            let (stresses, skips) = model_state
                 .model
-                .solid_stresses(&disp)
+                .solid_stresses_with_skips(&disp)
                 .map_err(kernel_error)?;
-            Ok(solid_stress_result(&stresses))
+            let mut out = solid_stress_result(&stresses);
+            if !skips.is_empty() {
+                let skipped_ids: Vec<u32> = skips.iter().map(|s| s.element).collect();
+                let skipped_kinds: Vec<&str> = skips.iter().map(|s| s.kind).collect();
+                let skipped_reasons: Vec<&str> = skips.iter().map(|s| s.reason()).collect();
+                out.meta("skippedElementIds", json!(skipped_ids))
+                    .meta("skippedKinds", json!(skipped_kinds))
+                    .meta("skippedReasons", json!(skipped_reasons));
+            }
+            Ok(out)
         }
         "tension-membrane" => {
             reject_query_args(kind, args)?;
@@ -2360,13 +2493,10 @@ fn append_prefixed(out: &mut BuiltResult, prefix: &str, src: BuiltResult) {
 
 /// 不能恢复应力的实体单元清单（`solidStressesSkipped`）：显式列出而不是省略。
 fn solid_stress_skipped_result(skips: &[fem_core::solid_stress::SolidStressSkip]) -> BuiltResult {
-    const HEX8_TL_REASON: &str = "hex8-tl 的应力恢复内核未接：总 Lagrangian 单元需要把第二 PK 应力 \
-push-forward 到当前构形（σ = F·S·Fᵀ/J）并按单元输出，内核 solidStresses 暂只覆盖\
-线性 hex8 / tet4 / hex8_j2。本单元没有应力结果，不是应力为零；需要大变形应力时请细化网格后用外部后处理。";
     let mut out = BuiltResult::new("step-recovery");
     let ids: Vec<u32> = skips.iter().map(|s| s.element).collect();
     let kinds: Vec<&str> = skips.iter().map(|s| s.kind).collect();
-    let reasons: Vec<&str> = skips.iter().map(|_| HEX8_TL_REASON).collect();
+    let reasons: Vec<&str> = skips.iter().map(|s| s.reason()).collect();
     out.u32("elementIds", ids);
     out.meta("kinds", json!(kinds))
         .meta("reasons", json!(reasons));

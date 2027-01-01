@@ -579,8 +579,8 @@ sidecar 侧用 `linear` 的 `reuseFactor:true` 表达同一能力，首次带
 `kind`、`ndf`、`stage`、`loadFactor` 及可选 `step`；端力/反力/弹簧力口径与
 该阶段末结果一致。非 staged 程序上传 `kind:"staged"` 返回 `invalid_options`。
 
-选项/状态校验失败统一返回 `invalid_options`；未知字段、缺失必填项、越界状态偏移
-都显式失败，不静默补零。
+选项/状态校验失败统一返回 `invalid_options`；未知字段、跨 `kind` 无关字段、缺失必填项、
+越界状态偏移都显式失败，不静默补零或忽略。
 
 #### 批量恢复
 
@@ -650,7 +650,8 @@ sidecar 侧用 `linear` 的 `reuseFactor:true` 表达同一能力，首次带
   （u32 0/1）、`centroidXi/Eta/Zeta`、`centroidSigmas`、`centroidVonMises`、
   `centroidEquivalentPlasticStrains`、`centroidPlastic`。
   `meta`：`kinds`（`"hex8"`/`"tet4"`/`"hex8_j2"`）与 `hasPlasticity`。
-  这里的 `solidStresses` 只返回线性实体与 `hex8_j2`；`hex8-tl` 内核未接应力恢复。
+  这里的 `solidStresses` 只返回线性实体与 `hex8_j2`；模型含 `hex8-tl` 时会在 `meta` 中额外给出
+  `skippedElementIds` / `skippedKinds` / `skippedReasons` 显式标明未接通应力恢复的单元（而非静默省略或补零）。
 - `kind:"tension-membrane"`：列 `elementIds`、`nx`、`ny`、`nxy`、`sigmaX`、
   `sigmaY`、`tauXY`、`principalMax`、`principalMin`、`area`、`slack`（u32 0/1）。
 - `kind:"shell-stresses"`：普通壳/板/膜（`shell4`/`shell3`、`plate4`/`plate3`、

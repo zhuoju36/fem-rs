@@ -1931,3 +1931,74 @@ fn recovery_and_state_validation_rejects_malformed_inputs() {
     .expect_err("2D 框架 comp=2 地面运动必须拒绝");
     assert!(err.to_string().contains("转角"), "{err}");
 }
+
+/// F3-M7 & F3-L3:
+/// 1. `staged_stage_context` 不得在调用方的阶段模型上残留 `Frame3D::self_weight_applied` 副作用；
+/// 2. `recover_nonlinear_step_forces_from_state` 跳过派生应力/索形计算，核心反力与端力与全量恢复一致。
+#[test]
+fn staged_stage_context_is_pure_and_forces_only_recovery_matches_full() {
+    use fem_core::analysis::solve_linear;
+    use fem_core::element::frame3d::Frame3D;
+    use fem_core::nonlinear::recover_nonlinear_step_forces_from_state;
+    use fem_core::staged::{staged_stage_context, StagedNonlinearStage};
+
+    // 1. staged_stage_context 纯度验证：带 density 的 Frame3D，gravity = 9.81
+    let mut m = Model::new(6);
+    m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    m.add_node(2, [4.0, 0.0, 0.0]).unwrap();
+    m.add_element(Box::new(
+        Frame3D::new(1, [1, 2], E, NU, A, IY, IZ, JJ).with_density(7850.0),
+    ))
+    .unwrap();
+    m.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+    let loads = Loads::new();
+    let stages = [StagedNonlinearStage {
+        model: &m,
+        loads: &loads,
+        gravity: 9.81,
+    }];
+    let ctx = staged_stage_context(&stages, 0, Vec::new()).unwrap();
+    assert_eq!(ctx.birth_gravity, vec![(1, 9.81)]);
+    // 调用后直接对同一个 m 做无荷载线性求解，挠度必须为 0（无残留 self_weight_applied）
+    let lin = solve_linear(&m, &loads).unwrap();
+    let max_u = lin
+        .displacements
+        .iter()
+        .fold(0.0f64, |acc, v| acc.max(v.abs()));
+    assert!(
+        max_u < 1e-15,
+        "staged_stage_context 不应残留自重状态，无荷载线性位移最大 {max_u:.3e}"
+    );
+
+    // 2. recover_nonlinear_step_forces_from_state 与完整恢复在核心力上逐位一致且跳过派生项
+    let j2 = j2_uniaxial_model();
+    let nl = solve_static_nonlinear(&j2, &loads, &opts(4)).unwrap();
+    let step = nl.steps - 1;
+    let full = recover_nonlinear_step(&j2, &loads, &nl, step).unwrap();
+    let core_only = recover_nonlinear_step_forces_from_state(
+        &j2,
+        &loads,
+        &nl.step_states[0],
+        &nl.step_states[step],
+        &nl.step_history[step].displacements,
+        nl.step_history[step].load_factor,
+    )
+    .unwrap();
+    assert!(full.solid_stresses.is_some());
+    assert!(core_only.solid_stresses.is_none());
+    assert!(core_only.solid_stresses_skipped.is_none());
+    assert!(core_only.tension_membrane_forces.is_none());
+    assert!(core_only.catenary_forces.is_none());
+    assert!(core_only.catenary_shapes.is_none());
+    assert_eq!(core_only.reactions, full.reactions);
+    assert_eq!(core_only.spring_forces, full.spring_forces);
+    assert_eq!(core_only.element_forces.len(), full.element_forces.len());
+    for (a, b) in core_only
+        .element_forces
+        .iter()
+        .zip(full.element_forces.iter())
+    {
+        assert_eq!(a.element_id, b.element_id);
+        assert_eq!(a.local, b.local);
+    }
+}

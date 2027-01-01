@@ -1876,6 +1876,13 @@ pub fn staged_stage_context(
         )));
     }
     let n = stages[0].model.n_dofs();
+    // `stage_incremental_loads` 会调用 `Element::self_weight`（设置 `Frame3D::self_weight_applied`
+    // 等内部 Cell）；用 RAII 守卫确保返回或出错时无副作用地恢复所有阶段模型状态。
+    let _state_guards: Vec<_> = stages
+        .iter()
+        .take(stage_index + 1)
+        .map(|stage| crate::state::ModelStateGuard::new(stage.model))
+        .collect();
     let mut prev_ids: HashSet<u32> = HashSet::new();
     let mut birth_gravity: HashMap<u32, f64> = HashMap::new();
     let mut applied_before = vec![0.0f64; n];

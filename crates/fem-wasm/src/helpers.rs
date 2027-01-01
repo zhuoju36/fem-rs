@@ -323,3 +323,39 @@ pub(crate) fn solid_stress_point_to_js(
     }
     Ok(obj.into())
 }
+
+fn vec3_to_js(arr: [f64; 3]) -> js_sys::Array {
+    let out = js_sys::Array::new();
+    for v in arr {
+        out.push(&JsValue::from_f64(v));
+    }
+    out
+}
+
+fn opt_vec3_to_js(v: Option<[f64; 3]>) -> JsValue {
+    match v {
+        Some(arr) => vec3_to_js(arr).into(),
+        None => JsValue::NULL,
+    }
+}
+
+/// 把一个壳/板/膜面内应力点写成普通 JS 对象（驼峰字段，见 `shellStresses` 文档）。
+pub(crate) fn shell_stress_point_to_js(
+    p: &fem_core::shell_stress::ShellStressPoint,
+) -> Result<JsValue, wasm_bindgen::JsError> {
+    let obj = js_sys::Object::new();
+    js_set(&obj, "xi", &JsValue::from_f64(p.xi))?;
+    js_set(&obj, "eta", &JsValue::from_f64(p.eta))?;
+    js_set(&obj, "membrane", &opt_vec3_to_js(p.membrane))?;
+    js_set(&obj, "membraneForces", &opt_vec3_to_js(p.membrane_forces))?;
+    js_set(&obj, "bendingMoments", &opt_vec3_to_js(p.bending_moments))?;
+    js_set(&obj, "sigmaTop", vec3_to_js(p.sigma_top).as_ref())?;
+    js_set(&obj, "sigmaBottom", vec3_to_js(p.sigma_bottom).as_ref())?;
+    js_set(&obj, "vonMisesTop", &JsValue::from_f64(p.von_mises_top))?;
+    js_set(
+        &obj,
+        "vonMisesBottom",
+        &JsValue::from_f64(p.von_mises_bottom),
+    )?;
+    Ok(obj.into())
+}

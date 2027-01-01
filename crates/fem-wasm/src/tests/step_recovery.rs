@@ -202,6 +202,39 @@ fn native_step_recovery_option_validation() {
             }),
             "超出 values 长度",
         ),
+        (
+            json!({
+                "kind": "nonlinear-static",
+                "displacements": [],
+                "loadFactor": 1.0,
+                "initialState": {"elementIds": [], "valueOffsets": [0], "values": []},
+                "previousState": {"elementIds": [], "valueOffsets": [0], "values": []},
+                "alpha": -0.05
+            }),
+            "不接受无关选项字段",
+        ),
+        (
+            json!({
+                "kind": "transient",
+                "displacements": [],
+                "velocities": [],
+                "time": 0.0,
+                "loadFactor": 1.0
+            }),
+            "不接受无关选项字段",
+        ),
+        (
+            json!({
+                "kind": "nonlinear-transient",
+                "displacements": [],
+                "velocities": [],
+                "time": 0.0,
+                "previousState": {"elementIds": [], "valueOffsets": [0], "values": []},
+                "initialState": {"elementIds": [], "valueOffsets": [0], "values": []},
+                "alpha": 0.0
+            }),
+            "不接受无关选项字段",
+        ),
     ] {
         let err = crate::step_recovery::parse_step_recovery_options(&bad.to_string())
             .and_then(|opts| {

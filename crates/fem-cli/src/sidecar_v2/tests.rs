@@ -6267,3 +6267,147 @@ fn query_source_allowlist_arclength_shell_stresses_and_resource_bounds() {
     assert_eq!(huge_batch["type"], "error", "{huge_batch}");
     assert_eq!(huge_batch["code"], "resource_limit", "{huge_batch}");
 }
+
+/// F3-M6 & F3-M7:
+/// 1. 混合 `hex8` + `hex8-tl` 模型上 `query("solid-stresses")` 显式报告 `meta.skippedElementIds/Kinds/Reasons`；
+/// 2. `step-recovery` 对跨 `kind` 无关选项字段统一返回 `invalid_options`。
+#[test]
+fn solid_stress_query_reports_hex8_tl_skipped_and_step_recovery_rejects_cross_kind_options() {
+    let send = |session: &mut Session, req: Value| session.handle_line(&req.to_string()).0;
+
+    // 1. hex8-tl 非线性求解后 query("solid-stresses") 必须显式报告 skippedElementIds/Kinds/Reasons
+    let mut ops = Vec::new();
+    let pts = [
+        (1, 0.0, 0.0, 0.0),
+        (2, 1.0, 0.0, 0.0),
+        (3, 1.0, 1.0, 0.0),
+        (4, 0.0, 1.0, 0.0),
+        (5, 0.0, 0.0, 1.0),
+        (6, 1.0, 0.0, 1.0),
+        (7, 1.0, 1.0, 1.0),
+        (8, 0.0, 1.0, 1.0),
+    ];
+    for (id, x, y, z) in pts {
+        ops.push(json!({"op": "addNode", "args": {"id": id, "x": x, "y": y, "z": z}}));
+    }
+    ops.push(json!({"op": "addHex8TL", "args": {
+        "id": 2, "nodes": [1, 2, 3, 4, 5, 6, 7, 8], "e": 200e9, "nu": 0.3, "density": 0.0
+    }}));
+    for n in 1..=4u32 {
+        ops.push(json!({"op": "fixNode", "args": {"node": n, "comps": [0, 1, 2]}}));
+    }
+    for n in 5..=8u32 {
+        ops.push(json!({"op": "addLoad", "args": {"node": n, "comp": 2, "value": 1000.0}}));
+    }
+    let (mut session, model_id, _) = build_model(3, None, "model", ops);
+    let nl = solve(
+        &mut session,
+        &model_id,
+        "nonlinear",
+        Some(json!({"loadSteps": 2})),
+    );
+    assert_eq!(nl["type"], "result.open", "{nl}");
+    let nl_res_id = nl["resultId"].as_str().unwrap().to_string();
+    let q = send(
+        &mut session,
+        json!({
+            "type": "query",
+            "modelId": model_id,
+            "fromResultId": nl_res_id,
+            "kind": "solid-stresses"
+        }),
+    );
+    assert_eq!(q["type"], "result.open", "{q}");
+    assert_eq!(q["meta"]["kinds"], json!([]));
+    assert_eq!(q["meta"]["skippedElementIds"], json!([2]));
+    assert_eq!(q["meta"]["skippedKinds"], json!(["hex8-tl"]));
+    let reasons = q["meta"]["skippedReasons"].as_array().unwrap();
+    assert_eq!(reasons.len(), 1);
+    assert!(reasons[0].as_str().unwrap().contains("hex8-tl"));
+
+    // 2. step-recovery 跨 kind 无关选项字段显式拒绝
+    let empty_state = json!({"elementIds": [], "valueOffsets": [0], "values": []});
+    let zero_u = vec![0.0; 24];
+    for bad_opts in [
+        // nonlinear-static 带 alpha
+        json!({
+            "kind": "nonlinear-static",
+            "displacements": zero_u,
+            "loadFactor": 1.0,
+            "initialState": empty_state,
+            "previousState": empty_state,
+            "alpha": -0.05,
+        }),
+        // arc-length 带 catenaryPointsPerElement
+        json!({
+            "kind": "arc-length",
+            "displacements": zero_u,
+            "loadFactor": 1.0,
+            "initialState": empty_state,
+            "previousState": empty_state,
+            "catenaryPointsPerElement": 11,
+        }),
+        // transient 带 loadFactor
+        json!({
+            "kind": "transient",
+            "displacements": zero_u,
+            "velocities": zero_u,
+            "time": 0.1,
+            "loadFactor": 1.0,
+        }),
+        // nonlinear-transient 带 initialState
+        json!({
+            "kind": "nonlinear-transient",
+            "displacements": zero_u,
+            "velocities": zero_u,
+            "time": 0.1,
+            "previousState": empty_state,
+            "initialState": empty_state,
+            "alpha": 0.0,
+        }),
+    ] {
+        let err = solve(&mut session, &model_id, "step-recovery", Some(bad_opts));
+        assert_eq!(err["type"], "error", "{err}");
+        assert_eq!(err["code"], "invalid_options", "{err}");
+        assert!(
+            err["message"]
+                .as_str()
+                .unwrap()
+                .contains("不接受无关选项字段"),
+            "{err}"
+        );
+    }
+
+    // staged 程序上的 step-recovery 也拒绝无关选项字段（例如 time）
+    let staged_ops = vec![
+        json!({"op": "beginStage", "args": {"gravity": 0.0}}),
+        json!({"op": "addNode", "args": {"id": 1, "x": 0.0, "y": 0.0, "z": 0.0}}),
+        json!({"op": "addNode", "args": {"id": 2, "x": 1.0, "y": 0.0, "z": 0.0}}),
+        json!({"op": "addTruss", "args": {"id": 1, "n1": 1, "n2": 2, "e": 200e9, "a": 0.01}}),
+        json!({"op": "fixNode", "args": {"node": 1, "comps": [0]}}),
+    ];
+    let (mut s_session, staged_id, _) = build_model(1, None, "staged", staged_ops);
+    let bad_staged = solve(
+        &mut s_session,
+        &staged_id,
+        "step-recovery",
+        Some(json!({
+            "kind": "staged",
+            "stage": 0,
+            "loadFactor": 1.0,
+            "displacements": [0.0, 0.0],
+            "previousState": empty_state,
+            "uAct": empty_state,
+            "time": 0.5,
+        })),
+    );
+    assert_eq!(bad_staged["type"], "error", "{bad_staged}");
+    assert_eq!(bad_staged["code"], "invalid_options", "{bad_staged}");
+    assert!(
+        bad_staged["message"]
+            .as_str()
+            .unwrap()
+            .contains("不接受无关选项字段"),
+        "{bad_staged}"
+    );
+}

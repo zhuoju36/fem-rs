@@ -375,6 +375,21 @@ impl StepRecoveryOutcome {
     }
 }
 
+/// 拒绝不属于当前 `step-recovery` `kind` 的跨类型字段，避免静默忽略调用方传错的选项。
+fn reject_extra_fields(kind: &str, forbidden: &[(&str, bool)]) -> Result<(), FemError> {
+    let extras: Vec<&str> = forbidden
+        .iter()
+        .filter_map(|(name, present)| (*present).then_some(*name))
+        .collect();
+    if !extras.is_empty() {
+        return Err(invalid(format!(
+            "step-recovery: kind '{kind}' 不接受无关选项字段: {}",
+            extras.join(", ")
+        )));
+    }
+    Ok(())
+}
+
 /// 执行逐步恢复（与 sidecar `recover_step_entry` 同语义）。
 pub(crate) fn recover_step(
     model: &Model,
@@ -385,6 +400,18 @@ pub(crate) fn recover_step(
 ) -> Result<StepRecoveryOutcome, FemError> {
     match opts.kind.as_str() {
         "nonlinear-static" => {
+            reject_extra_fields(
+                "nonlinear-static",
+                &[
+                    ("velocities", opts.velocities.is_some()),
+                    ("time", opts.time.is_some()),
+                    ("rayleighMass", opts.rayleigh_mass.is_some()),
+                    ("rayleighStiffness", opts.rayleigh_stiffness.is_some()),
+                    ("alpha", opts.alpha.is_some()),
+                    ("initialFrame", opts.initial_frame.is_some()),
+                    ("previousFrame", opts.previous_frame.is_some()),
+                ],
+            )?;
             let load_factor = opts
                 .load_factor
                 .ok_or_else(|| invalid("step-recovery: nonlinear-static 需要 loadFactor"))?;
@@ -393,7 +420,7 @@ pub(crate) fn recover_step(
             }
             let initial = parse_element_state(opts.initial_state.as_ref(), "initialState")?;
             let previous = parse_element_state(opts.previous_state.as_ref(), "previousState")?;
-            let recovered = fem_core::nonlinear::recover_nonlinear_step_from_state(
+            let recovered = fem_core::nonlinear::recover_nonlinear_step_forces_from_state(
                 model,
                 loads,
                 &initial,
@@ -418,6 +445,17 @@ pub(crate) fn recover_step(
             })
         }
         "transient" => {
+            reject_extra_fields(
+                "transient",
+                &[
+                    ("loadFactor", opts.load_factor.is_some()),
+                    ("initialState", opts.initial_state.is_some()),
+                    ("previousState", opts.previous_state.is_some()),
+                    ("alpha", opts.alpha.is_some()),
+                    ("initialFrame", opts.initial_frame.is_some()),
+                    ("previousFrame", opts.previous_frame.is_some()),
+                ],
+            )?;
             let velocities = opts
                 .velocities
                 .clone()
@@ -457,6 +495,13 @@ pub(crate) fn recover_step(
             })
         }
         "nonlinear-transient" => {
+            reject_extra_fields(
+                "nonlinear-transient",
+                &[
+                    ("loadFactor", opts.load_factor.is_some()),
+                    ("initialState", opts.initial_state.is_some()),
+                ],
+            )?;
             let velocities = opts
                 .velocities
                 .clone()

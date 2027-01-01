@@ -59,7 +59,7 @@ pub use step_recovery::StepRecoveryResultJs;
 use helpers::{
     auto_axes_flat, check_load_dof, check_load_value, closed_form_series, influence_lines_to_js,
     js_set, moving_envelope_to_js, parse_convoy, parse_influence_responses, parse_nodes,
-    solid_stress_point_to_js, to_js_error, unsupported,
+    shell_stress_point_to_js, solid_stress_point_to_js, to_js_error, unsupported,
 };
 use results::nonlinear_to_js;
 
@@ -1581,6 +1581,70 @@ impl FemModel {
             }
             js_set(&obj, "points", points.as_ref())?;
             js_set(&obj, "centroid", &solid_stress_point_to_js(&es.centroid)?)?;
+            out.push(&obj);
+        }
+        Ok(out)
+    }
+
+    /// 列出模型中**不能由 `solidStresses` 恢复应力**的实体单元（目前为 `hex8-tl`）。
+    ///
+    /// 每项返回 `{ element, kind, reason }`，与 sidecar `solidStressesSkipped` /
+    /// `query("solid-stresses").meta.skipped*` 同口径：显式标明跳过原因，而非当作零应力。
+    #[wasm_bindgen(js_name = solidStressesSkipped)]
+    pub fn solid_stresses_skipped(&self) -> Result<js_sys::Array, wasm_bindgen::JsError> {
+        let out = js_sys::Array::new();
+        for element in &self.inner.elements {
+            if let Some(kind) = element.solid_stress_skip_kind() {
+                let skip = fem_core::solid_stress::SolidStressSkip {
+                    element: element.id(),
+                    kind,
+                };
+                let obj = js_sys::Object::new();
+                js_set(&obj, "element", &JsValue::from_f64(skip.element as f64))?;
+                js_set(&obj, "kind", &JsValue::from_str(skip.kind))?;
+                js_set(&obj, "reason", &JsValue::from_str(skip.reason()))?;
+                out.push(&obj);
+            }
+        }
+        Ok(out)
+    }
+
+    /// 由全局位移向量恢复所有普通壳/板/膜单元的**局部面内应力**。
+    ///
+    /// 覆盖 `shell4` / `shell3` / `plate4` / `plate3` / `membrane4` / `membrane3`
+    /// 及其共旋版本，与 sidecar `query("shell-stresses")` 同内核口径。
+    /// 每项返回：
+    /// `{ element, kind, thickness, localAxes: [[3],[3],[3]], hasMembrane, hasBending, points, centroid }`；
+    /// 每个点含 `{ xi, eta, membrane, membraneForces, bendingMoments, sigmaTop, sigmaBottom, vonMisesTop, vonMisesBottom }`
+    /// （纯板 `membrane`/`membraneForces` 为 `null`，纯膜 `bendingMoments` 为 `null`）。
+    ///
+    /// 模型没有壳/板/膜单元或位移长度不符时显式抛错。
+    #[wasm_bindgen(js_name = shellStresses)]
+    pub fn shell_stresses(&self, disp: &[f64]) -> Result<js_sys::Array, wasm_bindgen::JsError> {
+        let stresses = self.inner.shell_stresses(disp).map_err(to_js_error)?;
+        let out = js_sys::Array::new();
+        for es in &stresses {
+            let obj = js_sys::Object::new();
+            js_set(&obj, "element", &JsValue::from_f64(es.element as f64))?;
+            js_set(&obj, "kind", &JsValue::from_str(es.kind.as_str()))?;
+            js_set(&obj, "thickness", &JsValue::from_f64(es.thickness))?;
+            let axes = js_sys::Array::new();
+            for row in es.local_axes {
+                let r = js_sys::Array::new();
+                for v in row {
+                    r.push(&JsValue::from_f64(v));
+                }
+                axes.push(&r);
+            }
+            js_set(&obj, "localAxes", axes.as_ref())?;
+            js_set(&obj, "hasMembrane", &JsValue::from_bool(es.has_membrane))?;
+            js_set(&obj, "hasBending", &JsValue::from_bool(es.has_bending))?;
+            let points = js_sys::Array::new();
+            for p in &es.points {
+                points.push(&shell_stress_point_to_js(p)?);
+            }
+            js_set(&obj, "points", points.as_ref())?;
+            js_set(&obj, "centroid", &shell_stress_point_to_js(&es.centroid)?)?;
             out.push(&obj);
         }
         Ok(out)
