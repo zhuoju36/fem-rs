@@ -2307,6 +2307,9 @@ fn capabilities_cover_bio_analysis_and_result_features() {
         "result.auto-constrained",
         "result.auto-local-axes",
         "result.chunked-read",
+        "result.step-state",
+        "step-recovery",
+        "step-recovery.batch",
         "query.solid-stresses",
         "query.tension-membrane",
         "query.catenary",
@@ -4335,6 +4338,332 @@ fn transient_step_recovery_returns_reactions_through_sidecar() {
         "自由结点反力应为 0: {}",
         reactions[1]
     );
+}
+
+#[test]
+fn nonlinear_step_recovery_batch_matches_single_recovery() {
+    let my = 1.0e5;
+    let p = 1.5 * my / 4.0;
+    let ops = vec![
+        json!({"op":"addNode","args":{"id":1,"x":0.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":2,"x":0.0,"y":0.0,"z":4.0}}),
+        json!({"op":"addFrame3DPlastic","args":{"id":1,"n1":1,"n2":2,"e":200e9,"a":0.012,"iy":1.2e-4,"iz":1.2e-4,"j":2e-4,"nu":0.3,"myI":1e12,"mzI":my,"myJ":1e12,"mzJ":1e12,"alpha":0.02}}),
+        json!({"op":"fixNode","args":{"node":1,"comps":[0,1,2,3,4,5]}}),
+        json!({"op":"addLoad","args":{"node":2,"comp":0,"value":p}}),
+    ];
+    let (mut session, model_id, _) = build_model(6, None, "model", ops);
+    let open = solve(
+        &mut session,
+        &model_id,
+        "nonlinear",
+        Some(json!({"loadSteps": 10, "maxIter": 80, "tol": 1e-10})),
+    );
+    assert_eq!(open["type"], "result.open", "{open}");
+    let steps = open["meta"]["steps"].as_u64().unwrap() as usize;
+    let state_frames = read_u32(&mut session, &open, "stepStateFrameOffsets");
+    let state_ids = read_u32(&mut session, &open, "stepStateElementIds");
+    let state_value_offsets = read_u32(&mut session, &open, "stepStateValueOffsets");
+    let state_values = read_f64(&mut session, &open, "stepStateValues");
+    let step_disp = read_f64(&mut session, &open, "stepDisplacements");
+    let load_factors = read_f64(&mut session, &open, "stepLoadFactors");
+    let dofs = 12usize;
+    let initial = state_frame(
+        &state_frames,
+        &state_ids,
+        &state_value_offsets,
+        &state_values,
+        0,
+    );
+    let target_steps = [steps / 2, steps - 1];
+    let requests: Vec<Value> = target_steps
+        .iter()
+        .map(|&step| {
+            json!({
+                "kind":"nonlinear-static",
+                "displacements": step_disp[step * dofs..(step + 1) * dofs].to_vec(),
+                "loadFactor": load_factors[step],
+                "initialState": initial.clone(),
+                "previousState": state_frame(
+                    &state_frames,
+                    &state_ids,
+                    &state_value_offsets,
+                    &state_values,
+                    step,
+                ),
+            })
+        })
+        .collect();
+
+    let singles: Vec<Value> = requests
+        .iter()
+        .map(|req| {
+            let single = solve(
+                &mut session,
+                &model_id,
+                "step-recovery",
+                Some(req.clone()),
+            );
+            assert_eq!(single["type"], "result.open", "{single}");
+            single
+        })
+        .collect();
+    let batch = solve(
+        &mut session,
+        &model_id,
+        "step-recovery-batch",
+        Some(json!({"requests": requests})),
+    );
+    assert_eq!(batch["type"], "result.open", "{batch}");
+    assert_eq!(batch["analysis"], "step-recovery-batch");
+    assert_eq!(batch["meta"]["batchCount"], json!(2));
+    assert_eq!(
+        batch["meta"]["kinds"],
+        json!(["nonlinear-static", "nonlinear-static"])
+    );
+    let disp_off = read_u32(&mut session, &batch, "displacementOffsets");
+    let vel_off = read_u32(&mut session, &batch, "velocityOffsets");
+    let reaction_off = read_u32(&mut session, &batch, "reactionOffsets");
+    let spring_off = read_u32(&mut session, &batch, "springForceOffsets");
+    let item_off = read_u32(&mut session, &batch, "elementForceItemOffsets");
+    let elem_off = read_u32(&mut session, &batch, "elementForceOffsets");
+    let all_disp = read_f64(&mut session, &batch, "displacements");
+    let all_vel = read_f64(&mut session, &batch, "velocities");
+    let all_reactions = read_f64(&mut session, &batch, "reactions");
+    let all_spring = read_f64(&mut session, &batch, "springForces");
+    let all_elem = read_f64(&mut session, &batch, "elementForces");
+    let all_ids = read_u32(&mut session, &batch, "elementIds");
+    assert_eq!(disp_off.len(), 3);
+    assert_eq!(vel_off, vec![0, 0, 0], "nonlinear-static 不导出速度");
+    assert!(all_vel.is_empty());
+    assert_eq!(reaction_off.len(), 3);
+    assert_eq!(spring_off.len(), 3);
+    assert_eq!(item_off.len(), 3);
+    assert_eq!(disp_off[0], 0);
+    assert_eq!(disp_off[2] as usize, all_disp.len());
+    assert_eq!(elem_off[0], 0);
+    assert_eq!(*elem_off.last().unwrap() as usize, all_elem.len());
+
+    for (i, single) in singles.iter().enumerate() {
+        let s_disp = read_f64(&mut session, single, "displacements");
+        let s_reactions = read_f64(&mut session, single, "reactions");
+        let s_spring = read_f64(&mut session, single, "springForces");
+        let s_ids = read_u32(&mut session, single, "elementIds");
+        let s_offsets = read_u32(&mut session, single, "elementForceOffsets");
+        let s_forces = read_f64(&mut session, single, "elementForces");
+        assert_eq!(
+            &all_disp[disp_off[i] as usize..disp_off[i + 1] as usize],
+            &s_disp[..],
+            "第 {i} 项位移应逐位一致"
+        );
+        assert!(
+            all_vel[vel_off[i] as usize..vel_off[i + 1] as usize].is_empty(),
+            "第 {i} 项 nonlinear-static 不应有速度"
+        );
+        assert_eq!(
+            &all_reactions[reaction_off[i] as usize..reaction_off[i + 1] as usize],
+            &s_reactions[..],
+            "第 {i} 项反力应逐位一致"
+        );
+        assert_eq!(
+            &all_spring[spring_off[i] as usize..spring_off[i + 1] as usize],
+            &s_spring[..],
+            "第 {i} 项弹簧力应逐位一致"
+        );
+        let e0 = item_off[i] as usize;
+        let e1 = item_off[i + 1] as usize;
+        assert_eq!(&all_ids[e0..e1], &s_ids[..], "第 {i} 项单元编号一致");
+        let v0 = elem_off[e0] as usize;
+        let v1 = elem_off[e1] as usize;
+        assert_eq!(&all_elem[v0..v1], &s_forces[..], "第 {i} 项端力一致");
+        let rebased: Vec<u32> = elem_off[e0..=e1].iter().map(|v| v - v0 as u32).collect();
+        assert_eq!(rebased, s_offsets, "第 {i} 项端力偏移一致");
+        assert_eq!(
+            batch["meta"]["items"][i]["loadFactor"],
+            single["meta"]["loadFactor"],
+            "第 {i} 项载荷因子一致"
+        );
+    }
+}
+
+#[test]
+fn transient_step_recovery_batch_matches_single_recovery() {
+    let ops = vec![
+        json!({"op":"addNode","args":{"id":1,"x":0.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":2,"x":5.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addTruss","args":{"id":1,"n1":1,"n2":2,"e":200e9,"a":0.01}}),
+        json!({"op":"fixNode","args":{"node":1,"comps":[0]}}),
+        json!({"op":"addNodalMass","args":{"node":2,"comp":0,"mass":1000.0}}),
+        json!({"op":"addPattern","args":{"node":2,"comp":0,"kind":"const","a":1000.0}}),
+    ];
+    let (mut session, model_id, _) = build_model(1, None, "model", ops);
+    let open = solve(
+        &mut session,
+        &model_id,
+        "transient",
+        Some(json!({"dt": 0.01, "steps": 10, "rayleighMass": 0.0, "rayleighStiffness": 0.0})),
+    );
+    assert_eq!(open["type"], "result.open", "{open}");
+    let time = read_f64(&mut session, &open, "time");
+    let disp = read_f64(&mut session, &open, "displacements");
+    let vel = read_f64(&mut session, &open, "velocities");
+    let frames = [time.len() - 2, time.len() - 1];
+    let requests: Vec<Value> = frames
+        .iter()
+        .map(|&frame| {
+            json!({
+                "kind":"transient",
+                "displacements": disp[frame * 2..(frame + 1) * 2].to_vec(),
+                "velocities": vel[frame * 2..(frame + 1) * 2].to_vec(),
+                "time": time[frame],
+                "rayleighMass": 0.0,
+                "rayleighStiffness": 0.0,
+            })
+        })
+        .collect();
+    let singles: Vec<Value> = requests
+        .iter()
+        .map(|req| {
+            let single = solve(
+                &mut session,
+                &model_id,
+                "step-recovery",
+                Some(req.clone()),
+            );
+            assert_eq!(single["type"], "result.open", "{single}");
+            single
+        })
+        .collect();
+    let batch = solve(
+        &mut session,
+        &model_id,
+        "step-recovery-batch",
+        Some(json!({"requests": requests})),
+    );
+    assert_eq!(batch["type"], "result.open", "{batch}");
+    assert_eq!(batch["meta"]["kinds"], json!(["transient", "transient"]));
+    let disp_off = read_u32(&mut session, &batch, "displacementOffsets");
+    let vel_off = read_u32(&mut session, &batch, "velocityOffsets");
+    let reaction_off = read_u32(&mut session, &batch, "reactionOffsets");
+    let spring_off = read_u32(&mut session, &batch, "springForceOffsets");
+    let item_off = read_u32(&mut session, &batch, "elementForceItemOffsets");
+    let elem_off = read_u32(&mut session, &batch, "elementForceOffsets");
+    let all_disp = read_f64(&mut session, &batch, "displacements");
+    let all_vel = read_f64(&mut session, &batch, "velocities");
+    let all_reactions = read_f64(&mut session, &batch, "reactions");
+    let all_spring = read_f64(&mut session, &batch, "springForces");
+    let all_elem = read_f64(&mut session, &batch, "elementForces");
+    let all_ids = read_u32(&mut session, &batch, "elementIds");
+    assert_eq!(disp_off.len(), 3);
+    assert_eq!(vel_off.len(), 3);
+    assert_eq!(vel_off[2] as usize, all_vel.len());
+    assert!(!all_vel.is_empty(), "时程恢复必须返回速度");
+
+    for (i, single) in singles.iter().enumerate() {
+        let s_disp = read_f64(&mut session, single, "displacements");
+        let s_vel = read_f64(&mut session, single, "velocities");
+        let s_reactions = read_f64(&mut session, single, "reactions");
+        let s_spring = read_f64(&mut session, single, "springForces");
+        let s_ids = read_u32(&mut session, single, "elementIds");
+        let s_offsets = read_u32(&mut session, single, "elementForceOffsets");
+        let s_forces = read_f64(&mut session, single, "elementForces");
+        assert_eq!(
+            &all_disp[disp_off[i] as usize..disp_off[i + 1] as usize],
+            &s_disp[..]
+        );
+        assert_eq!(
+            &all_vel[vel_off[i] as usize..vel_off[i + 1] as usize],
+            &s_vel[..]
+        );
+        assert_eq!(
+            &all_reactions[reaction_off[i] as usize..reaction_off[i + 1] as usize],
+            &s_reactions[..]
+        );
+        assert_eq!(
+            &all_spring[spring_off[i] as usize..spring_off[i + 1] as usize],
+            &s_spring[..]
+        );
+        let e0 = item_off[i] as usize;
+        let e1 = item_off[i + 1] as usize;
+        assert_eq!(&all_ids[e0..e1], &s_ids[..]);
+        let v0 = elem_off[e0] as usize;
+        let v1 = elem_off[e1] as usize;
+        assert_eq!(&all_elem[v0..v1], &s_forces[..]);
+        let rebased: Vec<u32> = elem_off[e0..=e1].iter().map(|v| v - v0 as u32).collect();
+        assert_eq!(rebased, s_offsets);
+        assert_eq!(batch["meta"]["items"][i]["time"], single["meta"]["time"]);
+        assert_eq!(
+            batch["meta"]["items"][i]["rayleighMass"],
+            single["meta"]["rayleighMass"]
+        );
+        assert_eq!(
+            batch["meta"]["items"][i]["rayleighStiffness"],
+            single["meta"]["rayleighStiffness"]
+        );
+    }
+}
+
+#[test]
+fn step_recovery_batch_validates_options_and_is_rejected_for_staged() {
+    let (mut session, model_id) = cantilever_model();
+    for (bad, expected_fragment) in [
+        (json!({}), "missing field `requests`"),
+        (json!({"requests": []}), "requests 不能为空"),
+        (
+            json!({"requests": [{"kind": "nonlinear-static"}]}),
+            "missing field `displacements`",
+        ),
+        (
+            json!({"requests": [{"kind": "bogus", "displacements": []}]}),
+            "仅支持",
+        ),
+        (json!({"unknown": 1}), "unknown field"),
+    ] {
+        let resp = solve(
+            &mut session,
+            &model_id,
+            "step-recovery-batch",
+            Some(bad.clone()),
+        );
+        assert_eq!(resp["type"], "error", "opts={bad} resp={resp}");
+        assert_eq!(resp["code"], "invalid_options", "opts={bad} resp={resp}");
+        assert!(
+            resp["message"]
+                .as_str()
+                .unwrap()
+                .contains(expected_fragment),
+            "opts={bad} resp={resp}"
+        );
+    }
+
+    let mut staged = Session::new();
+    let (ready, _) = staged.handle_line(&hello().to_string());
+    assert_eq!(ready["type"], "ready");
+    let (beg, _) = staged.handle_line(
+        &json!({"type":"model.begin","id":"b","ndf":6,"program":"staged"}).to_string(),
+    );
+    let staged_id = beg["modelId"].as_str().unwrap().to_string();
+    let (ext, _) = staged.handle_line(
+        &json!({
+            "type":"model.extend",
+            "id":"e",
+            "modelId":staged_id,
+            "index":0,
+            "ops":[{"op":"beginStage","args":{"gravity":0.0}}]
+        })
+        .to_string(),
+    );
+    assert_eq!(ext["type"], "model.ack", "{ext}");
+    let (commit, _) =
+        staged.handle_line(&json!({"type":"model.commit","id":"c","modelId":staged_id}).to_string());
+    assert_eq!(commit["type"], "model.committed", "{commit}");
+    let resp = solve(
+        &mut staged,
+        &staged_id,
+        "step-recovery-batch",
+        Some(json!({"requests": []})),
+    );
+    assert_eq!(resp["type"], "error", "{resp}");
+    assert_eq!(resp["code"], "unsupported_analysis", "{resp}");
 }
 
 #[test]

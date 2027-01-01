@@ -138,6 +138,7 @@ pub const FEATURES: &[&str] = &[
     "result.staged",
     "result.step-state",
     "step-recovery",
+    "step-recovery.batch",
     // Link 扩展 / 非线性 / 频域
     "link.extended",
     "link.nonlinear",

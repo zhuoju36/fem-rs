@@ -501,7 +501,7 @@ struct NonlinearTransientOptionsDto {
 /// 一帧的已提交单元内变量（由原结果列 `stepState*` 切出来）。
 ///
 /// `valueOffsets.len() == elementIds.len() + 1`，与结果列同构。
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ElementStateDto {
     element_ids: Vec<u32>,
@@ -578,6 +578,15 @@ pub fn solve(
             ProgramState::Staged(_) => Err(SolveError::new(
                 "unsupported_analysis",
                 "step-recovery is not available for a 'staged' program",
+            )),
+        };
+    }
+    if analysis == "step-recovery-batch" {
+        return match &*state {
+            ProgramState::Model(model) => recover_step_batch_entry(model, options),
+            ProgramState::Staged(_) => Err(SolveError::new(
+                "unsupported_analysis",
+                "step-recovery-batch is not available for a 'staged' program",
             )),
         };
     }
@@ -736,18 +745,27 @@ fn parse_element_state(
     Ok(out)
 }
 
-/// `analysis: "step-recovery"` 的实际入口。
-fn recover_step_entry(
+/// 单步恢复的标量/数组结果（端力尚未压成结果列）。
+struct StepRecoveryData {
+    kind: String,
+    ndf: usize,
+    displacements: Vec<f64>,
+    velocities: Option<Vec<f64>>,
+    reactions: Vec<f64>,
+    spring_forces: Vec<f64>,
+    element_forces: Vec<fem_core::analysis::ElementForces>,
+    load_factor: Option<f64>,
+    time: Option<f64>,
+    rayleigh_mass: Option<f64>,
+    rayleigh_stiffness: Option<f64>,
+}
+
+/// 单步恢复的公共实现（`step-recovery` 与 `step-recovery-batch` 共用）。
+fn recover_step_data(
     state: &ModelState,
-    options: Option<&Value>,
-) -> Result<BuiltResult, SolveError> {
-    let value = options.ok_or_else(|| SolveError::options("step-recovery 需要 options"))?;
-    let opts: StepRecoveryOptionsDto = serde_json::from_value(value.clone())
-        .map_err(|e| SolveError::options(format!("invalid step-recovery options: {e}")))?;
-    let mut out = BuiltResult::new("step-recovery");
-    out.meta("kind", json!(opts.kind))
-        .meta("ndf", json!(state.model.ndf));
-    match opts.kind.as_str() {
+    opts: &StepRecoveryOptionsDto,
+) -> Result<StepRecoveryData, SolveError> {
+    let data = match opts.kind.as_str() {
         "nonlinear-static" => {
             let load_factor = opts.load_factor.ok_or_else(|| {
                 SolveError::options("step-recovery: nonlinear-static 需要 loadFactor")
@@ -757,8 +775,8 @@ fn recover_step_entry(
                     "step-recovery: loadFactor 必须是有限数",
                 ));
             }
-            let initial = parse_element_state(opts.initial_state, "initialState")?;
-            let previous = parse_element_state(opts.previous_state, "previousState")?;
+            let initial = parse_element_state(opts.initial_state.clone(), "initialState")?;
+            let previous = parse_element_state(opts.previous_state.clone(), "previousState")?;
             let recovered = fem_core::nonlinear::recover_nonlinear_step_from_state(
                 &state.model,
                 &state.loads,
@@ -768,16 +786,24 @@ fn recover_step_entry(
                 load_factor,
             )
             .map_err(kernel_error)?;
-            out.f64("displacements", recovered.displacements)
-                .f64("reactions", recovered.reactions)
-                .f64("springForces", recovered.spring_forces);
-            element_force_columns(&mut out, &recovered.element_forces, &state.records);
-            out.meta("loadFactor", json!(load_factor));
-            Ok(out)
+            StepRecoveryData {
+                kind: opts.kind.clone(),
+                ndf: state.model.ndf,
+                displacements: recovered.displacements,
+                velocities: None,
+                reactions: recovered.reactions,
+                spring_forces: recovered.spring_forces,
+                element_forces: recovered.element_forces,
+                load_factor: Some(load_factor),
+                time: None,
+                rayleigh_mass: None,
+                rayleigh_stiffness: None,
+            }
         }
         "transient" => {
             let velocities = opts
                 .velocities
+                .clone()
                 .ok_or_else(|| SolveError::options("step-recovery: transient 需要 velocities"))?;
             let time = opts
                 .time
@@ -800,21 +826,25 @@ fn recover_step_entry(
                 rayleigh_stiffness,
             )
             .map_err(kernel_error)?;
-            out.f64("displacements", opts.displacements)
-                .f64("velocities", velocities)
-                .f64("reactions", forces.reactions)
-                .f64("springForces", forces.spring_forces);
-            element_force_columns(&mut out, &forces.element_forces, &state.records);
-            out.meta("time", json!(time))
-                .meta("rayleighMass", json!(rayleigh_mass))
-                .meta("rayleighStiffness", json!(rayleigh_stiffness));
-            Ok(out)
+            StepRecoveryData {
+                kind: opts.kind.clone(),
+                ndf: state.model.ndf,
+                displacements: opts.displacements.clone(),
+                velocities: Some(velocities),
+                reactions: forces.reactions,
+                spring_forces: forces.spring_forces,
+                element_forces: forces.element_forces,
+                load_factor: None,
+                time: Some(time),
+                rayleigh_mass: Some(rayleigh_mass),
+                rayleigh_stiffness: Some(rayleigh_stiffness),
+            }
         }
         "nonlinear-transient" => {
-            let velocities = opts.velocities.ok_or_else(|| {
+            let velocities = opts.velocities.clone().ok_or_else(|| {
                 SolveError::options("step-recovery: nonlinear-transient 需要 velocities")
             })?;
-            let previous = parse_element_state(opts.previous_state, "previousState")?;
+            let previous = parse_element_state(opts.previous_state.clone(), "previousState")?;
             let time = opts.time.ok_or_else(|| {
                 SolveError::options("step-recovery: nonlinear-transient 需要 time")
             })?;
@@ -838,21 +868,169 @@ fn recover_step_entry(
                     rayleigh_stiffness,
                 )
                 .map_err(kernel_error)?;
-            out.f64("displacements", opts.displacements)
-                .f64("velocities", velocities)
-                .f64("reactions", forces.reactions)
-                .f64("springForces", forces.spring_forces);
-            element_force_columns(&mut out, &forces.element_forces, &state.records);
-            out.meta("time", json!(time))
-                .meta("rayleighMass", json!(rayleigh_mass))
-                .meta("rayleighStiffness", json!(rayleigh_stiffness));
-            Ok(out)
+            StepRecoveryData {
+                kind: opts.kind.clone(),
+                ndf: state.model.ndf,
+                displacements: opts.displacements.clone(),
+                velocities: Some(velocities),
+                reactions: forces.reactions,
+                spring_forces: forces.spring_forces,
+                element_forces: forces.element_forces,
+                load_factor: None,
+                time: Some(time),
+                rayleigh_mass: Some(rayleigh_mass),
+                rayleigh_stiffness: Some(rayleigh_stiffness),
+            }
         }
-        other => Err(SolveError::options(format!(
-            "step-recovery: kind '{other}' 仅支持 \
-             nonlinear-static | transient | nonlinear-transient"
-        ))),
+        other => {
+            return Err(SolveError::options(format!(
+                "step-recovery: kind '{other}' 仅支持 \
+                 nonlinear-static | transient | nonlinear-transient"
+            )))
+        }
+    };
+    Ok(data)
+}
+
+/// `analysis: "step-recovery"` 的实际入口（旧单步 API，保持逐字段不变）。
+fn recover_step_entry(
+    state: &ModelState,
+    options: Option<&Value>,
+) -> Result<BuiltResult, SolveError> {
+    let value = options.ok_or_else(|| SolveError::options("step-recovery 需要 options"))?;
+    let opts: StepRecoveryOptionsDto = serde_json::from_value(value.clone())
+        .map_err(|e| SolveError::options(format!("invalid step-recovery options: {e}")))?;
+    let data = recover_step_data(state, &opts)?;
+    let mut out = BuiltResult::new("step-recovery");
+    out.meta("kind", json!(data.kind))
+        .meta("ndf", json!(data.ndf));
+    out.f64("displacements", data.displacements);
+    if let Some(velocities) = data.velocities {
+        out.f64("velocities", velocities);
     }
+    out.f64("reactions", data.reactions)
+        .f64("springForces", data.spring_forces);
+    element_force_columns(&mut out, &data.element_forces, &state.records);
+    if let Some(load_factor) = data.load_factor {
+        out.meta("loadFactor", json!(load_factor));
+    }
+    if let Some(time) = data.time {
+        out.meta("time", json!(time))
+            .meta(
+                "rayleighMass",
+                json!(data.rayleigh_mass.unwrap_or(0.0)),
+            )
+            .meta(
+                "rayleighStiffness",
+                json!(data.rayleigh_stiffness.unwrap_or(0.0)),
+            );
+    }
+    Ok(out)
+}
+
+/// `analysis: "step-recovery-batch"` 的选项：一次恢复多个步/帧。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StepRecoveryBatchOptionsDto {
+    requests: Vec<StepRecoveryOptionsDto>,
+}
+
+/// `analysis: "step-recovery-batch"` 的实际入口：在同一模型程序上顺序恢复
+/// 多个步/帧，结果按紧凑列返回（每项用 offsets 切分，与单步结果逐字段一致）。
+fn recover_step_batch_entry(
+    state: &ModelState,
+    options: Option<&Value>,
+) -> Result<BuiltResult, SolveError> {
+    let value =
+        options.ok_or_else(|| SolveError::options("step-recovery-batch 需要 options"))?;
+    let opts: StepRecoveryBatchOptionsDto = serde_json::from_value(value.clone()).map_err(|e| {
+        SolveError::options(format!("invalid step-recovery-batch options: {e}"))
+    })?;
+    if opts.requests.is_empty() {
+        return Err(SolveError::options(
+            "step-recovery-batch: requests 不能为空",
+        ));
+    }
+    let mut displacement_offsets = vec![0u32];
+    let mut displacements = Vec::new();
+    let mut velocity_offsets = vec![0u32];
+    let mut velocities = Vec::new();
+    let mut reaction_offsets = vec![0u32];
+    let mut reactions = Vec::new();
+    let mut spring_force_offsets = vec![0u32];
+    let mut spring_forces = Vec::new();
+    let mut element_force_item_offsets = vec![0u32];
+    let mut element_force_offsets = vec![0u32];
+    let mut element_forces = Vec::new();
+    let mut element_ids = Vec::new();
+    let mut kinds = Vec::with_capacity(opts.requests.len());
+    let mut items = Vec::with_capacity(opts.requests.len());
+
+    for (index, request) in opts.requests.iter().enumerate() {
+        let data = recover_step_data(state, request).map_err(|e| {
+            SolveError::new(
+                e.code,
+                format!("step-recovery-batch 第 {} 项: {}", index + 1, e.message),
+            )
+        })?;
+        displacements.extend_from_slice(&data.displacements);
+        displacement_offsets.push(displacements.len() as u32);
+        if let Some(v) = &data.velocities {
+            velocities.extend_from_slice(v);
+        }
+        velocity_offsets.push(velocities.len() as u32);
+        reactions.extend_from_slice(&data.reactions);
+        reaction_offsets.push(reactions.len() as u32);
+        spring_forces.extend_from_slice(&data.spring_forces);
+        spring_force_offsets.push(spring_forces.len() as u32);
+        for ef in &data.element_forces {
+            element_forces.extend_from_slice(&ef.local);
+            element_force_offsets.push(element_forces.len() as u32);
+            element_ids.push(ef.element_id);
+        }
+        element_force_item_offsets.push(element_ids.len() as u32);
+
+        kinds.push(data.kind.clone());
+        let mut item = Map::new();
+        item.insert("kind".to_string(), json!(data.kind));
+        if let Some(load_factor) = data.load_factor {
+            item.insert("loadFactor".to_string(), json!(load_factor));
+        }
+        if let Some(time) = data.time {
+            item.insert("time".to_string(), json!(time));
+            item.insert(
+                "rayleighMass".to_string(),
+                json!(data.rayleigh_mass.unwrap_or(0.0)),
+            );
+            item.insert(
+                "rayleighStiffness".to_string(),
+                json!(data.rayleigh_stiffness.unwrap_or(0.0)),
+            );
+        }
+        items.push(Value::Object(item));
+    }
+
+    let (element_types, element_bases) = element_meta(&element_ids, &state.records);
+    let mut out = BuiltResult::new("step-recovery-batch");
+    out.f64("displacements", displacements)
+        .u32("displacementOffsets", displacement_offsets)
+        .f64("velocities", velocities)
+        .u32("velocityOffsets", velocity_offsets)
+        .f64("reactions", reactions)
+        .u32("reactionOffsets", reaction_offsets)
+        .f64("springForces", spring_forces)
+        .u32("springForceOffsets", spring_force_offsets)
+        .f64("elementForces", element_forces)
+        .u32("elementForceOffsets", element_force_offsets)
+        .u32("elementIds", element_ids)
+        .u32("elementForceItemOffsets", element_force_item_offsets);
+    out.meta("ndf", json!(state.model.ndf))
+        .meta("batchCount", json!(opts.requests.len()))
+        .meta("kinds", json!(kinds))
+        .meta("items", json!(items))
+        .meta("elementTypes", json!(element_types))
+        .meta("elementBases", json!(element_bases));
+    Ok(out)
 }
 
 fn solve_linear_entry(

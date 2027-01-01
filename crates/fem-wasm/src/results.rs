@@ -1,6 +1,42 @@
 use js_sys::{Float64Array, Uint32Array};
 use wasm_bindgen::prelude::*;
 
+/// 逐荷载步/帧最小单元状态快照的紧凑列（与 sidecar `stepState*` 同构）。
+pub(crate) struct StepStateColumns {
+    pub values: Vec<f64>,
+    pub frame_offsets: Vec<u32>,
+    pub element_ids: Vec<u32>,
+    pub value_offsets: Vec<u32>,
+}
+
+/// 把 `Vec<Vec<ElementState>>` 压成四个列数组。
+///
+/// * `frameOffsets`（长度 = 帧数 + 1）→ 每帧在 `elementIds` 中的区间；
+/// * `valueOffsets`（长度 = 条目数 + 1）→ 每个条目的值区间。
+pub(crate) fn pack_step_states(
+    snapshots: &[Vec<fem_core::state::ElementState>],
+) -> StepStateColumns {
+    let mut frame_offsets = Vec::with_capacity(snapshots.len() + 1);
+    let mut ids = Vec::new();
+    let mut value_offsets = vec![0u32];
+    let mut values = Vec::new();
+    frame_offsets.push(0u32);
+    for snapshot in snapshots {
+        for state in snapshot {
+            ids.push(state.element_id);
+            values.extend_from_slice(&state.values);
+            value_offsets.push(values.len() as u32);
+        }
+        frame_offsets.push(ids.len() as u32);
+    }
+    StepStateColumns {
+        values,
+        frame_offsets,
+        element_ids: ids,
+        value_offsets,
+    }
+}
+
 /// 静力线性分析结果。
 ///
 /// 注意：`js_sys::Float64Array` 不是 `Copy`，所以字段必须私有、
@@ -689,6 +725,11 @@ pub struct TransientResultJs {
     pub(crate) link_kinds: js_sys::Array,
     /// 非线性时程的累计时间子步二分次数（线性时程为 0）
     pub(crate) cutbacks: u32,
+    /// 逐帧最小单元状态快照（`stepState*` 紧凑列；线性时程无路径内变量，为空）。
+    pub(crate) step_state_values: Float64Array,
+    pub(crate) step_state_frame_offsets: Uint32Array,
+    pub(crate) step_state_element_ids: Uint32Array,
+    pub(crate) step_state_value_offsets: Uint32Array,
 }
 
 #[wasm_bindgen]
@@ -744,6 +785,45 @@ impl TransientResultJs {
     #[wasm_bindgen(getter)]
     pub fn cutbacks(&self) -> u32 {
         self.cutbacks
+    }
+    /// **逐帧最小单元状态值**（`Float64Array`；与 sidecar `stepStateValues` 同构）。
+    ///
+    /// 只含带历史变量且非全零的单元；线性时程没有路径内变量，数组为空。
+    #[wasm_bindgen(getter, js_name = stepStateValues)]
+    pub fn step_state_values(&self) -> Float64Array {
+        self.step_state_values.clone()
+    }
+    /// 每帧在 `stepStateElementIds` 中的区间（长度 = 帧数 + 1，首元素 0）。
+    #[wasm_bindgen(getter, js_name = stepStateFrameOffsets)]
+    pub fn step_state_frame_offsets(&self) -> Uint32Array {
+        self.step_state_frame_offsets.clone()
+    }
+    /// 状态条目对应的单元编号（顺序与快照一致）。
+    #[wasm_bindgen(getter, js_name = stepStateElementIds)]
+    pub fn step_state_element_ids(&self) -> Uint32Array {
+        self.step_state_element_ids.clone()
+    }
+    /// 每个状态条目的值区间（长度 = 条目数 + 1，首元素 0）。
+    #[wasm_bindgen(getter, js_name = stepStateValueOffsets)]
+    pub fn step_state_value_offsets(&self) -> Uint32Array {
+        self.step_state_value_offsets.clone()
+    }
+    /// 状态快照帧数（= `stepStateFrameOffsets.length - 1`）。
+    #[wasm_bindgen(getter, js_name = stepStateFrames)]
+    pub fn step_state_frames(&self) -> u32 {
+        self.step_state_frame_offsets
+            .length()
+            .saturating_sub(1)
+    }
+    /// 状态条目总数。
+    #[wasm_bindgen(getter, js_name = stepStateElementCount)]
+    pub fn step_state_element_count(&self) -> u32 {
+        self.step_state_element_ids.length()
+    }
+    /// 状态值总数。
+    #[wasm_bindgen(getter, js_name = stepStateValueCount)]
+    pub fn step_state_value_count(&self) -> u32 {
+        self.step_state_values.length()
     }
 }
 
@@ -1083,6 +1163,7 @@ pub(crate) fn nonlinear_to_js(r: fem_core::nonlinear::NonlinearResult) -> Nonlin
         hist.extend_from_slice(step);
         hist_off.push(hist.len() as u32);
     }
+    let step_states = pack_step_states(&r.step_states);
     NonlinearResultJs {
         displacements: Float64Array::from(&r.displacements[..]),
         reactions: Float64Array::from(&r.reactions[..]),
@@ -1113,6 +1194,10 @@ pub(crate) fn nonlinear_to_js(r: fem_core::nonlinear::NonlinearResult) -> Nonlin
         steps: r.steps as u32,
         load_factor: r.load_factor,
         converged: r.converged,
+        step_state_values: Float64Array::from(&step_states.values[..]),
+        step_state_frame_offsets: Uint32Array::from(&step_states.frame_offsets[..]),
+        step_state_element_ids: Uint32Array::from(&step_states.element_ids[..]),
+        step_state_value_offsets: Uint32Array::from(&step_states.value_offsets[..]),
     }
 }
 
@@ -1158,6 +1243,11 @@ pub struct NonlinearResultJs {
     pub(crate) steps: u32,
     pub(crate) load_factor: f64,
     pub(crate) converged: bool,
+    /// 逐荷载步最小单元状态快照（`stepState*` 紧凑列）。
+    pub(crate) step_state_values: Float64Array,
+    pub(crate) step_state_frame_offsets: Uint32Array,
+    pub(crate) step_state_element_ids: Uint32Array,
+    pub(crate) step_state_value_offsets: Uint32Array,
 }
 
 #[wasm_bindgen]
@@ -1324,5 +1414,46 @@ impl NonlinearResultJs {
     #[wasm_bindgen(getter)]
     pub fn converged(&self) -> bool {
         self.converged
+    }
+    /// **逐荷载步最小单元状态值**（`Float64Array`；与 sidecar `stepStateValues` 同构）。
+    ///
+    /// 只含带历史变量且非全零的单元；恢复某个荷载步的端力/反力时，把
+    /// `stepStateFrameOffsets[k..k+2]` 与 `stepStateValueOffsets` 切出的状态
+    /// 交给 [`crate::FemModel::step_recovery`] 的 `initialState` / `previousState`。
+    #[wasm_bindgen(getter, js_name = stepStateValues)]
+    pub fn step_state_values(&self) -> Float64Array {
+        self.step_state_values.clone()
+    }
+    /// 每步在 `stepStateElementIds` 中的区间（长度 = 步数 + 1，首元素 0）。
+    #[wasm_bindgen(getter, js_name = stepStateFrameOffsets)]
+    pub fn step_state_frame_offsets(&self) -> Uint32Array {
+        self.step_state_frame_offsets.clone()
+    }
+    /// 状态条目对应的单元编号（顺序与快照一致）。
+    #[wasm_bindgen(getter, js_name = stepStateElementIds)]
+    pub fn step_state_element_ids(&self) -> Uint32Array {
+        self.step_state_element_ids.clone()
+    }
+    /// 每个状态条目的值区间（长度 = 条目数 + 1，首元素 0）。
+    #[wasm_bindgen(getter, js_name = stepStateValueOffsets)]
+    pub fn step_state_value_offsets(&self) -> Uint32Array {
+        self.step_state_value_offsets.clone()
+    }
+    /// 状态快照帧数（= `stepStateFrameOffsets.length - 1`）。
+    #[wasm_bindgen(getter, js_name = stepStateFrames)]
+    pub fn step_state_frames(&self) -> u32 {
+        self.step_state_frame_offsets
+            .length()
+            .saturating_sub(1)
+    }
+    /// 状态条目总数。
+    #[wasm_bindgen(getter, js_name = stepStateElementCount)]
+    pub fn step_state_element_count(&self) -> u32 {
+        self.step_state_element_ids.length()
+    }
+    /// 状态值总数。
+    #[wasm_bindgen(getter, js_name = stepStateValueCount)]
+    pub fn step_state_value_count(&self) -> u32 {
+        self.step_state_values.length()
     }
 }
