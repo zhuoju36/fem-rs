@@ -140,6 +140,8 @@ pub const FEATURES: &[&str] = &[
     "result.step-state",
     "step-recovery",
     "step-recovery.arc-length",
+    // 严格 HHT-α 算法反力：非线性时程 step-recovery 需要 alpha 与上一帧历史。
+    "step-recovery.hht",
     // Link 扩展 / 非线性 / 频域
     "link.extended",
     "link.nonlinear",

@@ -188,6 +188,68 @@ pub(crate) fn elastic_velocity_reactions(
     Ok(out)
 }
 
+/// 把当前帧/上一帧的固定支座算法残差项按 HHT-α 权重合成反力。
+///
+/// 记一帧在目标自由度上的动态残差项为
+///
+/// ```text
+///   T_n = f_int,n + C0·v_n + f_damp,nl,n + β_R·K_el·v_n + M·a_g,n − F_applied,n
+/// ```
+///
+/// 求解器 HHT-α 的离散平衡在约束自由度上是
+/// `R_n = (1+α)·T_n − α·T_{n−1}`（`n ≥ 1`）；首帧没有上一帧，取 `R_0 = T_0`。
+/// `α = 0` 时退化为 `R_n = T_n`（平均加速度 Newmark 在当前帧平衡）。
+/// `previous = None` 只允许用于首帧（`R_0 = T_0`）；非首帧且 `α ≠ 0` 时调用方
+/// 必须先准备好上一帧历史，否则无法给出严格反力（由恢复入口校验）。
+///
+/// 弹簧支座仍是 `−spring_forces`（当前帧弹簧力），不参与 HHT 历史合成。
+pub(crate) fn compose_hht_reactions(
+    fixed: &[bool],
+    spring: &[bool],
+    current: &[f64],
+    previous: Option<&[f64]>,
+    alpha: f64,
+    spring_forces: &[f64],
+) -> Result<Vec<f64>> {
+    let n = fixed.len();
+    for (name, len) in [
+        ("spring", spring.len()),
+        ("current", current.len()),
+        ("spring_forces", spring_forces.len()),
+    ] {
+        if len != n {
+            return Err(FemError::Dimension(format!(
+                "反力恢复：{name} 长度 {len} 与总自由度数 {n} 不符"
+            )));
+        }
+    }
+    if !alpha.is_finite() || !(-1.0 / 3.0..=0.0).contains(&alpha) {
+        return Err(FemError::InvalidOptions(format!(
+            "反力恢复：HHT alpha 必须在 [-1/3, 0] 内，实际 {alpha}"
+        )));
+    }
+    if let Some(prev) = previous {
+        if prev.len() != n {
+            return Err(FemError::Dimension(format!(
+                "反力恢复：上一帧残差长度 {} 与总自由度数 {n} 不符",
+                prev.len()
+            )));
+        }
+    }
+    let mut reactions = vec![0.0; n];
+    for d in 0..n {
+        if fixed[d] {
+            reactions[d] = match previous {
+                Some(prev) => (1.0 + alpha) * current[d] - alpha * prev[d],
+                None => current[d],
+            };
+        } else if spring[d] {
+            reactions[d] = -spring_forces[d];
+        }
+    }
+    Ok(reactions)
+}
+
 /// 非线性单元在当前状态/速度下的阻尼力在目标自由度上的贡献。
 ///
 /// 调用前单元必须已处于目标状态（`set_trial` 后的试探/已提交状态）与目标速度；

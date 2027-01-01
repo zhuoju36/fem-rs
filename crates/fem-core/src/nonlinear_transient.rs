@@ -23,7 +23,7 @@ use crate::analysis::{
 };
 use crate::assembly::CooAssembler;
 use crate::dynamic_reactions::{
-    compose_dynamic_reactions, elastic_velocity_reactions, element_damping_matrix_reactions,
+    compose_hht_reactions, elastic_velocity_reactions, element_damping_matrix_reactions,
     external_load_at, ground_motion_mass_reactions, nonlinear_damping_force_reactions,
     support_masks,
 };
@@ -81,6 +81,8 @@ impl Default for NonlinearTransientOptions {
 pub struct NonlinearTransientResult {
     /// 时间点（含 t=0；时间子步二分时点数可能多于 steps+1）
     pub time: Vec<f64>,
+    /// 本次求解使用的 HHT-α 参数（严格反力恢复必须用同一 α）。
+    pub alpha: f64,
     /// 位移历程
     pub displacements: Vec<Vec<f64>>,
     /// 速度历程
@@ -568,6 +570,7 @@ pub fn solve_nonlinear_transient(
 
     Ok(NonlinearTransientResult {
         time: hist_t,
+        alpha: opts.alpha,
         displacements: hist_u,
         velocities: hist_v,
         accelerations: hist_a,
@@ -599,11 +602,112 @@ pub struct NonlinearTransientStepRecovery {
     pub element_forces: Vec<ElementForces>,
 }
 
-/// 从保存的最小单元内变量恢复非线性时程某一帧的端力。
+/// 上一帧的恢复历史（严格 HHT-α 反力所需）。
+///
+/// `previous_state` 是**上一帧开始前**的已提交单元内变量，即完整结果里的
+/// `step_states[frame - 1]`；它与上一帧的位移/速度一起重做上一帧的单元试探，
+/// 得到上一帧的 `f_int` 与阻尼项，从而按 `(1+α)T_n − αT_{n−1}` 加权。
+#[derive(Debug, Clone, Copy)]
+pub struct NonlinearTransientPreviousFrame<'a> {
+    /// 上一帧的时刻
+    pub time: f64,
+    /// 上一帧开始前的已提交单元状态
+    pub previous_state: &'a [ElementState],
+    /// 上一帧的全局位移
+    pub displacements: &'a [f64],
+    /// 上一帧的全局速度
+    pub velocities: &'a [f64],
+}
+
+struct FrameReactionTerms {
+    /// 仅固定支座自由度非零：`f_int + C0·v + f_damp,nl + β_R K_el v + M a_g − F`。
+    residual: Vec<f64>,
+    element_forces: Vec<ElementForces>,
+    spring_forces: Vec<f64>,
+}
+
+/// 重做一帧的单元试探并组装该帧在固定支座上的动态残差项 `T_n`。
+///
+/// 调用后模型停留在该帧的试探状态；调用方负责在需要时再恢复其它帧。
+#[allow(clippy::too_many_arguments)]
+fn recompute_frame_reaction_terms(
+    model: &Model,
+    patterns: &[LoadPattern],
+    ground_motion: Option<&GroundMotion>,
+    time: f64,
+    previous_state: &[ElementState],
+    u: &[f64],
+    v: &[f64],
+    rayleigh_stiffness: f64,
+    mass_full: Option<&[f64]>,
+) -> Result<FrameReactionTerms> {
+    let n = model.n_dofs();
+    restore_element_states(model, previous_state)?;
+    for el in &model.elements {
+        let coords = model.element_coords(el.as_ref())?;
+        let dof_index = model.element_dof_indices(el.as_ref())?;
+        let vlocal: Vec<f64> = dof_index.iter().map(|&d| v[d]).collect();
+        el.set_velocity(&vlocal);
+        let ctx = ElemCtx {
+            coords: &coords,
+            u,
+            dof_index: &dof_index,
+        };
+        el.set_trial(&ctx)?;
+    }
+    let (fixed, spring) = support_masks(model);
+    let (f_int, element_forces) = crate::analysis::recover_element_forces(model, u)?;
+    let spring_forces = spring_force_vector(model, u);
+    // 非线性时程的 c0 排除非线性 Link；其阻尼力由 damping_force 提供。
+    let damping_matrix = element_damping_matrix_reactions(model, v, &fixed, false)?;
+    let nonlinear_damping = nonlinear_damping_force_reactions(model, u, v, &fixed)?;
+    let k_velocity = elastic_velocity_reactions(model, v, &fixed)?;
+    let rayleigh_k_v: Vec<f64> = k_velocity
+        .into_iter()
+        .map(|value| value * rayleigh_stiffness)
+        .collect();
+    let f_external = external_load_at(model, patterns, time, &fixed)?;
+    let ground_mass = match (mass_full, ground_motion) {
+        (Some(mass), Some(gm)) => {
+            ground_motion_mass_reactions(model, Some(gm), time, mass, &fixed)?
+        }
+        _ => vec![0.0; n],
+    };
+    let mut residual = vec![0.0; n];
+    for d in 0..n {
+        if fixed[d] {
+            residual[d] = f_int[d]
+                + damping_matrix[d]
+                + nonlinear_damping[d]
+                + rayleigh_k_v[d]
+                + ground_mass[d]
+                - f_external[d];
+        }
+    }
+    let _ = spring;
+    Ok(FrameReactionTerms {
+        residual,
+        element_forces,
+        spring_forces,
+    })
+}
+
+/// 从完整结果恢复某一帧的非线性时程端力、反力与弹簧力。
 ///
 /// `frame` 是 0 起的帧下标（含 t=0）。恢复用该帧开始前的已提交状态、该帧
 /// 位移和速度重做一次单元试探；速度只参与本构（如摩擦系数、非线性阻尼），
 /// 不写入持久化状态（速度历程本来就在 [`NonlinearTransientResult`] 里）。
+///
+/// 固定支座反力严格按 HHT-α 算法平衡恢复：
+///
+/// ```text
+///   R_n = (1+α)·T_n − α·T_{n−1}   （n ≥ 1）
+///   R_0 = T_0
+/// ```
+///
+/// `T_n` 是该帧全部动态项（内力、阻尼、Rayleigh、地面惯性、外荷载）。因此
+/// 恢复第 `n` 帧还需要第 `n−1` 帧的历史；本入口直接从结果里的
+/// `step_states[n−1]`、位移、速度取得，不要求调用方另传。
 ///
 /// 调用方必须传入**重新构造的初始模型**；函数内部会按模型编号恢复状态。
 pub fn recover_nonlinear_transient_step(
@@ -647,7 +751,17 @@ pub fn recover_nonlinear_transient_step(
         )));
     }
 
-    let forces = recover_nonlinear_transient_step_from_state(
+    let previous = if frame == 0 {
+        None
+    } else {
+        Some(NonlinearTransientPreviousFrame {
+            time: result.time[frame - 1],
+            previous_state: &result.step_states[frame - 1],
+            displacements: &result.displacements[frame - 1],
+            velocities: &result.velocities[frame - 1],
+        })
+    };
+    let forces = recover_nonlinear_transient_step_from_state_hht(
         model,
         patterns,
         ground_motion,
@@ -655,8 +769,11 @@ pub fn recover_nonlinear_transient_step(
         &result.step_states[frame],
         u,
         v,
+        result.alpha,
         rayleigh_mass,
         rayleigh_stiffness,
+        frame == 0,
+        previous.as_ref(),
     )?;
     Ok(NonlinearTransientStepRecovery {
         displacements: u.clone(),
@@ -668,9 +785,138 @@ pub fn recover_nonlinear_transient_step(
     })
 }
 
-/// [`recover_nonlinear_transient_step`] 的底层形式：给该帧开始前的状态以及
-/// 该帧位移/速度、荷载模式、地面运动与 Rayleigh 系数，恢复端力与反力。
-/// 侧车/服务端在只有单帧数据时使用它。
+/// 非线性时程单帧恢复的严格 HHT 入口。
+///
+/// 传入当前帧的开始前状态、位移/速度、`alpha`、Rayleigh 系数，以及
+/// **上一帧历史**。固定支座反力按 `R_n = (1+α)T_n − αT_{n−1}` 计算；
+/// 上一帧历史由 [`NonlinearTransientPreviousFrame`] 提供。
+///
+/// * `initial_frame = true`：首帧，没有上一帧，`previous_frame` 必须为 `None`，
+///   反力取 `R_0 = T_0`；
+/// * `alpha = 0`：当前帧平衡，上一帧历史可省略；
+/// * 其余情况（`alpha ≠ 0` 的非首帧）：`previous_frame` 必须为 `Some`，否则
+///   返回明确错误。本函数不猜测历史，也不使用瞬时平衡近似。
+#[allow(clippy::too_many_arguments)]
+pub fn recover_nonlinear_transient_step_from_state_hht(
+    model: &Model,
+    patterns: &[LoadPattern],
+    ground_motion: Option<&GroundMotion>,
+    time: f64,
+    previous_state: &[ElementState],
+    u: &[f64],
+    v: &[f64],
+    alpha: f64,
+    rayleigh_mass: f64,
+    rayleigh_stiffness: f64,
+    initial_frame: bool,
+    previous_frame: Option<&NonlinearTransientPreviousFrame<'_>>,
+) -> Result<TransientStepForces> {
+    let n = model.n_dofs();
+    if u.len() != n || v.len() != n {
+        return Err(FemError::Dimension(format!(
+            "非线性时程帧恢复：位移/速度长度 {} / {} 与模型自由度数 {n} 不符",
+            u.len(),
+            v.len()
+        )));
+    }
+    if !rayleigh_stiffness.is_finite() || !rayleigh_mass.is_finite() {
+        return Err(FemError::InvalidOptions(
+            "非线性时程帧恢复：Rayleigh 阻尼系数必须为有限数".into(),
+        ));
+    }
+    if !alpha.is_finite() || !(-1.0 / 3.0..=0.0).contains(&alpha) {
+        return Err(FemError::InvalidOptions(format!(
+            "非线性时程帧恢复：HHT alpha 必须在 [-1/3, 0] 内，实际 {alpha}"
+        )));
+    }
+    if !time.is_finite() {
+        return Err(FemError::Invalid(format!(
+            "非线性时程帧恢复：时间 {time} 不是有限数"
+        )));
+    }
+    if let Some(prev) = previous_frame {
+        if prev.displacements.len() != n || prev.velocities.len() != n {
+            return Err(FemError::Dimension(format!(
+                "非线性时程帧恢复：上一帧位移/速度长度 {} / {} 与模型自由度数 {n} 不符",
+                prev.displacements.len(),
+                prev.velocities.len()
+            )));
+        }
+        if !prev.time.is_finite() {
+            return Err(FemError::Invalid(format!(
+                "非线性时程帧恢复：上一帧时间 {} 不是有限数",
+                prev.time
+            )));
+        }
+    }
+    if initial_frame && previous_frame.is_some() {
+        return Err(FemError::InvalidOptions(
+            "非线性时程帧恢复：首帧（initialFrame）不应再传上一帧历史".into(),
+        ));
+    }
+    if !initial_frame && alpha != 0.0 && previous_frame.is_none() {
+        return Err(FemError::InvalidOptions(
+            "非线性时程帧恢复：alpha ≠ 0 的非首帧 HHT 反力需要上一帧历史".into(),
+        ));
+    }
+    // 地面运动的固定支座惯性项需要全自由度质量。质量与路径状态无关，但装配
+    // 入口要求模型可线性化；这里在恢复当前试探前调用，等价于求解时的参考装配。
+    let mass_full = if ground_motion.is_some() {
+        Some(assemble_for_modal_with_reference(model, None)?.mass_full)
+    } else {
+        None
+    };
+    let (fixed, spring) = support_masks(model);
+    // 先算上一帧，最后算当前帧，让模型停在当前帧的试探状态（与旧入口一致）。
+    let previous_terms = match previous_frame {
+        Some(prev) if !initial_frame && alpha != 0.0 => Some(
+            recompute_frame_reaction_terms(
+                model,
+                patterns,
+                ground_motion,
+                prev.time,
+                prev.previous_state,
+                prev.displacements,
+                prev.velocities,
+                rayleigh_stiffness,
+                mass_full.as_deref(),
+            )?
+            .residual,
+        ),
+        _ => None,
+    };
+    let current = recompute_frame_reaction_terms(
+        model,
+        patterns,
+        ground_motion,
+        time,
+        previous_state,
+        u,
+        v,
+        rayleigh_stiffness,
+        mass_full.as_deref(),
+    )?;
+    let reactions = compose_hht_reactions(
+        &fixed,
+        &spring,
+        &current.residual,
+        previous_terms.as_deref(),
+        alpha,
+        &current.spring_forces,
+    )?;
+    Ok(TransientStepForces {
+        element_forces: current.element_forces,
+        spring_forces: current.spring_forces,
+        reactions,
+    })
+}
+
+/// 已废弃的单帧瞬时口径入口：保留签名但显式拒绝。
+///
+/// 旧实现只按当前帧瞬时平衡恢复反力，与 HHT-α 求解器的算法平衡不一致。
+/// 严格复用求解器口径需要 `alpha` 与上一帧历史；请改用
+/// [`recover_nonlinear_transient_step_from_state_hht`]（完整结果用
+/// [`recover_nonlinear_transient_step`]）。这里不再用瞬时近似冒充严格反力。
 #[allow(clippy::too_many_arguments)]
 pub fn recover_nonlinear_transient_step_from_state(
     model: &Model,
@@ -681,75 +927,15 @@ pub fn recover_nonlinear_transient_step_from_state(
     u: &[f64],
     v: &[f64],
     _rayleigh_mass: f64,
-    rayleigh_stiffness: f64,
+    _rayleigh_stiffness: f64,
 ) -> Result<TransientStepForces> {
-    let n = model.n_dofs();
-    if u.len() != n || v.len() != n {
-        return Err(FemError::Dimension(format!(
-            "非线性时程帧恢复：位移/速度长度 {} / {} 与模型自由度数 {n} 不符",
-            u.len(),
-            v.len()
-        )));
-    }
-    if !rayleigh_stiffness.is_finite() || !_rayleigh_mass.is_finite() {
-        return Err(FemError::InvalidOptions(
-            "非线性时程帧恢复：Rayleigh 阻尼系数必须为有限数".into(),
-        ));
-    }
-    restore_element_states(model, previous_state)?;
-    // 地面运动的固定支座惯性项需要全自由度质量。质量与路径状态无关，但装配
-    // 入口要求模型可线性化；这里在恢复当前试探前调用，等价于求解时的参考装配。
-    let mass_full = if ground_motion.is_some() {
-        Some(assemble_for_modal_with_reference(model, None)?.mass_full)
-    } else {
-        None
-    };
-    for el in &model.elements {
-        let coords = model.element_coords(el.as_ref())?;
-        let dof_index = model.element_dof_indices(el.as_ref())?;
-        let vlocal: Vec<f64> = dof_index.iter().map(|&d| v[d]).collect();
-        el.set_velocity(&vlocal);
-        let ctx = ElemCtx {
-            coords: &coords,
-            u,
-            dof_index: &dof_index,
-        };
-        el.set_trial(&ctx)?;
-    }
-    let (fixed, spring) = support_masks(model);
-    let (f_int, element_forces) = crate::analysis::recover_element_forces(model, u)?;
-    let spring_forces = spring_force_vector(model, u);
-    // 非线性时程的 c0 排除非线性 Link；其阻尼力由 damping_force 提供。
-    let damping_matrix = element_damping_matrix_reactions(model, v, &fixed, false)?;
-    let nonlinear_damping = nonlinear_damping_force_reactions(model, u, v, &fixed)?;
-    let k_velocity = elastic_velocity_reactions(model, v, &fixed)?;
-    let rayleigh_k_v: Vec<f64> = k_velocity
-        .into_iter()
-        .map(|value| value * rayleigh_stiffness)
-        .collect();
-    let f_external = external_load_at(model, patterns, time, &fixed)?;
-    let ground_mass = match (&mass_full, ground_motion) {
-        (Some(mass), Some(gm)) => {
-            ground_motion_mass_reactions(model, Some(gm), time, mass, &fixed)?
-        }
-        _ => vec![0.0; n],
-    };
-    let reactions = compose_dynamic_reactions(
-        &fixed,
-        &spring,
-        &f_int,
-        &damping_matrix,
-        &nonlinear_damping,
-        &rayleigh_k_v,
-        &ground_mass,
-        &f_external,
-        &spring_forces,
-    )?;
-    Ok(TransientStepForces {
-        element_forces,
-        spring_forces,
-        reactions,
-    })
+    let _ = (model, patterns, ground_motion, time, previous_state, u, v);
+    Err(FemError::InvalidOptions(
+        "非线性时程单帧恢复：旧的瞬时平衡口径已移除；严格 HHT-α 反力需要 alpha 与上一帧历史，\
+         请改用 recover_nonlinear_transient_step_from_state_hht（或完整结果入口 \
+         recover_nonlinear_transient_step）"
+            .into(),
+    ))
 }
 
 struct TrialSys {
