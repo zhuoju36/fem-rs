@@ -60,13 +60,16 @@
 
 use web_time::Instant;
 
+use std::borrow::Cow;
+
 use crate::analysis::{
     assemble_for_modal_with_reference, spring_forces as spring_force_vector, ElementForces,
 };
 use crate::assembly::CooAssembler;
 use crate::dynamic_reactions::{
-    compose_dynamic_reactions, elastic_velocity_reactions, element_damping_matrix_reactions,
-    external_load_at, ground_motion_mass_reactions, support_masks,
+    compose_dynamic_reactions, elastic_velocity_reactions_with_reference,
+    element_damping_matrix_reactions, external_load_at, ground_motion_mass_reactions,
+    support_masks,
 };
 use crate::error::{FemError, Result};
 use crate::model::Model;
@@ -282,6 +285,10 @@ pub struct TransientResult {
     /// 时间点（长度 steps+1，含 t=0）
     pub time: Vec<f64>,
     /// 位移历程：`history[step]` 长度 = 总自由度数
+    ///
+    /// 对含悬链线索的模型，线性时程在预加载参考构形上线性化，这里是相对该
+    /// 参考构形的**增量位移** `Δu`；逐帧恢复端力/反力时由
+    /// [`recover_transient_step`] 内部合并成绝对位移 `u_ref + Δu`。
     pub displacements: Vec<Vec<f64>>,
     /// 速度历程
     pub velocities: Vec<Vec<f64>>,
@@ -290,6 +297,10 @@ pub struct TransientResult {
     /// **弹簧力历程** `k·u(t)`：`spring_forces[step]` 长度 = 总自由度数，
     /// 仅弹簧支座自由度非零，口径同 [`crate::analysis::LinearResult::spring_forces`]
     /// （与位移同号 = 结构作用在地面上的力）。
+    ///
+    /// 对含悬链线索的模型，这里用上一条的增量位移计算（即 `k·Δu`）；
+    /// [`recover_transient_step`] 返回的 `spring_forces` 则是含预加载的绝对
+    /// 弹簧力 `k·(u_ref + Δu)`。
     ///
     /// 刚度阻尼 `C = αM + β_R K` 中的 `K` **包含**节点弹簧刚度
     /// （`analysis::assemble_for_modal` 装配，见 [`solve_transient`] 模块文档），
@@ -662,10 +673,13 @@ pub struct TransientStepForces {
 /// 在线性/有效刚度状态（`NonlinearLink` 仍是有效线性本构），与求解时装配的
 /// 线性刚度同口径；端力直接由该帧位移恢复。
 ///
-/// 悬链线索的线性时程是在预加载参考构形上线性化的，`displacements` 是相对
-/// 参考构形的增量；当前内核结果没有把预加载构形与增量合并成可用于
-/// `recover_element_forces` 的绝对位移，因此本函数对含悬链线索的模型显式
-/// 拒绝，绝不按错误构形悄悄算出端力。
+/// 悬链线索的线性时程是在预加载参考构形 `u_ref` 上线性化的，结果里的
+/// `displacements` 是相对 `u_ref` 的增量 `Δu`。恢复端力/反力/弹簧力时先把
+/// 两者合并成绝对位移 `u_ref + Δu`（见 [`recover_transient_step_from_state`]），
+/// 因此本函数返回的 `displacements` 仍是与求解结果逐分量相同的增量，而
+/// `element_forces` / `reactions` / `spring_forces` 是**含预加载的绝对量**，
+/// 与线性静力同一口径。`u_ref` 由模型的悬链线预加载平衡确定（与
+/// [`solve_transient`] 使用同一次 `catenary_reference`），不额外保存/传递。
 pub fn recover_transient_step(
     model: &Model,
     patterns: &[LoadPattern],
@@ -688,13 +702,6 @@ pub fn recover_transient_step(
     {
         return Err(FemError::Dimension(
             "线性时程帧恢复：位移/速度/加速度与时间帧数不一致".into(),
-        ));
-    }
-    if model.has_catenary_cable() {
-        return Err(FemError::NotImplemented(
-            "线性时程含悬链线索：当前结果只给出相对预加载参考构形的增量位移，\
-             暂不能按帧恢复端力（需先把预加载构形与增量位移合并后再线性化）"
-                .into(),
         ));
     }
     let u = &result.displacements[frame];
@@ -728,10 +735,12 @@ pub fn recover_transient_step(
 
 /// [`recover_transient_step`] 的底层形式：给单帧位移/速度/时刻，恢复端力与反力。
 ///
-/// 与线性时程求解路径一致：不调用 `set_trial`，保留单元的线性/有效刚度；
-/// 含悬链线索时显式拒绝（见 [`recover_transient_step`]）。本函数要求调用方给出
-/// 该帧的时刻、荷载模式、地面运动与 Rayleigh 系数，因为固定支座的动态反力
-/// 还包含阻尼耦合、Rayleigh 刚度项和地面运动惯性项。
+/// 与线性时程求解路径一致：不调用 `set_trial`，保留单元的线性/有效刚度。
+/// 对含悬链线索的模型，`u` 是相对预加载参考构形的增量；本函数用与
+/// [`solve_transient`] 相同的 `catenary_reference(model)` 求出 `u_ref`，再按
+/// `u_ref + u` 的绝对构形恢复端力、弹簧力与反力。本函数要求调用方给出该帧的
+/// 时刻、荷载模式、地面运动与 Rayleigh 系数，因为固定支座的动态反力还包含
+/// 阻尼耦合、Rayleigh 刚度项和地面运动惯性项。
 #[allow(clippy::too_many_arguments)]
 pub fn recover_transient_step_from_state(
     model: &Model,
@@ -751,32 +760,45 @@ pub fn recover_transient_step_from_state(
             v.len()
         )));
     }
-    if model.has_catenary_cable() {
-        return Err(FemError::NotImplemented(
-            "线性时程含悬链线索：当前结果只给出相对预加载参考构形的增量位移，\
-             暂不能按帧恢复端力（需先把预加载构形与增量位移合并后再线性化）"
-                .into(),
-        ));
-    }
     if !rayleigh_stiffness.is_finite() || !_rayleigh_mass.is_finite() {
         return Err(FemError::InvalidOptions(
             "线性时程帧恢复：Rayleigh 阻尼系数必须为有限数".into(),
         ));
     }
 
+    // 悬链线：线性时程的 K 在预加载参考构形上取切线；结果位移是增量。
+    // 参考构形由模型自身的悬链线荷载/初应变状态唯一确定，与 solve_transient
+    // 使用同一个 catenary_reference，不需要在结果或协议里额外保存。
+    let reference = crate::analysis::catenary_reference(model)?;
+    let u_total: Cow<'_, [f64]> = match reference.as_deref() {
+        Some(u_ref) => {
+            if u_ref.len() != n {
+                return Err(FemError::Dimension(format!(
+                    "线性时程帧恢复：悬链线参考位移长度 {} 与模型自由度数 {n} 不符",
+                    u_ref.len()
+                )));
+            }
+            Cow::Owned(u_ref.iter().zip(u).map(|(a, b)| a + b).collect())
+        }
+        None => Cow::Borrowed(u),
+    };
+
     let (fixed, spring) = support_masks(model);
-    let (f_int, element_forces) = crate::analysis::recover_element_forces(model, u)?;
-    let spring_forces = spring_force_vector(model, u);
+    let (f_int, element_forces) = crate::analysis::recover_element_forces(model, u_total.as_ref())?;
+    let spring_forces = spring_force_vector(model, u_total.as_ref());
     // 线性时程的 C 包含全部有阻尼单元（含 Link 的有效线性阻尼）。
     let damping_matrix = element_damping_matrix_reactions(model, v, &fixed, true)?;
-    let k_velocity = elastic_velocity_reactions(model, v, &fixed)?;
+    // Rayleigh 刚度项 K·v 的 K 必须与求解时的装配参考一致（悬链线在 u_ref
+    // 处取切线；无悬链线时传 None，与旧路径逐位一致）。
+    let k_velocity =
+        elastic_velocity_reactions_with_reference(model, reference.as_deref(), v, &fixed)?;
     let rayleigh_k_v: Vec<f64> = k_velocity
         .into_iter()
         .map(|value| value * rayleigh_stiffness)
         .collect();
     let f_external = external_load_at(model, patterns, time, &fixed)?;
     let ground_mass = if ground_motion.is_some() {
-        let asm = assemble_for_modal_with_reference(model, None)?;
+        let asm = assemble_for_modal_with_reference(model, reference.as_deref())?;
         ground_motion_mass_reactions(model, ground_motion, time, &asm.mass_full, &fixed)?
     } else {
         vec![0.0; n]

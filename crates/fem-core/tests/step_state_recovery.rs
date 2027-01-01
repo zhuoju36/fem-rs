@@ -1,11 +1,13 @@
 //! 按步最小状态与恢复入口的集成测试。
 
 use fem_core::analysis::{assemble_for_modal_with_reference, Loads};
+use fem_core::element::catenary::CatenaryCable;
 use fem_core::element::frame3d_plastic::Frame3DPlastic;
 use fem_core::element::hex8_j2::Hex8J2;
 use fem_core::element::link_nonlinear::{CurvePoint, DirectionSpec, LinkLawType, NonlinearLink};
 use fem_core::element::truss::Truss;
 use fem_core::element::truss_plastic::TrussPlastic;
+use fem_core::element::ElemCtx;
 use fem_core::material::Plastic1D;
 use fem_core::model::Model;
 use fem_core::nonlinear::{recover_nonlinear_step, solve_static_nonlinear, NonlinearOptions};
@@ -275,6 +277,229 @@ fn linear_transient_step_recovery_matches_element_forces() {
     for (actual, expected) in recovered.element_forces.iter().zip(expected.iter()) {
         for (i, (a, b)) in actual.local.iter().zip(expected.local.iter()).enumerate() {
             assert_rel(*a, *b, 1e-9, &format!("线性时程端力[{i}]"));
+        }
+    }
+}
+
+/// 2D 两单元悬链线链：两端固定、中点自由；带自重质量与比例均布线荷载。
+fn catenary_chain(span: f64, l_s_total: f64, q: f64) -> Model {
+    let mut m = Model::new(2);
+    for (id, x) in [(1u32, 0.0), (2, 0.5 * span), (3, span)] {
+        m.add_node(id, [x, 0.0, 0.0]).unwrap();
+    }
+    for c in 0..2 {
+        m.set_constraint(1, c, 0.0).unwrap();
+        m.set_constraint(3, c, 0.0).unwrap();
+    }
+    for (id, n1, n2) in [(1u32, 1u32, 2u32), (2, 2, 3)] {
+        let mut el = CatenaryCable::new(id, [n1, n2], 2.0e11, 1.0e-3, 0.5 * l_s_total, 2);
+        if q != 0.0 {
+            el = el.with_distributed_load([0.0, -q, 0.0]);
+        }
+        el = el.with_density(7_850.0);
+        m.add_element(Box::new(el)).unwrap();
+    }
+    m
+}
+
+#[test]
+fn linear_transient_catenary_step_recovery_uses_absolute_configuration() {
+    let model = catenary_chain(20.0, 20.2, 400.0);
+    let patterns = vec![LoadPattern {
+        node: 2,
+        comp: 1,
+        series: TimeSeries::Constant(-1_000.0),
+    }];
+    let opts = TransientOptions {
+        dt: 0.002,
+        steps: 6,
+        ..Default::default()
+    };
+    let result = solve_transient(&model, &patterns, &opts).unwrap();
+
+    // 与 solve_transient 内部的 catenary_reference 采用完全相同的预加载参数
+    // （1 个荷载步、同一容差），得到同一参考构形。
+    let reference = solve_static_nonlinear(
+        &model,
+        &Loads::new(),
+        &NonlinearOptions {
+            load_steps: 1,
+            max_iter: 80,
+            tol: 1e-11,
+            energy_tol: 1e-12,
+            max_cutbacks: 12,
+        },
+    )
+    .unwrap();
+
+    let frames = [0usize, 1, result.time.len() / 2, result.time.len() - 1];
+    for &frame in &frames {
+        let recovered = fem_core::transient::recover_transient_step(
+            &model, &patterns, None, &result, frame, 0.0, 0.0,
+        )
+        .unwrap();
+        // 输出位移仍是与结果相同的增量。
+        assert_eq!(recovered.displacements, result.displacements[frame]);
+
+        let mut u_abs = reference.displacements.clone();
+        for (a, b) in u_abs.iter_mut().zip(result.displacements[frame].iter()) {
+            *a += *b;
+        }
+        let (f_int, expected_forces) =
+            fem_core::analysis::recover_element_forces(&model, &u_abs).unwrap();
+        let force_scale = expected_forces
+            .iter()
+            .flat_map(|entry| entry.local.iter())
+            .fold(0.0f64, |max, value| max.max(value.abs()))
+            .max(1.0);
+        assert_eq!(recovered.element_forces.len(), expected_forces.len());
+        for (actual, expected) in recovered.element_forces.iter().zip(expected_forces.iter()) {
+            assert_eq!(actual.element_id, expected.element_id);
+            for (i, (a, b)) in actual.local.iter().zip(expected.local.iter()).enumerate() {
+                assert!(
+                    (*a - *b).abs() <= 1e-8 * force_scale,
+                    "悬链线时程帧 {frame} 端力[{i}]: 实际 {a:.15e}，期望 {b:.15e}，尺度 {force_scale:.3e}"
+                );
+            }
+        }
+
+        // 本测试荷载只作用在自由结点 2；固定端反力就是含预加载的绝对内力
+        // （无阻尼/地面运动/Rayleigh 项时的动态平衡）。
+        let mut fixed = vec![false; model.n_dofs()];
+        for pos in 0..model.n_nodes() {
+            for c in 0..model.ndf {
+                if model.constraint_value(pos, c).is_some() {
+                    fixed[model.dof_index(pos, c)] = true;
+                }
+            }
+        }
+        for d in 0..model.n_dofs() {
+            let expected = if fixed[d] { f_int[d] } else { 0.0 };
+            if fixed[d] {
+                assert!(
+                    (recovered.reactions[d] - expected).abs() <= 1e-8 * force_scale,
+                    "悬链线时程帧 {frame} 反力[{d}]: 实际 {:.15e}，期望 {expected:.15e}，尺度 {force_scale:.3e}",
+                    recovered.reactions[d]
+                );
+            } else {
+                assert_eq!(
+                    recovered.reactions[d], 0.0,
+                    "悬链线时程帧 {frame} 自由自由度 {d} 反力应为 0"
+                );
+            }
+            assert_eq!(
+                recovered.spring_forces[d], 0.0,
+                "无弹簧模型弹簧力应为 0（帧 {frame}）"
+            );
+        }
+    }
+
+    // t=0 的增量位移为零，但恢复的端力必须是预加载后的绝对端力，不能回到零。
+    let t0 =
+        fem_core::transient::recover_transient_step(&model, &patterns, None, &result, 0, 0.0, 0.0)
+            .unwrap();
+    let zero_increment_forces =
+        fem_core::analysis::recover_element_forces(&model, &result.displacements[0])
+            .unwrap()
+            .1;
+    assert!(
+        t0.element_forces
+            .iter()
+            .zip(zero_increment_forces.iter())
+            .any(|(a, b)| a
+                .local
+                .iter()
+                .zip(b.local.iter())
+                .any(|(x, y)| (x - y).abs() > 1e-6)),
+        "t=0 恢复应包含预加载端力，不能按增量位移给出零端力"
+    );
+}
+
+#[test]
+fn linear_transient_catenary_rayleigh_reaction_uses_reference_stiffness() {
+    let model = catenary_chain(20.0, 20.2, 400.0);
+    let patterns = vec![LoadPattern {
+        node: 2,
+        comp: 1,
+        series: TimeSeries::Constant(-1_000.0),
+    }];
+    let (alpha, beta_r) = (0.02, 0.01);
+    let opts = TransientOptions {
+        dt: 0.002,
+        steps: 4,
+        rayleigh_mass: alpha,
+        rayleigh_stiffness: beta_r,
+        ..Default::default()
+    };
+    let result = solve_transient(&model, &patterns, &opts).unwrap();
+    let reference = solve_static_nonlinear(
+        &model,
+        &Loads::new(),
+        &NonlinearOptions {
+            load_steps: 1,
+            max_iter: 80,
+            tol: 1e-11,
+            energy_tol: 1e-12,
+            max_cutbacks: 12,
+        },
+    )
+    .unwrap();
+    let frame = result.time.len() - 1;
+    let recovered = fem_core::transient::recover_transient_step(
+        &model, &patterns, None, &result, frame, alpha, beta_r,
+    )
+    .unwrap();
+
+    let mut u_abs = reference.displacements.clone();
+    for (a, b) in u_abs.iter_mut().zip(result.displacements[frame].iter()) {
+        *a += *b;
+    }
+    let (f_int, expected_forces) =
+        fem_core::analysis::recover_element_forces(&model, &u_abs).unwrap();
+    let force_scale = expected_forces
+        .iter()
+        .flat_map(|entry| entry.local.iter())
+        .fold(0.0f64, |max, value| max.max(value.abs()))
+        .max(1.0);
+
+    // 独立用逐单元弹性刚度（在参考构形 u_ref 处）计算 K_ref·v 的固定端分量。
+    let v = &result.velocities[frame];
+    let n = model.n_dofs();
+    let mut k_ref_v = vec![0.0; n];
+    for el in &model.elements {
+        let coords = model.element_coords(el.as_ref()).unwrap();
+        let dof_index = model.element_dof_indices(el.as_ref()).unwrap();
+        let ctx = ElemCtx {
+            coords: &coords,
+            u: &reference.displacements,
+            dof_index: &dof_index,
+        };
+        let k = el.elastic_stiffness(&ctx).unwrap();
+        let nl = dof_index.len();
+        let v_local: Vec<f64> = dof_index.iter().map(|&d| v[d]).collect();
+        for a in 0..nl {
+            let mut sum = 0.0;
+            for b in 0..nl {
+                sum += k[a * nl + b] * v_local[b];
+            }
+            k_ref_v[dof_index[a]] += sum;
+        }
+    }
+
+    for pos in 0..model.n_nodes() {
+        for c in 0..model.ndf {
+            let d = model.dof_index(pos, c);
+            if model.constraint_value(pos, c).is_some() {
+                // 固定端：f_int + αM·v + β_R·K_ref·v（v_d=0、无地面运动、无单元阻尼）。
+                let expected = f_int[d] + beta_r * k_ref_v[d];
+                assert!(
+                    (recovered.reactions[d] - expected).abs() <= 1e-8 * force_scale,
+                    "悬链线 Rayleigh 刚度反力[{d}]: 实际 {:.15e}，期望 {expected:.15e}，尺度 {force_scale:.3e}",
+                    recovered.reactions[d]
+                );
+            } else {
+                assert_eq!(recovered.reactions[d], 0.0);
+            }
         }
     }
 }
