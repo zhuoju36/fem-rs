@@ -1792,6 +1792,10 @@ impl Element for Shell3 {
         self.behavior == Shell3Behavior::Shell
     }
 
+    fn staged_is_nonlinear(&self) -> bool {
+        false
+    }
+
     /// **几何（初应力）刚度** `K_g`（18×18，全局分量），完整三角壳支持。
     ///
     /// 与 `Shell4::geometric_stiffness` 同一口径：由当前位移的面内 CST 应变经

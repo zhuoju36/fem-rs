@@ -312,6 +312,10 @@ impl Element for Truss {
         true
     }
 
+    fn staged_is_nonlinear(&self) -> bool {
+        false
+    }
+
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
         self.validate()?;
         let nc = self.comps.len();

@@ -1831,6 +1831,10 @@ impl Element for Shell4 {
         self.behavior == ShellBehavior::Shell
     }
 
+    fn staged_is_nonlinear(&self) -> bool {
+        false
+    }
+
     fn geometric_stiffness(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
         // P4.1：纯板没有膜内力、纯膜没有横向位移，`K_g` 物理上为 0；返回零矩阵
         // 会让屈曲/P-Δ 得到一个"零特征值/不放大"的假结果，因此显式拒绝。

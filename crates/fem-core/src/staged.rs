@@ -178,6 +178,7 @@ use crate::element::{ElemCtx, Element};
 use crate::error::{FemError, Result};
 use crate::model::{DofState, Model};
 use crate::mpc::{build_reduction, MpcReduction};
+use crate::state::{capture_element_states, restore_element_states, ElementState};
 
 /// 能量收敛判据的相对容差（与
 /// [`crate::nonlinear::NonlinearOptions::default`] 的 `energy_tol` 相同）。
@@ -227,6 +228,63 @@ impl Default for StagedNonlinearOptions {
     }
 }
 
+/// 施工阶段内一个**成功收敛的增量步**（阶段内步）的结果。
+///
+/// 阶段内步号从 `0` 开始，按**成功步**递增（折半重试的失败试探步不出现）。
+/// 线性阶段的 `steps` 恒为 1 项（阶段末、`load_factor = 1`）；非线性阶段按
+/// 实际成功增量步逐一给出，最后一项就是阶段末结果。
+#[derive(Debug, Clone)]
+pub struct StagedStepResult {
+    /// 阶段内载荷因子 `λ`（相对本阶段增量；`0 < λ ≤ 1`，阶段末 = 1）。
+    pub load_factor: f64,
+    /// 该步收敛后的全局位移（长度 = 总自由度数）。
+    pub displacements: Vec<f64>,
+    /// 该步的支座反力（口径同阶段末 `reactions`，但外荷载按 `λ` 计入）。
+    pub reactions: Vec<f64>,
+    /// 该步的弹簧力（结构作用在弹簧/地面上的力；仅弹簧支座自由度非零）。
+    pub spring_forces: Vec<f64>,
+    /// 该步的逐单元局部端力（顺序 = 阶段 `Model::elements`）。
+    pub element_forces: Vec<ElementForces>,
+    /// 该步成功收敛所用的 Newton 迭代次数。
+    pub iterations: usize,
+}
+
+/// 恢复施工阶段内某一步（端力/反力/弹簧力）所需的**阶段级上下文**。
+///
+/// 内变量本身走 [`crate::state::ElementState`]（每步开始前的快照）；本结构
+/// 保存无法从内变量重建、但端力恢复需要的安装/荷载上下文：
+///
+/// * `u_act`：各单元安装构形（只含非零项；线性/共旋单元按 `u − u_act` 计算）；
+/// * `birth_gravity`：单元出生阶段的自重加速度（只含非零项，用于端力扣自重）；
+/// * `new_ids`：本阶段新激活单元（阶段内载荷因子只缩放这些单元的比例荷载）；
+/// * `applied_before` / `applied_increment`：本阶段起点累计真实外荷载（集中
+///   荷载 + 自重）与本阶段增量，用于按 `λ` 恢复反力；
+///
+/// `u_act` 由调用方按结果里的阶段安装构形传入（见
+/// [`StagedNonlinearStageResult::context`]）；其余字段可由
+/// [`staged_stage_context`] 从原始阶段输入重建。
+#[derive(Debug, Clone)]
+pub struct StagedStageContext {
+    pub new_ids: Vec<u32>,
+    pub u_act: Vec<(u32, Vec<f64>)>,
+    pub birth_gravity: Vec<(u32, f64)>,
+    pub applied_before: Vec<f64>,
+    pub applied_increment: Vec<f64>,
+}
+
+/// 按荷载步恢复的施工阶段内步结果。
+#[derive(Debug, Clone)]
+pub struct StagedStepRecovery {
+    /// 该步的全局位移（与输入位移相同）。
+    pub displacements: Vec<f64>,
+    /// 该步的支座反力。
+    pub reactions: Vec<f64>,
+    /// 该步的弹簧力。
+    pub spring_forces: Vec<f64>,
+    /// 该步的逐单元局部端力（顺序 = 阶段 `Model::elements`）。
+    pub element_forces: Vec<ElementForces>,
+}
+
 /// 单个阶段的求解结果。
 #[derive(Debug, Clone)]
 pub struct StagedNonlinearStageResult {
@@ -237,6 +295,8 @@ pub struct StagedNonlinearStageResult {
     pub displacements: Vec<f64>,
     /// 该阶段末的支座反力（口径见模块文档 §4；非约束自由度上为 0）。
     pub reactions: Vec<f64>,
+    /// 该阶段末的**弹簧力**（结构作用在弹簧/地面上的力；仅弹簧支座自由度非零）。
+    pub spring_forces: Vec<f64>,
     /// 该阶段 Newton 迭代总次数（含自动折半重试的迭代，与
     /// [`crate::nonlinear::NonlinearResult::total_iterations`] 同口径）。
     pub iterations: usize,
@@ -251,6 +311,19 @@ pub struct StagedNonlinearStageResult {
     /// "下柱顶弯矩"等杆端内力，而端力取决于各单元的 `u_act`，调用方无法在
     /// 外部复算。
     pub element_forces: Vec<ElementForces>,
+    /// **阶段内成功步**（线性阶段只有 1 项 = 阶段末；非线性阶段逐成功增量步）。
+    ///
+    /// 最后一项恒等于本阶段末结果（`displacements` / `reactions` / `spring_forces`
+    /// / `element_forces`）。失败/折半试探步不记录；不收敛时整个求解返回错误，
+    /// 不会返回不完整阶段。
+    pub steps: Vec<StagedStepResult>,
+    /// 与 [`Self::steps`] 一一对应的“该步开始前的已提交最小单元状态”。
+    ///
+    /// 用 [`recover_staged_step`] 可只看这些状态重做一次单元试探，恢复该步的
+    /// 端力/反力/弹簧力，而不必保存每步的完整内力场。
+    pub step_states: Vec<Vec<ElementState>>,
+    /// 恢复本阶段内步所需的最小上下文（见 [`StagedStageContext`]）。
+    pub context: StagedStageContext,
 }
 
 /// 施工阶段非线性分析结果。
@@ -420,80 +493,26 @@ pub fn solve_staged_nonlinear(
         }
 
         // ---- 5. 本阶段增量荷载 ΔF_k ----
-        let mut df_applied = vec![0.0f64; n];
-        let mut df_equiv = vec![0.0f64; n];
-        for (&(node, comp), &value) in stage.loads.iter() {
-            let pos = model.node_pos(node)?;
-            if comp >= model.ndf {
-                return Err(FemError::Dimension(format!(
-                    "阶段 {}: 荷载分量 {comp} 超出 ndf {}（节点 {node}）",
-                    k + 1,
-                    model.ndf
-                )));
-            }
-            let d = model.dof_index(pos, comp);
-            let dof_usable = states[pos][comp] == DofState::Active
-                || model.has_spring(pos, comp)
-                || mpc.as_ref().is_some_and(|red| red.is_mpc_dof(d));
-            if model.constraint_value(pos, comp).is_none() && !dof_usable {
-                return Err(FemError::Invalid(format!(
-                    "阶段 {}: 荷载施加在无效自由度上（节点 {node} 分量 {comp}）：该自由度在本阶段\
-                     活动集里没有被任何单元使用（或被端部释放）。请把该荷载放到它真正被激活的阶段",
-                    k + 1
-                )));
-            }
-            df_applied[d] += value;
-        }
-        let zero_u = vec![0.0f64; n];
-        for id in &new_ids {
-            let el = find_element(model, *id).ok_or(FemError::UnknownElement(*id))?;
-            let coords = model.element_coords(el)?;
-            let dof_index = model.element_dof_indices(el)?;
-            let ctx = ElemCtx {
-                coords: &coords,
-                u: &zero_u,
-                dof_index: &dof_index,
-            };
-            let fe = el.nonlinear_equivalent_nodal_loads(&ctx)?;
-            if fe.len() != dof_index.len() {
-                return Err(FemError::Dimension(format!(
-                    "阶段 {}: 单元 {} 返回 {} 个等效节点荷载，期望 {}",
-                    k + 1,
-                    id,
-                    fe.len(),
-                    dof_index.len()
-                )));
-            }
-            for (a, &d) in dof_index.iter().enumerate() {
-                df_equiv[d] += fe[a];
-            }
-        }
-        if stage.gravity != 0.0 {
-            for id in &new_ids {
-                let el = find_element(model, *id).ok_or(FemError::UnknownElement(*id))?;
-                let coords = model.element_coords(el)?;
-                let dof_index = model.element_dof_indices(el)?;
-                let ctx = ElemCtx {
-                    coords: &coords,
-                    u: &zero_u,
-                    dof_index: &dof_index,
-                };
-                let sw = el.self_weight(&ctx, stage.gravity)?;
-                if sw.len() != dof_index.len() {
-                    return Err(FemError::Dimension(format!(
-                        "阶段 {}: 单元 {} 返回 {} 个自重节点力，期望 {}",
-                        k + 1,
-                        id,
-                        sw.len(),
-                        dof_index.len()
-                    )));
-                }
-                for (a, &d) in dof_index.iter().enumerate() {
-                    df_applied[d] += sw[a];
-                }
-            }
-        }
+        let (df_applied, df_equiv) = stage_incremental_loads(
+            model,
+            stage.loads,
+            stage.gravity,
+            &new_ids,
+            &states,
+            mpc.as_ref(),
+            k + 1,
+        )?;
         let df_all: Vec<f64> = (0..n).map(|d| df_applied[d] + df_equiv[d]).collect();
+        let f_applied_before = f_applied_cum.clone();
+        // 阶段内步历史：线性阶段（全部活动单元都是线性单元）保持单步语义；
+        // 含非线性单元的阶段逐成功增量步记录。
+        let nonlinear_stage = model.elements.iter().any(|el| el.staged_is_nonlinear());
+        let stage_start_state = capture_element_states(model);
+        let step_recorder = StagedStepRecorder {
+            birth_gravity: &birth_gravity,
+            df_applied: &df_applied,
+            f_applied_before: &f_applied_before,
+        };
 
         // ---- 6. 阶段内 Newton（子步 + 自动折半）----
         let new_id_set: HashSet<u32> = new_ids.iter().copied().collect();
@@ -508,6 +527,11 @@ pub fn solve_staged_nonlinear(
             &act,
             &new_id_set,
             options,
+            if nonlinear_stage {
+                Some(&step_recorder)
+            } else {
+                None
+            },
         )?;
         u_prev = outcome.u;
 
@@ -531,46 +555,68 @@ pub fn solve_staged_nonlinear(
             el.set_load_factor(1.0);
         }
         let (f_int_all, element_forces) = recover_staged(model, &u_prev, &act, &birth_gravity)?;
-        let mut reactions = vec![0.0f64; n];
-        for pos in 0..model.n_nodes() {
-            for c in 0..model.ndf {
-                let d = model.dof_index(pos, c);
-                if model.constraint_value(pos, c).is_some() {
-                    reactions[d] = f_int_all[d] - f_applied_cum[d];
-                } else {
-                    let ks = model.spring_stiffness(pos, c);
-                    if ks != 0.0 {
-                        // 地面经弹簧作用在结构上的反力（与 LinearResult / NonlinearResult 同口径）
-                        reactions[d] = -ks * u_prev[d];
-                    }
-                }
+        let reactions = staged_reactions(
+            model,
+            &f_int_all,
+            &u_prev,
+            &f_applied_cum,
+            mpc.as_ref(),
+        );
+        let spring_forces = staged_spring_forces(model, &u_prev);
+
+        // 阶段内步：非线性阶段用记录的成功步，最后一步强制对齐阶段末结果；
+        // 线性阶段（或无自由度的合成阶段）只给一个阶段末步。
+        let mut step_results = outcome.steps;
+        let mut step_states = outcome.step_states;
+        if nonlinear_stage && !step_results.is_empty() {
+            if let Some(last) = step_results.last_mut() {
+                last.load_factor = 1.0;
+                last.displacements = u_prev.clone();
+                last.reactions = reactions.clone();
+                last.spring_forces = spring_forces.clone();
+                last.element_forces = element_forces.clone();
             }
+        } else {
+            step_results = vec![StagedStepResult {
+                load_factor: 1.0,
+                displacements: u_prev.clone(),
+                reactions: reactions.clone(),
+                spring_forces: spring_forces.clone(),
+                element_forces: element_forces.clone(),
+                iterations: outcome.iterations,
+            }];
+            step_states = vec![stage_start_state];
         }
-        // MPC 约束力向支座主自由度传递（与 mpc.rs §3.2 同口径，保证整体外力平衡 ΣR = -ΣF）。
-        if let Some(ref red) = mpc {
-            for row in &red.slaves {
-                let s = row.slave;
-                let sp = s / model.ndf;
-                let sc = s % model.ndf;
-                let ks = model.spring_stiffness(sp, sc);
-                let q_s = f_int_all[s] + ks * u_prev[s] - f_applied_cum[s];
-                for &(m_dof, coef) in &row.masters {
-                    let mp = m_dof / model.ndf;
-                    let mc = m_dof % model.ndf;
-                    if model.constraint_value(mp, mc).is_some() {
-                        reactions[m_dof] += coef * q_s;
-                    }
-                }
-            }
-        }
+        let mut u_act_ctx: Vec<(u32, Vec<f64>)> = act
+            .iter()
+            .map(|(id, values)| (*id, values.clone()))
+            .collect();
+        u_act_ctx.sort_by_key(|(id, _)| *id);
+        let mut birth_gravity_ctx: Vec<(u32, f64)> = birth_gravity
+            .iter()
+            .filter(|(_, gravity)| **gravity != 0.0)
+            .map(|(id, gravity)| (*id, *gravity))
+            .collect();
+        birth_gravity_ctx.sort_by_key(|(id, _)| *id);
+        let context = StagedStageContext {
+            new_ids: new_ids.clone(),
+            u_act: u_act_ctx,
+            birth_gravity: birth_gravity_ctx,
+            applied_before: f_applied_before,
+            applied_increment: df_applied,
+        };
 
         results.push(StagedNonlinearStageResult {
             displacements: u_prev.clone(),
             reactions,
+            spring_forces,
             iterations: outcome.iterations,
             converged: outcome.converged,
             activated: new_ids,
             element_forces,
+            steps: step_results,
+            step_states,
+            context,
         });
         prev_ids = cur_ids.into_iter().collect();
         prev_model = Some(model);
@@ -582,6 +628,151 @@ pub fn solve_staged_nonlinear(
         stages: results,
         converged,
     })
+}
+
+/// 计算一个阶段的增量荷载：返回（真实外力 `df_applied`，等效节点荷载 `df_equiv`）。
+///
+/// 真实外力 = 本阶段集中荷载 + 本阶段新激活单元的自重；等效节点荷载 = 本阶段
+/// 新激活单元的 [`Element::nonlinear_equivalent_nodal_loads`]。求解与恢复上下文
+/// 共用同一实现，保证两步口径一致。
+#[allow(clippy::too_many_arguments)]
+fn stage_incremental_loads(
+    model: &Model,
+    loads: &Loads,
+    gravity: f64,
+    new_ids: &[u32],
+    states: &[Vec<DofState>],
+    mpc: Option<&MpcReduction>,
+    stage_no: usize,
+) -> Result<(Vec<f64>, Vec<f64>)> {
+    let n = model.n_dofs();
+    let mut df_applied = vec![0.0f64; n];
+    let mut df_equiv = vec![0.0f64; n];
+    for (&(node, comp), &value) in loads.iter() {
+        let pos = model.node_pos(node)?;
+        if comp >= model.ndf {
+            return Err(FemError::Dimension(format!(
+                "阶段 {stage_no}: 荷载分量 {comp} 超出 ndf {}（节点 {node}）",
+                model.ndf
+            )));
+        }
+        let d = model.dof_index(pos, comp);
+        let dof_usable = states[pos][comp] == DofState::Active
+            || model.has_spring(pos, comp)
+            || mpc.is_some_and(|red| red.is_mpc_dof(d));
+        if model.constraint_value(pos, comp).is_none() && !dof_usable {
+            return Err(FemError::Invalid(format!(
+                "阶段 {stage_no}: 荷载施加在无效自由度上（节点 {node} 分量 {comp}）：该自由度在本阶段\
+                 活动集里没有被任何单元使用（或被端部释放）。请把该荷载放到它真正被激活的阶段"
+            )));
+        }
+        df_applied[d] += value;
+    }
+    let zero_u = vec![0.0f64; n];
+    for id in new_ids {
+        let el = find_element(model, *id).ok_or(FemError::UnknownElement(*id))?;
+        let coords = model.element_coords(el)?;
+        let dof_index = model.element_dof_indices(el)?;
+        let ctx = ElemCtx {
+            coords: &coords,
+            u: &zero_u,
+            dof_index: &dof_index,
+        };
+        let fe = el.nonlinear_equivalent_nodal_loads(&ctx)?;
+        if fe.len() != dof_index.len() {
+            return Err(FemError::Dimension(format!(
+                "阶段 {stage_no}: 单元 {id} 返回 {} 个等效节点荷载，期望 {}",
+                fe.len(),
+                dof_index.len()
+            )));
+        }
+        for (a, &d) in dof_index.iter().enumerate() {
+            df_equiv[d] += fe[a];
+        }
+    }
+    if gravity != 0.0 {
+        for id in new_ids {
+            let el = find_element(model, *id).ok_or(FemError::UnknownElement(*id))?;
+            let coords = model.element_coords(el)?;
+            let dof_index = model.element_dof_indices(el)?;
+            let ctx = ElemCtx {
+                coords: &coords,
+                u: &zero_u,
+                dof_index: &dof_index,
+            };
+            let sw = el.self_weight(&ctx, gravity)?;
+            if sw.len() != dof_index.len() {
+                return Err(FemError::Dimension(format!(
+                    "阶段 {stage_no}: 单元 {id} 返回 {} 个自重节点力，期望 {}",
+                    sw.len(),
+                    dof_index.len()
+                )));
+            }
+            for (a, &d) in dof_index.iter().enumerate() {
+                df_applied[d] += sw[a];
+            }
+        }
+    }
+    Ok((df_applied, df_equiv))
+}
+
+/// 施工阶段反力（被约束自由度、弹簧支座自由度与 MPC 传递；口径同阶段末结果）。
+fn staged_reactions(
+    model: &Model,
+    f_int_all: &[f64],
+    u: &[f64],
+    f_applied: &[f64],
+    mpc: Option<&MpcReduction>,
+) -> Vec<f64> {
+    let n = model.n_dofs();
+    let mut reactions = vec![0.0f64; n];
+    for pos in 0..model.n_nodes() {
+        for c in 0..model.ndf {
+            let d = model.dof_index(pos, c);
+            if model.constraint_value(pos, c).is_some() {
+                reactions[d] = f_int_all[d] - f_applied[d];
+            } else {
+                let ks = model.spring_stiffness(pos, c);
+                if ks != 0.0 {
+                    // 地面经弹簧作用在结构上的反力（与 LinearResult / NonlinearResult 同口径）
+                    reactions[d] = -ks * u[d];
+                }
+            }
+        }
+    }
+    // MPC 约束力向支座主自由度传递（与 mpc.rs §3.2 同口径，保证整体外力平衡 ΣR = -ΣF）。
+    if let Some(red) = mpc {
+        for row in &red.slaves {
+            let s = row.slave;
+            let sp = s / model.ndf;
+            let sc = s % model.ndf;
+            let ks = model.spring_stiffness(sp, sc);
+            let q_s = f_int_all[s] + ks * u[s] - f_applied[s];
+            for &(m_dof, coef) in &row.masters {
+                let mp = m_dof / model.ndf;
+                let mc = m_dof % model.ndf;
+                if model.constraint_value(mp, mc).is_some() {
+                    reactions[m_dof] += coef * q_s;
+                }
+            }
+        }
+    }
+    reactions
+}
+
+/// 施工阶段弹簧力（与位移同号：结构作用在弹簧/地面上的力）。
+fn staged_spring_forces(model: &Model, u: &[f64]) -> Vec<f64> {
+    let mut out = vec![0.0f64; model.n_dofs()];
+    for pos in 0..model.n_nodes() {
+        for c in 0..model.ndf {
+            let ks = model.spring_stiffness(pos, c);
+            if ks != 0.0 {
+                let d = model.dof_index(pos, c);
+                out[d] = ks * u[d];
+            }
+        }
+    }
+    out
 }
 
 // ======================================================================
@@ -1032,6 +1223,17 @@ struct StageOutcome {
     u: Vec<f64>,
     iterations: usize,
     converged: bool,
+    /// 非线性阶段的成功增量步（线性阶段为空，由调用方合成单步）。
+    steps: Vec<StagedStepResult>,
+    /// 与 `steps` 对齐的“该步开始前”已提交内变量快照。
+    step_states: Vec<Vec<ElementState>>,
+}
+
+/// 阶段内步记录所需的上下文（只在非线性阶段的求解循环里使用）。
+struct StagedStepRecorder<'a> {
+    birth_gravity: &'a HashMap<u32, f64>,
+    df_applied: &'a [f64],
+    f_applied_before: &'a [f64],
 }
 
 /// 阶段内的单元载荷因子。
@@ -1069,6 +1271,7 @@ fn solve_stage(
     act: &HashMap<u32, Vec<f64>>,
     new_ids: &HashSet<u32>,
     opts: &StagedNonlinearOptions,
+    record: Option<&StagedStepRecorder<'_>>,
 ) -> Result<StageOutcome> {
     let n = model.n_dofs();
     let mut free: Vec<usize> = Vec::new();
@@ -1116,6 +1319,8 @@ fn solve_stage(
             u,
             iterations: 0,
             converged: true,
+            steps: Vec::new(),
+            step_states: Vec::new(),
         });
     }
 
@@ -1140,12 +1345,19 @@ fn solve_stage(
     let mut dlam = dlam0;
     let mut cutbacks = 0usize;
     let mut total_iters = 0usize;
+    let mut steps: Vec<StagedStepResult> = Vec::new();
+    let mut step_states: Vec<Vec<ElementState>> = Vec::new();
     // 复用本阶段的节点级 AMD 降填充置换与 LDLᵀ 超节点符号分析，与 `solve_static_nonlinear` 保持逐位同口径。
     let mut cached_ldlt: Option<crate::nonlinear::CachedLdlt> = None;
 
     while applied < 1.0 - 1e-12 {
         let target = (applied + dlam).min(1.0);
         let u_saved = u.clone();
+        let pre_state = if record.is_some() {
+            capture_element_states(model)
+        } else {
+            Vec::new()
+        };
         let mut converged = false;
         let mut step_iters = 0usize;
 
@@ -1225,6 +1437,32 @@ fn solve_stage(
             for el in &model.elements {
                 el.commit();
             }
+            if let Some(rec) = record {
+                // 该步的端力/反力：此时模型处于本步已提交状态、载荷因子为 target。
+                let (f_int_all, element_forces) =
+                    recover_staged(model, &u, act, rec.birth_gravity)?;
+                let mut f_applied_step = vec![0.0f64; n];
+                for d in 0..n {
+                    f_applied_step[d] = rec.f_applied_before[d] + target * rec.df_applied[d];
+                }
+                let reactions = staged_reactions(
+                    model,
+                    &f_int_all,
+                    &u,
+                    &f_applied_step,
+                    mpc,
+                );
+                let spring_forces = staged_spring_forces(model, &u);
+                steps.push(StagedStepResult {
+                    load_factor: target,
+                    displacements: u.clone(),
+                    reactions,
+                    spring_forces,
+                    element_forces,
+                    iterations: step_iters,
+                });
+                step_states.push(pre_state);
+            }
             applied = target;
             cutbacks = 0;
             if dlam < dlam0 {
@@ -1258,6 +1496,8 @@ fn solve_stage(
         u,
         iterations: total_iters,
         converged: applied >= 1.0 - 1e-12,
+        steps,
+        step_states,
     })
 }
 
@@ -1598,6 +1838,229 @@ fn recover_staged(
         });
     }
     Ok((f_int, out))
+}
+
+/// 从原始阶段输入重建**恢复上下文**（安装构形除外）。
+///
+/// 服务端/调用方在没有完整 [`StagedNonlinearResult`] 对象时，用它按阶段输入
+/// 重新算出 `birth_gravity` / `applied_before` / `applied_increment` / `new_ids`；
+/// `u_act` 从结果里的阶段安装构形传入（线性/共旋单元需要 `u − u_act`）。
+///
+/// `stages` 至少包含 `0..=stage_index`（可以给全部阶段）。`stage_index` 从 0 起。
+pub fn staged_stage_context(
+    stages: &[StagedNonlinearStage<'_>],
+    stage_index: usize,
+    u_act: Vec<(u32, Vec<f64>)>,
+) -> Result<StagedStageContext> {
+    validate(stages, &StagedNonlinearOptions::default())?;
+    if stage_index >= stages.len() {
+        return Err(FemError::Invalid(format!(
+            "施工阶段上下文：阶段号 {} 越界（共 {} 个阶段，0 起）",
+            stage_index + 1,
+            stages.len()
+        )));
+    }
+    let n = stages[0].model.n_dofs();
+    let mut prev_ids: HashSet<u32> = HashSet::new();
+    let mut birth_gravity: HashMap<u32, f64> = HashMap::new();
+    let mut applied_before = vec![0.0f64; n];
+    let mut applied_increment = vec![0.0f64; n];
+    let mut target_new_ids: Vec<u32> = Vec::new();
+    for (m, stage) in stages.iter().enumerate().take(stage_index + 1) {
+        let model = stage.model;
+        model.reject_mixed_release(&format!("施工阶段 {}", m + 1))?;
+        model.check_release_mechanisms()?;
+        check_staged_spring_conflicts(model)?;
+        let mpc = build_reduction(model)?;
+        let states = model.dof_states()?;
+        let cur_ids: Vec<u32> = model.elements.iter().map(|e| e.id()).collect();
+        let new_ids: Vec<u32> = if m == 0 {
+            cur_ids.clone()
+        } else {
+            cur_ids
+                .iter()
+                .copied()
+                .filter(|id| !prev_ids.contains(id))
+                .collect()
+        };
+        for id in &new_ids {
+            birth_gravity.insert(*id, stage.gravity);
+        }
+        let (df_applied, _df_equiv) = stage_incremental_loads(
+            model,
+            stage.loads,
+            stage.gravity,
+            &new_ids,
+            &states,
+            mpc.as_ref(),
+            m + 1,
+        )?;
+        if m == stage_index {
+            target_new_ids = new_ids;
+            applied_increment = df_applied;
+        } else {
+            for d in 0..n {
+                applied_before[d] += df_applied[d];
+            }
+        }
+        prev_ids = cur_ids.into_iter().collect();
+    }
+    let mut birth_gravity_ctx: Vec<(u32, f64)> = birth_gravity
+        .into_iter()
+        .filter(|(_, gravity)| *gravity != 0.0)
+        .collect();
+    birth_gravity_ctx.sort_by_key(|(id, _)| *id);
+    let mut u_act_ctx = u_act;
+    u_act_ctx.sort_by_key(|(id, _)| *id);
+    Ok(StagedStageContext {
+        new_ids: target_new_ids,
+        u_act: u_act_ctx,
+        birth_gravity: birth_gravity_ctx,
+        applied_before,
+        applied_increment,
+    })
+}
+
+/// 从阶段结果保存的最小状态恢复**阶段内某个成功步**的端力/反力/弹簧力。
+///
+/// `step` 是 **0 起的阶段内成功步下标**（与 [`StagedNonlinearStageResult::steps`]
+/// 一致；线性阶段只有 `0` = 阶段末）。`stage_model` 必须是该阶段的活动子模型
+/// （与求解时同一份阶段输入；内部会 `reset_state`）。
+pub fn recover_staged_step(
+    stage_model: &Model,
+    stage_result: &StagedNonlinearStageResult,
+    step: usize,
+) -> Result<StagedStepRecovery> {
+    if step >= stage_result.steps.len() {
+        return Err(FemError::Invalid(format!(
+            "施工阶段步恢复：阶段内步号 {} 越界（结果有 {} 个成功步）",
+            step + 1,
+            stage_result.steps.len()
+        )));
+    }
+    if stage_result.step_states.len() != stage_result.steps.len() {
+        return Err(FemError::Invalid(format!(
+            "施工阶段步恢复：结果缺少与 {} 个成功步对应的最小状态快照（实际 {} 份）",
+            stage_result.steps.len(),
+            stage_result.step_states.len()
+        )));
+    }
+    let target = &stage_result.steps[step];
+    if target.displacements.len() != stage_model.n_dofs() {
+        return Err(FemError::Dimension(format!(
+            "施工阶段步恢复：第 {} 步位移长度 {} 与模型自由度数 {} 不符",
+            step + 1,
+            target.displacements.len(),
+            stage_model.n_dofs()
+        )));
+    }
+    recover_staged_step_from_state(
+        stage_model,
+        &stage_result.context,
+        &stage_result.step_states[step],
+        &target.displacements,
+        target.load_factor,
+    )
+}
+
+/// [`recover_staged_step`] 的底层形式：直接给阶段上下文、该步开始前的已提交
+/// 状态、目标位移和阶段内载荷因子。
+///
+/// 不含“从结果里取第 k 步”的校验；调用方保证 `previous_state` 是该步开始前的
+/// 已提交状态（`context` 可由 [`staged_stage_context`] + 阶段安装构形重建）。
+pub fn recover_staged_step_from_state(
+    stage_model: &Model,
+    context: &StagedStageContext,
+    previous_state: &[ElementState],
+    displacements: &[f64],
+    load_factor: f64,
+) -> Result<StagedStepRecovery> {
+    let n = stage_model.n_dofs();
+    if displacements.len() != n {
+        return Err(FemError::Dimension(format!(
+            "施工阶段步恢复：位移长度 {} 与模型自由度数 {n} 不符",
+            displacements.len()
+        )));
+    }
+    if !load_factor.is_finite() {
+        return Err(FemError::Invalid(format!(
+            "施工阶段步恢复：阶段内载荷因子必须为有限值，实际 {load_factor}"
+        )));
+    }
+    if context.applied_before.len() != n || context.applied_increment.len() != n {
+        return Err(FemError::Dimension(format!(
+            "施工阶段步恢复：上下文荷载长度（{} / {}）与模型自由度数 {n} 不符",
+            context.applied_before.len(),
+            context.applied_increment.len()
+        )));
+    }
+    restore_element_states(stage_model, previous_state)?;
+    let mut act: HashMap<u32, Vec<f64>> = HashMap::new();
+    for (id, values) in &context.u_act {
+        act.insert(*id, values.clone());
+    }
+    let new_id_set: HashSet<u32> = context.new_ids.iter().copied().collect();
+    set_staged_load_factors(stage_model, &new_id_set, load_factor);
+    for el in &stage_model.elements {
+        el.set_velocity(&vec![0.0; el.n_local()]);
+    }
+    // 与求解收敛时的最后一次 set_trial 同口径：从该步开始前的已提交状态，
+    // 对目标步位移（扣掉安装构形）做一次试探。非线性单元把试探结果缓存在内部。
+    let mut u_work = displacements.to_vec();
+    for el in &stage_model.elements {
+        let coords = stage_model.element_coords(el.as_ref())?;
+        let dof_index = stage_model.element_dof_indices(el.as_ref())?;
+        let shift = act.get(&el.id());
+        if let Some(a) = shift {
+            if a.len() != dof_index.len() {
+                return Err(FemError::Dimension(format!(
+                    "单元 {}: 安装构形长度 {} ≠ 单元自由度数 {}",
+                    el.id(),
+                    a.len(),
+                    dof_index.len()
+                )));
+            }
+            for (j, &d) in dof_index.iter().enumerate() {
+                u_work[d] -= a[j];
+            }
+        }
+        let ctx = ElemCtx {
+            coords: &coords,
+            u: &u_work,
+            dof_index: &dof_index,
+        };
+        el.set_trial(&ctx)?;
+        // 清掉复用模型上可能残留的自重一致荷载（`recover_staged` 对有出生
+        // 自重的单元会重新调用 `self_weight`）。
+        let _ = el.self_weight(&ctx, 0.0)?;
+        if let Some(a) = shift {
+            for (j, &d) in dof_index.iter().enumerate() {
+                u_work[d] += a[j];
+            }
+        }
+    }
+    let birth_gravity: HashMap<u32, f64> = context.birth_gravity.iter().copied().collect();
+    let (f_int_all, element_forces) =
+        recover_staged(stage_model, displacements, &act, &birth_gravity)?;
+    let mpc = build_reduction(stage_model)?;
+    let mut f_applied = vec![0.0f64; n];
+    for d in 0..n {
+        f_applied[d] = context.applied_before[d] + load_factor * context.applied_increment[d];
+    }
+    let reactions = staged_reactions(
+        stage_model,
+        &f_int_all,
+        displacements,
+        &f_applied,
+        mpc.as_ref(),
+    );
+    let spring_forces = staged_spring_forces(stage_model, displacements);
+    Ok(StagedStepRecovery {
+        displacements: displacements.to_vec(),
+        reactions,
+        spring_forces,
+        element_forces,
+    })
 }
 
 fn find_element(model: &Model, id: u32) -> Option<&dyn Element> {
