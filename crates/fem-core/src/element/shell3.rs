@@ -83,6 +83,10 @@ use super::shell4::axis_aligned_normal;
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
 use crate::material::{rotate_strain_plane, Orthotropic2D, PlaneKind};
+use crate::shell_stress::{
+    assemble_shell_point, validate_shell_thickness, ShellElementKind, ShellElementStress,
+    ShellStressPoint,
+};
 
 /// 局部 2D 节点坐标与 3×3 旋转矩阵 `(local_xy, R)`。
 type LocalXyFrame = ([[f64; 2]; 3], [[f64; 3]; 3]);
@@ -1382,6 +1386,147 @@ impl Shell3 {
         }
         Ok(out)
     }
+
+    /// 本单元对应的结果类型标签（行为决定完整壳 / 纯板 / 纯膜）。
+    fn shell_kind(&self) -> ShellElementKind {
+        match self.behavior {
+            Shell3Behavior::Shell => ShellElementKind::Shell3,
+            Shell3Behavior::Plate => ShellElementKind::Plate3,
+            Shell3Behavior::Membrane => ShellElementKind::Membrane3,
+        }
+    }
+
+    /// **由局部自由度位移恢复面内应力**（供线性三角壳与共旋三角壳共用）。
+    ///
+    /// `ul` 是局部系下的位移（`[u,v,w,θx,θy,θz]` × 3 节点）；`local_axes` 是
+    /// 结果应报告的局部轴。`ctx` 只需给出局部参考几何。
+    pub(crate) fn shell_stress_from_local_u(
+        &self,
+        ctx: &ElemCtx,
+        ul: &[f64],
+        kind: ShellElementKind,
+        local_axes: [[f64; 3]; 3],
+    ) -> Result<ShellElementStress> {
+        self.validate_material()?;
+        validate_shell_thickness(self.id, kind, self.thickness)?;
+        if ul.len() != 18 {
+            return Err(FemError::Dimension(format!(
+                "shell3 {} 的局部自由度数 {} 与 18 不符",
+                self.id,
+                ul.len()
+            )));
+        }
+        let (lxy, _r) = self.local_xy(ctx)?;
+        let t = self.thickness;
+        let dp = self.d_plane()?;
+        let db = self.d_bend()?;
+        let has_membrane = self.behavior.has_membrane();
+        let has_bending = self.behavior.has_bending();
+
+        // CST 膜应变（与 membrane_stress 完全同一套公式）。
+        let (x, y) = (
+            [lxy[0][0], lxy[1][0], lxy[2][0]],
+            [lxy[0][1], lxy[1][1], lxy[2][1]],
+        );
+        let area = 0.5 * ((x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]));
+        if !area.is_finite() || area == 0.0 {
+            return Err(FemError::DegenerateElement(format!(
+                "shell3 {} has zero area",
+                self.id
+            )));
+        }
+        let b = [y[1] - y[2], y[2] - y[0], y[0] - y[1]];
+        let c = [-x[1] + x[2], -x[2] + x[0], -x[0] + x[1]];
+        let inv2a = 1.0 / (2.0 * area);
+        let membrane = if has_membrane {
+            let mut eps = [0.0f64; 3];
+            for i in 0..3 {
+                let dnx = b[i] * inv2a;
+                let dny = c[i] * inv2a;
+                eps[0] += dnx * ul[6 * i];
+                eps[1] += dny * ul[6 * i + 1];
+                eps[2] += dny * ul[6 * i] + dnx * ul[6 * i + 1];
+            }
+            let em = self.mechanical_membrane_strain(eps);
+            let mut sig = [0.0f64; 3];
+            for rr in 0..3 {
+                for cc in 0..3 {
+                    sig[rr] += dp[rr * 3 + cc] * em[cc];
+                }
+            }
+            Some(sig)
+        } else {
+            None
+        };
+
+        let k0_vec = if self.ortho.is_some() {
+            self.ortho_thermal_curvature(t)
+        } else if self.alpha != 0.0 {
+            let k0 = self.alpha * self.dt_gradient / t;
+            [k0, k0, 0.0]
+        } else {
+            [0.0; 3]
+        };
+        let has_k0 = k0_vec[0] != 0.0 || k0_vec[1] != 0.0 || k0_vec[2] != 0.0;
+
+        let moments_at = |l: [f64; 3]| -> Option<[f64; 3]> {
+            if !has_bending {
+                return None;
+            }
+            let sh = batoz_shapes(&lxy, l);
+            let mut kappa = [0.0f64; 3];
+            for i in 0..3 {
+                for j in 0..3 {
+                    let idx = 3 * i + j;
+                    let du = ul[6 * i + 2 + j];
+                    kappa[0] += sh.hx_x[idx] * du;
+                    kappa[1] += sh.hy_y[idx] * du;
+                    kappa[2] += (sh.hx_y[idx] + sh.hy_x[idx]) * du;
+                }
+            }
+            let km = if has_k0 {
+                [
+                    kappa[0] - k0_vec[0],
+                    kappa[1] - k0_vec[1],
+                    kappa[2] - k0_vec[2],
+                ]
+            } else {
+                kappa
+            };
+            let mut m = [0.0f64; 3];
+            for rr in 0..3 {
+                for cc in 0..3 {
+                    m[rr] += db[rr * 3 + cc] * km[cc];
+                }
+            }
+            Some(m)
+        };
+
+        let point_at = |l: [f64; 3]| -> Result<ShellStressPoint> {
+            Ok(assemble_shell_point(l[0], l[1], t, membrane, moments_at(l)))
+        };
+
+        let mut points = Vec::new();
+        if has_bending {
+            for qp in QP.iter() {
+                points.push(point_at(*qp)?);
+            }
+        } else {
+            // CST 常应变：只有重心 1 个采样点。
+            points.push(point_at([1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0])?);
+        }
+        let centroid = point_at([1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0])?;
+        Ok(ShellElementStress {
+            element: self.id,
+            kind,
+            thickness: t,
+            local_axes,
+            has_membrane,
+            has_bending,
+            points,
+            centroid,
+        })
+    }
 }
 
 impl Element for Shell3 {
@@ -1460,6 +1605,17 @@ impl Element for Shell3 {
         self.check_temperature_components(self.dt_uniform, self.dt_gradient)?;
         self.check_initial_strain_support()?;
         Ok(())
+    }
+
+    fn recover_shell_stress(&self, ctx: &ElemCtx) -> Result<Option<ShellElementStress>> {
+        let (_, r) = self.local_xy(ctx)?;
+        let ul = self.local_u_vector(ctx)?;
+        Ok(Some(self.shell_stress_from_local_u(
+            ctx,
+            &ul,
+            self.shell_kind(),
+            r,
+        )?))
     }
 
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {

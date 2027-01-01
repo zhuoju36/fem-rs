@@ -187,6 +187,7 @@ fn handshake_reports_version_capabilities_and_session() {
     assert!(features.iter().any(|f| f == "modal.participation"));
     assert!(features.iter().any(|f| f == "result.element-forces"));
     assert!(features.iter().any(|f| f == "query.solid-stresses"));
+    assert!(features.iter().any(|f| f == "query.shell-stresses"));
     assert!(features.iter().any(|f| f == "query.catenary-shape"));
     assert!(features.iter().any(|f| f == "linear.batch-rhs"));
     // Bio 的 23 类元素全部声明；内核额外的 truss/frame2d 不在 elements 里。
@@ -2309,6 +2310,7 @@ fn capabilities_cover_bio_analysis_and_result_features() {
         "result.chunked-read",
         "query.solid-stresses",
         "query.tension-membrane",
+        "query.shell-stresses",
         "query.catenary",
         "query.catenary-shape",
         "staged",
@@ -4461,4 +4463,346 @@ fn solve_batch_advances_load_epoch_even_on_mid_batch_failure() {
             .contains("earlier load state"),
         "{q}"
     );
+}
+
+// ===========================================================================
+// 普通壳/板/膜面内应力查询（query.shell-stresses）
+// ===========================================================================
+
+fn shell_membrane_mesh_ops() -> Vec<Value> {
+    let mut ops = Vec::new();
+    let id = |i: usize, j: usize| (j * 3 + i + 1) as u32;
+    for j in 0..=2 {
+        for i in 0..=2 {
+            ops.push(json!({"op":"addNode","args":{"id":id(i,j),"x":i as f64 * 0.5,"y":j as f64 * 0.5,"z":0.0}}));
+        }
+    }
+    let mut eid = 0u32;
+    for j in 0..2 {
+        for i in 0..2 {
+            eid += 1;
+            ops.push(json!({"op":"addMembrane4","args":{"id":eid,"nodes":[id(i,j),id(i+1,j),id(i+1,j+1),id(i,j+1)],"e":2.0e11,"nu":0.3,"thickness":0.1,"density":0.0}}));
+        }
+    }
+    for j in 0..=2 {
+        for i in 0..=2 {
+            let node = id(i, j);
+            ops.push(json!({"op":"fixNode","args":{"node":node,"comps":[2,3,4,5]}}));
+            if i == 0 {
+                ops.push(json!({"op":"fixNode","args":{"node":node,"comps":[0]}}));
+            }
+            if i == 2 {
+                ops.push(
+                    json!({"op":"setConstraint","args":{"node":node,"comp":0,"value":1.0e-4}}),
+                );
+            }
+        }
+    }
+    ops.push(json!({"op":"fixNode","args":{"node":id(0,0),"comps":[1]}}));
+    ops
+}
+
+#[test]
+fn shell_stress_query_reports_columns_and_nan_for_missing_components() {
+    // 1) 纯膜：面内单轴拉伸，模板结果为 σ11 = E·εx（自由泊松收缩）。
+    let (mut session, model_id, _) = build_model(6, None, "model", shell_membrane_mesh_ops());
+    let open = solve(&mut session, &model_id, "linear", None);
+    assert_eq!(open["type"], "result.open", "{open}");
+    let result_id = open["resultId"].as_str().unwrap().to_string();
+    let (q, _) = session.handle_line(
+        &json!({"type":"query","id":"q","modelId":model_id,"fromResultId":result_id,"kind":"shell-stresses"}).to_string(),
+    );
+    assert_eq!(q["type"], "result.open", "{q}");
+    assert_eq!(q["analysis"], "query.shell-stresses");
+    assert_eq!(
+        q["meta"]["kinds"],
+        json!(["membrane4", "membrane4", "membrane4", "membrane4"])
+    );
+    assert_eq!(q["meta"]["elementCount"], 4);
+    assert_eq!(q["meta"]["pointCount"], 16);
+    let ids = read_u32(&mut session, &q, "elementIds");
+    assert_eq!(ids, vec![1, 2, 3, 4]);
+    assert_eq!(
+        read_u32(&mut session, &q, "pointOffsets"),
+        vec![0, 4, 8, 12, 16]
+    );
+    assert_eq!(
+        read_u32(&mut session, &q, "elementHasMembrane"),
+        vec![1, 1, 1, 1]
+    );
+    assert_eq!(
+        read_u32(&mut session, &q, "elementHasBending"),
+        vec![0, 0, 0, 0]
+    );
+    let sigma_top = read_f64(&mut session, &q, "sigmaTop");
+    assert_eq!(sigma_top.len(), 16 * 3);
+    assert_eq!(column_shape(&q, "sigmaTop"), Some(vec![16, 3]));
+    assert!(close(sigma_top[0], 2.0e7, 1e-9), "{sigma_top:?}");
+    assert!(sigma_top[1].abs() <= 1e-7, "{sigma_top:?}");
+    let sigma_bottom = read_f64(&mut session, &q, "sigmaBottom");
+    for (a, b) in sigma_top.iter().zip(sigma_bottom.iter()) {
+        assert!(close(*a, *b, 1e-12), "纯膜上下表面应相同: {a} vs {b}");
+    }
+    let forces = read_f64(&mut session, &q, "membraneForces");
+    assert!(close(forces[0], 2.0e6, 1e-9), "{forces:?}");
+    let moments = read_f64(&mut session, &q, "bendingMoments");
+    assert!(
+        moments.iter().all(|v| v.is_nan()),
+        "纯膜弯矩应为 NaN: {moments:?}"
+    );
+    let vm = read_f64(&mut session, &q, "vonMisesTop");
+    assert!(close(vm[0], 2.0e7, 1e-9), "{vm:?}");
+    let axes = read_f64(&mut session, &q, "localAxes");
+    assert_eq!(axes.len(), 4 * 9);
+    assert_eq!(column_shape(&q, "localAxes"), Some(vec![4, 9]));
+    assert_eq!(&axes[0..9], &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+    let ctop = read_f64(&mut session, &q, "centroidSigmaTop");
+    assert_eq!(ctop.len(), 4 * 3);
+    assert!(close(ctop[0], 2.0e7, 1e-9), "{ctop:?}");
+
+    // 查询结果不可作为另一个查询的位移源（与 solid-stresses 同口径）。
+    let (bad, _) = session.handle_line(
+        &json!({"type":"query","id":"q2","modelId":model_id,"fromResultId":q["resultId"],"kind":"shell-stresses"}).to_string(),
+    );
+    assert_eq!(bad["code"], "invalid_query", "{bad}");
+
+    // 2) 纯板：无膜刚度 ⇒ 膜应力/膜力列为 NaN、hasMembrane=0；弯矩/上下表面为数值。
+    let mut ops = Vec::new();
+    for (id, x, y) in [(1, 0.0, 0.0), (2, 1.0, 0.0), (3, 1.0, 1.0), (4, 0.0, 1.0)] {
+        ops.push(json!({"op":"addNode","args":{"id":id,"x":x,"y":y,"z":0.0}}));
+    }
+    ops.push(json!({"op":"addPlate4","args":{"id":1,"nodes":[1,2,3,4],"e":2.0e11,"nu":0.3,"thickness":0.1,"density":0.0}}));
+    for node in 1..=4 {
+        ops.push(json!({"op":"fixNode","args":{"node":node,"comps":[0,1,2,3,4,5]}}));
+    }
+    let (mut session, model_id, _) = build_model(6, None, "model", ops);
+    let open = solve(&mut session, &model_id, "linear", None);
+    assert_eq!(open["type"], "result.open", "{open}");
+    let result_id = open["resultId"].as_str().unwrap().to_string();
+    let (q, _) = session.handle_line(
+        &json!({"type":"query","id":"q","modelId":model_id,"fromResultId":result_id,"kind":"shell-stresses"}).to_string(),
+    );
+    assert_eq!(q["type"], "result.open", "{q}");
+    assert_eq!(q["meta"]["kinds"], json!(["plate4"]));
+    assert_eq!(read_u32(&mut session, &q, "elementHasMembrane"), vec![0]);
+    assert_eq!(read_u32(&mut session, &q, "elementHasBending"), vec![1]);
+    assert!(read_f64(&mut session, &q, "membraneStresses")
+        .iter()
+        .all(|v| v.is_nan()));
+    assert!(read_f64(&mut session, &q, "membraneForces")
+        .iter()
+        .all(|v| v.is_nan()));
+    assert!(read_f64(&mut session, &q, "bendingMoments")
+        .iter()
+        .all(|v| *v == 0.0));
+    assert!(read_f64(&mut session, &q, "sigmaTop")
+        .iter()
+        .all(|v| *v == 0.0));
+}
+
+#[test]
+fn shell_stress_query_without_shell_model_fails_explicitly() {
+    let ops = vec![
+        json!({"op":"addNode","args":{"id":1,"x":0.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":2,"x":1.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addTruss","args":{"id":1,"n1":1,"n2":2,"e":2.0e11,"a":0.01}}),
+        json!({"op":"fixNode","args":{"node":1,"comps":[0,1,2]}}),
+        json!({"op":"fixNode","args":{"node":2,"comps":[1,2]}}),
+        json!({"op":"addLoad","args":{"node":2,"comp":0,"value":1000.0}}),
+    ];
+    let (mut session, model_id, _) = build_model(3, None, "model", ops);
+    let open = solve(&mut session, &model_id, "linear", None);
+    assert_eq!(open["type"], "result.open", "{open}");
+    let result_id = open["resultId"].as_str().unwrap().to_string();
+    let (bad, _) = session.handle_line(
+        &json!({"type":"query","id":"q","modelId":model_id,"fromResultId":result_id,"kind":"shell-stresses"}).to_string(),
+    );
+    assert_eq!(bad["type"], "error", "{bad}");
+    assert_eq!(bad["code"], "solve_failed", "{bad}");
+    assert!(
+        bad["message"].as_str().unwrap_or("").contains("没有壳"),
+        "{bad}"
+    );
+}
+
+#[test]
+fn shell_stress_query_selects_nonlinear_steps_and_matches_final() {
+    // 共旋壳悬臂板条：2 个单元沿 x、1 个沿 y。
+    let id = |i: usize, j: usize| (j * 3 + i + 1) as u32;
+    let mut ops = Vec::new();
+    for j in 0..=1 {
+        for i in 0..=2 {
+            ops.push(json!({"op":"addNode","args":{"id":id(i,j),"x":i as f64 * 0.5,"y":j as f64,"z":0.0}}));
+        }
+    }
+    let mut eid = 0u32;
+    for i in 0..2 {
+        eid += 1;
+        ops.push(json!({"op":"addShell4Corotational","args":{"id":eid,"nodes":[id(i,0),id(i+1,0),id(i+1,1),id(i,1)],"e":2.0e11,"nu":0.3,"thickness":0.1,"density":1000.0}}));
+    }
+    for j in 0..=1 {
+        ops.push(json!({"op":"fixNode","args":{"node":id(0,j),"comps":[0,1,2,3,4,5]}}));
+        ops.push(json!({"op":"addLoad","args":{"node":id(2,j),"comp":2,"value":5000.0}}));
+    }
+    let (mut session, model_id, _) = build_model(6, None, "model", ops);
+    let open = solve(
+        &mut session,
+        &model_id,
+        "nonlinear",
+        Some(json!({"loadSteps": 3, "maxIter": 40, "tolerance": 1e-10})),
+    );
+    assert_eq!(open["type"], "result.open", "{open}");
+    let steps = open["meta"]["steps"].as_u64().unwrap() as usize;
+    assert!(steps >= 2, "{open}");
+    let result_id = open["resultId"].as_str().unwrap().to_string();
+    let query = |session: &mut Session, args: Option<Value>| -> Value {
+        let mut req = json!({"type":"query","id":"q","modelId":model_id,"fromResultId":result_id,"kind":"shell-stresses"});
+        if let Some(a) = args {
+            req["args"] = a;
+        }
+        let (q, _) = session.handle_line(&req.to_string());
+        q
+    };
+    let final_q = query(&mut session, None);
+    assert_eq!(final_q["type"], "result.open", "{final_q}");
+    let last_q = query(&mut session, Some(json!({"stepIndex": steps - 1})));
+    assert_eq!(last_q["type"], "result.open", "{last_q}");
+    let first_q = query(&mut session, Some(json!({"stepIndex": 0})));
+    assert_eq!(first_q["type"], "result.open", "{first_q}");
+    for col in [
+        "sigmaTop",
+        "sigmaBottom",
+        "centroidSigmaTop",
+        "centroidSigmaBottom",
+    ] {
+        let a = read_f64(&mut session, &final_q, col);
+        let b = read_f64(&mut session, &last_q, col);
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(b.iter()) {
+            assert!(close(*x, *y, 1e-12), "{col}: 最后一步 {x} vs 完整 {y}");
+        }
+        let first = read_f64(&mut session, &first_q, col);
+        let max_first = first.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        let max_last = b.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        assert!(
+            max_first > 0.0 && max_first < max_last,
+            "{col}: 第一步应小于最后一步"
+        );
+    }
+    // 越界 / 错误参数 / 不支持的参数组合。
+    let (bad, _) = session.handle_line(
+        &json!({"type":"query","id":"q","modelId":model_id,"fromResultId":result_id,"kind":"shell-stresses","args":{"stepIndex":steps}}).to_string(),
+    );
+    assert_eq!(bad["code"], "invalid_query", "{bad}");
+    let (bad, _) = session.handle_line(
+        &json!({"type":"query","id":"q","modelId":model_id,"fromResultId":result_id,"kind":"shell-stresses","args":{"frameIndex":0}}).to_string(),
+    );
+    assert_eq!(bad["code"], "invalid_query", "{bad}");
+    let (bad, _) = session.handle_line(
+        &json!({"type":"query","id":"q","modelId":model_id,"fromResultId":result_id,"kind":"shell-stresses","args":{"bogus":1}}).to_string(),
+    );
+    assert_eq!(bad["code"], "invalid_query", "{bad}");
+
+    // 逐步恢复端力结果（step-recovery）带 displacements 列，可直接作为面应力查询源，
+    // 且与原始结果的最后一步一致。
+    let state_frames = read_u32(&mut session, &open, "stepStateFrameOffsets");
+    let state_ids = read_u32(&mut session, &open, "stepStateElementIds");
+    let state_value_offsets = read_u32(&mut session, &open, "stepStateValueOffsets");
+    let state_values = read_f64(&mut session, &open, "stepStateValues");
+    let step_disp = read_f64(&mut session, &open, "stepDisplacements");
+    let load_factors = read_f64(&mut session, &open, "stepLoadFactors");
+    let dofs = 36usize;
+    let last = steps - 1;
+    let target_disp = step_disp[last * dofs..(last + 1) * dofs].to_vec();
+    let initial = state_frame(
+        &state_frames,
+        &state_ids,
+        &state_value_offsets,
+        &state_values,
+        0,
+    );
+    let previous = state_frame(
+        &state_frames,
+        &state_ids,
+        &state_value_offsets,
+        &state_values,
+        last,
+    );
+    let recovered = solve(
+        &mut session,
+        &model_id,
+        "step-recovery",
+        Some(json!({
+            "kind":"nonlinear-static",
+            "displacements": target_disp,
+            "loadFactor": load_factors[last],
+            "initialState": initial,
+            "previousState": previous,
+        })),
+    );
+    assert_eq!(recovered["type"], "result.open", "{recovered}");
+    let recovered_id = recovered["resultId"].as_str().unwrap().to_string();
+    let (rq, _) = session.handle_line(
+        &json!({"type":"query","id":"q","modelId":model_id,"fromResultId":recovered_id,"kind":"shell-stresses"}).to_string(),
+    );
+    assert_eq!(rq["type"], "result.open", "{rq}");
+    for col in ["sigmaTop", "sigmaBottom", "centroidSigmaTop"] {
+        let a = read_f64(&mut session, &last_q, col);
+        let b = read_f64(&mut session, &rq, col);
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(b.iter()) {
+            assert!(close(*x, *y, 1e-12), "{col}: 逐步恢复 {x} vs 原结果 {y}");
+        }
+    }
+}
+
+#[test]
+fn shell_stress_query_selects_transient_frame() {
+    let mut ops = vec![
+        json!({"op":"addNode","args":{"id":1,"x":0.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":2,"x":1.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":3,"x":1.0,"y":1.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":4,"x":0.0,"y":1.0,"z":0.0}}),
+        json!({"op":"addShell4","args":{"id":1,"nodes":[1,2,3,4],"e":2.0e11,"nu":0.3,"thickness":0.1,"density":1000.0}}),
+    ];
+    ops.push(json!({"op":"fixNode","args":{"node":1,"comps":[0,1,2,3,4,5]}}));
+    ops.push(json!({"op":"fixNode","args":{"node":4,"comps":[0,1,2,3,4,5]}}));
+    ops.push(json!({"op":"addPattern","args":{"node":2,"comp":2,"kind":"const","a":100.0}}));
+    ops.push(json!({"op":"addPattern","args":{"node":3,"comp":2,"kind":"const","a":100.0}}));
+    let (mut session, model_id, _) = build_model(6, None, "model", ops);
+    let open = solve(
+        &mut session,
+        &model_id,
+        "transient",
+        Some(json!({"dt": 0.01, "steps": 3, "rayleighMass": 0.0, "rayleighStiffness": 0.0})),
+    );
+    assert_eq!(open["type"], "result.open", "{open}");
+    let result_id = open["resultId"].as_str().unwrap().to_string();
+    let query = |session: &mut Session, args: Option<Value>| -> Value {
+        let mut req = json!({"type":"query","id":"q","modelId":model_id,"fromResultId":result_id,"kind":"shell-stresses"});
+        if let Some(a) = args {
+            req["args"] = a;
+        }
+        let (q, _) = session.handle_line(&req.to_string());
+        q
+    };
+    let final_q = query(&mut session, None);
+    assert_eq!(final_q["type"], "result.open", "{final_q}");
+    let frame0 = query(&mut session, Some(json!({"frameIndex": 0})));
+    assert_eq!(frame0["type"], "result.open", "{frame0}");
+    // t=0 位移为零 ⇒ 应力为零；末帧应有非零应力。
+    let top0 = read_f64(&mut session, &frame0, "sigmaTop");
+    assert!(
+        top0.iter().all(|v| v.abs() <= 1e-9),
+        "t=0 应力应为零: {top0:?}"
+    );
+    let top_last = read_f64(&mut session, &final_q, "sigmaTop");
+    assert!(
+        top_last.iter().fold(0.0f64, |m, v| m.max(v.abs())) > 0.0,
+        "末帧应有非零应力"
+    );
+    // stepIndex 在时程中作为 frameIndex 的同义参数也被接受。
+    let via_step = query(&mut session, Some(json!({"stepIndex": 0})));
+    let top_step = read_f64(&mut session, &via_step, "sigmaTop");
+    assert!(top_step.iter().all(|v| v.abs() <= 1e-9), "{top_step:?}");
 }

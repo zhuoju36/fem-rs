@@ -6,7 +6,7 @@
 //! * 模型按 `model.begin` → `model.extend`（分块 op 程序）→ `model.commit` 构建；
 //! * `solve` 返回 `result.open`，大结果按列用 `result.read` 分块拉取
 //!   （f64/u32 小端位模式 base64，保留 NaN/±Infinity/-0）；
-//! * 派生查询 `query`（固体应力 / 张拉膜 / 悬链线索力 / 悬链线索形采样）、
+//! * 派生查询 `query`（固体应力 / 张拉膜 / 普通壳膜面内应力 / 悬链线索力 / 悬链线索形采样）、
 //!   `result.release`、`model.release`、`shutdown`；`cancel` **不承诺**（见下）。
 //!
 //! 明确不做的两件事（设计口径）：
@@ -190,6 +190,7 @@ pub const FEATURES: &[&str] = &[
     // 派生查询
     "query.solid-stresses",
     "query.tension-membrane",
+    "query.shell-stresses",
     "query.catenary",
     "query.catenary-shape",
 ];

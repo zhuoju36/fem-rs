@@ -175,6 +175,7 @@ use super::shell4::{axis_aligned_normal, Shell4, ShellBehavior};
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
 use crate::material::Orthotropic2D;
+use crate::shell_stress::{ShellElementKind, ShellElementStress};
 use std::cmp::Ordering;
 
 /// 单元自由度数（4 节点 × 6）。
@@ -985,6 +986,50 @@ impl Shell4Corotational {
     }
 }
 
+impl Shell4Corotational {
+    /// 本单元对应的结果类型标签（含 `-corotational`）。
+    fn shell_kind(&self) -> ShellElementKind {
+        match self.behavior {
+            ShellBehavior::Shell => ShellElementKind::Shell4Corotational,
+            ShellBehavior::Plate => ShellElementKind::Plate4Corotational,
+            ShellBehavior::Membrane => ShellElementKind::Membrane4Corotational,
+        }
+    }
+
+    /// **共旋面内应力恢复**：先扣除刚体运动得到局部变形 `d`，再交给局部
+    /// `Shell4` 在参考局部几何上计算；结果分量位于**当前共旋局部轴** `R_c`。
+    ///
+    /// 该恢复是位移的单值函数（无历史变量），因此逐步输出与完整结果一致。
+    pub(crate) fn shell_stress_result(&self, ctx: &ElemCtx) -> Result<ShellElementStress> {
+        let r = self.reference(ctx)?;
+        let u = ctx.local_u();
+        let dfm = self.local_deformation(ctx, &r, &u)?;
+        // 参考局部坐标（节点 1 置原点、z=0），与 reference() 中局部 Shell4 用的一致。
+        let mut cl = [[0.0f64; 3]; 4];
+        for i in 0..4 {
+            cl[i] = [r.a[i][0] - r.a[0][0], r.a[i][1] - r.a[0][1], 0.0];
+        }
+        cl[0] = [0.0, 0.0, 0.0];
+        let mut sh = Shell4::new(self.id, [1, 2, 3, 4], self.e, self.nu, self.thickness)
+            .with_drilling_factor(self.drilling_factor)
+            .with_behavior(self.behavior);
+        if let Some((ortho, angle)) = self.ortho {
+            sh = sh.with_orthotropic(ortho, angle);
+        }
+        if let Some((g13, g23)) = self.transverse_shear {
+            sh = sh.with_transverse_shear(g13, g23);
+        }
+        let u0 = [0.0f64; 24];
+        let dofs: Vec<usize> = (0..24).collect();
+        let cctx = ElemCtx {
+            coords: &cl,
+            u: &u0,
+            dof_index: &dofs,
+        };
+        sh.shell_stress_from_local_u(&cctx, &dfm.d, self.shell_kind(), dfm.rc)
+    }
+}
+
 impl Element for Shell4Corotational {
     fn stiffness_signature(&self) -> u64 {
         let h = crate::element::signature::SigHasher::new()
@@ -1035,6 +1080,10 @@ impl Element for Shell4Corotational {
 
     fn equivalent_nodal_loads(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
         Ok(self.reference(ctx)?.feq)
+    }
+
+    fn recover_shell_stress(&self, ctx: &ElemCtx) -> Result<Option<ShellElementStress>> {
+        Ok(Some(self.shell_stress_result(ctx)?))
     }
 
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {

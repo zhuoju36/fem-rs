@@ -61,7 +61,7 @@ v2 是**破坏性协议**：`hello.protocolVersion` 必须等于 `2`，否则回
 | `solve.batch {modelId, analysis, options?, cases}` | `results.open` | 线性静力一次分解、多列 RHS 回代；每个 case 独立荷载 op，见 §4.4 |
 | `result.read {resultId, column, offset, count}` | `result.data` | 见 §5 |
 | `result.release {resultId}` | `result.released` | |
-| `query {modelId, fromResultId, kind}` | `result.open` | `kind`: `solid-stresses` / `tension-membrane` |
+| `query {modelId, fromResultId, kind, args?}` | `result.open` | `kind`: `solid-stresses` / `tension-membrane` / `shell-stresses` / `catenary` / `catenary-shape`；`shell-stresses` 的 `args` 见 §6 |
 | `shutdown` | `bye` | 优雅退出 |
 | `cancel` | `error unsupported_feature` | v2 **不承诺**协作取消（见 §7） |
 | `batch_solve` / `bench` | `error unsupported_feature` | 仅 v1 命令；v2 的多工况线性批量是 `solve.batch`（§4.4），其余用逐次 `solve` + `result.read` |
@@ -86,7 +86,7 @@ v2 是**破坏性协议**：`hello.protocolVersion` 必须等于 `2`，否则回
    "elements":[/* 22 个 Bio 元素类型 id，与 FEMRS_SUPPORTED_TYPES 同词表 */],
    "features":["gravity","modal.participation","staged","result.element-forces",
                "frame3d.releases","shell4.pressure","mpc","node-local-axes",
-               "springs","prescribed-displacement","query.solid-stresses", "..."],
+               "springs","prescribed-displacement","query.solid-stresses","query.shell-stresses", "..."],
    "limits":{"ndfMax":6,"maxOpsPerChunk":10000,"maxBatchOpsPerCase":100000,
              "maxResultValuesPerRead":1048576,"maxModels":8,"maxResults":16},
    "notes":{"response-spectrum":"...","bioAnalysisAliases":{...}}
@@ -525,10 +525,31 @@ sidecar 侧用 `linear` 的 `reuseFactor:true` 表达同一能力，首次带
   这里的 `solidStresses` 只返回线性实体与 `hex8_j2`；`hex8-tl` 内核未接应力恢复。
 - `kind:"tension-membrane"`：列 `elementIds`、`nx`、`ny`、`nxy`、`sigmaX`、
   `sigmaY`、`tauXY`、`principalMax`、`principalMin`、`area`、`slack`（u32 0/1）。
+- `kind:"shell-stresses"`：普通壳/板/膜（`shell4`/`shell3`、`plate4`/`plate3`、
+  `membrane4`/`membrane3` 及其共旋版本）的**局部面内应力**。
+  - 列：`elementIds`、`pointOffsets`（积分点偏移，长度 = 单元数+1）、`xi`、`eta`、
+    `membraneStresses`（上/中面膜应力 `[σ11,σ22,σ12]`，Pa）、`membraneForces`
+    （`[N11,N22,N12]`，N/m）、`bendingMoments`（`[M11,M22,M12]`，N·m/m）、
+    `sigmaTop`/`sigmaBottom`（局部 `+e3`/`−e3` 侧表面应力，Pa）、`vonMisesTop`/
+    `vonMisesBottom`、`elementHasMembrane`/`elementHasBending`（u32）、
+    `elementThickness`、`localAxes`（每单元 9 个，行 = `e1,e2,e3`）、以及对应的
+    `centroidXi/Eta/...` 逐单元代表点列。
+  - **纯板**的 `membraneStresses`/`membraneForces`、**纯膜**的 `bendingMoments` 写
+    `NaN`（不是 0）；`sigmaTop/Bottom` 始终由存在的项叠加给出。
+  - 面内应力沿厚度线性：`σ(z)=N/t+(12z/t³)M`，`σ_top=N/t+6M/t²`、
+    `σ_bottom=N/t−6M/t²`。局部轴含 `local_angle`；共旋单元用当前共旋局部轴 `R_c`。
+  - 模型没有壳/板/膜单元时返回 `solve_failed`（不返回空表）。
+  - `args`：`{stepIndex}`（`nonlinear` 的第 `stepIndex` 个成功荷载步，0 起，取
+    `stepDisplacements` 行）或 `{frameIndex}`（`transient` / `nonlinear-transient`
+    的第 `frameIndex` 帧，0 起，取 `displacements` 行；`stepIndex` 作为同义参数）。
+    无 `args`：`nonlinear`/`linear`/`step-recovery` 取 `displacements`（末态），
+    时程取最后一帧。不支持的组合/越界/未知参数 → `invalid_query`。
 
 源结果可以是 `linear` / `pdelta` / `nonlinear`（取 `displacements`）或
-`arc-length` / `staged`（取 `finalDisplacements`）；其它分析（无位移列）或
-`staged` 程序返回 `invalid_query`。`fromResultId` 必须属于同一个 `modelId`。
+`arc-length` / `staged`（取 `finalDisplacements`）；`shell-stresses` 额外支持
+`transient` / `nonlinear-transient`（按帧）以及 `step-recovery` 结果（其
+`displacements` 即该步位移，从而逐步恢复与完整结果同口径）。其它分析（无位移列）
+或 `staged` 程序返回 `invalid_query`。`fromResultId` 必须属于同一个 `modelId`。
 查询结果与模型绑定：`model.release` 时一并失效；它本身**不能**作为另一个查询的
 位移源。
 

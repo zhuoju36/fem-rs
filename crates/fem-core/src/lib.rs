@@ -25,6 +25,7 @@ pub mod mpc;
 pub mod nonlinear;
 pub mod nonlinear_transient;
 pub mod pdelta;
+pub mod shell_stress;
 pub mod solid_stress;
 pub mod staged;
 pub mod state;
@@ -34,6 +35,7 @@ pub mod transient;
 pub use error::{FemError, Result};
 pub use model::Model;
 pub use mpc::{DiaphragmPlane, MultiPointConstraint};
+pub use shell_stress::{ShellElementKind, ShellElementStress, ShellStressPoint};
 pub use solid_stress::{SolidElementKind, SolidElementStress, SolidStressPoint};
 pub use staged::{
     solve_staged_nonlinear, StagedNonlinearOptions, StagedNonlinearResult, StagedNonlinearStage,

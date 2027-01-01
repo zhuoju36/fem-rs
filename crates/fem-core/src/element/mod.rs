@@ -259,6 +259,18 @@ pub trait Element: std::fmt::Debug {
         Ok(None)
     }
 
+    /// **壳/板/膜面内应力恢复**（默认 `None` = 该单元不属于普通壳/板/膜族）。
+    ///
+    /// 由 [`crate::Model::shell_stresses`] 逐单元调用；覆盖 `shell4`/`shell3`、
+    /// 纯板/纯膜及其共旋版本。只有带对应刚度项的分量才给出数值（纯板的膜
+    /// 应力为 `None`，纯膜的弯矩为 `None`），口径见 [`crate::shell_stress`]。
+    fn recover_shell_stress(
+        &self,
+        _ctx: &ElemCtx,
+    ) -> Result<Option<crate::shell_stress::ShellElementStress>> {
+        Ok(None)
+    }
+
     /// 该单元对**模型**的语义要求（默认：无要求）。
     ///
     /// 由 [`crate::model::Model::add_element`] 在添加单元时调用，实现**建模期早失败**。
