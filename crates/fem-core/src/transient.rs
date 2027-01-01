@@ -654,6 +654,9 @@ pub struct TransientStepForces {
     pub spring_forces: Vec<f64>,
     /// 该帧的支座反力（固定支座 + 弹簧支座）。
     pub reactions: Vec<f64>,
+    /// 该帧的加速度（调用方给出时原样带回；线性时程加速度是独立的历史场，
+    /// 不能由位移/速度代为恢复）。
+    pub accelerations: Option<Vec<f64>>,
 }
 
 /// 从线性时程结果恢复某一帧的端力、反力与弹簧力。
@@ -740,8 +743,39 @@ pub fn recover_transient_step_from_state(
     time: f64,
     u: &[f64],
     v: &[f64],
+    rayleigh_mass: f64,
+    rayleigh_stiffness: f64,
+) -> Result<TransientStepForces> {
+    recover_transient_step_from_state_with_acceleration(
+        model,
+        patterns,
+        ground_motion,
+        time,
+        u,
+        v,
+        rayleigh_mass,
+        rayleigh_stiffness,
+        None,
+    )
+}
+
+/// [`recover_transient_step_from_state`] 的可选加速度形式。
+///
+/// 加速度是线性时程独立保存的历史场（Newmark 递推结果），无法由该帧位移/速度
+/// 唯一重建；调用方从原始结果取该帧加速度传入时，原样放进返回值的
+/// `accelerations`（长度必须等于模型自由度数）。`None` 表示调用方没有该字段，
+/// 不补零。
+#[allow(clippy::too_many_arguments)]
+pub fn recover_transient_step_from_state_with_acceleration(
+    model: &Model,
+    patterns: &[LoadPattern],
+    ground_motion: Option<&GroundMotion>,
+    time: f64,
+    u: &[f64],
+    v: &[f64],
     _rayleigh_mass: f64,
     rayleigh_stiffness: f64,
+    acceleration: Option<&[f64]>,
 ) -> Result<TransientStepForces> {
     let n = model.n_dofs();
     if u.len() != n || v.len() != n {
@@ -762,6 +796,14 @@ pub fn recover_transient_step_from_state(
         return Err(FemError::InvalidOptions(
             "线性时程帧恢复：Rayleigh 阻尼系数必须为有限数".into(),
         ));
+    }
+    if let Some(a) = acceleration {
+        if a.len() != n {
+            return Err(FemError::Dimension(format!(
+                "线性时程帧恢复：加速度长度 {} 与模型自由度数 {n} 不符",
+                a.len()
+            )));
+        }
     }
 
     let (fixed, spring) = support_masks(model);
@@ -796,5 +838,6 @@ pub fn recover_transient_step_from_state(
         element_forces,
         spring_forces,
         reactions,
+        accelerations: acceleration.map(<[f64]>::to_vec),
     })
 }

@@ -1,11 +1,15 @@
 //! 按步最小状态与恢复入口的集成测试。
 
 use fem_core::analysis::{assemble_for_modal_with_reference, Loads};
+use fem_core::element::catenary::CatenaryCable;
 use fem_core::element::frame3d_plastic::Frame3DPlastic;
 use fem_core::element::hex8_j2::Hex8J2;
+use fem_core::element::hex8_tl::Hex8TL;
 use fem_core::element::link_nonlinear::{CurvePoint, DirectionSpec, LinkLawType, NonlinearLink};
+use fem_core::element::tension_membrane::TensionMembrane4;
 use fem_core::element::truss::Truss;
 use fem_core::element::truss_plastic::TrussPlastic;
+use fem_core::element::{ElemCtx, Element};
 use fem_core::material::Plastic1D;
 use fem_core::model::Model;
 use fem_core::nonlinear::{recover_nonlinear_step, solve_static_nonlinear, NonlinearOptions};
@@ -482,5 +486,431 @@ fn nonlinear_and_linear_transient_reactions_agree_for_elastic_link() {
         .zip(nonlinear_recovered.reactions.iter())
     {
         assert_rel(*nonlin, *lin, 1e-7, "弹性 Link 时程反力");
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// 逐步恢复的附加结果字段（实体应力 / 张拉膜 / 悬链线索力与索形）
+// ---------------------------------------------------------------------------
+
+/// 用公开 API 把模型恢复到“第 step 步开始前状态 + 该步位移”的已提交构形。
+/// 作为同一步完整结果口径的独立参照（与恢复函数内部的步骤一一对应）。
+fn restore_committed_step(
+    model: &Model,
+    states: &[fem_core::ElementState],
+    u: &[f64],
+    load_factor: f64,
+) {
+    fem_core::restore_element_states(model, states).unwrap();
+    for el in &model.elements {
+        el.set_load_factor(load_factor);
+        let coords = model.element_coords(el.as_ref()).unwrap();
+        let dof_index = model.element_dof_indices(el.as_ref()).unwrap();
+        let ctx = ElemCtx {
+            coords: &coords,
+            u,
+            dof_index: &dof_index,
+        };
+        el.set_trial(&ctx).unwrap();
+    }
+    for el in &model.elements {
+        el.commit();
+    }
+}
+
+fn assert_close(actual: f64, expected: f64, tol: f64, what: &str) {
+    let err = (actual - expected).abs() / expected.abs().max(1e-30);
+    assert!(
+        err < tol,
+        "{what}: 实际 {actual:.15e}，期望 {expected:.15e}，相对误差 {err:.3e} > {tol:.1e}"
+    );
+}
+
+fn assert_solid_stresses_match(
+    actual: &[fem_core::solid_stress::SolidElementStress],
+    expected: &[fem_core::solid_stress::SolidElementStress],
+    label: &str,
+) {
+    assert_eq!(actual.len(), expected.len(), "{label}: 实体数");
+    for (a, b) in actual.iter().zip(expected.iter()) {
+        assert_eq!(a.element, b.element, "{label}: 单元号");
+        assert_eq!(a.kind, b.kind, "{label}: 单元类型");
+        assert_eq!(a.points.len(), b.points.len(), "{label}: 积分点数");
+        let compare_point = |pa: &fem_core::solid_stress::SolidStressPoint,
+                             pb: &fem_core::solid_stress::SolidStressPoint,
+                             what: &str| {
+            assert_close(pa.xi, pb.xi, 1e-12, &format!("{label} {what}.xi"));
+            assert_close(pa.eta, pb.eta, 1e-12, &format!("{label} {what}.eta"));
+            assert_close(pa.zeta, pb.zeta, 1e-12, &format!("{label} {what}.zeta"));
+            for i in 0..6 {
+                assert_close(
+                    pa.sigma[i],
+                    pb.sigma[i],
+                    1e-12,
+                    &format!("{label} {what}.sigma[{i}]"),
+                );
+            }
+            assert_close(
+                pa.von_mises,
+                pb.von_mises,
+                1e-12,
+                &format!("{label} {what}.vonMises"),
+            );
+            match (pa.equivalent_plastic_strain, pb.equivalent_plastic_strain) {
+                (Some(x), Some(y)) => assert_close(
+                    x,
+                    y,
+                    1e-12,
+                    &format!("{label} {what}.equivalentPlasticStrain"),
+                ),
+                (None, None) => {}
+                (x, y) => panic!("{label} {what}: 塑性字段口径不同 {x:?} vs {y:?}"),
+            }
+        };
+        for (i, (pa, pb)) in a.points.iter().zip(b.points.iter()).enumerate() {
+            compare_point(pa, pb, &format!("point[{i}]"));
+        }
+        compare_point(&a.centroid, &b.centroid, "centroid");
+    }
+}
+
+#[test]
+fn nonlinear_static_step_recovery_j2_solid_stresses_match_full_result() {
+    let model = j2_uniaxial_model();
+    let result = solve_static_nonlinear(&model, &Loads::new(), &opts(10)).unwrap();
+    let steps = result.steps;
+    assert!(steps >= 3);
+    // 末态：完整结果就是求解结束时模型上的已提交构形。
+    let full_final = model.solid_stresses(&result.displacements).unwrap();
+    assert_eq!(full_final.len(), 1);
+    assert!(
+        full_final[0]
+            .points
+            .iter()
+            .any(|p| p.equivalent_plastic_strain.unwrap_or(0.0) > 0.0),
+        "该位移应进入塑性，否则应力恢复没有覆盖路径相关状态"
+    );
+    for step in [0usize, steps / 2, steps - 1] {
+        let recovered = recover_nonlinear_step(
+            &j2_uniaxial_model(),
+            &Loads::new(),
+            &result,
+            step,
+        )
+        .unwrap();
+        let stresses = recovered
+            .solid_stresses
+            .as_ref()
+            .expect("含 hex8_j2 的模型应给出 solid_stresses");
+        assert!(
+            recovered.solid_stresses_skipped.is_none(),
+            "没有 hex8_tl 时不应给出 skipped"
+        );
+        assert!(recovered.tension_membrane_forces.is_none());
+        assert!(recovered.catenary_forces.is_none());
+        assert!(recovered.catenary_shapes.is_none());
+        if step == steps - 1 {
+            assert_solid_stresses_match(stresses, &full_final, "末步 vs 完整结果");
+        }
+        // 中间步：同一步状态 + 位移的已提交构形（完整结果在该步的口径）。
+        let reference = j2_uniaxial_model();
+        restore_committed_step(
+            &reference,
+            &result.step_states[step],
+            &result.step_history[step].displacements,
+            result.step_history[step].load_factor,
+        );
+        let expected = reference
+            .solid_stresses(&result.step_history[step].displacements)
+            .unwrap();
+        assert_solid_stresses_match(
+            stresses,
+            &expected,
+            &format!("第 {step} 步 vs 同状态完整结果"),
+        );
+    }
+}
+
+fn hex8_tl_uniaxial_model() -> Model {
+    let mut m = Model::new(3);
+    let pts = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 1.0],
+        [1.0, 1.0, 1.0],
+        [0.0, 1.0, 1.0],
+    ];
+    for (i, p) in pts.iter().enumerate() {
+        m.add_node(i as u32 + 1, *p).unwrap();
+    }
+    m.add_element(Box::new(Hex8TL::new(
+        1,
+        [1, 2, 3, 4, 5, 6, 7, 8],
+        200e9,
+        0.3,
+    )))
+    .unwrap();
+    for n in 1..=4u32 {
+        m.fix(n, &[2]).unwrap();
+    }
+    m.fix(1, &[0, 1]).unwrap();
+    m.fix(2, &[1]).unwrap();
+    m.fix(5, &[0, 1]).unwrap();
+    for n in 5..=8u32 {
+        m.prescribe(n, 2, 5.0e-3).unwrap();
+    }
+    m
+}
+
+#[test]
+fn nonlinear_static_step_recovery_hex8_tl_reports_skipped_not_zero() {
+    let model = hex8_tl_uniaxial_model();
+    let result = solve_static_nonlinear(&model, &Loads::new(), &opts(4)).unwrap();
+    let steps = result.steps;
+    for step in [0usize, steps - 1] {
+        let recovered =
+            recover_nonlinear_step(&hex8_tl_uniaxial_model(), &Loads::new(), &result, step)
+                .unwrap();
+        assert!(
+            recovered.solid_stresses.is_none(),
+            "hex8_tl 没有应力恢复，不能伪造应力"
+        );
+        let skipped = recovered
+            .solid_stresses_skipped
+            .as_ref()
+            .expect("hex8_tl 必须显式列进 skipped");
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].element, 1);
+        assert_eq!(skipped[0].kind, "hex8-tl");
+        assert!(recovered.tension_membrane_forces.is_none());
+        assert!(recovered.catenary_forces.is_none());
+    }
+}
+
+fn tension_membrane_model() -> Model {
+    let mut m = Model::new(3);
+    let xy = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+    ];
+    for (i, p) in xy.iter().enumerate() {
+        m.add_node(i as u32 + 1, *p).unwrap();
+    }
+    m.add_element(Box::new(TensionMembrane4::new(
+        1,
+        [1, 2, 3, 4],
+        200e9,
+        0.0,
+        0.01,
+    )))
+    .unwrap();
+    for node in 1..=4u32 {
+        m.fix(node, &[2]).unwrap();
+    }
+    m.fix(1, &[0]).unwrap();
+    m.fix(4, &[0]).unwrap();
+    m.fix(1, &[1]).unwrap();
+    m.fix(2, &[1]).unwrap();
+    m.prescribe(2, 0, 1.0e-3).unwrap();
+    m.prescribe(3, 0, 1.0e-3).unwrap();
+    m
+}
+
+#[test]
+fn nonlinear_static_step_recovery_tension_membrane_matches_full_result() {
+    let model = tension_membrane_model();
+    let result = solve_static_nonlinear(&model, &Loads::new(), &opts(6)).unwrap();
+    let steps = result.steps;
+    let full_final = model
+        .tension_membrane_results(&result.displacements)
+        .unwrap();
+    assert_eq!(full_final.len(), 1);
+    for step in [0usize, steps / 2, steps - 1] {
+        let recovered =
+            recover_nonlinear_step(&tension_membrane_model(), &Loads::new(), &result, step)
+                .unwrap();
+        let membranes = recovered
+            .tension_membrane_forces
+            .as_ref()
+            .expect("含张拉膜的模型应给出 tension_membrane_forces");
+        assert_eq!(membranes.len(), 1);
+        // 张拉膜结果只取决于位移；同一步的完整结果口径即用该步位移直接求值。
+        let expected = tension_membrane_model()
+            .tension_membrane_results(&result.step_history[step].displacements)
+            .unwrap();
+        for (a, b) in membranes.iter().zip(expected.iter()) {
+            assert_eq!(a.element, b.element);
+            assert_close(a.nx, b.nx, 1e-12, "nx");
+            assert_close(a.ny, b.ny, 1e-12, "ny");
+            assert_close(a.nxy, b.nxy, 1e-12, "nxy");
+            assert_close(a.sigma_x, b.sigma_x, 1e-12, "sigmaX");
+            assert_close(a.sigma_y, b.sigma_y, 1e-12, "sigmaY");
+            assert_close(a.tau_xy, b.tau_xy, 1e-12, "tauXY");
+            assert_close(a.principal[0], b.principal[0], 1e-12, "principalMax");
+            assert_close(a.principal[1], b.principal[1], 1e-12, "principalMin");
+            assert_eq!(a.slack, b.slack);
+            assert_close(a.area, b.area, 1e-12, "area");
+        }
+        if step == steps - 1 {
+            for (a, b) in membranes.iter().zip(full_final.iter()) {
+                assert_close(a.nx, b.nx, 1e-12, "末步 nx vs 完整结果");
+                assert_close(a.ny, b.ny, 1e-12, "末步 ny vs 完整结果");
+                assert_close(a.nxy, b.nxy, 1e-12, "末步 nxy vs 完整结果");
+            }
+        }
+        assert!(recovered.solid_stresses.is_none());
+        assert!(recovered.solid_stresses_skipped.is_none());
+        assert!(recovered.catenary_forces.is_none());
+    }
+}
+
+fn catenary_model() -> Model {
+    let mut m = Model::new(2);
+    m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    m.add_node(2, [50.0, 0.0, 0.0]).unwrap();
+    m.add_node(3, [100.0, 0.0, 0.0]).unwrap();
+    m.set_constraint(1, 0, 0.0).unwrap();
+    m.set_constraint(1, 1, 0.0).unwrap();
+    m.set_constraint(3, 0, 0.0).unwrap();
+    m.set_constraint(3, 1, 0.0).unwrap();
+    m.add_element(Box::new(
+        CatenaryCable::new(1, [1, 2], 2.0e11, 1.2e-3, 50.8, 2)
+            .with_distributed_load([0.0, -1_500.0, 0.0]),
+    ))
+    .unwrap();
+    m.add_element(Box::new(
+        CatenaryCable::new(2, [2, 3], 2.0e11, 1.2e-3, 50.8, 2)
+            .with_distributed_load([0.0, -1_500.0, 0.0]),
+    ))
+    .unwrap();
+    m
+}
+
+#[test]
+fn nonlinear_static_step_recovery_catenary_forces_and_shapes_match_full_result() {
+    let model = catenary_model();
+    let result = solve_static_nonlinear(&model, &Loads::new(), &opts(10)).unwrap();
+    let steps = result.steps;
+    assert!(steps >= 3);
+    for step in [0usize, steps / 2, steps - 1] {
+        let u = &result.step_history[step].displacements;
+        let lambda = result.step_history[step].load_factor;
+        let recovered =
+            recover_nonlinear_step(&catenary_model(), &Loads::new(), &result, step).unwrap();
+        let forces = recovered
+            .catenary_forces
+            .as_ref()
+            .expect("含悬链线索的模型应给出 catenary_forces");
+        let shapes = recovered
+            .catenary_shapes
+            .as_ref()
+            .expect("含悬链线索的模型应给出 catenary_shapes");
+        let expected_forces = catenary_model().catenary_results_at(u, lambda).unwrap();
+        assert_eq!(forces.len(), expected_forces.len());
+        for (a, b) in forces.iter().zip(expected_forces.iter()) {
+            assert_eq!(a.element, b.element);
+            for i in 0..3 {
+                assert_close(
+                    a.response.end_force_1[i],
+                    b.response.end_force_1[i],
+                    1e-12,
+                    "endForce1",
+                );
+                assert_close(
+                    a.response.end_force_2[i],
+                    b.response.end_force_2[i],
+                    1e-12,
+                    "endForce2",
+                );
+            }
+            assert_close(
+                a.response.tension_1,
+                b.response.tension_1,
+                1e-12,
+                "tension1",
+            );
+            assert_close(
+                a.response.tension_2,
+                b.response.tension_2,
+                1e-12,
+                "tension2",
+            );
+            assert_close(
+                a.response.min_tension,
+                b.response.min_tension,
+                1e-12,
+                "minTension",
+            );
+            assert_eq!(a.response.state, b.response.state);
+        }
+        let expected_shapes = catenary_model()
+            .catenary_shapes_at(u, 21, lambda)
+            .unwrap();
+        assert_eq!(shapes.len(), expected_shapes.len());
+        assert_eq!(shapes.len(), 2);
+        for (a, b) in shapes.iter().zip(expected_shapes.iter()) {
+            assert_eq!(a.element, b.element);
+            assert_eq!(a.points.len(), 21);
+            assert_eq!(a.points.len(), b.points.len());
+            for (pa, pb) in a.points.iter().zip(b.points.iter()) {
+                for i in 0..3 {
+                    assert_close(pa[i], pb[i], 1e-12, "索形点");
+                }
+            }
+        }
+        // 与“完整结果”（求解结束模型、末态 λ）同口径
+        if step == steps - 1 {
+            let full_forces = model
+                .catenary_results_at(&result.displacements, result.load_factor)
+                .unwrap();
+            assert_eq!(forces.len(), full_forces.len());
+            for (a, b) in forces.iter().zip(full_forces.iter()) {
+                assert_close(
+                    a.response.tension_1,
+                    b.response.tension_1,
+                    1e-12,
+                    "末步张力 vs 完整结果",
+                );
+                assert_close(
+                    a.response.min_tension,
+                    b.response.min_tension,
+                    1e-12,
+                    "末步最小张力 vs 完整结果",
+                );
+            }
+        }
+        assert!(recovered.solid_stresses.is_none());
+        assert!(recovered.solid_stresses_skipped.is_none());
+        assert!(recovered.tension_membrane_forces.is_none());
+    }
+}
+
+#[test]
+fn nonlinear_static_step_recovery_catenary_custom_shape_points() {
+    let model = catenary_model();
+    let result = solve_static_nonlinear(&model, &Loads::new(), &opts(4)).unwrap();
+    let step = result.steps - 1;
+    let recovered = fem_core::nonlinear::recover_nonlinear_step_from_state_with_options(
+        &catenary_model(),
+        &Loads::new(),
+        &result.step_states[0],
+        &result.step_states[step],
+        &result.step_history[step].displacements,
+        result.step_history[step].load_factor,
+        &fem_core::nonlinear::NonlinearStepRecoveryOptions {
+            catenary_shape_points: 5,
+        },
+    )
+    .unwrap();
+    let shapes = recovered.catenary_shapes.unwrap();
+    assert_eq!(shapes.len(), 2);
+    for shape in &shapes {
+        assert_eq!(shape.points.len(), 5);
     }
 }

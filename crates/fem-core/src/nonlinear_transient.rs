@@ -672,8 +672,37 @@ pub fn recover_nonlinear_transient_step_from_state(
     previous_state: &[ElementState],
     u: &[f64],
     v: &[f64],
+    rayleigh_mass: f64,
+    rayleigh_stiffness: f64,
+) -> Result<TransientStepForces> {
+    recover_nonlinear_transient_step_from_state_with_acceleration(
+        model,
+        patterns,
+        ground_motion,
+        time,
+        previous_state,
+        u,
+        v,
+        rayleigh_mass,
+        rayleigh_stiffness,
+        None,
+    )
+}
+
+/// [`recover_nonlinear_transient_step_from_state`] 的可选加速度形式；加速度
+/// 原样带回（见线性时程同名函数）。
+#[allow(clippy::too_many_arguments)]
+pub fn recover_nonlinear_transient_step_from_state_with_acceleration(
+    model: &Model,
+    patterns: &[LoadPattern],
+    ground_motion: Option<&GroundMotion>,
+    time: f64,
+    previous_state: &[ElementState],
+    u: &[f64],
+    v: &[f64],
     _rayleigh_mass: f64,
     rayleigh_stiffness: f64,
+    acceleration: Option<&[f64]>,
 ) -> Result<TransientStepForces> {
     let n = model.n_dofs();
     if u.len() != n || v.len() != n {
@@ -687,6 +716,14 @@ pub fn recover_nonlinear_transient_step_from_state(
         return Err(FemError::InvalidOptions(
             "非线性时程帧恢复：Rayleigh 阻尼系数必须为有限数".into(),
         ));
+    }
+    if let Some(a) = acceleration {
+        if a.len() != n {
+            return Err(FemError::Dimension(format!(
+                "非线性时程帧恢复：加速度长度 {} 与模型自由度数 {n} 不符",
+                a.len()
+            )));
+        }
     }
     restore_element_states(model, previous_state)?;
     // 地面运动的固定支座惯性项需要全自由度质量。质量与路径状态无关，但装配
@@ -741,6 +778,7 @@ pub fn recover_nonlinear_transient_step_from_state(
         element_forces,
         spring_forces,
         reactions,
+        accelerations: acceleration.map(<[f64]>::to_vec),
     })
 }
 
