@@ -501,12 +501,26 @@ struct NonlinearTransientOptionsDto {
 /// 一帧的已提交单元内变量（由原结果列 `stepState*` 切出来）。
 ///
 /// `valueOffsets.len() == elementIds.len() + 1`，与结果列同构。
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ElementStateDto {
     element_ids: Vec<u32>,
     value_offsets: Vec<u32>,
     values: Vec<f64>,
+}
+
+/// 非线性时程上一帧的历史（严格 HHT-α 反力）。
+///
+/// `state` 是**上一帧开始前**的已提交单元内变量（结果列里的
+/// `step_states[frame - 1]`）。不保存额外反力/历史数组，调用方从已有结果列
+/// 取这一帧的数据即可。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PreviousFrameDto {
+    time: f64,
+    displacements: Vec<f64>,
+    velocities: Vec<f64>,
+    state: ElementStateDto,
 }
 
 /// `analysis: "step-recovery"` 的选项：不重新求解，只从最小内变量恢复一帧/
@@ -532,6 +546,15 @@ struct StepRecoveryOptionsDto {
     rayleigh_mass: Option<f64>,
     #[serde(default)]
     rayleigh_stiffness: Option<f64>,
+    /// 非线性时程的 HHT-α（严格反力必需；α=0 为平均加速度 Newmark）。
+    #[serde(default)]
+    alpha: Option<f64>,
+    /// 非线性时程首帧：没有上一帧历史，反力取当前帧残差。
+    #[serde(default)]
+    initial_frame: Option<bool>,
+    /// 非线性时程上一帧历史；`alpha ≠ 0` 的非首帧必须提供。
+    #[serde(default)]
+    previous_frame: Option<PreviousFrameDto>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -825,8 +848,31 @@ fn recover_step_entry(
                     "step-recovery: Rayleigh 阻尼系数必须是有限数",
                 ));
             }
+            // 严格 HHT-α 反力必须知道求解时的 alpha；旧调用缺少它时显式报错，
+            // 不回退到瞬时平衡近似。
+            let alpha = opts.alpha.ok_or_else(|| {
+                SolveError::options(
+                    "step-recovery: nonlinear-transient 需要 alpha（严格 HHT-α 反力；α=0 为平均加速度）",
+                )
+            })?;
+            let initial_frame = opts.initial_frame.unwrap_or(false);
+            let previous_frame_data = match opts.previous_frame {
+                Some(dto) => {
+                    let state = parse_element_state(Some(dto.state), "previousFrame.state")?;
+                    Some((dto.time, state, dto.displacements, dto.velocities))
+                }
+                None => None,
+            };
+            let previous_frame = previous_frame_data.as_ref().map(|(time, state, u, v)| {
+                fem_core::nonlinear_transient::NonlinearTransientPreviousFrame {
+                    time: *time,
+                    previous_state: state.as_slice(),
+                    displacements: u.as_slice(),
+                    velocities: v.as_slice(),
+                }
+            });
             let forces =
-                fem_core::nonlinear_transient::recover_nonlinear_transient_step_from_state(
+                fem_core::nonlinear_transient::recover_nonlinear_transient_step_from_state_hht(
                     &state.model,
                     &state.patterns,
                     state.ground_motion.as_ref(),
@@ -834,8 +880,11 @@ fn recover_step_entry(
                     &previous,
                     &opts.displacements,
                     &velocities,
+                    alpha,
                     rayleigh_mass,
                     rayleigh_stiffness,
+                    initial_frame,
+                    previous_frame.as_ref(),
                 )
                 .map_err(kernel_error)?;
             out.f64("displacements", opts.displacements)
@@ -845,7 +894,9 @@ fn recover_step_entry(
             element_force_columns(&mut out, &forces.element_forces, &state.records);
             out.meta("time", json!(time))
                 .meta("rayleighMass", json!(rayleigh_mass))
-                .meta("rayleighStiffness", json!(rayleigh_stiffness));
+                .meta("rayleighStiffness", json!(rayleigh_stiffness))
+                .meta("alpha", json!(alpha))
+                .meta("initialFrame", json!(initial_frame));
             Ok(out)
         }
         other => Err(SolveError::options(format!(
@@ -1424,6 +1475,7 @@ fn solve_nonlinear_transient_entry(
         .meta("accelerationLength", json!(acc_len))
         .meta("springForceLength", json!(spring_len))
         .meta("linkForceLength", json!(link_width))
+        .meta("alpha", json!(r.alpha))
         .meta("cutbacks", json!(r.cutbacks))
         .meta("totalMs", json!(r.total_ms));
     Ok(out)

@@ -2317,6 +2317,8 @@ fn capabilities_cover_bio_analysis_and_result_features() {
         "frame3d.ortho-shear",
         "frame3d.shear-modulus",
         "kernel-element.truss-bimodular",
+        "step-recovery",
+        "step-recovery.hht",
     ] {
         assert!(features.iter().any(|f| f == tag), "missing feature {tag}");
     }
@@ -4460,5 +4462,150 @@ fn solve_batch_advances_load_epoch_even_on_mid_batch_failure() {
             .unwrap_or("")
             .contains("earlier load state"),
         "{q}"
+    );
+}
+
+#[test]
+fn nonlinear_transient_hht_step_recovery_through_sidecar() {
+    let ops = vec![
+        json!({"op":"addNode","args":{"id":1,"x":0.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":2,"x":5.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addTruss","args":{"id":1,"n1":1,"n2":2,"e":200e9,"a":0.01}}),
+        json!({"op":"fixNode","args":{"node":1,"comps":[0]}}),
+        json!({"op":"addNodalMass","args":{"node":2,"comp":0,"mass":1.0e5}}),
+        json!({"op":"addPattern","args":{"node":2,"comp":0,"kind":"const","a":1.0e6}}),
+    ];
+    let (mut session, model_id, _) = build_model(1, None, "model", ops);
+    let alpha = -0.05;
+    let rayleigh_mass = 0.5;
+    let rayleigh_stiffness = 0.02;
+    let open = solve(
+        &mut session,
+        &model_id,
+        "nonlinear-transient",
+        Some(json!({
+            "dt": 0.01,
+            "steps": 10,
+            "rayleighMass": rayleigh_mass,
+            "rayleighStiffness": rayleigh_stiffness,
+            "alpha": alpha,
+        })),
+    );
+    assert_eq!(open["type"], "result.open", "{open}");
+    assert!(
+        close(open["meta"]["alpha"].as_f64().unwrap(), alpha, 1e-15),
+        "非线性时程结果应回传 alpha: {open}"
+    );
+    let time = read_f64(&mut session, &open, "time");
+    let disp = read_f64(&mut session, &open, "displacements");
+    let vel = read_f64(&mut session, &open, "velocities");
+    let state_frames = read_u32(&mut session, &open, "stepStateFrameOffsets");
+    let state_ids = read_u32(&mut session, &open, "stepStateElementIds");
+    let state_value_offsets = read_u32(&mut session, &open, "stepStateValueOffsets");
+    let state_values = read_f64(&mut session, &open, "stepStateValues");
+    let frame = time.len() - 1;
+    let last_disp = disp[frame * 2..(frame + 1) * 2].to_vec();
+    let last_vel = vel[frame * 2..(frame + 1) * 2].to_vec();
+    let previous_state = state_frame(
+        &state_frames,
+        &state_ids,
+        &state_value_offsets,
+        &state_values,
+        frame,
+    );
+    let previous_frame_state = state_frame(
+        &state_frames,
+        &state_ids,
+        &state_value_offsets,
+        &state_values,
+        frame - 1,
+    );
+    let prev_disp = disp[(frame - 1) * 2..frame * 2].to_vec();
+    let prev_vel = vel[(frame - 1) * 2..frame * 2].to_vec();
+    let recovered = solve(
+        &mut session,
+        &model_id,
+        "step-recovery",
+        Some(json!({
+            "kind": "nonlinear-transient",
+            "displacements": last_disp,
+            "velocities": last_vel,
+            "time": time[frame],
+            "previousState": previous_state,
+            "rayleighMass": rayleigh_mass,
+            "rayleighStiffness": rayleigh_stiffness,
+            "alpha": alpha,
+            "previousFrame": {
+                "time": time[frame - 1],
+                "displacements": prev_disp,
+                "velocities": prev_vel,
+                "state": previous_frame_state,
+            },
+        })),
+    );
+    assert_eq!(recovered["type"], "result.open", "{recovered}");
+    let reactions = read_f64(&mut session, &recovered, "reactions");
+    let stiffness = 200e9 * 0.01 / 5.0;
+    let term = |idx: usize| {
+        -stiffness * disp[idx * 2 + 1] - rayleigh_stiffness * stiffness * vel[idx * 2 + 1]
+    };
+    let expected = (1.0 + alpha) * term(frame) - alpha * term(frame - 1);
+    assert!(
+        close(reactions[0], expected, 1e-9),
+        "固定端 HHT 反力 {} 应为 (1+α)T_n−αT_(n−1) = {}",
+        reactions[0],
+        expected
+    );
+
+    // 旧调用缺少 alpha：明确报错，绝不回退到瞬时平衡。
+    let missing_alpha = solve(
+        &mut session,
+        &model_id,
+        "step-recovery",
+        Some(json!({
+            "kind": "nonlinear-transient",
+            "displacements": disp[frame * 2..(frame + 1) * 2].to_vec(),
+            "velocities": vel[frame * 2..(frame + 1) * 2].to_vec(),
+            "time": time[frame],
+            "previousState": state_frame(
+                &state_frames,
+                &state_ids,
+                &state_value_offsets,
+                &state_values,
+                frame,
+            ),
+            "rayleighMass": rayleigh_mass,
+            "rayleighStiffness": rayleigh_stiffness,
+        })),
+    );
+    assert_eq!(missing_alpha["type"], "error", "{missing_alpha}");
+    assert_eq!(missing_alpha["code"], "invalid_options", "{missing_alpha}");
+
+    // alpha ≠ 0 且非首帧缺少上一帧历史：明确报错。
+    let missing_history = solve(
+        &mut session,
+        &model_id,
+        "step-recovery",
+        Some(json!({
+            "kind": "nonlinear-transient",
+            "displacements": disp[frame * 2..(frame + 1) * 2].to_vec(),
+            "velocities": vel[frame * 2..(frame + 1) * 2].to_vec(),
+            "time": time[frame],
+            "previousState": state_frame(
+                &state_frames,
+                &state_ids,
+                &state_value_offsets,
+                &state_values,
+                frame,
+            ),
+            "rayleighMass": rayleigh_mass,
+            "rayleighStiffness": rayleigh_stiffness,
+            "alpha": alpha,
+        })),
+    );
+    assert_eq!(missing_history["type"], "error", "{missing_history}");
+    assert_eq!(
+        missing_history["code"], "invalid_options",
+        "{missing_history}"
     );
 }

@@ -484,3 +484,141 @@ fn nonlinear_and_linear_transient_reactions_agree_for_elastic_link() {
         assert_rel(*nonlin, *lin, 1e-7, "弹性 Link 时程反力");
     }
 }
+
+/// 1D 弹性桁架 + 固定端/自由端集中质量：用于独立解析参考验证 HHT 反力口径。
+fn hht_truss_model() -> Model {
+    let mut m = Model::new(1);
+    m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    m.add_node(2, [5.0, 0.0, 0.0]).unwrap();
+    m.add_element(Box::new(Truss::new(1, [1, 2], 200e9, 0.01, 1)))
+        .unwrap();
+    m.fix(1, &[0]).unwrap();
+    m.add_nodal_mass(1, 0, 5.0e4).unwrap();
+    m.add_nodal_mass(2, 0, 1.0e5).unwrap();
+    m
+}
+
+/// 固定支座反力必须等于求解器 HHT-α 算法平衡的 `(1+α)T_n − αT_{n−1}`。
+/// 这里用桁架解析式独立计算 T_n（不含恢复代码），覆盖 α、Rayleigh 阻尼与
+/// 地面运动的全部组合，并逐帧逐分量检查。
+#[test]
+fn nonlinear_transient_hht_reactions_match_independent_reference() {
+    let k = 200e9 * 0.01 / 5.0;
+    let m_fixed = 5.0e4;
+    let patterns = vec![LoadPattern {
+        node: 2,
+        comp: 0,
+        series: TimeSeries::Constant(1.0e6),
+    }];
+    for alpha in [-0.05f64, 0.0] {
+        for (rayleigh_mass, rayleigh_stiffness) in [(0.0, 0.0), (0.5, 0.02)] {
+            for use_ground in [false, true] {
+                let ground =
+                    use_ground.then(|| GroundMotion::new(0, TimeSeries::Constant(2.5)).unwrap());
+                let opts = NonlinearTransientOptions {
+                    dt: 0.01,
+                    steps: 20,
+                    alpha,
+                    rayleigh_mass,
+                    rayleigh_stiffness,
+                    max_iter: 60,
+                    tolerance: 1e-12,
+                    ground_motion: ground,
+                    ..Default::default()
+                };
+                let result =
+                    solve_nonlinear_transient(&hht_truss_model(), &patterns, &opts).unwrap();
+                // 独立参考：固定自由度的当前帧动态残差项 T_n。
+                // 桁架无单元阻尼；固定自由度 v=0，因此 Rayleigh 质量项为 0，
+                // 刚度项为 −β_R·k·v_自由；地面惯性项为固定结点质量 × a_g。
+                let term = |frame: usize| {
+                    let u_free = result.displacements[frame][1];
+                    let v_free = result.velocities[frame][1];
+                    let mut t = -k * u_free - rayleigh_stiffness * k * v_free;
+                    if let Some(gm) = &opts.ground_motion {
+                        t += m_fixed * gm.series.at(result.time[frame]);
+                    }
+                    t
+                };
+                for frame in 0..result.time.len() {
+                    let expected = if frame == 0 || alpha == 0.0 {
+                        term(frame)
+                    } else {
+                        (1.0 + alpha) * term(frame) - alpha * term(frame - 1)
+                    };
+                    let recovered = recover_nonlinear_transient_step(
+                        &hht_truss_model(),
+                        &patterns,
+                        opts.ground_motion.as_ref(),
+                        &result,
+                        frame,
+                        rayleigh_mass,
+                        rayleigh_stiffness,
+                    )
+                    .unwrap();
+                    let scale = expected.abs().max(term(frame).abs()).max(1.0);
+                    let error = (recovered.reactions[0] - expected).abs();
+                    assert!(
+                        error <= 1e-10 * scale,
+                        "alpha={alpha} rm={rayleigh_mass} rk={rayleigh_stiffness} \
+                         ground={use_ground} frame={frame}: 实际 {:.15e}，期望 {:.15e}，\
+                         误差 {error:.3e}（尺度 {scale:.3e}）",
+                        recovered.reactions[0],
+                        expected
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// 路径相关非线性 Link：反力必须用结果里保存的上一帧 Link 端力历史做 HHT
+/// 加权，不能只看当前帧。
+#[test]
+fn nonlinear_transient_hht_reaction_uses_previous_frame_link_force() {
+    let patterns = pattern_force_at_one();
+    for alpha in [-0.05f64, 0.0] {
+        let opts = NonlinearTransientOptions {
+            dt: 0.01,
+            steps: 4,
+            alpha,
+            tolerance: 1e-11,
+            ..Default::default()
+        };
+        let result = solve_nonlinear_transient(&nonlinear_link_model(), &patterns, &opts).unwrap();
+        let link = result
+            .link_element_ids
+            .iter()
+            .position(|id| *id == 1)
+            .expect("结果里应有 Link 1 的力历史");
+        let start = link * 18;
+        // 节点 2 被完全固定（全局自由度 6..11），取 comp0 的局部端力。
+        let fixed_dof = 6;
+        let term = |frame: usize| result.link_forces[frame][start + fixed_dof];
+        for frame in 0..result.time.len() {
+            let expected = if frame == 0 || alpha == 0.0 {
+                term(frame)
+            } else {
+                (1.0 + alpha) * term(frame) - alpha * term(frame - 1)
+            };
+            let recovered = recover_nonlinear_transient_step(
+                &nonlinear_link_model(),
+                &patterns,
+                None,
+                &result,
+                frame,
+                0.0,
+                0.0,
+            )
+            .unwrap();
+            let scale = expected.abs().max(term(frame).abs()).max(1.0);
+            let error = (recovered.reactions[fixed_dof] - expected).abs();
+            assert!(
+                error <= 1e-9 * scale,
+                "alpha={alpha} frame={frame}: 实际 {:.15e}，期望 {:.15e}，误差 {error:.3e}",
+                recovered.reactions[fixed_dof],
+                expected
+            );
+        }
+    }
+}
