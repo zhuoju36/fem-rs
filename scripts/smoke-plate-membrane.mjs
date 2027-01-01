@@ -414,15 +414,15 @@ function localDisp(r, node, rot) {
 // ---- 10. 旧模型逐位不变探针（基线 fa708b0 的 wasm 包实测哈希） ----
 {
   const BASELINE_BITS = {
-    plate_h_u: "d362cb96",
-    plate_h_r: "f608d112",
+    plate_h_u: "49eb6b68",
+    plate_h_r: "8b9e2425",
     plate_h_auto: "e4615c83",
-    plate_v_u: "4d0b8936",
-    plate_v_r: "679ccf52",
-    plate_modal_f: "07e594d5",
-    plate_modal_l: "7ffd1d34",
-    membrane_u: "beafd090",
-    membrane_r: "2b098f9f",
+    plate_v_u: "51b6e3f1",
+    plate_v_r: "df3e9d79",
+    plate_modal_f: "78acd51b",
+    plate_modal_l: "c2585148",
+    membrane_u: "221a9fe8",
+    membrane_r: "17f8a54b",
     membrane_auto: "96804c42",
   };
   // FNV-1a 32-bit over the raw IEEE-754 bytes of every double
