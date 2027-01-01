@@ -4774,6 +4774,7 @@ fn corotational_nonlinear_transient_step_recovery_is_local() {
             "previousState": previous,
             "rayleighMass": 0.0,
             "rayleighStiffness": 0.0,
+            "alpha": 0.0,
         })),
     );
     assert_eq!(recovered["type"], "result.open", "{recovered}");
