@@ -4208,6 +4208,33 @@ fn state_frame(
     })
 }
 
+/// 从 `stageUAct*` 列里切出某个阶段的安装构形 DTO，供 staged `step-recovery` 使用。
+fn staged_u_act_frame(
+    stage_offsets: &[u32],
+    ids: &[u32],
+    value_offsets: &[u32],
+    values: &[f64],
+    stage: usize,
+) -> Value {
+    let start = stage_offsets[stage] as usize;
+    let end = stage_offsets[stage + 1] as usize;
+    let mut frame_ids = Vec::new();
+    let mut frame_offsets = vec![0u32];
+    let mut frame_values = Vec::new();
+    for entry in start..end {
+        frame_ids.push(ids[entry]);
+        let a = value_offsets[entry] as usize;
+        let b = value_offsets[entry + 1] as usize;
+        frame_values.extend_from_slice(&values[a..b]);
+        frame_offsets.push(frame_values.len() as u32);
+    }
+    json!({
+        "elementIds": frame_ids,
+        "valueOffsets": frame_offsets,
+        "values": frame_values,
+    })
+}
+
 #[test]
 fn nonlinear_step_state_and_recovery_roundtrip_through_sidecar() {
     let my = 1.0e5;
@@ -4281,6 +4308,218 @@ fn nonlinear_step_state_and_recovery_roundtrip_through_sidecar() {
     for (a, b) in recovered_reactions.iter().zip(final_reactions.iter()) {
         assert!(close(*a, *b, 1e-9), "恢复反力不一致: {a} vs {b}");
     }
+}
+
+/// 施工阶段：逐阶段/逐步列与 staged step-recovery 的端到端往返。
+#[test]
+fn staged_step_history_columns_and_recovery_roundtrip_through_sidecar() {
+    let my = 1.2e5;
+    let ops = vec![
+        json!({"op":"addNode","args":{"id":1,"x":0.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":2,"x":3.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":3,"x":6.0,"y":0.0,"z":0.0}}),
+        json!({"op":"fixNode","args":{"node":1,"comps":[0,1,2,3,4,5]}}),
+        json!({"op":"beginStage","args":{"gravity":0.0}}),
+        json!({"op":"addFrame3D","args":{"id":1,"n1":1,"n2":2,"e":200e9,"a":0.02,"iy":1e-4,"iz":1e-4,"j":1e-4,"nu":0.3}}),
+        json!({"op":"addLoad","args":{"node":2,"comp":2,"value":1000.0}}),
+        json!({"op":"beginStage","args":{"gravity":0.0}}),
+        json!({"op":"addFrame3DPlastic","args":{"id":2,"n1":2,"n2":3,"e":200e9,"a":0.02,"iy":1e-4,"iz":1e-4,"j":1e-4,"nu":0.3,"myI":0.0,"mzI":my,"myJ":0.0,"mzJ":my,"alpha":0.02}}),
+        json!({"op":"addLoad","args":{"node":3,"comp":2,"value":60000.0}}),
+        json!({"op":"fixNode","args":{"node":3,"comps":[]}}),
+    ];
+    // 上面最后一条空 fix 是多余的占位（不改变约束），保留 ops 结构与多阶段一致。
+    let (mut session, model_id, commit) = build_model(6, None, "staged", ops);
+    assert_eq!(commit["counts"]["stages"], 2);
+    let open = solve(
+        &mut session,
+        &model_id,
+        "staged-nonlinear",
+        Some(json!({"maxIter": 80, "tol": 1e-10, "substeps": 4})),
+    );
+    assert_eq!(open["type"], "result.open", "{open}");
+    assert_eq!(open["meta"]["stepCount"], open["meta"]["stepStateFrames"]);
+    let stage_count = open["meta"]["stageCount"].as_u64().unwrap() as usize;
+    let dofs = open["meta"]["dofs"].as_u64().unwrap() as usize;
+    let total_steps = open["meta"]["stepCount"].as_u64().unwrap() as usize;
+    let step_stage_offsets = read_u32(&mut session, &open, "stepStageOffsets");
+    assert_eq!(step_stage_offsets.len(), stage_count + 1);
+    assert_eq!(*step_stage_offsets.last().unwrap() as usize, total_steps);
+    assert_eq!(
+        step_stage_offsets[1] - step_stage_offsets[0],
+        1,
+        "阶段 0 是线性阶段，应只有 1 个步"
+    );
+    let stage1_steps = (step_stage_offsets[2] - step_stage_offsets[1]) as usize;
+    assert!(stage1_steps >= 2, "阶段 1 含塑性铰，应有多个成功步");
+    assert_eq!(column_shape(&open, "stepDisplacements"), Some(vec![total_steps as u64, dofs as u64]));
+
+    let step_load_factors = read_f64(&mut session, &open, "stepLoadFactors");
+    let step_disp = read_f64(&mut session, &open, "stepDisplacements");
+    let step_reactions = read_f64(&mut session, &open, "stepReactions");
+    let step_spring = read_f64(&mut session, &open, "stepSpringForces");
+    let step_state_frames = read_u32(&mut session, &open, "stepStateFrameOffsets");
+    let step_state_ids = read_u32(&mut session, &open, "stepStateElementIds");
+    let step_state_offsets = read_u32(&mut session, &open, "stepStateValueOffsets");
+    let step_state_values = read_f64(&mut session, &open, "stepStateValues");
+    let step_element_offsets = read_u32(&mut session, &open, "stepElementOffsets");
+    let step_force_offsets = read_u32(&mut session, &open, "stepElementForceOffsets");
+    let step_force_ids = read_u32(&mut session, &open, "stepElementIds");
+    let step_forces = read_f64(&mut session, &open, "stepElementForces");
+    let u_act_stage_offsets = read_u32(&mut session, &open, "stageUActStageOffsets");
+    let u_act_ids = read_u32(&mut session, &open, "stageUActElementIds");
+    let u_act_value_offsets = read_u32(&mut session, &open, "stageUActValueOffsets");
+    let u_act_values = read_f64(&mut session, &open, "stageUActValues");
+    assert_eq!(step_state_frames.len(), total_steps + 1);
+    assert_eq!(step_state_frames[0], 0);
+    assert_eq!(*step_state_frames.last().unwrap() as usize, step_state_ids.len());
+    assert_eq!(u_act_stage_offsets.len(), stage_count + 1);
+    assert_eq!(
+        u_act_stage_offsets[0], u_act_stage_offsets[1],
+        "阶段 0 的单元出生于零位移，u_act 为空"
+    );
+    let stage1_u_act: Vec<u32> = u_act_ids
+        [u_act_stage_offsets[1] as usize..u_act_stage_offsets[2] as usize]
+        .to_vec();
+    assert!(
+        stage1_u_act.contains(&2),
+        "阶段 1 新激活单元 2 应带非零安装构形，实际 {stage1_u_act:?}"
+    );
+
+    // 全部阶段、全部成功步：从最小状态 + 安装构形恢复，对照逐步结果列。
+    for stage in 0..stage_count {
+        let u_act = staged_u_act_frame(
+            &u_act_stage_offsets,
+            &u_act_ids,
+            &u_act_value_offsets,
+            &u_act_values,
+            stage,
+        );
+        let first = step_stage_offsets[stage] as usize;
+        let last = step_stage_offsets[stage + 1] as usize;
+        for g in first..last {
+            let disp = step_disp[g * dofs..(g + 1) * dofs].to_vec();
+            let previous = state_frame(
+                &step_state_frames,
+                &step_state_ids,
+                &step_state_offsets,
+                &step_state_values,
+                g,
+            );
+            let recovered = solve(
+                &mut session,
+                &model_id,
+                "step-recovery",
+                Some(json!({
+                    "kind":"staged",
+                    "stage":stage,
+                    "step":g - first,
+                    "displacements":disp,
+                    "loadFactor":step_load_factors[g],
+                    "previousState":previous,
+                    "uAct":u_act,
+                })),
+            );
+            assert_eq!(recovered["type"], "result.open", "{recovered}");
+            assert_eq!(recovered["analysis"], "step-recovery");
+            assert_eq!(recovered["meta"]["stage"], json!(stage));
+            assert_eq!(recovered["meta"]["step"], json!(g - first));
+            let recovered_reactions = read_f64(&mut session, &recovered, "reactions");
+            let recovered_spring = read_f64(&mut session, &recovered, "springForces");
+            let recovered_forces = read_f64(&mut session, &recovered, "elementForces");
+            let recovered_ids = read_u32(&mut session, &recovered, "elementIds");
+            for d in 0..dofs {
+                assert!(
+                    close(
+                        recovered_reactions[d],
+                        step_reactions[g * dofs + d],
+                        1e-9
+                    ),
+                    "stage {stage} step {g} reaction[{d}]: {} vs {}",
+                    recovered_reactions[d],
+                    step_reactions[g * dofs + d]
+                );
+                assert!(close(
+                    recovered_spring[d],
+                    step_spring[g * dofs + d],
+                    1e-9
+                ));
+            }
+            let es = step_element_offsets[g] as usize;
+            let ee = step_element_offsets[g + 1] as usize;
+            assert_eq!(recovered_ids.len(), ee - es);
+            let mut expected_forces = Vec::new();
+            for idx in es..ee {
+                assert_eq!(recovered_ids[idx - es], step_force_ids[idx]);
+                let a = step_force_offsets[idx] as usize;
+                let b = step_force_offsets[idx + 1] as usize;
+                expected_forces.extend_from_slice(&step_forces[a..b]);
+            }
+            assert_eq!(recovered_forces.len(), expected_forces.len());
+            for (a, b) in recovered_forces.iter().zip(expected_forces.iter()) {
+                assert!(close(*a, *b, 1e-9), "stage {stage} step {g}: {a} vs {b}");
+            }
+        }
+    }
+
+    // 最后一个阶段步 = 阶段末结果列。
+    let stage_end_reactions = read_f64(&mut session, &open, "reactions");
+    let last_global = total_steps - 1;
+    for d in 0..dofs {
+        assert!(close(
+            step_reactions[last_global * dofs + d],
+            stage_end_reactions[stage_count * dofs + d],
+            1e-12
+        ));
+    }
+
+    // 失败的恢复请求语义：阶段越界 / kind 不对 / 非法负载因子均显式 invalid_options。
+    let disp0 = step_disp[1 * dofs..2 * dofs].to_vec();
+    let previous0 = state_frame(
+        &step_state_frames,
+        &step_state_ids,
+        &step_state_offsets,
+        &step_state_values,
+        1,
+    );
+    let u_act1 = staged_u_act_frame(
+        &u_act_stage_offsets,
+        &u_act_ids,
+        &u_act_value_offsets,
+        &u_act_values,
+        1,
+    );
+    let bad = solve(
+        &mut session,
+        &model_id,
+        "step-recovery",
+        Some(json!({
+            "kind":"staged","stage":2,"displacements":disp0,
+            "loadFactor":1.0,"previousState":previous0,"uAct":u_act1,
+        })),
+    );
+    assert_eq!(bad["code"], "invalid_options", "{bad}");
+    let bad = solve(
+        &mut session,
+        &model_id,
+        "step-recovery",
+        Some(json!({
+            "kind":"nonlinear-static","stage":0,"displacements":disp0,
+            "loadFactor":1.0,"previousState":previous0,"uAct":u_act1,
+        })),
+    );
+    assert_eq!(bad["code"], "invalid_options", "{bad}");
+    let bad = solve(
+        &mut session,
+        &model_id,
+        "step-recovery",
+        Some(json!({
+            "kind":"staged","stage":1,"displacements":disp0,
+            "loadFactor":1.0e300,"previousState":previous0,"uAct":u_act1,
+        })),
+    );
+    // 1e300 是有限数，会进入恢复；该位移不是这个载荷因子下的构形，但仍应返回
+    // 一个（有限或经内核校验失败）的错误/结果，而不是 panic。这里只要求帧结构合法。
+    assert!(bad["type"] == "result.open" || bad["type"] == "error", "{bad}");
 }
 
 #[test]

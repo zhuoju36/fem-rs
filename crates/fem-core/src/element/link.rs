@@ -247,6 +247,10 @@ impl Element for Link {
         true
     }
 
+    fn staged_is_nonlinear(&self) -> bool {
+        false
+    }
+
     /// 零长度 Link 只传递弹簧力、不承受轴力，**没有几何刚度**：
     /// 返回零矩阵，使屈曲分析可以容纳 Link 而不是报"未实现"。
     fn geometric_stiffness(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {

@@ -30,7 +30,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use super::base64;
-use super::ops::{ElemRecord, ModelState, ProgramState};
+use super::ops::{ElemRecord, ModelState, ProgramState, StagedState};
 
 /// 求解失败（带稳定错误码，供协议层直接回 `error` 帧）。
 #[derive(Debug, Clone)]
@@ -514,7 +514,7 @@ struct ElementStateDto {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct StepRecoveryOptionsDto {
-    /// `nonlinear-static` | `transient` | `nonlinear-transient`
+    /// `nonlinear-static` | `transient` | `nonlinear-transient` | `staged`
     kind: String,
     displacements: Vec<f64>,
     #[serde(default)]
@@ -532,6 +532,16 @@ struct StepRecoveryOptionsDto {
     rayleigh_mass: Option<f64>,
     #[serde(default)]
     rayleigh_stiffness: Option<f64>,
+    /// `staged`：0 起的阶段下标（对应 `program:"staged"` 的 `beginStage` 顺序）。
+    #[serde(default)]
+    stage: Option<u32>,
+    /// `staged`：0 起的阶段内成功步下标（仅用于回显/追溯；数据仍由调用方给出）。
+    #[serde(default)]
+    step: Option<u32>,
+    /// `staged`：该阶段的安装构形 `u_act`（从 `stageUAct*` 列切出，
+    /// 形状同 `ElementStateDto`；空阶段传空数组）。
+    #[serde(default)]
+    u_act: Option<ElementStateDto>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -575,10 +585,7 @@ pub fn solve(
     if analysis == "step-recovery" {
         return match &*state {
             ProgramState::Model(model) => recover_step_entry(model, options),
-            ProgramState::Staged(_) => Err(SolveError::new(
-                "unsupported_analysis",
-                "step-recovery is not available for a 'staged' program",
-            )),
+            ProgramState::Staged(staged) => recover_staged_step_entry(staged, options),
         };
     }
     let normalized = match analysis {
@@ -853,6 +860,91 @@ fn recover_step_entry(
              nonlinear-static | transient | nonlinear-transient"
         ))),
     }
+}
+
+/// `analysis: "step-recovery"` 的施工阶段入口：按阶段 + 成功步最小状态恢复。
+///
+/// 与非线性静力的区别：stage/step 的模型是**该阶段活动子模型**，端力还要
+/// 扣安装构形 `u_act`；`u_act` 由调用方从 `stageUAct*` 列切出传入，其余
+/// （自重、累计荷载、新增单元集合）由服务端按阶段程序重建。
+fn recover_staged_step_entry(
+    state: &StagedState,
+    options: Option<&Value>,
+) -> Result<BuiltResult, SolveError> {
+    let value = options.ok_or_else(|| SolveError::options("step-recovery 需要 options"))?;
+    let opts: StepRecoveryOptionsDto = serde_json::from_value(value.clone())
+        .map_err(|e| SolveError::options(format!("invalid step-recovery options: {e}")))?;
+    if opts.kind != "staged" {
+        return Err(SolveError::options(format!(
+            "step-recovery: kind '{}' 在 staged 程序上仅支持 'staged'",
+            opts.kind
+        )));
+    }
+    let stage = opts
+        .stage
+        .ok_or_else(|| SolveError::options("step-recovery: staged 需要 stage（0 起）"))?
+        as usize;
+    if stage >= state.stage_count() {
+        return Err(SolveError::options(format!(
+            "step-recovery: stage {} 越界（staged 程序有 {} 个阶段，0 起）",
+            stage + 1,
+            state.stage_count()
+        )));
+    }
+    let load_factor = opts.load_factor.ok_or_else(|| {
+        SolveError::options("step-recovery: staged 需要 loadFactor（阶段内载荷因子）")
+    })?;
+    if !load_factor.is_finite() {
+        return Err(SolveError::options(
+            "step-recovery: loadFactor 必须是有限数",
+        ));
+    }
+    let previous = parse_element_state(opts.previous_state, "previousState")?;
+    let u_act = parse_element_state(opts.u_act, "uAct")?;
+    // 阶段程序在服务端保存定义，这里重放阶段 0..=stage 的活动子模型与增量荷载。
+    let models: Vec<(fem_core::model::Model, fem_core::analysis::Loads)> = (0..state
+        .stage_count())
+    .map(|k| state.build_stage(k))
+    .collect::<Result<Vec<_>, _>>()
+    .map_err(|e| SolveError::new("invalid_model", e.message))?;
+    let gravities = state.stage_gravities();
+    let stages: Vec<StagedNonlinearStage<'_>> = models
+        .iter()
+        .enumerate()
+        .map(|(k, (m, l))| StagedNonlinearStage {
+            model: m,
+            loads: l,
+            gravity: gravities[k],
+        })
+        .collect();
+    let u_act_map: Vec<(u32, Vec<f64>)> = u_act
+        .into_iter()
+        .map(|s| (s.element_id, s.values))
+        .collect();
+    let context = fem_core::staged::staged_stage_context(&stages, stage, u_act_map)
+        .map_err(kernel_error)?;
+    let target_model = &models[stage].0;
+    let recovered = fem_core::staged::recover_staged_step_from_state(
+        target_model,
+        &context,
+        &previous,
+        &opts.displacements,
+        load_factor,
+    )
+    .map_err(kernel_error)?;
+    let mut out = BuiltResult::new("step-recovery");
+    out.meta("kind", json!(opts.kind))
+        .meta("ndf", json!(target_model.ndf))
+        .meta("stage", json!(stage))
+        .meta("loadFactor", json!(load_factor));
+    if let Some(step) = opts.step {
+        out.meta("step", json!(step));
+    }
+    out.f64("displacements", recovered.displacements)
+        .f64("reactions", recovered.reactions)
+        .f64("springForces", recovered.spring_forces);
+    element_force_columns(&mut out, &recovered.element_forces, &state.element_records());
+    Ok(out)
 }
 
 fn solve_linear_entry(
@@ -1538,6 +1630,7 @@ fn solve_staged(
     let dofs = models.first().map(|(m, _)| m.n_dofs()).unwrap_or(0);
     let mut displacements = Vec::new();
     let mut reactions = Vec::new();
+    let mut spring_forces = Vec::new();
     let mut iterations = Vec::with_capacity(r.stages.len());
     let mut activated = Vec::new();
     let mut activated_offsets = Vec::with_capacity(r.stages.len() + 1);
@@ -1545,20 +1638,74 @@ fn solve_staged(
     let mut forces: Vec<fem_core::analysis::ElementForces> = Vec::new();
     let mut stage_offsets = Vec::with_capacity(r.stages.len() + 1);
     stage_offsets.push(0u32);
+    // 阶段内步（线性阶段只有 1 步 = 阶段末；非线性阶段逐成功增量步）。
+    let mut step_load_factors = Vec::new();
+    let mut step_iterations = Vec::new();
+    let mut step_displacements = Vec::new();
+    let mut step_reactions = Vec::new();
+    let mut step_spring_forces = Vec::new();
+    let mut step_stage_offsets = Vec::with_capacity(r.stages.len() + 1);
+    step_stage_offsets.push(0u32);
+    let mut step_force_values = Vec::new();
+    let mut step_force_offsets = vec![0u32];
+    let mut step_force_ids = Vec::new();
+    let mut step_element_offsets = vec![0u32];
+    let mut step_states_all: Vec<Vec<fem_core::state::ElementState>> = Vec::new();
+    let mut total_steps = 0usize;
+    // 每阶段安装构形（恢复阶段内步端力需要）。
+    let mut u_act_ids = Vec::new();
+    let mut u_act_value_offsets = vec![0u32];
+    let mut u_act_values = Vec::new();
+    let mut u_act_stage_offsets = Vec::with_capacity(r.stages.len() + 1);
+    u_act_stage_offsets.push(0u32);
     for s in &r.stages {
         displacements.extend_from_slice(&s.displacements);
         reactions.extend_from_slice(&s.reactions);
+        spring_forces.extend_from_slice(&s.spring_forces);
         iterations.push(s.iterations as u32);
         activated.extend_from_slice(&s.activated);
         activated_offsets.push(activated.len() as u32);
         forces.extend(s.element_forces.iter().cloned());
         stage_offsets.push(forces.len() as u32);
+        if s.steps.len() != s.step_states.len() {
+            return Err(SolveError::new(
+                "solve_failed",
+                format!(
+                    "staged result has {} steps but {} minimal state snapshots for one stage",
+                    s.steps.len(),
+                    s.step_states.len()
+                ),
+            ));
+        }
+        for (step, state) in s.steps.iter().zip(s.step_states.iter()) {
+            step_load_factors.push(step.load_factor);
+            step_iterations.push(step.iterations as u32);
+            step_displacements.extend_from_slice(&step.displacements);
+            step_reactions.extend_from_slice(&step.reactions);
+            step_spring_forces.extend_from_slice(&step.spring_forces);
+            for ef in &step.element_forces {
+                step_force_values.extend_from_slice(&ef.local);
+                step_force_offsets.push(step_force_values.len() as u32);
+                step_force_ids.push(ef.element_id);
+            }
+            step_element_offsets.push(step_force_ids.len() as u32);
+            step_states_all.push(state.clone());
+            total_steps += 1;
+        }
+        step_stage_offsets.push(total_steps as u32);
+        for (id, values) in &s.context.u_act {
+            u_act_ids.push(*id);
+            u_act_values.extend_from_slice(values);
+            u_act_value_offsets.push(u_act_values.len() as u32);
+        }
+        u_act_stage_offsets.push(u_act_ids.len() as u32);
     }
     // 结果元数据里的 types/bases 需要按每段（阶段 × 活动单元）记录。
     let records: Vec<ElemRecord> = state.element_records();
     let mut out = BuiltResult::new("staged");
     out.f64("displacements", displacements)
         .f64("reactions", reactions)
+        .f64("springForces", spring_forces)
         .u32("iterations", iterations)
         .u32("activated", activated)
         .u32("activatedOffsets", activated_offsets);
@@ -1576,6 +1723,30 @@ fn solve_staged(
         }
     }
     out.u32("elementForceStageOffsets", stage_offsets);
+    // ---- 阶段内步结果（位移/反力/弹簧力/端力/迭代/载荷因子）----
+    let (step_types, step_bases) = element_meta(&step_force_ids, &records);
+    out.f64("stepLoadFactors", step_load_factors)
+        .u32("stepIterations", step_iterations)
+        .f64("stepDisplacements", step_displacements)
+        .f64("stepReactions", step_reactions)
+        .f64("stepSpringForces", step_spring_forces)
+        .u32("stepStageOffsets", step_stage_offsets)
+        .f64("stepElementForces", step_force_values)
+        .u32("stepElementForceOffsets", step_force_offsets)
+        .u32("stepElementIds", step_force_ids)
+        .u32("stepElementOffsets", step_element_offsets);
+    if let Value::Object(map) = &mut out.meta {
+        map.insert("stepElementForceTypes".to_string(), json!(step_types));
+        map.insert("stepElementForceBases".to_string(), json!(step_bases));
+        map.insert("stepElementTypes".to_string(), json!(step_types));
+        map.insert("stepElementBases".to_string(), json!(step_bases));
+    }
+    step_state_columns(&mut out, &step_states_all);
+    // ---- 每阶段安装构形（供 staged step-recovery 的 uAct 选项）----
+    out.f64("stageUActValues", u_act_values)
+        .u32("stageUActElementIds", u_act_ids)
+        .u32("stageUActValueOffsets", u_act_value_offsets)
+        .u32("stageUActStageOffsets", u_act_stage_offsets);
     let final_disp = r
         .stages
         .last()
@@ -1590,9 +1761,14 @@ fn solve_staged(
         .f64("finalReactions", final_react);
     out.meta("dofs", json!(dofs))
         .meta("stageCount", json!(r.stages.len()))
-        .meta("converged", json!(r.converged));
+        .meta("converged", json!(r.converged))
+        .meta("stepCount", json!(total_steps));
     out.shape("displacements", vec![r.stages.len(), dofs])
-        .shape("reactions", vec![r.stages.len(), dofs]);
+        .shape("reactions", vec![r.stages.len(), dofs])
+        .shape("springForces", vec![r.stages.len(), dofs])
+        .shape("stepDisplacements", vec![total_steps, dofs])
+        .shape("stepReactions", vec![total_steps, dofs])
+        .shape("stepSpringForces", vec![total_steps, dofs]);
     Ok(out)
 }
 

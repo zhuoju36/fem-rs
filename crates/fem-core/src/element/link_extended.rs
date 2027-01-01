@@ -700,6 +700,10 @@ impl Element for LinkEx {
         true
     }
 
+    fn staged_is_nonlinear(&self) -> bool {
+        false
+    }
+
     fn geometric_stiffness(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
         if ctx.dof_index.len() != 12 {
             return Err(FemError::Dimension(format!(

@@ -1958,6 +1958,10 @@ impl Element for Frame3D {
         true
     }
 
+    fn staged_is_nonlinear(&self) -> bool {
+        false
+    }
+
     fn tangent(&self, ctx: &ElemCtx) -> Result<(Vec<f64>, Vec<f64>)> {
         self.check_iyz()?;
         let l = self.length(ctx)?;
