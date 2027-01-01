@@ -919,10 +919,34 @@ pub trait Element: std::fmt::Debug {
     ///
     /// 2D/3D 框架单元的分量含义见 [`crate::analysis::ElementForces`]。
     ///
-    /// 默认实现原样返回 `f_global`：**没有局部转角坐标**的单元（桁架、共旋单元、
+    /// 默认实现原样返回 `f_global`：**没有局部转角坐标**的单元（线性桁架、索、
     /// 壳、实体）端力本来就在全局节点分量下，长度也与 `local_u` 一致。
+    /// 共旋梁柱 / 共旋桁架覆盖本方法，按**目标构形**（变形后）的局部轴输出；
+    /// 变形后局部轴可由 [`Element::local_end_axes`] 取得。
     fn local_end_forces(&self, _ctx: &ElemCtx, f_global: &[f64]) -> Result<Vec<f64>> {
         Ok(f_global.to_vec())
+    }
+
+    /// 端力所属的**目标构形局部轴**：返回行向量 `[u; v; w]`（每行是局部轴在
+    /// 全局坐标中的方向余弦），`f_local = diag_block(T) · f_global` 中的
+    /// `T` 即以这三个行向量为行。长度/自由度数仍与 [`Self::local_end_forces`]
+    /// 一致。
+    ///
+    /// 返回 `None` 表示该单元的端力口径不是"变形后局部坐标系"（默认的全局节点
+    /// 分量，或由单元类型固定的初始局部系；例如线性 `Frame3D` 的局部轴由初始
+    /// 几何决定、不随构形变化）。
+    ///
+    /// 对返回 `Some(axes)` 的单元，反向还原全局节点分量：
+    ///
+    /// ```text
+    /// f_global[blk*3 + k] = Σ_i axes[i][k] · f_local[blk*3 + i]
+    ///                      = (Tᵀ · f_local)[blk*3 + k]
+    /// ```
+    ///
+    /// （`blk` 为节点/转动分量块：3D 梁柱 4 块 × 3；2D 梁柱 2 块 × 3；
+    /// 桁架只有 `2 × ndim` 个平动分量，仍只用 `axes` 的前 `ndim` 行/列）。
+    fn local_end_axes(&self, _ctx: &ElemCtx) -> Result<Option<[[f64; 3]; 3]>> {
+        Ok(None)
     }
 
     /// **线性化增量**端力（模态逐模恢复用）：把全局节点力增量 `f_global` 变换到

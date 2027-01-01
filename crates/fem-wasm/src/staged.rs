@@ -135,16 +135,18 @@ impl StagedElem {
     }
 
     /// 该单元端力的**参照系**：`"local"` = 局部坐标/局部自由度顺序（线性
-    /// `Frame3D`、集中塑性铰 `Frame3DPlastic`）；`"global"` = 全局节点分量
-    /// （共旋梁柱 / 共旋桁架 / 线性桁架 / 索）。与内核
+    /// `Frame3D`、集中塑性铰 `Frame3DPlastic`、**目标构形局部系**下的共旋
+    /// 梁柱 `Frame3DCorotational` 与共旋桁架 `TrussCorotational`）；`"global"`
+    /// = 全局节点分量（线性桁架 / 索 / 壳 / 实体）。与内核
     /// [`Element::local_end_forces`](fem_core::element::Element::local_end_forces)
     /// 的实际行为一一对应，下游据此解释 `elementForces` 的数值。
     fn force_basis(&self) -> &'static str {
         match self {
-            StagedElem::Frame3D { .. } | StagedElem::Frame3DPlastic { .. } => "local",
-            StagedElem::Frame3DCorotational { .. }
-            | StagedElem::Truss { .. }
-            | StagedElem::TrussCorotational { .. }
+            StagedElem::Frame3D { .. }
+            | StagedElem::Frame3DPlastic { .. }
+            | StagedElem::Frame3DCorotational { .. }
+            | StagedElem::TrussCorotational { .. } => "local",
+            StagedElem::Truss { .. }
             | StagedElem::Cable { .. }
             | StagedElem::Shell3 { .. }
             | StagedElem::Shell4 { .. }
@@ -369,8 +371,9 @@ type ShellOrtho2DEntry = (u32, Orthotropic2D, f64, Option<(f64, f64)>);
 /// * **逐阶段端力**：`r.elementForces`（`[stage][element]` 扁平）+ 两级偏移
 ///   （`elementForceOffsets` 段偏移、`elementForceStageOffsets` 阶段偏移）+
 ///   `elementIds` + `elementForceBases`（`local` / `global`）+
-///   `elementForceTypes`。数值必须与 `bases` 一起解释（共旋单元是全局分量、
-///   线性框架/塑性铰是局部），见 [`StagedNonlinearResultJs`] 各 getter 文档。
+///   `elementForceTypes`。数值必须与 `bases` 一起解释（线性框架/塑性铰/共旋
+///   梁柱/共旋桁架是局部——其中共旋单元是**目标构形**局部系；线性桁架/索/
+///   壳是全局），见 [`StagedNonlinearResultJs`] 各 getter 文档。
 #[wasm_bindgen]
 pub struct StagedFemModel {
     ndf: usize,
@@ -1656,7 +1659,8 @@ impl StagedNonlinearResultJs {
     ///
     /// 端力的**符号**与内核 `ElementForces` 一致（节点作用在单元上的力），
     /// **参照系**见 [`Self::element_force_bases`]（`local` / `global`）——两者
-    /// 必须一起读，否则数值无法解释（共旋单元是全局分量、线性框架/塑性铰是局部）。
+    /// 必须一起读，否则数值无法解释（线性框架/塑性铰/共旋梁柱/共旋桁架是局部，
+    /// 其中共旋单元是目标构形局部系；线性桁架/索/壳是全局）。
     ///
     /// 一致性约定（有测试断言）：`elementForceOffsets[last] === elementForces.length`、
     /// `elementForceOffsets.length === elementIds.length + 1`、
@@ -1702,9 +1706,11 @@ impl StagedNonlinearResultJs {
     ///
     /// * `"local"` —— 局部坐标/局部自由度顺序：线性 `addFrame3D`（12 元组
     ///   `[N,Vy,Vz,T,My,Mz]×2`，轴力 `N = −local[0]`）与 `addFrame3DPlastic`
-    ///   （塑性铰单元端力也是局部）；
-    /// * `"global"` —— 全局节点分量：`addFrame3DCorotational` /
-    ///   `addTruss` / `addTrussCorotational` / `addCable`（无独立局部转角坐标）。
+    ///   （塑性铰单元端力也是局部）；`addFrame3DCorotational` 与
+    ///   `addTrussCorotational` 是**目标构形（变形后）局部坐标系**下的端力
+    ///   （局部 `u` 轴沿当前弦，12 元组/`2·ndim` 元组的顺序与符号同线性框架）；
+    /// * `"global"` —— 全局节点分量：`addTruss` / `addCable`（无独立局部转角
+    ///   坐标）。
     ///
     /// 与线性 `solveStatic()` / 非线性 `solveNonlinear()` 的 `elementForces`
     /// 口径一致（见各自文档的 `bases` 说明）。
@@ -1718,7 +1724,7 @@ impl StagedNonlinearResultJs {
     ///
     /// 取值：`frame3d` / `frame3d-corotational` / `frame3d-plastic` / `truss` /
     /// `truss-corotational` / `cable`。与 [`Self::element_force_bases`] 一起解释
-    /// 数值：例如 `frame3d-plastic` + `local`，`frame3d-corotational` + `global`。
+    /// 数值：例如 `frame3d-plastic` + `local`，`frame3d-corotational` + `local`。
     #[wasm_bindgen(getter, js_name = elementForceTypes)]
     pub fn element_force_types(&self) -> js_sys::Array {
         self.element_force_types.clone()

@@ -28,6 +28,27 @@
 //!   早期版本把 `G` 写死成 `E/2.6`，等价于假定 ν=0.3）
 //!
 //! 节点转动用**旋转向量**（3 分量）表示。
+//!
+//! ## 端力口径（目标构形局部坐标系）
+//!
+//! [`Element::local_end_forces`] 返回**变形后局部坐标系**下的 12 元组
+//! `[u1,v1,w1,rx1,ry1,rz1,u2,v2,w2,rx2,ry2,rz2]`，与线性
+//! [`Frame3D`](super::frame3d::Frame3D) 的局部端力分量/符号完全同口径：
+//!
+//! * 目标构形局部三轴 `T = [e1, e2, e3]`（行向量 = 局部轴在全局中的方向）：
+//!   由应变能里的**刚性三轴** `R_r`（把初始 `e1₀` 以最短旋转转到当前弦
+//!   `e1 = (x₂ − x₁)/l`）作用在初始三轴 `T₀` 上得到，即 `e_i = R_r·e_i₀`；
+//!   它不含端部相对扭转，扭转由 `θ̄x` 单独度量；
+//! * 平动与转动分量都按 `f_local = T·f_global` 旋转（`f_global` 是
+//!   [`Element::tangent`] 返回的全局节点内力）；
+//! * 分量含义：`local[0]` / `local[6]` 为局部 x 轴力端力（**拉力**时
+//!   `N = −local[0] = +local[6] > 0`），`local[1]/local[7]` 为局部 y 剪力，
+//!   `local[2]/local[8]` 为局部 z 剪力，`local[3]/local[9]` 为绕局部 x 扭矩，
+//!   `local[4]/local[10]` 为绕局部 y 弯矩，`local[5]/local[11]` 为绕局部 z
+//!   弯矩；符号为"节点作用在单元上的力"，与线性 `Frame3D` 相同；
+//! * 变形后局部轴可由 [`Frame3DCorotational::deformed_triad`] /
+//!   [`Element::local_end_axes`] 取得，反向变换回全局分量为
+//!   `f_global = Tᵀ·f_local`。
 
 //! ## 不支持的输入（显式拒绝，绝不静默忽略）
 //!
@@ -88,6 +109,41 @@ fn norm3(v: [f64; 3]) -> f64 {
 
 fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// 把单位向量 `from` 转到单位向量 `to` 的最短旋转矩阵（行主序 3×3）。
+///
+/// 共旋应变能的"刚性三轴"与端力恢复共用同一旋转，保证局部轴口径一致。
+fn shortest_rotation(from: [f64; 3], to: [f64; 3]) -> [f64; 9] {
+    let kk = cross(from, to);
+    let s = norm3(kk);
+    let c = dot3(from, to).clamp(-1.0, 1.0);
+    if s < 1e-12 {
+        if c > 0.0 {
+            let mut m = [0.0f64; 9];
+            m[0] = 1.0;
+            m[4] = 1.0;
+            m[8] = 1.0;
+            m
+        } else {
+            // 180°：绕任一垂直轴转 π
+            let mut axis = cross(from, [1.0, 0.0, 0.0]);
+            if norm3(axis) < 1e-6 {
+                axis = cross(from, [0.0, 1.0, 0.0]);
+            }
+            let n = norm3(axis);
+            let v = [
+                std::f64::consts::PI * axis[0] / n,
+                std::f64::consts::PI * axis[1] / n,
+                std::f64::consts::PI * axis[2] / n,
+            ];
+            rot_matrix(v)
+        }
+    } else {
+        let ang = s.atan2(c);
+        let n = s;
+        rot_matrix([ang * kk[0] / n, ang * kk[1] / n, ang * kk[2] / n])
+    }
 }
 
 /// 旋转向量（Rodrigues）→ 旋转矩阵（行主序 3×3）。
@@ -219,6 +275,39 @@ impl Frame3DCorotational {
         Ok((r[0], r))
     }
 
+    /// **目标构形（变形后）局部三轴**：行向量 `[u; v; w]` 为局部轴在全局坐标
+    /// 中的方向余弦。
+    ///
+    /// 与应变能中的刚性三轴一致：`T = R_r·T₀`（逐轴 `e_i = R_r·e_i₀`），
+    /// `R_r` 是把初始弦 `e1₀` 以最短旋转转到当前弦 `e1` 的旋转。它不含端部
+    /// 相对扭转，因此同一单元在刚体转动下三轴随刚体旋转；`u` 轴恒沿当前弦
+    /// `(x₂ − x₁)/l`。
+    pub fn deformed_triad(&self, ctx: &ElemCtx) -> Result<[[f64; 3]; 3]> {
+        let (e10, t0) = self.initial_triad(ctx)?;
+        let u = ctx.local_u();
+        let p1 = ctx.coords[0];
+        let p2 = ctx.coords[1];
+        let x1 = [p1[0] + u[0], p1[1] + u[1], p1[2] + u[2]];
+        let x2 = [p2[0] + u[6], p2[1] + u[7], p2[2] + u[8]];
+        let dv = [x2[0] - x1[0], x2[1] - x1[1], x2[2] - x1[2]];
+        let l = norm3(dv);
+        if l < 1e-300 {
+            return Err(FemError::DegenerateElement(format!(
+                "frame3d_corot {} 当前长度为零",
+                self.id
+            )));
+        }
+        let e1 = [dv[0] / l, dv[1] / l, dv[2] / l];
+        let rr = shortest_rotation(e10, e1);
+        let mut cur = [[0.0f64; 3]; 3];
+        for (i, row) in cur.iter_mut().enumerate() {
+            for (k, out) in row.iter_mut().enumerate() {
+                *out = rr[k * 3] * t0[i][0] + rr[k * 3 + 1] * t0[i][1] + rr[k * 3 + 2] * t0[i][2];
+            }
+        }
+        Ok(cur)
+    }
+
     /// 单元应变能（客观标量）。
     fn strain_energy(&self, ctx: &ElemCtx, u: &[f64]) -> Result<f64> {
         let (e10, t0) = self.initial_triad(ctx)?;
@@ -243,35 +332,7 @@ impl Frame3DCorotational {
         let mut energy = 0.5 * self.e * self.a / l0 * ubar * ubar;
 
         // 刚性三轴：把 e1₀ 转到 e1 的最短旋转
-        let kk = cross(e10, e1);
-        let s = norm3(kk);
-        let c = dot3(e10, e1).clamp(-1.0, 1.0);
-        let rr = if s < 1e-12 {
-            if c > 0.0 {
-                let mut m = [0.0f64; 9];
-                m[0] = 1.0;
-                m[4] = 1.0;
-                m[8] = 1.0;
-                m
-            } else {
-                // 180°：绕任一垂直轴转 π
-                let mut axis = cross(e10, [1.0, 0.0, 0.0]);
-                if norm3(axis) < 1e-6 {
-                    axis = cross(e10, [0.0, 1.0, 0.0]);
-                }
-                let n = norm3(axis);
-                let v = [
-                    std::f64::consts::PI * axis[0] / n,
-                    std::f64::consts::PI * axis[1] / n,
-                    std::f64::consts::PI * axis[2] / n,
-                ];
-                rot_matrix(v)
-            }
-        } else {
-            let ang = s.atan2(c);
-            let n = s;
-            rot_matrix([ang * kk[0] / n, ang * kk[1] / n, ang * kk[2] / n])
-        };
+        let rr = shortest_rotation(e10, e1);
 
         // 端部相对转动（局部坐标）
         let ri = rot_matrix([u[3], u[4], u[5]]);
@@ -516,6 +577,35 @@ impl Element for Frame3DCorotational {
         super::validate_positive("frame3d_corotational", self.id, "G", g)?;
         self.g_override = Some(g);
         Ok(())
+    }
+
+    /// 共旋梁柱的端力在**目标构形局部坐标系**下：`f_local = T·f_global`
+    /// （`T` 的每行是变形后局部轴，见 [`Self::deformed_triad`]），
+    /// 12 元组顺序/符号与线性 `Frame3D` 相同。
+    fn local_end_forces(&self, ctx: &ElemCtx, f_global: &[f64]) -> Result<Vec<f64>> {
+        if f_global.len() != 12 {
+            return Err(FemError::Dimension(format!(
+                "frame3d_corot {} 端力长度 {}，期望 12",
+                self.id,
+                f_global.len()
+            )));
+        }
+        let t = self.deformed_triad(ctx)?;
+        let mut out = vec![0.0f64; 12];
+        for blk in 0..4 {
+            for i in 0..3 {
+                let mut s = 0.0;
+                for j in 0..3 {
+                    s += t[i][j] * f_global[blk * 3 + j];
+                }
+                out[blk * 3 + i] = s;
+            }
+        }
+        Ok(out)
+    }
+
+    fn local_end_axes(&self, ctx: &ElemCtx) -> Result<Option<[[f64; 3]; 3]>> {
+        Ok(Some(self.deformed_triad(ctx)?))
     }
 }
 

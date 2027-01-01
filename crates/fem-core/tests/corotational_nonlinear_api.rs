@@ -22,13 +22,15 @@
 //! * SI：长度 m、力 N、E/Pa、密度 kg/m³、转角 **弧度**（旋转向量）；
 //! * 端力符号：`ElementForces::local` 与 `f_int` 同号 = **节点作用在单元上的力**，
 //!   所以 **Σ相邻单元端力 = 外荷载**（自由节点），`R = Σf_int − F_applied`（支座）；
-//! * 共旋单元的 `local` 就是**全局节点分量**（没有局部转角坐标），顺序
-//!   `[u1,v1,w1,θx1,θy1,θz1, u2,v2,w2,θx2,θy2,θz2]`。
+//! * 共旋梁柱的 `local` 是**目标构形（变形后）局部坐标系**下的 12 元组，顺序
+//!   `[u1,v1,w1,θx1,θy1,θz1, u2,v2,w2,θx2,θy2,θz2]`；反向还原全局节点分量
+//!   用 `Element::local_end_axes`（`f_global = Tᵀ·f_local`）。共旋桁架同理。
 
 use fem_core::analysis::Loads;
 use fem_core::element::frame3d::Frame3D;
 use fem_core::element::frame3d_corotational::Frame3DCorotational;
 use fem_core::element::truss_corotational::TrussCorotational;
+use fem_core::element::ElemCtx;
 use fem_core::model::Model;
 use fem_core::nonlinear::{solve_static_nonlinear, NonlinearOptions, NonlinearResult};
 
@@ -380,9 +382,18 @@ fn small_load_solution_matches_linear_theory() {
 
 /// 节点平衡：`Σ(相邻单元端力) + 外荷载 = 0`（自由节点），相对量级 < 1e-9。
 fn assert_nodal_equilibrium(model: &Model, r: &NonlinearResult, loads: &Loads, tol: f64) -> f64 {
-    // 按单元逐节点累加端力（共旋单元的 local 就是全局节点分量）
+    // 按单元逐节点累加端力。共旋单元的 local 是目标构形局部系，
+    // 先用 Element::local_end_axes 还原成全局节点分量再求和。
     let mut acc = vec![[0.0f64; 6]; model.n_nodes()];
     for el in &model.elements {
+        let coords = model.element_coords(el.as_ref()).unwrap();
+        let dof_index = model.element_dof_indices(el.as_ref()).unwrap();
+        let ctx = ElemCtx {
+            coords: &coords,
+            u: &r.displacements,
+            dof_index: &dof_index,
+        };
+        let axes = el.local_end_axes(&ctx).unwrap();
         let mut ids = Vec::new();
         el.node_ids(&mut ids);
         let ef = r
@@ -399,8 +410,23 @@ fn assert_nodal_equilibrium(model: &Model, r: &NonlinearResult, loads: &Loads, t
         );
         for (a, &node) in ids.iter().enumerate() {
             let pos = model.node_pos(node).unwrap();
+            let local_block = &ef.local[a * ncomp..(a + 1) * ncomp];
+            let global_block: Vec<f64> = match axes {
+                Some(axes) => {
+                    let group = ncomp.min(3);
+                    (0..ncomp)
+                        .map(|c| {
+                            let base = (c / group) * group;
+                            (0..group)
+                                .map(|i| axes[i][c - base] * local_block[base + i])
+                                .sum()
+                        })
+                        .collect()
+                }
+                None => local_block.to_vec(),
+            };
             for c in 0..ncomp {
-                acc[pos][el.comps()[c]] += ef.local[a * ncomp + c];
+                acc[pos][el.comps()[c]] += global_block[c];
             }
         }
     }
@@ -732,8 +758,9 @@ fn mixed_linear_and_corotational_can_share_a_model() {
         (d_mix - d_lin).abs() / d_lin.abs()
     );
     assert_rel(d_mix, d_lin, 1e-6, "混合模型小荷载 vs 线性解");
-    // 注：混合模型里线性单元报的是**局部**端力、共旋单元报的是**全局**分量，
-    // 两者不能直接相加做节点平衡；这里的平衡由求解器残差保证（lin/nl 一致即证）。
+    // 注：线性单元报初始构形局部端力、共旋单元报目标构形局部端力，局部轴不同，
+    // 不能直接相加做节点平衡（各自需经 local_end_axes/局部变换还原）；这里的
+    // 平衡由求解器残差保证（lin/nl 一致即证）。
 
     // (b) 大荷载：几何刚化 ⇒ 挠度小于线性预测
     let p_big = 1.0e5;

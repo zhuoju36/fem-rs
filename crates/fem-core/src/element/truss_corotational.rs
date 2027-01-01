@@ -46,6 +46,17 @@
 //! 在 `ndf = 3` 的 2D 框架模型里误传 `ndim = 3` 会把 `θz`（分量 2）当成
 //! 平动 `w` 使用：自重落到转角、`θz` 不再 `Unused` 而导致 `SingularMatrix`。
 //! 2D 框架模型请用 [`crate::model::Model::new_with_dim`]`(3, 2)` 声明几何维数。
+//!
+//! ## 端力口径（目标构形局部坐标系）
+//!
+//! [`Element::local_end_forces`] 返回变形后局部坐标系下的 `2·ndim` 元组
+//! `[F_u1,F_v1,F_w1, F_u2,F_v2,F_w2]`（按 `ndim` 截断）。局部 `u` 轴沿当前
+//! 弦 `(x₂ − x₁)/l`；`ndim = 3` 时 `v/w` 用目标构形坐标按 SAP2000 框架规则
+//! 构造（非竖直杆 `v` 在 `{u,+Z}` 面内朝上，竖直杆 `v=+X`）；`ndim = 2` 时
+//! `v` 为 `u` 逆时针转 90°；`ndim = 1` 时只有 `u` 分量。轴向符号与线性
+//! 桁架/`Frame3D` 一致：`N = −local[0] = +local[ndim]`（拉为正）。
+//! 变形后局部轴可由 [`TrussCorotational::deformed_axes`] /
+//! [`Element::local_end_axes`] 取得。
 
 use super::{ElemCtx, Element};
 use crate::error::{FemError, Result};
@@ -167,6 +178,31 @@ impl TrussCorotational {
     pub fn axial_strain(&self, ctx: &ElemCtx) -> Result<f64> {
         Ok(self.kinematics(ctx)?.3)
     }
+
+    /// **目标构形（变形后）局部三轴**：行向量 `[u; v; w]` 为局部轴在全局坐标
+    /// 中的方向余弦。`ndim = 1/2` 时只使用前 `ndim` 行；`v/w` 仍按右手系补齐。
+    pub fn deformed_axes(&self, ctx: &ElemCtx) -> Result<[[f64; 3]; 3]> {
+        let (_, _, n, _, _) = self.kinematics(ctx)?;
+        match self.ndim {
+            3 => {
+                let u = ctx.local_u();
+                let p0 = ctx.coords[0];
+                let p1 = ctx.coords[1];
+                let x0 = [p0[0] + u[0], p0[1] + u[1], p0[2] + u[2]];
+                let x1 = [p1[0] + u[3], p1[1] + u[4], p1[2] + u[5]];
+                let (_, axes) =
+                    super::local_axes::sap_frame_axes(x0, x1, 0.0).ok_or_else(|| {
+                        FemError::DegenerateElement(format!("truss_corot {} 当前长度为零", self.id))
+                    })?;
+                Ok(axes)
+            }
+            2 => Ok([[n[0], n[1], 0.0], [-n[1], n[0], 0.0], [0.0, 0.0, 1.0]]),
+            _ => {
+                let u = [n[0], 0.0, 0.0];
+                Ok([u, [0.0, 1.0, 0.0], [0.0, 0.0, n[0]]])
+            }
+        }
+    }
 }
 
 impl Element for TrussCorotational {
@@ -239,6 +275,37 @@ impl Element for TrussCorotational {
             f[nc + i] = force * n[i];
         }
         Ok((k, f))
+    }
+
+    /// 端力在**目标构形局部坐标系**下（`f_local = T·f_global`，`T` 的行是
+    /// [`Self::deformed_axes`] 的前 `ndim` 行），`2·ndim` 元组顺序/符号与线性
+    /// 桁架/`Frame3D` 一致。
+    fn local_end_forces(&self, ctx: &ElemCtx, f_global: &[f64]) -> Result<Vec<f64>> {
+        let nc = self.ndim;
+        if f_global.len() != 2 * nc {
+            return Err(FemError::Dimension(format!(
+                "truss_corot {} 端力长度 {}，期望 {}",
+                self.id,
+                f_global.len(),
+                2 * nc
+            )));
+        }
+        let axes = self.deformed_axes(ctx)?;
+        let mut out = vec![0.0f64; 2 * nc];
+        for blk in 0..2 {
+            for i in 0..nc {
+                let mut s = 0.0;
+                for j in 0..nc {
+                    s += axes[i][j] * f_global[blk * nc + j];
+                }
+                out[blk * nc + i] = s;
+            }
+        }
+        Ok(out)
+    }
+
+    fn local_end_axes(&self, ctx: &ElemCtx) -> Result<Option<[[f64; 3]; 3]>> {
+        Ok(Some(self.deformed_axes(ctx)?))
     }
 
     /// 共旋桁架**没有自重一致荷载项**，`density > 0` 时显式拒绝：施工阶段

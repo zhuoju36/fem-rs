@@ -198,7 +198,8 @@ v2 是**破坏性协议**：`hello.protocolVersion` 必须等于 `2`，否则回
     `meta.modeForces = {included, numModes, elementForcesAvailable,
     reactionsAvailable, reactionDofs, omittedReactionDofs, omitted:[{quantity,reason}]}`。
   - 逐模端力是线性化增量 `K_t(u_ref)·φ_j`（局部坐标，frame2d/frame3d；Link 为
-    SAP2000 局部 `(u,v,w)`，与静力端力同口径；桁架 / 共旋 / 壳 / 实体为全局节点分量），
+    SAP2000 局部 `(u,v,w)`，与静力端力同口径；共旋梁柱/共旋桁架为目标构形局部
+    坐标系；线性桁架 / 索 / 壳 / 实体为全局节点分量），
     按 `q_j = Γ_j·S_a(T_j)/ω_j²`
     缩放后再由上层组合。壳 / 实体**应力**、von Mises、弹簧支座反力不在本轮
     范围内，在 `omitted` 中显式列出（不补零）。弹簧支座反力有效自由度只含
@@ -242,8 +243,12 @@ v2 是**破坏性协议**：`hello.protocolVersion` 必须等于 `2`，否则回
 - **端力口径**：`elementTypes` / `elementBases` 与 `elementIds` 一一对应；
   `frame3d` / `frame2d` / `frame3d-plastic` 是 `"local"`；**`Link` 也是
   `"local"`**（`Link::local_end_forces` 按 SAP2000 局部 `(u, v, w)` 体系给出；
-  两结点重合且 `beta = 0` 时该局部系与全局系重合，数值不变）。其余（壳、板/膜、
-  共旋单元、桁架、索、实体）是 `"global"`。Bio 侧可直接用这两列构建
+  两结点重合且 `beta = 0` 时该局部系与全局系重合，数值不变）。
+  **`frame3d-corotational` / `truss-corotational` 也是 `"local"`**，但局部轴是
+  **目标构形（变形后）**的：局部 `u` 轴沿当前弦，3D 梁柱的 `v/w` 随共旋刚性
+  三轴旋转（不含相对扭转）；12 元组 / `2·ndim` 元组的分量顺序与符号同线性
+  `frame3d`（`N = −local[0]`，拉为正）。其余（壳、板/膜、线性桁架、索、实体）
+  是 `"global"`。Bio 侧可直接用这两列构建
   `ElementLocalEndForces.bases/types`，无需再从 IR 反查。
 - **端部位移口径与端力不同**：`linear` 的 `elementEndDisplacements` 中 `Link` 走
   `Element::end_displacements` 默认实现，是**全局节点分量**（标 `"global"`）；

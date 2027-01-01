@@ -358,7 +358,7 @@ u_C = [-1.029605e-4, -3.610206e-4, 3.877491e-5] m
 | 单阶段端力 vs `solveNonlinear().elementForces` | **逐位相同**（`max|Δ| = 0`）；`elementIds` / 段偏移也一致 |
 | 多阶段新激活单元（第 2 阶段加柱、不加载） | 端力**恰好 0**（每一分量 `=== 0`）；旧单元 `max|Δ| = 0` |
 | 偏移一致性 | `elementForceOffsets` 末项 `= elementForces.length`（`18`）；`elementForceStageOffsets` 末项 `= elementIds.length`；`elementForceOffsets.length = elementIds.length + 1` |
-| `elementForceBases`（六类单元一段） | `local, global, local, global, global, global`（线性框架 / 共旋梁柱 / 塑性铰 / 桁架 / 共旋桁架 / 索） |
+| `elementForceBases`（六类单元一段） | `local, local, local, global, local, global`（线性框架 / 共旋梁柱 / 塑性铰 / 桁架 / 共旋桁架 / 索） |
 | `elementForceTypes` | `frame3d, frame3d-corotational, frame3d-plastic, truss, truss-corotational, cable` |
 | 段长度 | `12 / 12 / 12 / 6 / 6 / 6`，`elementForceOffsets = 0,12,24,36,42,48,54` |
 
@@ -443,8 +443,9 @@ const r = st.solve(50, 1e-8, 4);           // maxIter, tolerance, substeps
   |---|---|---|
   | `frame3d` | `local` | 局部 12 元组 `[N,Vy,Vz,T,My,Mz]×2`（轴力 `N = −local[0]`） |
   | `frame3d-plastic` | `local` | 同上（塑性铰单元）；未屈服时与 `frame3d` 逐位一致 |
-  | `frame3d-corotational` | `global` | 全局节点分量（共旋单元无独立局部转角坐标） |
-  | `truss` / `truss-corotational` / `cable` | `global` | 全局节点分量 |
+  | `frame3d-corotational` | `local` | 目标构形（变形后）局部 12 元组 `[N,Vy,Vz,T,My,Mz]×2`（`N = −local[0]`，拉为正）；局部 `u` 沿当前弦、`v/w` 随共旋刚性三轴旋转 |
+  | `truss-corotational` | `local` | 目标构形局部 `2·ndim` 元组（`N = −local[0] = +local[ndim]`，拉为正）；局部 `u` 沿当前弦 |
+  | `truss` / `cable` | `global` | 全局节点分量 |
 
 * 支持 `Frame3D` / `Frame3DCorotational` / `Frame3DPlastic` / `Truss` /
   `TrussCorotational` / `Cable` + 单元分布荷载。壳/实体/MPC/弹簧/支座移动
