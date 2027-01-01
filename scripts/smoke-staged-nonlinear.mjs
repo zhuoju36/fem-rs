@@ -527,7 +527,7 @@ function twoStory(corotational, staged) {
   const r = st.solve(20, 1e-10, 1);
   const bases = Array.from(r.elementForceBases);
   const types = Array.from(r.elementForceTypes);
-  const wantBases = ["local", "global", "local", "global", "global", "global"];
+  const wantBases = ["local", "local", "local", "global", "local", "global"];
   const wantTypes = [
     "frame3d",
     "frame3d-corotational",
@@ -537,7 +537,7 @@ function twoStory(corotational, staged) {
     "cable",
   ];
   ok(
-    "7c. elementForceBases 逐单元正确（共旋=global，塑性铰=local）",
+    "7c. elementForceBases 逐单元正确（共旋与塑性铰=local，线性桁架/索=global）",
     bases.join(",") === wantBases.join(","),
     bases.toString(),
   );

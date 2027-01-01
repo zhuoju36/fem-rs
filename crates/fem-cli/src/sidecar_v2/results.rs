@@ -807,10 +807,10 @@ fn recover_step_entry(
             let shape_points = opts
                 .catenary_points_per_element
                 .unwrap_or(fem_core::nonlinear::DEFAULT_CATENARY_SHAPE_POINTS);
-            if shape_points < 2 {
-                return Err(SolveError::options(
-                    "step-recovery: catenaryPointsPerElement 必须 >= 2",
-                ));
+            if !(2..=MAX_CATENARY_POINTS_PER_ELEMENT).contains(&shape_points) {
+                return Err(SolveError::options(format!(
+                    "step-recovery: catenaryPointsPerElement 必须在 2..={MAX_CATENARY_POINTS_PER_ELEMENT} 内，实际 {shape_points}"
+                )));
             }
             let recovery_options = fem_core::nonlinear::NonlinearStepRecoveryOptions {
                 catenary_shape_points: shape_points,
@@ -1007,6 +1007,9 @@ fn recover_step_entry(
     }
 }
 
+const MAX_CATENARY_POINTS_PER_ELEMENT: usize = 10_000;
+const MAX_RECOVERY_BATCH_REQUESTS: usize = 4_096;
+
 /// `analysis: "step-recovery-batch"` 的选项：一次恢复多个步/帧。
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1045,6 +1048,23 @@ fn recover_step_batch_entry(
             "step-recovery-batch: requests 不能为空",
         ));
     }
+    if opts.requests.len() > MAX_RECOVERY_BATCH_REQUESTS {
+        return Err(SolveError::new(
+            "resource_limit",
+            format!(
+                "step-recovery-batch: requests 数量 {} 超过上限 {MAX_RECOVERY_BATCH_REQUESTS}",
+                opts.requests.len()
+            ),
+        ));
+    }
+    let to_u32 = |len: usize, what: &str| -> Result<u32, SolveError> {
+        u32::try_from(len).map_err(|_| {
+            SolveError::new(
+                "resource_limit",
+                format!("step-recovery-batch: {what} 长度 {len} 超出 u32 上限"),
+            )
+        })
+    };
     let mut displacement_offsets = vec![0u32];
     let mut displacements = Vec::new();
     let mut velocity_offsets = vec![0u32];
@@ -1075,25 +1095,31 @@ fn recover_step_batch_entry(
             .to_string();
 
         displacements.extend(built_f64_column(&single, "displacements").unwrap_or_default());
-        displacement_offsets.push(displacements.len() as u32);
+        displacement_offsets.push(to_u32(displacements.len(), "displacements")?);
         velocities.extend(built_f64_column(&single, "velocities").unwrap_or_default());
-        velocity_offsets.push(velocities.len() as u32);
+        velocity_offsets.push(to_u32(velocities.len(), "velocities")?);
         reactions.extend(built_f64_column(&single, "reactions").unwrap_or_default());
-        reaction_offsets.push(reactions.len() as u32);
+        reaction_offsets.push(to_u32(reactions.len(), "reactions")?);
         spring_forces.extend(built_f64_column(&single, "springForces").unwrap_or_default());
-        spring_force_offsets.push(spring_forces.len() as u32);
+        spring_force_offsets.push(to_u32(spring_forces.len(), "springForces")?);
 
         let single_forces = built_f64_column(&single, "elementForces").unwrap_or_default();
         let single_offsets = built_u32_column(&single, "elementForceOffsets").unwrap_or_default();
-        let base = element_forces.len() as u32;
+        let base = to_u32(element_forces.len(), "elementForces")?;
         element_forces.extend_from_slice(&single_forces);
         // 单步 offsets 以 0 起；批量按本项的全局值起点重基，每一项的每个单元
         // 追加一条累计偏移（与 `elementForces` 的条目一一对应）。
         for offset in single_offsets.iter().skip(1) {
-            element_force_offsets.push(base + *offset);
+            let rebased = base.checked_add(*offset).ok_or_else(|| {
+                SolveError::new(
+                    "resource_limit",
+                    "step-recovery-batch: elementForceOffsets 超出 u32 上限",
+                )
+            })?;
+            element_force_offsets.push(rebased);
         }
         element_ids.extend(built_u32_column(&single, "elementIds").unwrap_or_default());
-        element_force_item_offsets.push(element_ids.len() as u32);
+        element_force_item_offsets.push(to_u32(element_ids.len(), "elementIds")?);
 
         kinds.push(kind.clone());
         let mut item = Map::new();
@@ -1162,8 +1188,7 @@ fn recover_staged_step_entry(
         as usize;
     if stage >= state.stage_count() {
         return Err(SolveError::options(format!(
-            "step-recovery: stage {} 越界（staged 程序有 {} 个阶段，0 起）",
-            stage + 1,
+            "step-recovery: stage {stage} 越界（staged 程序有 {} 个阶段，0 起）",
             state.stage_count()
         )));
     }
@@ -2089,33 +2114,74 @@ pub fn displacement_vector(
     ))
 }
 
-/// 从求解结果列中取弧长末态载荷因子（非弧长分析恒为 1.0）。
-fn arc_length_final_lambda(
+/// 从求解结果列或元数据中取载荷因子（`arc-length` 取末态 `loadFactors`，
+/// `step-recovery` 取其 `meta.loadFactor`，其余恒为 1.0）。
+fn result_load_factor(
     columns: &[(String, Column)],
     analysis: &str,
+    source_load_factor: Option<f64>,
 ) -> Result<f64, SolveError> {
-    if analysis != "arc-length" {
-        return Ok(1.0);
+    if analysis == "arc-length" {
+        let Some((_, Column::F64(lams))) = columns.iter().find(|(n, _)| n == "loadFactors") else {
+            return Ok(1.0);
+        };
+        let Some(&last) = lams.last() else {
+            return Ok(1.0);
+        };
+        if !last.is_finite() {
+            return Err(SolveError::new(
+                "invalid_query",
+                format!("arc-length result has non-finite final load factor {last}"),
+            ));
+        }
+        return Ok(last);
     }
-    let Some((_, Column::F64(lams))) = columns.iter().find(|(n, _)| n == "loadFactors") else {
-        return Ok(1.0);
+    if analysis == "step-recovery" {
+        if let Some(lam) = source_load_factor {
+            if !lam.is_finite() {
+                return Err(SolveError::new(
+                    "invalid_query",
+                    format!("step-recovery result has non-finite loadFactor {lam}"),
+                ));
+            }
+            return Ok(lam);
+        }
+    }
+    Ok(1.0)
+}
+
+/// 校验源结果分析类型是否支持该派生查询（显式白名单，避免误读频域实部或批量结果）。
+fn ensure_query_source_analysis(kind: &str, analysis: &str) -> Result<(), SolveError> {
+    let allowed = match kind {
+        "shell-stresses" => matches!(
+            analysis,
+            "linear"
+                | "pdelta"
+                | "nonlinear"
+                | "arc-length"
+                | "transient"
+                | "nonlinear-transient"
+                | "step-recovery"
+        ),
+        "solid-stresses" | "tension-membrane" | "catenary" | "catenary-shape" => matches!(
+            analysis,
+            "linear" | "pdelta" | "nonlinear" | "arc-length" | "step-recovery"
+        ),
+        _ => true,
     };
-    let Some(&last) = lams.last() else {
-        return Ok(1.0);
-    };
-    if !last.is_finite() {
+    if !allowed {
         return Err(SolveError::new(
             "invalid_query",
-            format!("arc-length result has non-finite final load factor {last}"),
+            format!("derived query '{kind}' is not supported on results of analysis '{analysis}'"),
         ));
     }
-    Ok(last)
+    Ok(())
 }
 
 /// 派生查询入口：`kind` = `solid-stresses` | `tension-membrane` | `shell-stresses` |
 /// `catenary` | `catenary-shape`。`catenary-shape` 的采样参数放在 `args`
 /// `{catenaryElementIds, pointsPerElement}`；`shell-stresses` 的逐步选择参数放在
-/// `args` `{stepIndex}`（非线性静力的成功荷载步，0 起）或 `{frameIndex}`
+/// `args` `{stepIndex}`（非线性静力/弧长的成功荷载步/路径点，0 起）或 `{frameIndex}`
 /// （时程/非线性时程的时间帧，0 起；`stepIndex` 也接受为同义）。其它查询不接受
 /// `args`。
 pub fn query(
@@ -2123,6 +2189,7 @@ pub fn query(
     kind: &str,
     analysis: &str,
     from_columns: &[(String, Column)],
+    source_load_factor: Option<f64>,
     args: Option<&Value>,
 ) -> Result<BuiltResult, SolveError> {
     let model_state = match state {
@@ -2134,11 +2201,11 @@ pub fn query(
             ))
         }
     };
-    let disp = displacement_vector(from_columns, analysis)?;
-    let lam = arc_length_final_lambda(from_columns, analysis)?;
+    ensure_query_source_analysis(kind, analysis)?;
     match kind {
         "solid-stresses" => {
             reject_query_args(kind, args)?;
+            let disp = displacement_vector(from_columns, analysis)?;
             let stresses = model_state
                 .model
                 .solid_stresses(&disp)
@@ -2147,6 +2214,7 @@ pub fn query(
         }
         "tension-membrane" => {
             reject_query_args(kind, args)?;
+            let disp = displacement_vector(from_columns, analysis)?;
             let results = model_state
                 .model
                 .tension_membrane_results(&disp)
@@ -2164,6 +2232,8 @@ pub fn query(
         }
         "catenary" => {
             reject_query_args(kind, args)?;
+            let disp = displacement_vector(from_columns, analysis)?;
+            let lam = result_load_factor(from_columns, analysis, source_load_factor)?;
             let results = model_state
                 .model
                 .catenary_results_at(&disp, lam)
@@ -2172,6 +2242,8 @@ pub fn query(
         }
         "catenary-shape" => {
             let shape_args = parse_catenary_shape_args(args)?;
+            let disp = displacement_vector(from_columns, analysis)?;
+            let lam = result_load_factor(from_columns, analysis, source_load_factor)?;
             catenary_shape_query(model_state, &disp, lam, &shape_args)
         }
         other => Err(SolveError::new(
@@ -2211,11 +2283,11 @@ fn parse_catenary_shape_args(args: Option<&Value>) -> Result<CatenaryShapeArgs, 
             "catenary-shape args.catenaryElementIds must contain positive element ids",
         ));
     }
-    if parsed.points_per_element < 2 {
+    if !(2..=MAX_CATENARY_POINTS_PER_ELEMENT).contains(&parsed.points_per_element) {
         return Err(SolveError::new(
             "invalid_query",
             format!(
-                "catenary-shape args.pointsPerElement must be >= 2, got {}",
+                "catenary-shape args.pointsPerElement must be in 2..={MAX_CATENARY_POINTS_PER_ELEMENT}, got {}",
                 parsed.points_per_element
             ),
         ));
@@ -2425,6 +2497,26 @@ fn shell_displacement_vector(
                 })?
                 .clone())
         }
+        "arc-length" => {
+            if let Some(i) = step_index {
+                return row_at("displacements", i, "stepIndex");
+            }
+            if let Some(i) = frame_index {
+                return Err(SolveError::new(
+                    "invalid_query",
+                    format!("shell-stresses: 弧长法按路径点请用 stepIndex（收到 frameIndex={i}）"),
+                ));
+            }
+            col("finalDisplacements")
+                .or_else(|| col("displacements"))
+                .cloned()
+                .ok_or_else(|| {
+                    SolveError::new(
+                        "invalid_query",
+                        "result of analysis 'arc-length' has no displacement column usable for a derived query",
+                    )
+                })
+        }
         "transient" | "nonlinear-transient" => {
             let idx = frame_index.or(step_index);
             match idx {
@@ -2455,7 +2547,7 @@ fn shell_displacement_vector(
                 return Err(SolveError::new(
                     "invalid_query",
                     format!(
-                        "shell-stresses: analysis '{analysis}' 不支持按步/按帧选择（仅 nonlinear / transient / nonlinear-transient）"
+                        "shell-stresses: analysis '{analysis}' 不支持按步/按帧选择（仅 nonlinear / arc-length / transient / nonlinear-transient）"
                     ),
                 ));
             }

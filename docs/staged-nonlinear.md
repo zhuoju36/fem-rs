@@ -476,7 +476,8 @@ node scripts/smoke-staged-density.mjs     # §6.7 阶段自重
 | `crates/fem-core/src/element/mod.rs` | trait 新增 `staged_supported` / `export_stage_state` / `import_stage_state`（默认拒绝） |
 | `crates/fem-core/src/element/{frame3d,frame3d_corotational,frame3d_plastic,truss,truss_corotational,cable}.rs` | `staged_supported = true`；塑性单元新增 16 元铰状态导出/导入 |
 | `crates/fem-core/tests/staged_nonlinear.rs` | **新增**：七组验收 |
-| `crates/fem-core/src/element/{frame3d_corotational,truss_corotational,frame3d_plastic}.rs` | `density` + `with_density`；`self_weight` / `lumped_mass` 在 `density > 0` 时显式 `NOT_IMPLEMENTED` |
+| `crates/fem-core/src/element/{frame3d_corotational,truss_corotational,frame3d_plastic}.rs` | `density` + `with_density`；`self_weight` 在 `g != 0 && density > 0` 时显式 `NOT_IMPLEMENTED`（`g == 0` 正常返回零向量，确保无重力阶段恢复可用）；`lumped_mass` 在 `density > 0` 时显式 `NOT_IMPLEMENTED` |
+| `crates/fem-core/src/staged.rs`（增量扩展） | 阶段内逐成功步历史（`steps` / `step_states` / `context`）与 `recover_staged_step` / `recover_staged_step_from_state`，支持按子步 `λ` 缩放出生自重与等效分布荷载 |
 | `crates/fem-core/tests/staged_density.rs` | **新增**：阶段自重（三类单元 / 折算结点力一致性 / 多阶段不重复 / 显式拒绝） |
 | `crates/fem-core/tests/staged_element_forces.rs` | **新增**：端力导出语义（单阶段逐位 / 出生端力为 0 / 固定端弯矩） |
 | `crates/fem-wasm/src/lib.rs` | 新增 `StagedFemModel` / `StagedNonlinearResultJs`；`add*` 可选末位 `density`；端力两级偏移 + `bases` / `types` 导出 |

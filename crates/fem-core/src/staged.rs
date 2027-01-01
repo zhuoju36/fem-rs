@@ -1871,8 +1871,7 @@ pub fn staged_stage_context(
     validate(stages, &StagedNonlinearOptions::default())?;
     if stage_index >= stages.len() {
         return Err(FemError::Invalid(format!(
-            "施工阶段上下文：阶段号 {} 越界（共 {} 个阶段，0 起）",
-            stage_index + 1,
+            "施工阶段上下文：阶段号 {stage_index} 越界（共 {} 个阶段，0 起）",
             stages.len()
         )));
     }

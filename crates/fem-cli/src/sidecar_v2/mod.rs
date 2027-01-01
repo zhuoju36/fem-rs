@@ -381,6 +381,8 @@ struct ResultEntry {
     model_id: Option<String>,
     /// 产出本结果时模型所处的 `load_epoch`。
     load_epoch: Option<u64>,
+    /// 结果对应的标量载荷因子（如 `step-recovery` 的 `meta.loadFactor`），供派生查询复用。
+    load_factor: Option<f64>,
 }
 
 /// 一个 sidecar 会话（一个进程 = 一个会话）。
@@ -1293,6 +1295,7 @@ impl Session {
                         desc
                     })
                     .collect();
+                let load_factor = built.meta.get("loadFactor").and_then(Value::as_f64);
                 let open = json!({
                     "type": "result.open",
                     "id": id,
@@ -1310,6 +1313,7 @@ impl Session {
                         analysis: built.analysis,
                         model_id: Some(req.model_id),
                         load_epoch: Some(model_load_epoch),
+                        load_factor,
                     },
                 );
                 (open, false)
@@ -1562,6 +1566,7 @@ impl Session {
                     desc
                 })
                 .collect();
+            let load_factor = result.meta.get("loadFactor").and_then(Value::as_f64);
             let analysis = result.analysis.clone();
             frames.push(json!({
                 // 每个批量结果本身就是一个 `result.open` 帧；批量外壳只是
@@ -1582,6 +1587,7 @@ impl Session {
                     analysis: result.analysis,
                     model_id: Some(model_id.clone()),
                     load_epoch: Some(load_epoch),
+                    load_factor,
                 },
             );
         }
@@ -1809,6 +1815,7 @@ impl Session {
             &req.kind,
             &source.analysis,
             &source.columns,
+            source.load_factor,
             req.args.as_ref(),
         );
         let timing_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -1846,6 +1853,7 @@ impl Session {
                         analysis: built.analysis,
                         model_id: Some(req.model_id),
                         load_epoch: Some(model_load_epoch),
+                        load_factor: None,
                     },
                 );
                 (open, false)

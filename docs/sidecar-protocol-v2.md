@@ -82,8 +82,8 @@ v2 是**破坏性协议**：`hello.protocolVersion` 必须等于 `2`，否则回
 {"type":"ready","id":"...","protocolVersion":2,"kernelVersion":"0.3.0",
  "pid":4321,"threads":8,"sessionId":"s-...",
  "capabilities":{
-   "analysis":["linear","modal","buckling","pdelta","nonlinear","arc-length","transient","staged-nonlinear"],
-   "elements":[/* 22 个 Bio 元素类型 id，与 FEMRS_SUPPORTED_TYPES 同词表 */],
+   "analysis":["linear","modal","buckling","pdelta","nonlinear","arc-length","transient","nonlinear-transient","steady-state","staged-nonlinear"],
+   "elements":[/* 23 个 Bio 元素类型 id，与 FEMRS_SUPPORTED_TYPES 同词表 */],
    "features":["gravity","modal.participation","staged","result.element-forces",
                "frame3d.releases","shell4.pressure","mpc","node-local-axes",
                "springs","prescribed-displacement","query.solid-stresses","query.shell-stresses", "..."],
@@ -98,10 +98,11 @@ v2 是**破坏性协议**：`hello.protocolVersion` 必须等于 `2`，否则回
   §3.5 之外的补充命令面（`program:"staged"` 的求解入口），能力位里已声明；它
   与 Bio `FemrsSolveCall.analysis` 的 `'staged-nonlinear'`（经
   `protocolAnalysisOf` 原样透传）一致。`staged` 也接受为别名。
-- `elements` 只列 Bio 的 22 类元素 id。内核还有 `truss` / `frame2d` /
-  `truss-bimodular` 三个 op（兼容旧 `FemrsModel` 测试面与 Stage 2 双模量桁架），
-  但不在 Bio 词表里，用 `features` 的 `kernel-element.truss` /
-  `kernel-element.frame2d` / `kernel-element.truss-bimodular` 标注。
+- `elements` 只列 Bio 的 23 类元素 id。内核还有 `truss` / `frame2d` /
+  `truss-bimodular` / `catenary-cable` 等额外 op（兼容旧 `FemrsModel` 测试面、Stage 2 双模量桁架与悬链线索），
+  不在 Bio 词表里，用 `features` 的 `kernel-element.truss` /
+  `kernel-element.frame2d` / `kernel-element.truss-bimodular` /
+  `kernel-element.catenary-cable` 标注。
 - `features` 是跨分析/跨单元特性的**稳定字符串标签**（非位掩码）。未声明 = 不可用。
   完整清单见 `crates/fem-cli/src/sidecar_v2/mod.rs` 的 `FEATURES`。
   **求解选项 / 批量与结果能力**：`linear.reuse-factor`（`solve` 的 `linear.reuseFactor`，一次分解逐工况复用）、`linear.batch-rhs`（`solve.batch` 多工况矩阵 RHS，见 §4.4）、`model.load-update`（已提交模型通过 `model.update` 原地清/加荷载，注意每次修改会推进模型荷载代次，使旧 `resultId` 不可再用于派生 `query`）、`modal.participation`（模态参与系数与逐阶累计参与比）、
@@ -126,7 +127,7 @@ v2 是**破坏性协议**：`hello.protocolVersion` 必须等于 `2`，否则回
   - `frame3d.shear-modulus`：`setElementShearModulus`
     （`frame3d` / `frame3d-corotational`）；
   - `kernel-element.truss-bimodular`：`addTrussBimodular`（内核额外元素，不在
-    Bio 22 类词表里）。
+    Bio 23 类词表里）。
 - `limits` 为硬上限（超出显式失败）。
 - `notes` 是附加诊断信息（不是能力判断依据）：给出 Bio 分析类型别名
   （`nonlinear-static`→`nonlinear`、`p-delta`→`pdelta`、`time-history`→`transient`）
@@ -148,8 +149,10 @@ v2 是**破坏性协议**：`hello.protocolVersion` 必须等于 `2`，否则回
 | `nonlinear` / `nonlinear-static` | `solve_static_nonlinear` | `loadSteps?`, `maxIter?`, `tol?` / `tolerance?` |
 | `arc-length` | `solve_arc_length` | `maxSteps?`, `maxIter?`, `tol?` / `tolerance?`, `psi?` |
 | `transient` / `time-history` | `solve_transient` | `dt`, `steps`, `rayleighMass`, `rayleighStiffness`（均必填） |
+| `nonlinear-transient` / `nonlinear-time-history` | `solve_nonlinear_transient` | `dt`, `steps`, `rayleighMass`, `rayleighStiffness`, `alpha?`, `maxIter?`, `tol?`/`tolerance?` |
+| `steady-state` / `harmonic` | `solve_steady_state` | `frequencies`, `rayleighMass?`, `rayleighStiffness?` |
 | `staged-nonlinear`（别名 `staged`） | `solve_staged_nonlinear` | `maxIter?`, `tol?`/`tolerance?`, `substeps?` |
-| `step-recovery` | `recover_*_step_from_state`（不重新求解） | `kind`, `displacements`, `velocities?`, `loadFactor?`, `initialState?`, `previousState?`, `time?`, `rayleighMass?`, `rayleighStiffness?`（见 §4.5） |
+| `step-recovery` | `recover_*_step_from_state`（不重新求解） | `kind`, `displacements`, `velocities?`, `loadFactor?`, `initialState?`, `previousState?`, `time?`, `rayleighMass?`, `rayleighStiffness?`, `alpha?`, `initialFrame?`, `previousFrame?`, `accelerations?`, `catenaryPointsPerElement?`, `stage?`, `step?`, `uAct?`（见 §4.5） |
 | `step-recovery-batch` | 同一模型上顺序多次 `recover_*_step_from_state` | `requests:[step-recovery options…]`（见 §4.5） |
 | `response-spectrum` | — | `unsupported_analysis`，文案提示用 `modal` + `participation.*` |
 
@@ -550,10 +553,10 @@ sidecar 侧用 `linear` 的 `reuseFactor:true` 表达同一能力，首次带
 `elementForceOffsets` / `elementIds`，以及 `meta.kind`、`meta.ndf`、
 `meta.elementTypes`、`meta.elementBases`。
 
-`nonlinear-static` 在模型含对应单元时附加：`solidStresses` /
-`solidStressesSkipped`（`hex8_tl` 应力未接通时显式标记跳过，而非补零）、
-`tensionMembraneForces`、`catenaryForces`、`catenaryShapes`（采样点数由
-`catenaryPointsPerElement` 控制，缺省 21，须 ≥ 2）。`meta.loadFactor` 回显请求
+`nonlinear-static` 在模型含对应单元时按点分前缀附加列与元数据：`solidStresses.*` /
+`solidStressesSkipped.*`（`hex8_tl` 应力未接通时显式标记跳过，而非补零）、
+`tensionMembraneForces.*`、`catenaryForces.*`、`catenaryShapes.*`（采样点数由
+`catenaryPointsPerElement` 控制，缺省 21，须在 `2..=10000` 内）。`meta.loadFactor` 回显请求
 载荷因子。
 
 `arc-length` 的帧口径：`initialState` 传 `stepState*` 的第 0 帧（分析初始状态，
@@ -586,7 +589,7 @@ sidecar 侧用 `linear` 的 `reuseFactor:true` 表达同一能力，首次带
 
 - 仅 `program:"model"` 可用；staged 程序直接返回 `unsupported_analysis`（在解析
   `requests` 之前判定）。
-- `requests` 不能为空；每项与单步 `step-recovery` 的 options 同构，逐项校验。
+- `requests` 不能为空且不超过 4096 项；每项与单步 `step-recovery` 的 options 同构，逐项校验。
 - 列按项展平，用 offsets 切分：`displacements` + `displacementOffsets`、
   `velocities` + `velocityOffsets`、`reactions` + `reactionOffsets`、
   `springForces` + `springForceOffsets`（各 offsets 长度 = 项数 + 1；
@@ -604,12 +607,14 @@ sidecar 侧用 `linear` 的 `reuseFactor:true` 表达同一能力，首次带
 **WASM 侧对应**：`NonlinearResultJs` 与（`solveNonlinearTransient` 返回的）
 `TransientResultJs` 暴露同名 `stepStateValues` / `stepStateFrameOffsets` /
 `stepStateElementIds` / `stepStateValueOffsets` 与 `stepStateFrames` /
-`stepStateElementCount` / `stepStateValueCount`（线性时程为空列，帧数 0）；
+`stepStateElementCount` / `stepStateValueCount`（线性时程为空列，帧数 0，offsets 为 `[0]`）；
+`TransientResultJs.alpha` 暴露非线性时程使用的 HHT-α 参数（线性时程为 `undefined`）；
 `FemModel.stepRecovery(optionsJson)` 支持 `nonlinear-static` / `transient` /
-`nonlinear-transient`，接受与 native 相同的 camelCase 选项（`JSON.stringify`
-字符串），返回 `displacements`、`velocities`、`reactions`、`springForces`、
-`elementForces` / `elementForceOffsets` / `elementIds`、`kind`、`ndf`、
-`loadFactor`、`time`、`rayleighMass`、`rayleighStiffness`。WASM 侧当前不暴露
+`nonlinear-transient`（非线性时程同 sidecar 要求 `alpha` 与可选 `initialFrame` / `previousFrame`），
+接受与 native 相同的 camelCase 选项（`JSON.stringify` 字符串），返回 `displacements`、
+`velocities`、`reactions`、`springForces`、`elementForces` / `elementForceOffsets` /
+`elementIds` / `elementTypes` / `elementBases`、`kind`、`ndf`、`loadFactor`、`time`、
+`rayleighMass`、`rayleighStiffness`，且不改写模型上既有求解状态。WASM 侧当前不暴露
 `accelerations`、应力查询等额外列，也不支持 `arc-length` / `staged` / 批量恢复。
 
 ## 5. 结果分块读取
@@ -663,16 +668,18 @@ sidecar 侧用 `linear` 的 `reuseFactor:true` 表达同一能力，首次带
     `σ_bottom=N/t−6M/t²`。局部轴含 `local_angle`；共旋单元用当前共旋局部轴 `R_c`。
   - 模型没有壳/板/膜单元时返回 `solve_failed`（不返回空表）。
   - `args`：`{stepIndex}`（`nonlinear` 的第 `stepIndex` 个成功荷载步，0 起，取
-    `stepDisplacements` 行）或 `{frameIndex}`（`transient` / `nonlinear-transient`
+    `stepDisplacements` 行；或 `arc-length` 的第 `stepIndex` 个路径点，0 起，取
+    `displacements` 行）或 `{frameIndex}`（`transient` / `nonlinear-transient`
     的第 `frameIndex` 帧，0 起，取 `displacements` 行；`stepIndex` 作为同义参数）。
-    无 `args`：`nonlinear`/`linear`/`step-recovery` 取 `displacements`（末态），
-    时程取最后一帧。不支持的组合/越界/未知参数 → `invalid_query`。
+    无 `args`：`nonlinear`/`linear`/`pdelta`/`step-recovery` 取 `displacements`（末态），
+    `arc-length` 取 `finalDisplacements`，时程取最后一帧。不支持的组合/越界/未知参数 → `invalid_query`。
 
-源结果可以是 `linear` / `pdelta` / `nonlinear`（取 `displacements`）或
-`arc-length` / `staged`（取 `finalDisplacements`）；`shell-stresses` 额外支持
-`transient` / `nonlinear-transient`（按帧）以及 `step-recovery` 结果（其
-`displacements` 即该步位移，从而逐步恢复与完整结果同口径）。其它分析（无位移列）
-或 `staged` 程序返回 `invalid_query`。`fromResultId` 必须属于同一个 `modelId`。
+源结果分析白名单：`solid-stresses` / `tension-membrane` / `catenary` / `catenary-shape`
+仅接受 `linear` / `pdelta` / `nonlinear` / `arc-length` / `step-recovery`
+（其中 `arc-length` 取 `finalDisplacements` 与末态 `loadFactors`，`step-recovery` 复用其
+`meta.loadFactor`）；`shell-stresses` 在此基础上额外接受 `transient` / `nonlinear-transient`
+（按帧）。其它分析（`steady-state` / `modal` / `buckling` / `step-recovery-batch` / `query.*`）
+或 `staged` 程序显式返回 `invalid_query`。`fromResultId` 必须属于同一个 `modelId`。
 查询结果与模型绑定：`model.release` 时一并失效；它本身**不能**作为另一个查询的
 位移源。
 

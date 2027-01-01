@@ -727,6 +727,8 @@ pub struct TransientResultJs {
     pub(crate) link_kinds: js_sys::Array,
     /// 非线性时程的累计时间子步二分次数（线性时程为 0）
     pub(crate) cutbacks: u32,
+    /// 非线性时程 HHT-α 参数（线性时程为 `None`）
+    pub(crate) alpha: Option<f64>,
     /// 逐帧最小单元状态快照（`stepState*` 紧凑列；线性时程无路径内变量，为空）。
     pub(crate) step_state_values: Float64Array,
     pub(crate) step_state_frame_offsets: Uint32Array,
@@ -787,6 +789,11 @@ impl TransientResultJs {
     #[wasm_bindgen(getter)]
     pub fn cutbacks(&self) -> u32 {
         self.cutbacks
+    }
+    /// 非线性时程的 HHT-α 参数（线性时程为 `undefined`）
+    #[wasm_bindgen(getter)]
+    pub fn alpha(&self) -> Option<f64> {
+        self.alpha
     }
     /// **逐帧最小单元状态值**（`Float64Array`；与 sidecar `stepStateValues` 同构）。
     ///

@@ -338,10 +338,41 @@ pub(crate) struct StepRecoveryOutcome {
     pub reactions: Vec<f64>,
     pub spring_forces: Vec<f64>,
     pub element_forces: Vec<fem_core::analysis::ElementForces>,
+    pub element_types: Vec<String>,
+    pub element_bases: Vec<String>,
     pub load_factor: Option<f64>,
     pub time: Option<f64>,
     pub rayleigh_mass: Option<f64>,
     pub rayleigh_stiffness: Option<f64>,
+}
+
+impl StepRecoveryOutcome {
+    pub(crate) fn with_element_meta(
+        mut self,
+        records: &std::collections::HashMap<u32, (&'static str, &'static str)>,
+    ) -> Self {
+        self.element_types = self
+            .element_forces
+            .iter()
+            .map(|ef| {
+                records
+                    .get(&ef.element_id)
+                    .map(|(ty, _)| (*ty).to_string())
+                    .unwrap_or_else(|| "unknown".to_string())
+            })
+            .collect();
+        self.element_bases = self
+            .element_forces
+            .iter()
+            .map(|ef| {
+                records
+                    .get(&ef.element_id)
+                    .map(|(_, basis)| (*basis).to_string())
+                    .unwrap_or_else(|| "global".to_string())
+            })
+            .collect();
+        self
+    }
 }
 
 /// 执行逐步恢复（与 sidecar `recover_step_entry` 同语义）。
@@ -378,6 +409,8 @@ pub(crate) fn recover_step(
                 reactions: recovered.reactions,
                 spring_forces: recovered.spring_forces,
                 element_forces: recovered.element_forces,
+                element_types: Vec::new(),
+                element_bases: Vec::new(),
                 load_factor: Some(load_factor),
                 time: None,
                 rayleigh_mass: None,
@@ -415,6 +448,8 @@ pub(crate) fn recover_step(
                 reactions: forces.reactions,
                 spring_forces: forces.spring_forces,
                 element_forces: forces.element_forces,
+                element_types: Vec::new(),
+                element_bases: Vec::new(),
                 load_factor: None,
                 time: Some(time),
                 rayleigh_mass: Some(rayleigh_mass),
@@ -483,6 +518,8 @@ pub(crate) fn recover_step(
                 reactions: forces.reactions,
                 spring_forces: forces.spring_forces,
                 element_forces: forces.element_forces,
+                element_types: Vec::new(),
+                element_bases: Vec::new(),
                 load_factor: None,
                 time: Some(time),
                 rayleigh_mass: Some(rayleigh_mass),
@@ -514,6 +551,8 @@ pub struct StepRecoveryResultJs {
     element_forces: Float64Array,
     element_force_offsets: Uint32Array,
     element_ids: Uint32Array,
+    element_types: js_sys::Array,
+    element_bases: js_sys::Array,
     load_factor: Option<f64>,
     time: Option<f64>,
     rayleigh_mass: Option<f64>,
@@ -531,6 +570,14 @@ impl From<StepRecoveryOutcome> for StepRecoveryResultJs {
             offsets.push(flat.len() as u32);
             ids.push(ef.element_id);
         }
+        let element_types = js_sys::Array::new();
+        for ty in &outcome.element_types {
+            element_types.push(&JsValue::from_str(ty));
+        }
+        let element_bases = js_sys::Array::new();
+        for basis in &outcome.element_bases {
+            element_bases.push(&JsValue::from_str(basis));
+        }
         let velocities = outcome.velocities.unwrap_or_default();
         StepRecoveryResultJs {
             kind: outcome.kind,
@@ -542,6 +589,8 @@ impl From<StepRecoveryOutcome> for StepRecoveryResultJs {
             element_forces: Float64Array::from(&flat[..]),
             element_force_offsets: Uint32Array::from(&offsets[..]),
             element_ids: Uint32Array::from(&ids[..]),
+            element_types,
+            element_bases,
             load_factor: outcome.load_factor,
             time: outcome.time,
             rayleigh_mass: outcome.rayleigh_mass,
@@ -596,6 +645,16 @@ impl StepRecoveryResultJs {
     #[wasm_bindgen(getter, js_name = elementIds)]
     pub fn element_ids(&self) -> Uint32Array {
         self.element_ids.clone()
+    }
+    /// 单元类型标签（与 `elementIds` 一一对应，同 sidecar `meta.elementTypes`）。
+    #[wasm_bindgen(getter, js_name = elementTypes)]
+    pub fn element_types(&self) -> js_sys::Array {
+        self.element_types.clone()
+    }
+    /// 端力参照系（`"local"` / `"global"`，与 `elementIds` 一一对应，同 sidecar `meta.elementBases`）。
+    #[wasm_bindgen(getter, js_name = elementBases)]
+    pub fn element_bases(&self) -> js_sys::Array {
+        self.element_bases.clone()
     }
     /// `nonlinear-static` 的载荷因子；其它 kind 为 `undefined`。
     #[wasm_bindgen(getter, js_name = loadFactor)]

@@ -335,6 +335,22 @@ pub struct FemModel {
     /// 位移向量**（长度 = 总自由度数）。供 `solveNonlinearIncremental` 暖启动，
     /// 使往复/循环加载沿真实路径推进（见该方法文档）。
     pub(crate) last_displacements: Vec<f64>,
+    /// 逐单元类型与端力参照系（同 sidecar `elementTypes` / `elementBases`）。
+    pub(crate) element_records: std::collections::HashMap<u32, (&'static str, &'static str)>,
+}
+
+impl FemModel {
+    fn add_element_with_meta(
+        &mut self,
+        el: Box<dyn fem_core::element::Element>,
+        element_type: &'static str,
+        force_basis: &'static str,
+    ) -> Result<(), wasm_bindgen::JsError> {
+        let id = el.id();
+        self.inner.add_element(el).map_err(to_js_error)?;
+        self.element_records.insert(id, (element_type, force_basis));
+        Ok(())
+    }
 }
 
 #[wasm_bindgen]
@@ -362,6 +378,7 @@ impl FemModel {
             prepared_static: None,
             ground_motion: None,
             last_displacements: Vec::new(),
+            element_records: std::collections::HashMap::new(),
         }
     }
 
@@ -395,6 +412,7 @@ impl FemModel {
             prepared_static: None,
             ground_motion: None,
             last_displacements: Vec::new(),
+            element_records: std::collections::HashMap::new(),
         })
     }
 
@@ -473,7 +491,7 @@ impl FemModel {
         }
         // 早失败：ndf = 0 等非法维数在 addTruss 时就报 INVALID_MODEL
         el.validate().map_err(to_js_error)?;
-        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+        self.add_element_with_meta(Box::new(el), "truss", "global")
     }
 
     /// **扩展线性 Link**（`addLinkEx`）：JSON 参数，支持 6×6 耦合刚度/阻尼、
@@ -501,7 +519,9 @@ impl FemModel {
     ) -> Result<(), wasm_bindgen::JsError> {
         let p = LinkExParams::from_json(params_json).map_err(to_js_error)?;
         let link = p.build(id, n1, n2).map_err(to_js_error)?;
-        self.inner.add_link_ex(link).map_err(to_js_error)
+        self.inner.add_link_ex(link).map_err(to_js_error)?;
+        self.element_records.insert(id, ("link", "local"));
+        Ok(())
     }
 
     /// **非线性 Link**（`addNonlinearLink`）：`type` 为契约类型字符串，
@@ -525,7 +545,9 @@ impl FemModel {
         let ty = LinkLawType::parse(law_type).map_err(to_js_error)?;
         let p = NonlinearLinkParams::from_json(params_json).map_err(to_js_error)?;
         let link = p.build(id, n1, n2, ty).map_err(to_js_error)?;
-        self.inner.add_nonlinear_link(link).map_err(to_js_error)
+        self.inner.add_nonlinear_link(link).map_err(to_js_error)?;
+        self.element_records.insert(id, ("link", "local"));
+        Ok(())
     }
 
     /// 添加**一维双模量（拉压不同弹性模量）桁架单元**（`TrussPlastic + BimodularElastic1D`）。
@@ -554,7 +576,7 @@ impl FemModel {
         let ndim = self.inner.ndf.min(self.inner.dim());
         let el = TrussPlastic::new(id, [n1, n2], a, Box::new(mat), ndim);
         el.validate().map_err(to_js_error)?;
-        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+        self.add_element_with_meta(Box::new(el), "truss-bimodular", "global")
     }
 
     /// 添加**平面框架单元**（2 节点，每节点 3 自由度 u/v/θz）。
@@ -606,7 +628,7 @@ impl FemModel {
         if let Some(rho) = density {
             el = el.with_density(rho);
         }
-        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+        self.add_element_with_meta(Box::new(el), "frame2d", "local")
     }
 
     /// 添加**四边形平面单元**（平面应力/应变，2 自由度/节点）。
@@ -627,9 +649,11 @@ impl FemModel {
         } else {
             PlaneKind::Stress
         };
-        self.inner
-            .add_element(Box::new(Quad4::new(id, n, e, nu, thickness, plane)))
-            .map_err(to_js_error)
+        self.add_element_with_meta(
+            Box::new(Quad4::new(id, n, e, nu, thickness, plane)),
+            "quad4",
+            "global",
+        )
     }
 
     /// 添加**三角形平面单元**（常应变）。
@@ -649,9 +673,11 @@ impl FemModel {
         } else {
             PlaneKind::Stress
         };
-        self.inner
-            .add_element(Box::new(Tri3::new(id, n, e, nu, thickness, plane)))
-            .map_err(to_js_error)
+        self.add_element_with_meta(
+            Box::new(Tri3::new(id, n, e, nu, thickness, plane)),
+            "tri3",
+            "global",
+        )
     }
 
     /// 添加**三角形平壳单元**（3 节点，6 自由度/节点：u,v,w,θx,θy,θz）。
@@ -691,7 +717,7 @@ impl FemModel {
         if let Some(q) = pressure {
             el = el.with_pressure(q);
         }
-        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+        self.add_element_with_meta(Box::new(el), "shell3", "global")
     }
 
     /// 添加**共旋三角壳单元 `Shell3Corotational`**（3 节点，每节点 6 自由度；
@@ -726,7 +752,7 @@ impl FemModel {
         if let Some(q) = pressure {
             el = el.with_pressure(q);
         }
-        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+        self.add_element_with_meta(Box::new(el), "shell3-corotational", "global")
     }
 
     /// 添加**平壳单元**（4 节点，6 自由度/节点：u,v,w,θx,θy,θz）。
@@ -769,7 +795,7 @@ impl FemModel {
         if let Some(q) = pressure {
             el = el.with_pressure(q);
         }
-        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+        self.add_element_with_meta(Box::new(el), "shell4", "global")
     }
 
     /// 添加 **P4.1 纯板单元 `Plate4`**（4 节点，每节点 6 自由度）。
@@ -820,7 +846,7 @@ impl FemModel {
         if let Some(q) = pressure {
             el = el.with_pressure(q);
         }
-        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+        self.add_element_with_meta(Box::new(el), "plate4", "global")
     }
 
     /// 添加 **P4.1 纯膜单元 `Membrane4`**（4 节点，每节点 6 自由度）。
@@ -852,7 +878,7 @@ impl FemModel {
     ) -> Result<(), wasm_bindgen::JsError> {
         let n: [u32; 4] = parse_nodes("addMembrane4", nodes)?;
         let el = Membrane4::new(id, n, e, nu, thickness).with_density(density);
-        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+        self.add_element_with_meta(Box::new(el), "membrane4", "global")
     }
 
     /// 添加 **P4.2 共旋纯板 `Plate4Corotational`**（4 节点，只弯曲 + 横向剪切，
@@ -889,7 +915,7 @@ impl FemModel {
         if let Some(q) = pressure {
             el = el.with_pressure(q);
         }
-        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+        self.add_element_with_meta(Box::new(el), "plate4-corotational", "global")
     }
 
     /// 添加 **P4.2 共旋纯膜 `Membrane4Corotational`**（4 节点，只有面内刚度，
@@ -917,7 +943,7 @@ impl FemModel {
         use fem_core::element::plate_membrane_corotational::Membrane4Corotational;
         let n: [u32; 4] = parse_nodes("addMembrane4Corotational", nodes)?;
         let el = Membrane4Corotational::new(id, n, e, nu, thickness).with_density(density);
-        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+        self.add_element_with_meta(Box::new(el), "membrane4-corotational", "global")
     }
 
     /// 添加 **P4.2b 纯三角板 `Plate3`**（3 节点，每节点 6 自由度，只 DKT 弯曲）。
@@ -955,7 +981,7 @@ impl FemModel {
         if let Some(q) = pressure {
             el = el.with_pressure(q);
         }
-        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+        self.add_element_with_meta(Box::new(el), "plate3", "global")
     }
 
     /// 添加 **P4.2b 纯三角膜 `Membrane3`**（3 节点，每节点 6 自由度，只 CST 面内）。
@@ -986,7 +1012,7 @@ impl FemModel {
         use fem_core::element::plate_membrane::Membrane3;
         let n: [u32; 3] = parse_nodes("addMembrane3", nodes)?;
         let el = Membrane3::new(id, n, e, nu, thickness).with_density(density);
-        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+        self.add_element_with_meta(Box::new(el), "membrane3", "global")
     }
 
     /// 添加 **P4.2b 共旋三角板 `Plate3Corotational`**（3 节点，只 DKT 弯曲，
@@ -1022,7 +1048,7 @@ impl FemModel {
         if let Some(q) = pressure {
             el = el.with_pressure(q);
         }
-        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+        self.add_element_with_meta(Box::new(el), "plate3-corotational", "global")
     }
 
     /// 添加 **P4.2b 共旋三角膜 `Membrane3Corotational`**（3 节点，只有面内刚度，
@@ -1050,7 +1076,7 @@ impl FemModel {
         use fem_core::element::plate_membrane_corotational::Membrane3Corotational;
         let n: [u32; 3] = parse_nodes("addMembrane3Corotational", nodes)?;
         let el = Membrane3Corotational::new(id, n, e, nu, thickness).with_density(density);
-        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+        self.add_element_with_meta(Box::new(el), "membrane3-corotational", "global")
     }
 
     /// 添加 **P4-B 张拉膜 `tension_membrane4`**（只拉 + 预张力 + 几何非线性）。
@@ -1127,7 +1153,7 @@ impl FemModel {
         if let Some(q) = pressure {
             el = el.with_pressure(q);
         }
-        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+        self.add_element_with_meta(Box::new(el), "tension-membrane4", "global")
     }
 
     /// 恢复所有**张拉膜**单元（`addTensionMembrane4`）的结果。
@@ -1287,7 +1313,7 @@ impl FemModel {
         if let Some(q) = pressure {
             el = el.with_pressure(q);
         }
-        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+        self.add_element_with_meta(Box::new(el), "shell4-corotational", "global")
     }
 
     /// 添加**六面体实体单元 `hex8`**（8 节点三线性，2×2×2 Gauss 完全积分）。
@@ -1336,9 +1362,11 @@ impl FemModel {
         density: f64,
     ) -> Result<(), wasm_bindgen::JsError> {
         let n: [u32; 8] = parse_nodes("addHex8", nodes)?;
-        self.inner
-            .add_element(Box::new(Hex8::new(id, n, e, nu).with_density(density)))
-            .map_err(to_js_error)
+        self.add_element_with_meta(
+            Box::new(Hex8::new(id, n, e, nu).with_density(density)),
+            "hex8",
+            "global",
+        )
     }
 
     /// 添加**四面体实体单元 `tet4`**（4 节点常应变，1 点积分，重心即积分点）。
@@ -1376,9 +1404,11 @@ impl FemModel {
         density: f64,
     ) -> Result<(), wasm_bindgen::JsError> {
         let n: [u32; 4] = parse_nodes("addTet4", nodes)?;
-        self.inner
-            .add_element(Box::new(Tet4::new(id, n, e, nu).with_density(density)))
-            .map_err(to_js_error)
+        self.add_element_with_meta(
+            Box::new(Tet4::new(id, n, e, nu).with_density(density)),
+            "tet4",
+            "global",
+        )
     }
 
     /// 添加**几何非线性六面体实体单元 `hex8_tl`**（8 节点，总 Lagrangian /
@@ -1421,9 +1451,11 @@ impl FemModel {
         density: f64,
     ) -> Result<(), wasm_bindgen::JsError> {
         let n: [u32; 8] = parse_nodes("addHex8TL", nodes)?;
-        self.inner
-            .add_element(Box::new(Hex8TL::new(id, n, e, nu).with_density(density)))
-            .map_err(to_js_error)
+        self.add_element_with_meta(
+            Box::new(Hex8TL::new(id, n, e, nu).with_density(density)),
+            "hex8-tl",
+            "global",
+        )
     }
 
     /// 添加**J2 弹塑性六面体 `hex8_j2`**（8 节点，2×2×2 Gauss，小应变材料非线性；
@@ -1482,7 +1514,9 @@ impl FemModel {
         let n: [u32; 8] = parse_nodes("addHex8J2", nodes)?;
         self.inner
             .add_hex8_j2_with_density(id, n, e, nu, fy, h.unwrap_or(0.0), density.unwrap_or(0.0))
-            .map_err(to_js_error)
+            .map_err(to_js_error)?;
+        self.element_records.insert(id, ("hex8-j2", "global"));
+        Ok(())
     }
 
     /// **恢复所有实体单元（hex8 / tet4 / hex8_j2）的应力**（P5.1 / P5.2b）。
@@ -1727,7 +1761,7 @@ impl FemModel {
                 ],
             );
         }
-        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+        self.add_element_with_meta(Box::new(el), "frame3d", "local")
     }
 
     /// **修改已添加**的 `addFrame3D` 单元的两端端部释放（每端 6 位独立开关）。
@@ -1847,7 +1881,7 @@ impl FemModel {
         let el = Frame3DPlastic::new(id, [n1, n2], e, nu, a, iy, iz, j)
             .with_hinges(my_i, mz_i, my_j, mz_j)
             .with_hardening(alpha);
-        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+        self.add_element_with_meta(Box::new(el), "frame3d-plastic", "local")
     }
 
     /// 施加位移约束。
@@ -2058,7 +2092,7 @@ impl FemModel {
         }
         let nu = nu.unwrap_or(0.3);
         let el = Frame3DCorotational::new(id, [n1, n2], e, nu, a, iy, iz, j);
-        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+        self.add_element_with_meta(Box::new(el), "frame3d-corotational", "local")
     }
 
     /// 添加**共旋桁架单元**（几何非线性：大位移、小应变；张力刚化 / 压杆失稳）。
@@ -2096,7 +2130,7 @@ impl FemModel {
         let el = TrussCorotational::new(id, [n1, n2], e, a, ndim);
         // 早失败：ndf = 0 等非法维数在添加时就报 INVALID_MODEL（与 addTruss 一致）
         el.validate().map_err(to_js_error)?;
-        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+        self.add_element_with_meta(Box::new(el), "truss-corotational", "local")
     }
 
     /// 添加**只受拉索单元**（几何非线性 + 初始应变/预应力）。
@@ -2150,7 +2184,7 @@ impl FemModel {
         }
         // 早失败：非法 ndim / 非正 E、A / 非有限 eps0 在添加时就报错
         el.validate().map_err(to_js_error)?;
-        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+        self.add_element_with_meta(Box::new(el), "cable", "global")
     }
 
     /// 添加**带分布荷载的二维/三维弹性悬链线索单元**（`CatenaryCable`，ADR-0001）。
@@ -2183,7 +2217,7 @@ impl FemModel {
             el = el.with_density(rho);
         }
         el.validate().map_err(to_js_error)?;
-        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+        self.add_element_with_meta(Box::new(el), "catenary-cable", "global")
     }
 
     /// 由参考坐标几何弦长与均匀初应变 `eps0` 构造弹性悬链线索单元（`L_s = L₀·(1 + eps0)`）。
@@ -2214,7 +2248,7 @@ impl FemModel {
             el = el.with_density(rho);
         }
         el.validate().map_err(to_js_error)?;
-        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+        self.add_element_with_meta(Box::new(el), "catenary-cable", "global")
     }
 
     /// 设置或覆盖 `CatenaryCable` 单元的全局均布荷载 `[wx, wy, wz]`（N/m）。
@@ -2540,18 +2574,19 @@ impl FemModel {
     /// ```
     ///
     /// * `nonlinear-static`：需要 `loadFactor`、`initialState`、`previousState`；
-    ///   返回 `displacements` / `reactions` / `springForces` / 端力 CSR；
+    ///   返回 `displacements` / `reactions` / `springForces` / 端力 CSR / `elementTypes` / `elementBases`；
     /// * `transient`：需要 `velocities`、`time`（可选 `rayleighMass` /
     ///   `rayleighStiffness`，缺省 0）；返回上述字段 + `velocities`；
-    /// * `nonlinear-transient`：需要 `velocities`、`previousState`、`time`
-    ///   （可选 Rayleigh 系数）；返回上述字段 + `velocities`。
+    /// * `nonlinear-transient`：需要 `velocities`、`previousState`、`time`、`alpha`
+    ///   （严格 HHT-α 反力；可选 `initialFrame`、`previousFrame`、`rayleighMass` /
+    ///   `rayleighStiffness`；非首帧且 `alpha ≠ 0` 必须传 `previousFrame`）；
+    ///   返回上述字段 + `velocities`。
     ///
     /// `initialState` / `previousState` 是
     /// `{elementIds, valueOffsets, values}` 对象，可直接由
     /// `stepStateElementIds` / `stepStateValueOffsets` / `stepStateValues` 与
     /// `stepStateFrameOffsets` 切出。错误码与 sidecar 一致（`INVALID_OPTIONS`
-    /// 等）。恢复会像 sidecar 一样把模型上的单元状态切到目标步（不改变模型
-    /// 几何/荷载），因此多次恢复按调用顺序覆盖模型状态。
+    /// 等）。恢复结束时通过 RAII 自动还原模型单元状态，不污染模型上既有求解结果。
     #[wasm_bindgen(js_name = stepRecovery)]
     pub fn step_recovery(
         &self,
@@ -2565,7 +2600,8 @@ impl FemModel {
             self.ground_motion.as_ref(),
             &opts,
         )
-        .map_err(to_js_error)?;
+        .map_err(to_js_error)?
+        .with_element_meta(&self.element_records);
         Ok(outcome.into())
     }
 
@@ -3681,11 +3717,12 @@ impl FemModel {
             link_element_ids: Uint32Array::new_with_length(0),
             link_kinds: js_sys::Array::new(),
             cutbacks: 0,
-            // 线性时程不做路径内变量演化，没有逐步状态快照。
+            alpha: None,
+            // 线性时程不做路径内变量演化，没有逐步状态快照；CSR offsets 均以 0 哨兵起头。
             step_state_values: Float64Array::new_with_length(0),
             step_state_frame_offsets: Uint32Array::from(&[0u32][..]),
             step_state_element_ids: Uint32Array::new_with_length(0),
-            step_state_value_offsets: Uint32Array::new_with_length(0),
+            step_state_value_offsets: Uint32Array::from(&[0u32][..]),
         })
     }
 
@@ -3746,6 +3783,7 @@ impl FemModel {
             link_element_ids: Uint32Array::from(&r.link_element_ids[..]),
             link_kinds,
             cutbacks: r.cutbacks as u32,
+            alpha: Some(r.alpha),
             step_state_values: Float64Array::from(&step_states.values[..]),
             step_state_frame_offsets: Uint32Array::from(&step_states.frame_offsets[..]),
             step_state_element_ids: Uint32Array::from(&step_states.element_ids[..]),
@@ -4392,7 +4430,7 @@ impl FemModel {
         let el = Link::new(id, n1, n2, [k1, k2, k3, k4, k5, k6]);
         // 早失败：负刚度 / NaN / Infinity 在 addLink 时就报 INVALID_MODEL
         el.validate().map_err(to_js_error)?;
-        self.inner.add_element(Box::new(el)).map_err(to_js_error)
+        self.add_element_with_meta(Box::new(el), "link", "local")
     }
 
     /// **影响线**：单位荷载沿 `path` 移动时，若干响应量随位置的变化。

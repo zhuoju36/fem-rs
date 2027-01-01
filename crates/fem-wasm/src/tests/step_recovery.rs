@@ -108,9 +108,12 @@ fn native_step_state_columns_and_recovery_match_solver() {
         "previousState": previous,
     });
     let opts = crate::step_recovery::parse_step_recovery_options(&json.to_string()).unwrap();
-    let outcome =
-        crate::step_recovery::recover_step(&m.inner, &m.loads, &m.patterns, None, &opts).unwrap();
+    let outcome = crate::step_recovery::recover_step(&m.inner, &m.loads, &m.patterns, None, &opts)
+        .unwrap()
+        .with_element_meta(&m.element_records);
     assert_eq!(outcome.kind, "nonlinear-static");
+    assert_eq!(outcome.element_types, vec!["frame3d-plastic"]);
+    assert_eq!(outcome.element_bases, vec!["local"]);
     assert!(outcome.velocities.is_none());
     assert_close_slice(&outcome.reactions, &r.reactions, 1e-9, "reactions");
     assert_close_slice(

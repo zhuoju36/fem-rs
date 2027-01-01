@@ -6062,3 +6062,208 @@ fn nonlinear_transient_hht_step_recovery_through_sidecar() {
         "{missing_history}"
     );
 }
+
+/// F3-H3 / F3-M5 / F3-L1:
+/// 1. `query("shell-stresses")` 支持 `arc-length`（默认末态与 `stepIndex`）并拒绝 `frameIndex`；
+/// 2. `query` 对 `steady-state` / `modal` / `step-recovery-batch` 显式返回 `invalid_query`；
+/// 3. `query("catenary")` 复用 `step-recovery` 的 `meta.loadFactor`（不再写死 1.0）；
+/// 4. 资源上限（`catenaryPointsPerElement` / `pointsPerElement` / `step-recovery-batch` 项数）显式拒绝。
+#[test]
+fn query_source_allowlist_arclength_shell_stresses_and_resource_bounds() {
+    let send = |session: &mut Session, req: Value| session.handle_line(&req.to_string()).0;
+
+    // 1. 壳模型：arc-length + shell-stresses（末态与 stepIndex），并检查 steady-state 被拒
+    let shell_ops = vec![
+        json!({"op": "addNode", "args": {"id": 1, "x": 0.0, "y": 0.0, "z": 0.0}}),
+        json!({"op": "addNode", "args": {"id": 2, "x": 1.0, "y": 0.0, "z": 0.0}}),
+        json!({"op": "addNode", "args": {"id": 3, "x": 1.0, "y": 1.0, "z": 0.0}}),
+        json!({"op": "addNode", "args": {"id": 4, "x": 0.0, "y": 1.0, "z": 0.0}}),
+        json!({"op": "addShell4Corotational", "args": {
+            "id": 1, "nodes": [1, 2, 3, 4],
+            "e": 200e9, "nu": 0.3, "thickness": 0.05, "density": 1000.0
+        }}),
+        json!({"op": "fixNode", "args": {"node": 1, "comps": [0, 1, 2, 3, 4, 5]}}),
+        json!({"op": "fixNode", "args": {"node": 4, "comps": [0, 1, 2, 3, 4, 5]}}),
+        json!({"op": "addLoad", "args": {"node": 2, "comp": 2, "value": 5.0e3}}),
+        json!({"op": "addLoad", "args": {"node": 3, "comp": 2, "value": 5.0e3}}),
+    ];
+    let (mut session, shell_id, _) = build_model(6, None, "model", shell_ops);
+
+    let arc = solve(
+        &mut session,
+        &shell_id,
+        "arc-length",
+        Some(json!({"maxSteps": 3, "psi": 0.25})),
+    );
+    assert_eq!(arc["type"], "result.open", "{arc}");
+    let arc_res_id = arc["resultId"].as_str().unwrap().to_string();
+
+    // 默认（末态）查询 arc-length 的 shell-stresses 必须成功
+    let q_final = send(
+        &mut session,
+        json!({
+            "type": "query",
+            "modelId": shell_id,
+            "fromResultId": arc_res_id,
+            "kind": "shell-stresses"
+        }),
+    );
+    assert_eq!(q_final["type"], "result.open", "{q_final}");
+
+    // 按路径点 stepIndex 查询 arc-length 的 shell-stresses 必须成功
+    let q_step = send(
+        &mut session,
+        json!({
+            "type": "query",
+            "modelId": shell_id,
+            "fromResultId": arc_res_id,
+            "kind": "shell-stresses",
+            "args": {"stepIndex": 1}
+        }),
+    );
+    assert_eq!(q_step["type"], "result.open", "{q_step}");
+    // 末态应力与 stepIndex=1 不同（载荷因子增大）
+    let top_final = read_f64(&mut session, &q_final, "sigmaTop");
+    let top_step1 = read_f64(&mut session, &q_step, "sigmaTop");
+    assert_ne!(top_final, top_step1);
+
+    // arc-length 拒绝 frameIndex
+    let q_bad_frame = send(
+        &mut session,
+        json!({
+            "type": "query",
+            "modelId": shell_id,
+            "fromResultId": arc_res_id,
+            "kind": "shell-stresses",
+            "args": {"frameIndex": 1}
+        }),
+    );
+    assert_eq!(q_bad_frame["type"], "error", "{q_bad_frame}");
+    assert_eq!(q_bad_frame["code"], "invalid_query", "{q_bad_frame}");
+
+    // steady-state 结果（含 1 个频率时 displacements 长度恰好等于 n_dofs）必须被 query 拒绝
+    let ss = solve(
+        &mut session,
+        &shell_id,
+        "steady-state",
+        Some(json!({"frequencies": [1.0]})),
+    );
+    assert_eq!(ss["type"], "result.open", "{ss}");
+    let ss_res_id = ss["resultId"].as_str().unwrap().to_string();
+    let q_ss = send(
+        &mut session,
+        json!({
+            "type": "query",
+            "modelId": shell_id,
+            "fromResultId": ss_res_id,
+            "kind": "shell-stresses"
+        }),
+    );
+    assert_eq!(q_ss["type"], "error", "{q_ss}");
+    assert_eq!(q_ss["code"], "invalid_query", "{q_ss}");
+
+    // 2. 悬链线模型：step-recovery 在中间步 λ=0.5 后的 query("catenary") 必须按 λ=0.5 算张力
+    let cat_ops = vec![
+        json!({"op": "addNode", "args": {"id": 1, "x": 0.0, "y": 0.0, "z": 0.0}}),
+        json!({"op": "addNode", "args": {"id": 2, "x": 10.0, "y": 0.0, "z": 0.0}}),
+        json!({"op": "addNode", "args": {"id": 3, "x": 20.0, "y": 0.0, "z": 0.0}}),
+        json!({"op": "addCatenaryCable", "args": {
+            "id": 1, "n1": 1, "n2": 2, "e": 150e9, "a": 1.0e-3,
+            "unstressedLength": 9.99, "wx": 0.0, "wy": -1000.0, "wz": 0.0
+        }}),
+        json!({"op": "addCatenaryCable", "args": {
+            "id": 2, "n1": 2, "n2": 3, "e": 150e9, "a": 1.0e-3,
+            "unstressedLength": 9.99, "wx": 0.0, "wy": -1000.0, "wz": 0.0
+        }}),
+        json!({"op": "fixNode", "args": {"node": 1, "comps": [0, 1]}}),
+        json!({"op": "fixNode", "args": {"node": 3, "comps": [0, 1]}}),
+    ];
+    let (mut cat_session, cat_id, _) = build_model(2, Some(2), "model", cat_ops);
+    let cat_nl = solve(
+        &mut cat_session,
+        &cat_id,
+        "nonlinear",
+        Some(json!({"loadSteps": 4})),
+    );
+    assert_eq!(cat_nl["type"], "result.open", "{cat_nl}");
+    let step_disp = read_f64(&mut cat_session, &cat_nl, "stepDisplacements");
+    let step_lam = read_f64(&mut cat_session, &cat_nl, "stepLoadFactors");
+    let st_frames = read_u32(&mut cat_session, &cat_nl, "stepStateFrameOffsets");
+    let st_ids = read_u32(&mut cat_session, &cat_nl, "stepStateElementIds");
+    let st_voff = read_u32(&mut cat_session, &cat_nl, "stepStateValueOffsets");
+    let st_vals = read_f64(&mut cat_session, &cat_nl, "stepStateValues");
+    let ndof = 6;
+    let step = 1; // λ = 0.5
+    let rec = solve(
+        &mut cat_session,
+        &cat_id,
+        "step-recovery",
+        Some(json!({
+            "kind": "nonlinear-static",
+            "displacements": step_disp[step * ndof..(step + 1) * ndof].to_vec(),
+            "loadFactor": step_lam[step],
+            "initialState": state_frame(&st_frames, &st_ids, &st_voff, &st_vals, 0),
+            "previousState": state_frame(&st_frames, &st_ids, &st_voff, &st_vals, step),
+        })),
+    );
+    assert_eq!(rec["type"], "result.open", "{rec}");
+    let embedded_t1 = read_f64(&mut cat_session, &rec, "catenaryForces.tension1");
+    let rec_res_id = rec["resultId"].as_str().unwrap().to_string();
+    let queried_cat = send(
+        &mut cat_session,
+        json!({
+            "type": "query",
+            "modelId": cat_id,
+            "fromResultId": rec_res_id,
+            "kind": "catenary"
+        }),
+    );
+    assert_eq!(queried_cat["type"], "result.open", "{queried_cat}");
+    let queried_t1 = read_f64(&mut cat_session, &queried_cat, "tension1");
+    assert_eq!(embedded_t1.len(), queried_t1.len());
+    for (a, b) in embedded_t1.iter().zip(queried_t1.iter()) {
+        assert!(
+            (a - b).abs() <= 1e-10 * a.abs().max(1.0),
+            "step-recovery 的 catenary 查询必须复用 meta.loadFactor: {a} vs {b}"
+        );
+    }
+
+    // 3. 超大 catenaryPointsPerElement / pointsPerElement / step-recovery-batch 上限被显式拒绝
+    let bad_pts = solve(
+        &mut cat_session,
+        &cat_id,
+        "step-recovery",
+        Some(json!({
+            "kind": "nonlinear-static",
+            "displacements": step_disp[step * ndof..(step + 1) * ndof].to_vec(),
+            "loadFactor": step_lam[step],
+            "initialState": state_frame(&st_frames, &st_ids, &st_voff, &st_vals, 0),
+            "previousState": state_frame(&st_frames, &st_ids, &st_voff, &st_vals, step),
+            "catenaryPointsPerElement": 100_000,
+        })),
+    );
+    assert_eq!(bad_pts["type"], "error", "{bad_pts}");
+    assert_eq!(bad_pts["code"], "invalid_options", "{bad_pts}");
+
+    let bad_shape = send(
+        &mut cat_session,
+        json!({
+            "type": "query",
+            "modelId": cat_id,
+            "fromResultId": rec_res_id,
+            "kind": "catenary-shape",
+            "args": {"catenaryElementIds": [1], "pointsPerElement": 100_000}
+        }),
+    );
+    assert_eq!(bad_shape["type"], "error", "{bad_shape}");
+    assert_eq!(bad_shape["code"], "invalid_query", "{bad_shape}");
+
+    let huge_batch = solve(
+        &mut cat_session,
+        &cat_id,
+        "step-recovery-batch",
+        Some(json!({"requests": vec![json!({}); 4097]})),
+    );
+    assert_eq!(huge_batch["type"], "error", "{huge_batch}");
+    assert_eq!(huge_batch["code"], "resource_limit", "{huge_batch}");
+}
