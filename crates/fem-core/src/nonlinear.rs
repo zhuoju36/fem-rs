@@ -1444,6 +1444,14 @@ pub fn recover_nonlinear_step_from_state_with_options(
             model.n_dofs()
         )));
     }
+    if !load_factor.is_finite() {
+        return Err(FemError::Invalid(format!(
+            "非线性步恢复：载荷因子必须是有限数，实际 {load_factor}"
+        )));
+    }
+    if !displacements.iter().all(|v| v.is_finite()) {
+        return Err(FemError::Invalid("非线性步恢复：位移含非有限值".into()));
+    }
     let _state_guard = crate::state::ModelStateGuard::new(model);
     // 自动局部坐标基与自动约束是在“分析初始状态”上判定的，不是当前步状态。
     // 先用分析初始状态重建它，再切换到目标步开始前的快照。

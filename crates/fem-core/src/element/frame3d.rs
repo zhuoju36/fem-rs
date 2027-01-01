@@ -2045,6 +2045,13 @@ impl Element for Frame3D {
     }
 
     fn local_end_forces(&self, ctx: &ElemCtx, f_global: &[f64]) -> Result<Vec<f64>> {
+        if f_global.len() != 12 {
+            return Err(FemError::Dimension(format!(
+                "frame3d {}: local_end_forces 输入长度 {} ≠ 12",
+                self.id,
+                f_global.len()
+            )));
+        }
         // 端力与位移用同一个 T 变换：f_local = T · f_global（T 正交）。
         // 被释放自由度的行/列在内力向量中已经为 0，变换后仍为 0。
         //

@@ -15,14 +15,45 @@
 //! * `αM·v_d` 在固定自由度上 `v_d = 0`，但保留质量项给地基运动；
 //! * `M_d a_g` 是地面运动在固定自由度上的惯性力；求解器只把它施加到自由
 //!   自由度，但反力必须包含固定自由度上集中质量被地基带着加速的那一份；
-//! * 弹簧支座仍沿用静力口径 `R = −k·u`。
+//! * 弹簧支座的动态反力同时计入弹性项与 Rayleigh 刚度阻尼项：`R = −(k·u + β_R·k·v)`
+//!   （在 HHT-α 下同样按 `(1+α)·(·)_n − α·(·)_{n−1}` 合成，与求解器一致）。
 //!
-//! 这里按“每个时间帧的瞬时平衡”恢复反力，不引入 HHT-α 的历史权重项。
+//! 线性时程按每个时间帧的瞬时平衡恢复反力；非线性时程通过 [`compose_hht_reactions`]
+//! 严格按 HHT-α 历史权重合成。
 
 use crate::element::ElemCtx;
 use crate::error::{FemError, Result};
 use crate::model::Model;
 use crate::transient::{GroundMotion, LoadPattern};
+
+/// 弹簧支座在当前帧的动态支承力 `k_s·u + β_R·k_s·v`（结构作用在弹簧支座上的力）。
+///
+/// 求解器把节点弹簧刚度 `k_s` 计入弹性刚度矩阵 `K`，因此在 Rayleigh 刚度阻尼
+/// `β_R·K·v` 存在时，弹簧支座同时传递弹性力 `k_s·u` 与阻尼力 `β_R·k_s·v`。
+/// `rayleigh_stiffness == 0.0` 时与静力 `k_s·u` 逐位一致。
+pub(crate) fn spring_dynamic_force_vector(
+    model: &Model,
+    u: &[f64],
+    v: &[f64],
+    rayleigh_stiffness: f64,
+) -> Vec<f64> {
+    let n = model.n_dofs();
+    let mut out = vec![0.0f64; n];
+    for pos in 0..model.n_nodes() {
+        for c in 0..model.ndf {
+            let ks = model.spring_stiffness(pos, c);
+            if ks != 0.0 {
+                let d = model.dof_index(pos, c);
+                out[d] = if rayleigh_stiffness == 0.0 {
+                    ks * u[d]
+                } else {
+                    ks * u[d] + rayleigh_stiffness * ks * v[d]
+                };
+            }
+        }
+    }
+    out
+}
 
 /// 固定约束与弹簧支座的自由度掩码（长度 = 总自由度数）。
 pub(crate) fn support_masks(model: &Model) -> (Vec<bool>, Vec<bool>) {
@@ -231,20 +262,22 @@ pub(crate) fn elastic_velocity_reactions_with_reference(
 /// `previous = None` 只允许用于首帧（`R_0 = T_0`）；非首帧且 `α ≠ 0` 时调用方
 /// 必须先准备好上一帧历史，否则无法给出严格反力（由恢复入口校验）。
 ///
-/// 弹簧支座仍是 `−spring_forces`（当前帧弹簧力），不参与 HHT 历史合成。
+/// 弹簧支座同样按求解器 HHT-α 口径合成动态反力：
+/// `R_spring,n = −[(1+α)·S_n − α·S_{n−1}]`，其中 `S_n = k_s·u_n + β_R·k_s·v_n`。
 pub(crate) fn compose_hht_reactions(
     fixed: &[bool],
     spring: &[bool],
     current: &[f64],
     previous: Option<&[f64]>,
     alpha: f64,
-    spring_forces: &[f64],
+    current_spring_dynamic: &[f64],
+    previous_spring_dynamic: Option<&[f64]>,
 ) -> Result<Vec<f64>> {
     let n = fixed.len();
     for (name, len) in [
         ("spring", spring.len()),
         ("current", current.len()),
-        ("spring_forces", spring_forces.len()),
+        ("spring_dynamic", current_spring_dynamic.len()),
     ] {
         if len != n {
             return Err(FemError::Dimension(format!(
@@ -265,6 +298,14 @@ pub(crate) fn compose_hht_reactions(
             )));
         }
     }
+    if let Some(prev_s) = previous_spring_dynamic {
+        if prev_s.len() != n {
+            return Err(FemError::Dimension(format!(
+                "反力恢复：上一帧弹簧动态力长度 {} 与总自由度数 {n} 不符",
+                prev_s.len()
+            )));
+        }
+    }
     let mut reactions = vec![0.0; n];
     for d in 0..n {
         if fixed[d] {
@@ -273,7 +314,10 @@ pub(crate) fn compose_hht_reactions(
                 None => current[d],
             };
         } else if spring[d] {
-            reactions[d] = -spring_forces[d];
+            reactions[d] = -match previous_spring_dynamic {
+                Some(prev_s) => (1.0 + alpha) * current_spring_dynamic[d] - alpha * prev_s[d],
+                None => current_spring_dynamic[d],
+            };
         }
     }
     Ok(reactions)
@@ -346,12 +390,25 @@ pub(crate) fn ground_motion_mass_reactions(
     let Some(gm) = ground_motion else {
         return Ok(out);
     };
+    if gm.comp >= model.ndf {
+        return Err(FemError::Dimension(format!(
+            "反力恢复：地面运动方向 comp={} 超出模型 ndf={}",
+            gm.comp, model.ndf
+        )));
+    }
     if gm.comp > GroundMotion::MAX_TRANSLATIONAL_COMP {
         return Err(FemError::InvalidOptions(format!(
             "反力恢复：地面运动方向 comp={} 不是平动分量",
             gm.comp
         )));
     }
+    if model.ndf == 3 && model.dim() == 2 && gm.comp == 2 {
+        return Err(FemError::InvalidOptions(
+            "反力恢复：2D 框架模型（ndf=3, dim=2）中 comp=2 是 θz 转角，不能作为地面运动方向"
+                .into(),
+        ));
+    }
+    gm.series.validate()?;
     if !time.is_finite() {
         return Err(FemError::Invalid(format!(
             "反力恢复：时间 {time} 不是有限数"
@@ -368,7 +425,7 @@ pub(crate) fn ground_motion_mass_reactions(
 
 /// 合成一个时间帧的支座反力向量。
 ///
-/// 固定自由度用动态平衡；弹簧自由度仍用静力口径 `−k·u`；其余为 0。
+/// 固定自由度用动态平衡；弹簧自由度取 `−(k_s·u + β_R·k_s·v)`；其余为 0。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compose_dynamic_reactions(
     fixed: &[bool],
@@ -379,7 +436,7 @@ pub(crate) fn compose_dynamic_reactions(
     rayleigh_stiffness_v: &[f64],
     ground_mass: &[f64],
     f_external: &[f64],
-    spring_forces: &[f64],
+    spring_dynamic_forces: &[f64],
 ) -> Result<Vec<f64>> {
     let n = fixed.len();
     for (name, len) in [
@@ -390,7 +447,7 @@ pub(crate) fn compose_dynamic_reactions(
         ("rayleigh_stiffness_v", rayleigh_stiffness_v.len()),
         ("ground_mass", ground_mass.len()),
         ("f_external", f_external.len()),
-        ("spring_forces", spring_forces.len()),
+        ("spring_dynamic_forces", spring_dynamic_forces.len()),
     ] {
         if len != n {
             return Err(FemError::Dimension(format!(
@@ -408,7 +465,7 @@ pub(crate) fn compose_dynamic_reactions(
                 + ground_mass[d]
                 - f_external[d];
         } else if spring[d] {
-            reactions[d] = -spring_forces[d];
+            reactions[d] = -spring_dynamic_forces[d];
         }
     }
     Ok(reactions)

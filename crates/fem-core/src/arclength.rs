@@ -1541,6 +1541,9 @@ pub fn recover_arc_length_point_from_state(
             "弧长点恢复：载荷因子必须是有限数，实际 {load_factor}"
         )));
     }
+    if !displacements.iter().all(|v| v.is_finite()) {
+        return Err(FemError::Invalid("弧长点恢复：位移含非有限值".into()));
+    }
     let _state_guard = crate::state::ModelStateGuard::new(model);
     // 自动局部坐标基与自动约束是在“分析初始状态”上判定的，不是当前步状态。
     restore_element_states(model, initial_state)?;

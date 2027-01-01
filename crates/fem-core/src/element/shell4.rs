@@ -1041,7 +1041,13 @@ impl Shell4 {
             let l_a = (a[0] * a[0] + a[1] * a[1]).sqrt();
             let l_b = (b[0] * b[0] + b[1] * b[1]).sqrt();
             let area2 = (a[0] * b[1] - a[1] * b[0]).abs();
-            if l_a < 1e-300 || l_b < 1e-300 || area2 <= 1e-12 * l_a * l_b {
+            if !l_a.is_finite()
+                || !l_b.is_finite()
+                || !area2.is_finite()
+                || l_a < 1e-300
+                || l_b < 1e-300
+                || area2 <= 1e-12 * l_a * l_b
+            {
                 return Err(FemError::DegenerateElement(format!(
                     "shell4 {} 存在零长度边或三点共线（顶点 {} 退化）",
                     self.id,

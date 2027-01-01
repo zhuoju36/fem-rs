@@ -2003,6 +2003,9 @@ pub fn recover_staged_step_from_state(
             "施工阶段步恢复：阶段内载荷因子必须为有限值，实际 {load_factor}"
         )));
     }
+    if !displacements.iter().all(|v| v.is_finite()) {
+        return Err(FemError::Invalid("施工阶段步恢复：位移含非有限值".into()));
+    }
     if context.applied_before.len() != n || context.applied_increment.len() != n {
         return Err(FemError::Dimension(format!(
             "施工阶段步恢复：上下文荷载长度（{} / {}）与模型自由度数 {n} 不符",
@@ -2012,8 +2015,19 @@ pub fn recover_staged_step_from_state(
     }
     let _state_guard = crate::state::ModelStateGuard::new(stage_model);
     restore_element_states(stage_model, previous_state)?;
+    let active_ids: HashSet<u32> = stage_model.elements.iter().map(|el| el.id()).collect();
     let mut act: HashMap<u32, Vec<f64>> = HashMap::new();
     for (id, values) in &context.u_act {
+        if !active_ids.contains(id) {
+            return Err(FemError::Invalid(format!(
+                "施工阶段步恢复：安装构形 u_act 引用了本阶段不存在的单元 {id}"
+            )));
+        }
+        if !values.iter().all(|v| v.is_finite()) {
+            return Err(FemError::Invalid(format!(
+                "施工阶段步恢复：单元 {id} 的安装构形 u_act 含非有限值"
+            )));
+        }
         act.insert(*id, values.clone());
     }
     let new_id_set: HashSet<u32> = context.new_ids.iter().copied().collect();

@@ -780,6 +780,13 @@ impl Shell3 {
     ///
     /// 按**分量是否非零**判断，与 `α` 是否为零无关。
     fn check_temperature_components(&self, dt_uniform: f64, dt_gradient: f64) -> Result<()> {
+        if !dt_uniform.is_finite() || !dt_gradient.is_finite() {
+            return Err(FemError::Invalid(format!(
+                "{} {} 的温度参数必须是有限值，实际 Δt = {dt_uniform}, ΔT_g = {dt_gradient}",
+                self.behavior.label(),
+                self.id
+            )));
+        }
         match self.behavior {
             Shell3Behavior::Shell => Ok(()),
             Shell3Behavior::Plate => {

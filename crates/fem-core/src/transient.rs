@@ -794,6 +794,16 @@ pub fn recover_transient_step_from_state_with_acceleration(
             v.len()
         )));
     }
+    if !time.is_finite() {
+        return Err(FemError::Invalid(format!(
+            "线性时程帧恢复：时间 {time} 不是有限数"
+        )));
+    }
+    if !u.iter().all(|value| value.is_finite()) || !v.iter().all(|value| value.is_finite()) {
+        return Err(FemError::Invalid(
+            "线性时程帧恢复：位移或速度含非有限值".into(),
+        ));
+    }
     if !rayleigh_stiffness.is_finite() || !_rayleigh_mass.is_finite() {
         return Err(FemError::InvalidOptions(
             "线性时程帧恢复：Rayleigh 阻尼系数必须为有限数".into(),
@@ -806,7 +816,26 @@ pub fn recover_transient_step_from_state_with_acceleration(
                 a.len()
             )));
         }
+        if !a.iter().all(|value| value.is_finite()) {
+            return Err(FemError::Invalid("线性时程帧恢复：加速度含非有限值".into()));
+        }
     }
+    for (k, p) in patterns.iter().enumerate() {
+        p.series.validate().map_err(|e| match e {
+            FemError::InvalidOptions(m) => FemError::InvalidOptions(format!(
+                "线性时程帧恢复：荷载模式 #{k}（节点 {} comp {}）：{m}",
+                p.node, p.comp
+            )),
+            other => other,
+        })?;
+    }
+    if let Some(gm) = ground_motion {
+        gm.series.validate()?;
+    }
+
+    let _state_guard = crate::state::ModelStateGuard::new(model);
+    // 先清理复用模型上可能残留的自重/非线性试探状态，再做悬链线参考预平衡与恢复。
+    model.reset_state();
 
     // 悬链线：线性时程的 K 在预加载参考构形上取切线；结果位移是增量。
     // 参考构形由模型自身的悬链线荷载/初应变状态唯一确定，与 solve_transient
@@ -826,8 +855,17 @@ pub fn recover_transient_step_from_state_with_acceleration(
     };
 
     let (fixed, spring) = support_masks(model);
-    let (f_int, element_forces) = crate::analysis::recover_element_forces(model, u_total.as_ref())?;
+    // 对 NonlinearLink 始终使用线性有效刚度，避免 catenary_reference 或历史非线性求解
+    // 置位 `trial_active` 后让线性时程反力/端力走非线性本构。
+    let (f_int, element_forces) =
+        crate::analysis::recover_linear_element_forces(model, u_total.as_ref())?;
     let spring_forces = spring_force_vector(model, u_total.as_ref());
+    let spring_dynamic = crate::dynamic_reactions::spring_dynamic_force_vector(
+        model,
+        u_total.as_ref(),
+        v,
+        rayleigh_stiffness,
+    );
     // 线性时程的 C 包含全部有阻尼单元（含 Link 的有效线性阻尼）。
     let damping_matrix = element_damping_matrix_reactions(model, v, &fixed, true)?;
     // Rayleigh 刚度项 K·v 的 K 必须与求解时的装配参考一致（悬链线在 u_ref
@@ -854,7 +892,7 @@ pub fn recover_transient_step_from_state_with_acceleration(
         &rayleigh_k_v,
         &ground_mass,
         &f_external,
-        &spring_forces,
+        &spring_dynamic,
     )?;
     Ok(TransientStepForces {
         element_forces,

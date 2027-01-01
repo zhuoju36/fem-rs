@@ -15,7 +15,7 @@
 //! 这个约定依赖“恢复时的模型是重新构造的初始模型”；调用方不应在恢复前
 //! 先把之前的求解状态留在单元上。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::element::Element;
 use crate::error::{FemError, Result};
@@ -59,7 +59,14 @@ pub fn restore_element_states(model: &Model, states: &[ElementState]) -> Result<
     for element in &model.elements {
         by_id.insert(element.id(), element.as_ref());
     }
+    let mut seen = HashSet::with_capacity(states.len());
     for state in states {
+        if !seen.insert(state.element_id) {
+            return Err(FemError::Invalid(format!(
+                "恢复状态失败：单元 {} 在同一份状态快照中重复出现",
+                state.element_id
+            )));
+        }
         let element = by_id.get(&state.element_id).ok_or_else(|| {
             FemError::Invalid(format!(
                 "恢复状态失败：模型/结果中找不到单元 {}（结果与模型不匹配）",

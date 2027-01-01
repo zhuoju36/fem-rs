@@ -1694,6 +1694,13 @@ impl Element for NonlinearLink {
 
     fn local_end_forces(&self, ctx: &ElemCtx, f_global: &[f64]) -> Result<Vec<f64>> {
         self.validate()?;
+        if f_global.len() != 12 {
+            return Err(FemError::Dimension(format!(
+                "nonlinear_link {}: local_end_forces 输入长度 {} ≠ 12",
+                self.id,
+                f_global.len()
+            )));
+        }
         Ok(self.transform_force(ctx, f_global))
     }
 

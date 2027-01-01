@@ -454,7 +454,15 @@ impl Element for Hex8J2 {
         }
         let mut imported = vec![J2State::default(); 8];
         for (g, point) in imported.iter_mut().enumerate() {
-            point.eps_p = state[g * 7];
+            let eps_p = state[g * 7];
+            if eps_p < 0.0 {
+                return Err(FemError::Invalid(format!(
+                    "hex8_j2 {} 的第 {} 个 Gauss 点等效塑性应变 εp 必须非负，实际 {eps_p}",
+                    self.id,
+                    g + 1
+                )));
+            }
+            point.eps_p = eps_p;
             point
                 .eps_p_tensor
                 .copy_from_slice(&state[g * 7 + 1..g * 7 + 7]);

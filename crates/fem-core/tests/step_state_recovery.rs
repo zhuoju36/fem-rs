@@ -1712,3 +1712,222 @@ fn arclength_inclined_corotational_plate_reactions_use_global_basis() {
         assert_close(*a, *b, 1e-8, &format!("倾斜共旋板反力[{i}]"));
     }
 }
+
+/// F3-H1: 弹簧支座在 Rayleigh 刚度阻尼 βK（以及 HHT-α）下的时程动态反力
+/// 必须计入 `-β_R·k_s·v` 与 HHT-α 历史权重，满足单自由度动力整体平衡 `R + F = m·a`。
+#[test]
+fn spring_support_dynamic_reactions_include_rayleigh_damping_and_hht_alpha() {
+    use fem_core::transient::recover_transient_step;
+
+    let ks = 1.0e5;
+    let mass = 100.0;
+    let f_amp = 1.0e4;
+    let beta_r = 0.02;
+
+    let mut m = Model::new(1);
+    m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    m.add_node(2, [1.0, 0.0, 0.0]).unwrap();
+    m.add_element(Box::new(Truss::new(1, [1, 2], 200e9, 0.01, 1)))
+        .unwrap();
+    m.add_spring(1, 0, ks).unwrap();
+    m.add_nodal_mass(2, 0, mass).unwrap();
+
+    let patterns = vec![LoadPattern {
+        node: 2,
+        comp: 0,
+        series: TimeSeries::Constant(f_amp),
+    }];
+
+    // 1. 线性时程：节点 1 无质量，故整体平衡 m·a_2 = F + R_spring => R_spring = m·a_2 - F
+    let lin = solve_transient(
+        &m,
+        &patterns,
+        &TransientOptions {
+            dt: 0.005,
+            steps: 10,
+            rayleigh_mass: 0.0,
+            rayleigh_stiffness: beta_r,
+            ..TransientOptions::default()
+        },
+    )
+    .unwrap();
+    let frame = 5;
+    let lin_rec = recover_transient_step(&m, &patterns, None, &lin, frame, 0.0, beta_r).unwrap();
+    let expected_lin_r = mass * lin.accelerations[frame][1] - f_amp;
+    assert_rel(
+        lin_rec.reactions[0],
+        expected_lin_r,
+        1e-9,
+        "线性时程弹簧 Rayleigh 阻尼支座反力",
+    );
+    // 弹簧力本身保持瞬时弹性力 k_s * u
+    assert_rel(
+        lin_rec.spring_forces[0],
+        ks * lin.displacements[frame][0],
+        1e-12,
+        "线性时程瞬时弹簧弹性力",
+    );
+
+    // 2. 非线性 HHT-α 时程（alpha = -0.15）：R_spring 满足 HHT 整体平衡 m·a_2 = F + R_spring
+    let nl = solve_nonlinear_transient(
+        &m,
+        &patterns,
+        &NonlinearTransientOptions {
+            dt: 0.005,
+            steps: 10,
+            rayleigh_mass: 0.0,
+            rayleigh_stiffness: beta_r,
+            alpha: -0.15,
+            ..NonlinearTransientOptions::default()
+        },
+    )
+    .unwrap();
+    let nl_rec =
+        recover_nonlinear_transient_step(&m, &patterns, None, &nl, frame, 0.0, beta_r).unwrap();
+    let expected_nl_r = mass * nl.accelerations[frame][1] - f_amp;
+    assert_rel(
+        nl_rec.reactions[0],
+        expected_nl_r,
+        1e-7,
+        "非线性 HHT-α 弹簧 Rayleigh 阻尼支座反力",
+    );
+}
+
+/// F3-H2: 线性时程恢复在模型先经历过非线性 Link 求解后仍应使用有效线性刚度，且不污染模型状态。
+#[test]
+fn linear_transient_recovery_uses_effective_stiffness_for_nonlinear_link() {
+    use fem_core::transient::recover_transient_step;
+
+    let build = || {
+        let mut m = Model::new(6);
+        m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+        m.add_node(2, [1.0, 0.0, 0.0]).unwrap();
+        let mut dirs = std::array::from_fn(|_| DirectionSpec::default());
+        dirs[0] = DirectionSpec {
+            effective_stiffness: 1.0e6,
+            nonlinear: true,
+            stiffness: Some(1.0e6),
+            yield_strength: Some(1.0e3), // 极低屈服力，非线性求解会立刻屈服
+            post_yield_ratio: Some(0.05),
+            yield_exponent: Some(2.0),
+            ..DirectionSpec::default()
+        };
+        let link = NonlinearLink::new(1, 1, 2, LinkLawType::PlasticWen, dirs);
+        m.add_element(Box::new(link)).unwrap();
+        m.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+        m.fix(2, &[1, 2, 3, 4, 5]).unwrap();
+        m.add_nodal_mass(2, 0, 100.0).unwrap();
+        m
+    };
+
+    let patterns = vec![LoadPattern {
+        node: 2,
+        comp: 0,
+        series: TimeSeries::Constant(5.0e3), // 远超屈服力 1e3
+    }];
+    let t_opts = TransientOptions {
+        dt: 0.005,
+        steps: 6,
+        ..TransientOptions::default()
+    };
+
+    // 干净模型上的线性时程与恢复
+    let clean = build();
+    let res = solve_transient(&clean, &patterns, &t_opts).unwrap();
+    let clean_rec = recover_transient_step(&clean, &patterns, None, &res, 4, 0.0, 0.0).unwrap();
+
+    // 先跑一次非线性静力（让 NonlinearLink 屈服并置位 trial_active = true）
+    let dirty = build();
+    let mut loads = Loads::new();
+    loads.insert((2, 0), 5.0e3);
+    let _nl = solve_static_nonlinear(&dirty, &loads, &opts(4)).unwrap();
+    let dirty_rec = recover_transient_step(&dirty, &patterns, None, &res, 4, 0.0, 0.0).unwrap();
+
+    assert_rel(
+        dirty_rec.reactions[0],
+        clean_rec.reactions[0],
+        1e-12,
+        "复用已屈服 NonlinearLink 模型的线性时程反力",
+    );
+    assert_rel(
+        dirty_rec.element_forces[0].local[0],
+        clean_rec.element_forces[0].local[0],
+        1e-12,
+        "复用已屈服 NonlinearLink 模型的线性时程端力",
+    );
+}
+
+/// F3-M3 / F3-M4 / F3-L2: 状态导入与恢复入口的非法输入防御（负 εp、重复单元、非有限值、非法地面运动）。
+#[test]
+fn recovery_and_state_validation_rejects_malformed_inputs() {
+    use fem_core::state::{restore_element_states, ElementState};
+    use fem_core::transient::recover_transient_step_from_state;
+
+    // 1. Hex8J2 拒绝负的等效塑性应变 εp
+    let j2 = j2_uniaxial_model();
+    let mut bad_j2 = vec![0.0; 56];
+    bad_j2[0] = -1e-4;
+    let err = restore_element_states(
+        &j2,
+        &[ElementState {
+            element_id: 1,
+            values: bad_j2,
+        }],
+    )
+    .expect_err("负 εp 必须拒绝");
+    assert!(err.to_string().contains("非负"), "{err}");
+
+    // 2. restore_element_states 拒绝重复单元 ID
+    let dup = vec![
+        ElementState {
+            element_id: 1,
+            values: vec![0.0; 56],
+        },
+        ElementState {
+            element_id: 1,
+            values: vec![0.0; 56],
+        },
+    ];
+    let err = restore_element_states(&j2, &dup).expect_err("重复单元状态必须拒绝");
+    assert!(err.to_string().contains("重复"), "{err}");
+
+    // 3. 线性时程恢复拒绝 NaN 位移与 2D 框架 comp=2 地面运动
+    let mut m2d = Model::new_with_dim(3, 2).unwrap();
+    m2d.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    m2d.add_node(2, [3.0, 0.0, 0.0]).unwrap();
+    m2d.add_element(Box::new(fem_core::element::frame2d::Frame2D::new(
+        1,
+        [1, 2],
+        E,
+        A,
+        IZ,
+    )))
+    .unwrap();
+    m2d.fix(1, &[0, 1, 2]).unwrap();
+    m2d.add_nodal_mass(2, 0, 100.0).unwrap();
+
+    let mut u_nan = vec![0.0; m2d.n_dofs()];
+    u_nan[3] = f64::NAN;
+    let v_zero = vec![0.0; m2d.n_dofs()];
+    assert!(
+        recover_transient_step_from_state(&m2d, &[], None, 0.1, &u_nan, &v_zero, 0.0, 0.0).is_err()
+    );
+
+    let gm_rot = GroundMotion {
+        comp: 2,
+        series: TimeSeries::Constant(1.0),
+    };
+    let u_zero = vec![0.0; m2d.n_dofs()];
+    let err = recover_transient_step_from_state(
+        &m2d,
+        &[],
+        Some(&gm_rot),
+        0.1,
+        &u_zero,
+        &v_zero,
+        0.0,
+        0.0,
+    )
+    .expect_err("2D 框架 comp=2 地面运动必须拒绝");
+    assert!(err.to_string().contains("转角"), "{err}");
+}

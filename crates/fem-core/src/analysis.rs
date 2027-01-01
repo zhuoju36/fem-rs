@@ -322,7 +322,7 @@ pub fn recover_element_end_displacements(
 /// [`Element::elastic_stiffness`]（有效刚度），防止先做过非线性求解后 `trial_active`
 /// 残留导致后续 `solve_linear` 用带历史塑性状态的非线性本构算反力与端力。
 /// 其它单元仍调用 `tangent`，与既有逐位结果完全一致。
-fn recover_linear_element_forces(
+pub(crate) fn recover_linear_element_forces(
     model: &Model,
     u: &[f64],
 ) -> Result<(Vec<f64>, Vec<ElementForces>)> {

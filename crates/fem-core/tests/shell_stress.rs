@@ -39,6 +39,18 @@ fn assert_close(actual: f64, expected: f64, tol: f64, what: &str) {
     );
 }
 
+/// 以特征量级 `ref_scale` 为基准的相对容差比较，避免零分量被 `1.0` 压死，
+/// 同时不会像 `assert_close(..., tol * scale)` 那样把 `scale` 乘两遍。
+fn assert_close_scaled(actual: f64, expected: f64, rel_tol: f64, ref_scale: f64, what: &str) {
+    let scale = expected.abs().max(ref_scale.abs()).max(1.0);
+    assert!(
+        (actual - expected).abs() <= rel_tol * scale,
+        "{what}: 实际 {actual:.12e}，期望 {expected:.12e}，绝对误差 {:.3e} > {:.1e}",
+        (actual - expected).abs(),
+        rel_tol * scale
+    );
+}
+
 fn square_coords() -> [[f64; 3]; 4] {
     [
         [0.0, 0.0, 0.0],
@@ -272,25 +284,28 @@ fn q4_membrane_tension_and_shear_analytic() {
         for p in s.points.iter().chain(std::iter::once(&s.centroid)) {
             let m = p.membrane.expect("应输出膜应力");
             for i in 0..3 {
-                assert_close(
+                assert_close_scaled(
                     m[i],
                     expected[i],
-                    1e-10 * scale,
+                    1e-10,
+                    scale,
                     &format!("{kind:?} σ_mem[{i}]"),
                 );
             }
             // 无弯曲变形：上下面相同
             for i in 0..3 {
-                assert_close(
+                assert_close_scaled(
                     p.sigma_top[i],
                     expected[i],
-                    1e-10 * scale,
+                    1e-10,
+                    scale,
                     &format!("{kind:?} top[{i}]"),
                 );
-                assert_close(
+                assert_close_scaled(
                     p.sigma_bottom[i],
                     expected[i],
-                    1e-10 * scale,
+                    1e-10,
+                    scale,
                     &format!("{kind:?} bottom[{i}]"),
                 );
             }
@@ -319,10 +334,11 @@ fn q4_pure_shear_analytic() {
     for p in s.points.iter().chain(std::iter::once(&s.centroid)) {
         let m = p.membrane.unwrap();
         for i in 0..3 {
-            assert_close(
+            assert_close_scaled(
                 m[i],
                 expected[i],
-                1e-10 * scale,
+                1e-10,
+                scale,
                 &format!("pure shear σ[{i}]"),
             );
         }
@@ -352,22 +368,25 @@ fn triangle_membrane_tension_and_shear_analytic() {
         for p in s.points.iter().chain(std::iter::once(&s.centroid)) {
             let m = p.membrane.expect("应输出膜应力");
             for i in 0..3 {
-                assert_close(
+                assert_close_scaled(
                     m[i],
                     expected[i],
-                    1e-10 * scale,
+                    1e-10,
+                    scale,
                     &format!("{kind:?} σ_mem[{i}]"),
                 );
-                assert_close(
+                assert_close_scaled(
                     p.sigma_top[i],
                     expected[i],
-                    1e-10 * scale,
+                    1e-10,
+                    scale,
                     &format!("{kind:?} top[{i}]"),
                 );
-                assert_close(
+                assert_close_scaled(
                     p.sigma_bottom[i],
                     expected[i],
-                    1e-10 * scale,
+                    1e-10,
+                    scale,
                     &format!("{kind:?} bottom[{i}]"),
                 );
             }
@@ -405,7 +424,7 @@ fn q4_plate_bending_and_shell_combined() {
         for p in s.points.iter().chain(std::iter::once(&s.centroid)) {
             let m = p.bending_moments.expect("应输出弯矩");
             for i in 0..3 {
-                assert_close(m[i], exp_m[i], tol * m_scale, &format!("{kind:?} M[{i}]"));
+                assert_close_scaled(m[i], exp_m[i], tol, m_scale, &format!("{kind:?} M[{i}]"));
             }
             let mem = if kind.has_membrane() {
                 p.membrane.expect("完整壳应输出膜应力")
@@ -413,43 +432,48 @@ fn q4_plate_bending_and_shell_combined() {
                 assert!(p.membrane.is_none());
                 [0.0; 3]
             };
-            let tol_s = tol * 6.0 * m_scale / (T * T);
+            let s_scale = 6.0 * m_scale / (T * T);
             if matches!(kind, Q4Kind::Plate4C | Q4Kind::Shell4C) {
                 // 共旋单元在有限曲率下会按几何非线性产生 O(θ²) 的膜应变
                 // （弯曲成弧后的真实薄膜效应），不把它当作线性小量。
                 for i in 0..3 {
-                    assert_close(
+                    assert_close_scaled(
                         p.sigma_top[i] - mem[i],
                         6.0 * exp_m[i] / (T * T),
-                        tol_s,
+                        tol,
+                        s_scale,
                         &format!("{kind:?} 上表面弯曲项[{i}]"),
                     );
-                    assert_close(
+                    assert_close_scaled(
                         p.sigma_bottom[i] - mem[i],
                         -6.0 * exp_m[i] / (T * T),
-                        tol_s,
+                        tol,
+                        s_scale,
                         &format!("{kind:?} 下表面弯曲项[{i}]"),
                     );
                 }
             } else {
                 for i in 0..3 {
-                    assert_close(
+                    assert_close_scaled(
                         mem[i],
                         0.0,
-                        1e-8 * m_scale / (T * T),
+                        1e-8,
+                        s_scale,
                         &format!("{kind:?} 弯曲时膜应力[{i}]"),
                     );
                     let eb = 6.0 * exp_m[i] / (T * T);
-                    assert_close(
+                    assert_close_scaled(
                         p.sigma_top[i],
                         eb,
-                        tol_s,
+                        tol,
+                        s_scale,
                         &format!("{kind:?} 上表面弯曲应力[{i}]"),
                     );
-                    assert_close(
+                    assert_close_scaled(
                         p.sigma_bottom[i],
                         -eb,
-                        tol_s,
+                        tol,
+                        s_scale,
                         &format!("{kind:?} 下表面弯曲应力[{i}]"),
                     );
                 }
@@ -477,25 +501,28 @@ fn q4_plate_bending_and_shell_combined() {
         let mem = p.membrane.unwrap();
         let m = p.bending_moments.unwrap();
         for i in 0..3 {
-            assert_close(
+            assert_close_scaled(
                 mem[i],
                 exp_s[i],
-                1e-10 * stress_scale,
+                1e-10,
+                stress_scale,
                 &format!("组合 σ_mem[{i}]"),
             );
-            assert_close(m[i], exp_m[i], 1e-10 * m_scale, &format!("组合 M[{i}]"));
+            assert_close_scaled(m[i], exp_m[i], 1e-10, m_scale, &format!("组合 M[{i}]"));
             let top = exp_s[i] + 6.0 * exp_m[i] / (T * T);
             let bottom = exp_s[i] - 6.0 * exp_m[i] / (T * T);
-            assert_close(
+            assert_close_scaled(
                 p.sigma_top[i],
                 top,
-                1e-10 * stress_scale,
+                1e-10,
+                stress_scale,
                 &format!("组合 top[{i}]"),
             );
-            assert_close(
+            assert_close_scaled(
                 p.sigma_bottom[i],
                 bottom,
-                1e-10 * stress_scale,
+                1e-10,
+                stress_scale,
                 &format!("组合 bottom[{i}]"),
             );
         }
@@ -526,7 +553,7 @@ fn triangle_plate_bending_and_shell_combined() {
         for p in s.points.iter().chain(std::iter::once(&s.centroid)) {
             let m = p.bending_moments.expect("应输出弯矩");
             for i in 0..3 {
-                assert_close(m[i], exp_m[i], tol * m_scale, &format!("{kind:?} M[{i}]"));
+                assert_close_scaled(m[i], exp_m[i], tol, m_scale, &format!("{kind:?} M[{i}]"));
             }
         }
         check_point_consistency(s, &format!("{kind:?}"));
@@ -542,29 +569,33 @@ fn triangle_plate_bending_and_shell_combined() {
     let exp_s = expected_membrane(ex, ey, gam);
     let model = t3_model(T3Kind::Shell3);
     let s = &model.shell_stresses(&u).unwrap()[0];
+    let s_scale = 6.0 * m_scale / (T * T);
     for p in s.points.iter().chain(std::iter::once(&s.centroid)) {
         let mem = p.membrane.unwrap();
         let m = p.bending_moments.unwrap();
         for i in 0..3 {
-            assert_close(
+            assert_close_scaled(
                 mem[i],
                 exp_s[i],
-                1e-10 * 6.0 * m_scale / (T * T),
+                1e-10,
+                s_scale,
                 &format!("三角组合 σ_mem[{i}]"),
             );
-            assert_close(m[i], exp_m[i], 1e-10 * m_scale, &format!("三角组合 M[{i}]"));
+            assert_close_scaled(m[i], exp_m[i], 1e-10, m_scale, &format!("三角组合 M[{i}]"));
             let top = exp_s[i] + 6.0 * exp_m[i] / (T * T);
             let bottom = exp_s[i] - 6.0 * exp_m[i] / (T * T);
-            assert_close(
+            assert_close_scaled(
                 p.sigma_top[i],
                 top,
-                1e-10 * 6.0 * m_scale / (T * T),
+                1e-10,
+                s_scale,
                 &format!("三角组合 top[{i}]"),
             );
-            assert_close(
+            assert_close_scaled(
                 p.sigma_bottom[i],
                 bottom,
-                1e-10 * 6.0 * m_scale / (T * T),
+                1e-10,
+                s_scale,
                 &format!("三角组合 bottom[{i}]"),
             );
         }
@@ -687,16 +718,18 @@ fn corotational_small_displacement_matches_linear() {
                 .zip(sb.points.iter().chain(std::iter::once(&sb.centroid)))
             {
                 for i in 0..3 {
-                    assert_close(
+                    assert_close_scaled(
                         pb.sigma_top[i],
                         pa.sigma_top[i],
-                        1e-8 * scale,
+                        1e-6,
+                        scale,
                         &format!("{lin:?}/{cor:?} 小位移 σ_top[{i}]"),
                     );
-                    assert_close(
+                    assert_close_scaled(
                         pb.sigma_bottom[i],
                         pa.sigma_bottom[i],
-                        1e-8 * scale,
+                        1e-6,
+                        scale,
                         &format!("{lin:?}/{cor:?} 小位移 σ_bottom[{i}]"),
                     );
                 }
@@ -758,13 +791,15 @@ fn linear_solve_path_produces_shell_stress() {
     assert_eq!(results.len(), 4);
     // 自由泊松收缩：σ11 = E·εx，σ22 = 0。
     let expected = [E * ex, 0.0, 0.0];
+    let s_scale = E * ex;
     for s in &results {
         for p in s.points.iter().chain(std::iter::once(&s.centroid)) {
             for i in 0..3 {
-                assert_close(
+                assert_close_scaled(
                     p.sigma_top[i],
                     expected[i],
-                    1e-10 * E * ex,
+                    1e-10,
+                    s_scale,
                     &format!("线性求解膜应力[{i}]"),
                 );
             }
@@ -779,10 +814,11 @@ fn linear_solve_path_produces_shell_stress() {
     for s in &results {
         let p = &s.centroid;
         for i in 0..3 {
-            assert_close(
+            assert_close_scaled(
                 p.sigma_top[i],
                 expected[i],
-                1e-8 * E * ex,
+                1e-8,
+                s_scale,
                 &format!("线性 Shell4 膜应力[{i}]"),
             );
         }
@@ -968,4 +1004,220 @@ fn behaviour_variants_map_to_correct_kind() {
     assert_eq!(r.len(), 2);
     assert_eq!(r[0].kind, ShellElementKind::Plate4);
     assert_eq!(r[1].kind, ShellElementKind::Membrane3);
+}
+
+// ---------------------------------------------------------------------------
+// 6. 温度荷载、初应变、旋转正交各向异性、三维斜壳与 von Mises 精确验证（F3-H8）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn thermal_uniform_and_gradient_shell_stress_analytic() {
+    let alpha = 1.2e-5;
+    let dt_u = 40.0;
+    let dt_g = 30.0; // 上下表面温差 ΔT_g（线性梯度）
+    let sig_u = -E * alpha * dt_u / (1.0 - NU);
+    // 温度梯度受全约束时：κ_th = α·ΔT_g/t，M = -D·κ_th，表面应力 = ±6M/t² = ∓E·α·ΔT_g/(2(1-ν))
+    let sig_b_top = -E * alpha * dt_g / (2.0 * (1.0 - NU));
+    let s_scale = sig_u.abs().max(sig_b_top.abs());
+
+    // Shell4（零位移全约束）
+    let mut m4 = Model::new(6);
+    for (i, p) in square_coords().iter().enumerate() {
+        m4.add_node(i as u32 + 1, *p).unwrap();
+    }
+    m4.add_element(Box::new(
+        Shell4::new(1, [1, 2, 3, 4], E, NU, T)
+            .with_thermal_expansion(alpha)
+            .with_temperature(dt_u, dt_g),
+    ))
+    .unwrap();
+    let s4 = &m4.shell_stresses(&vec![0.0; m4.n_dofs()]).unwrap()[0];
+    for p in s4.points.iter().chain(std::iter::once(&s4.centroid)) {
+        let mem = p.membrane.unwrap();
+        assert_close_scaled(mem[0], sig_u, 1e-10, s_scale, "Shell4 热膜 σ11");
+        assert_close_scaled(mem[1], sig_u, 1e-10, s_scale, "Shell4 热膜 σ22");
+        assert_close_scaled(mem[2], 0.0, 1e-10, s_scale, "Shell4 热膜 τ12");
+        assert_close_scaled(
+            p.sigma_top[0],
+            sig_u + sig_b_top,
+            1e-10,
+            s_scale,
+            "Shell4 热上表面 σ11",
+        );
+        assert_close_scaled(
+            p.sigma_bottom[0],
+            sig_u - sig_b_top,
+            1e-10,
+            s_scale,
+            "Shell4 热下表面 σ11",
+        );
+    }
+
+    // Shell3（零位移全约束）
+    let mut m3 = Model::new(6);
+    for (i, p) in tri_coords().iter().enumerate() {
+        m3.add_node(i as u32 + 1, *p).unwrap();
+    }
+    m3.add_element(Box::new(
+        Shell3::new(1, [1, 2, 3], E, NU, T)
+            .with_thermal_expansion(alpha)
+            .with_temperature(dt_u, dt_g),
+    ))
+    .unwrap();
+    let s3 = &m3.shell_stresses(&vec![0.0; m3.n_dofs()]).unwrap()[0];
+    for p in s3.points.iter().chain(std::iter::once(&s3.centroid)) {
+        let mem = p.membrane.unwrap();
+        assert_close_scaled(mem[0], sig_u, 1e-10, s_scale, "Shell3 热膜 σ11");
+        assert_close_scaled(mem[1], sig_u, 1e-10, s_scale, "Shell3 热膜 σ22");
+        assert_close_scaled(mem[2], 0.0, 1e-10, s_scale, "Shell3 热膜 τ12");
+        assert_close_scaled(
+            p.sigma_top[0],
+            sig_u + sig_b_top,
+            1e-10,
+            s_scale,
+            "Shell3 热上表面 σ11",
+        );
+        assert_close_scaled(
+            p.sigma_bottom[0],
+            sig_u - sig_b_top,
+            1e-10,
+            s_scale,
+            "Shell3 热下表面 σ11",
+        );
+    }
+}
+
+#[test]
+fn initial_strain_and_rotated_orthotropic_shell_stress_analytic() {
+    use fem_core::material::{Orthotropic2D, PlaneKind};
+
+    // 1. 面内初应变 ε0（零位移全约束 => σ = -D·ε0）
+    let eps0 = [1.5e-4, -5.0e-5, 8.0e-5];
+    let exp_eps0 = expected_membrane(-eps0[0], -eps0[1], -eps0[2]);
+    let s_scale = exp_eps0.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+
+    let mut m4 = Model::new(6);
+    for (i, p) in square_coords().iter().enumerate() {
+        m4.add_node(i as u32 + 1, *p).unwrap();
+    }
+    m4.add_element(Box::new(
+        Shell4::new(1, [1, 2, 3, 4], E, NU, T).with_initial_strain_2d(eps0[0], eps0[1], eps0[2]),
+    ))
+    .unwrap();
+    let s4 = &m4.shell_stresses(&vec![0.0; m4.n_dofs()]).unwrap()[0];
+    for p in s4.points.iter().chain(std::iter::once(&s4.centroid)) {
+        let mem = p.membrane.unwrap();
+        for i in 0..3 {
+            assert_close_scaled(mem[i], exp_eps0[i], 1e-10, s_scale, "Shell4 初应变膜应力");
+        }
+    }
+
+    // 2. 旋转正交各向异性（mat_angle = 30°），Shell4 与 Shell3 严格等于 D_rot · ε
+    let ortho = Orthotropic2D::new(140e9, 10e9, 0.3, 5e9);
+    let angle = 30.0_f64.to_radians();
+    let d_rot = ortho.d_plane_rotated(PlaneKind::Stress, angle).unwrap();
+    let eps = [1.0e-4, -2.0e-5, 3.0e-5];
+    let exp_ortho = [
+        d_rot[0] * eps[0] + d_rot[1] * eps[1] + d_rot[2] * eps[2],
+        d_rot[3] * eps[0] + d_rot[4] * eps[1] + d_rot[5] * eps[2],
+        d_rot[6] * eps[0] + d_rot[7] * eps[1] + d_rot[8] * eps[2],
+    ];
+    let o_scale = exp_ortho.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+
+    let mut mo4 = Model::new(6);
+    for (i, p) in square_coords().iter().enumerate() {
+        mo4.add_node(i as u32 + 1, *p).unwrap();
+    }
+    mo4.add_element(Box::new(
+        Shell4::new(1, [1, 2, 3, 4], E, NU, T).with_orthotropic(ortho, angle),
+    ))
+    .unwrap();
+    let u4 = membrane_displacements(&square_coords(), eps[0], eps[1], eps[2]);
+    let so4 = &mo4.shell_stresses(&u4).unwrap()[0];
+    for p in so4.points.iter().chain(std::iter::once(&so4.centroid)) {
+        let mem = p.membrane.unwrap();
+        for i in 0..3 {
+            assert_close_scaled(
+                mem[i],
+                exp_ortho[i],
+                1e-10,
+                o_scale,
+                "Shell4 旋转正交膜应力",
+            );
+        }
+    }
+
+    let mut mo3 = Model::new(6);
+    for (i, p) in tri_coords().iter().enumerate() {
+        mo3.add_node(i as u32 + 1, *p).unwrap();
+    }
+    mo3.add_element(Box::new(
+        Shell3::new(1, [1, 2, 3], E, NU, T).with_orthotropic(ortho, angle),
+    ))
+    .unwrap();
+    let u3 = membrane_displacements(&tri_coords(), eps[0], eps[1], eps[2]);
+    let so3 = &mo3.shell_stresses(&u3).unwrap()[0];
+    for p in so3.points.iter().chain(std::iter::once(&so3.centroid)) {
+        let mem = p.membrane.unwrap();
+        for i in 0..3 {
+            assert_close_scaled(
+                mem[i],
+                exp_ortho[i],
+                1e-10,
+                o_scale,
+                "Shell3 旋转正交膜应力",
+            );
+        }
+    }
+}
+
+#[test]
+fn inclined_3d_shell_stress_and_von_mises_exact() {
+    // 绕 X 轴旋转 45° 的空间斜壳，施加沿壳局部 e1 (= 全局 +X) 的单轴拉伸 + 局部剪切
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let coords = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, s, s], [0.0, s, s]];
+    let mut m = Model::new(6);
+    for (i, p) in coords.iter().enumerate() {
+        m.add_node(i as u32 + 1, *p).unwrap();
+    }
+    m.add_element(Box::new(Shell4::new(1, [1, 2, 3, 4], E, NU, T)))
+        .unwrap();
+
+    // 局部坐标 (x_loc, y_loc)：e1 = (1,0,0), e2 = (0,s,s)
+    let (ex, ey, gam) = (1.0e-4, -3.0e-5, 5.0e-5);
+    let mut u = vec![0.0; 24];
+    for (i, p) in coords.iter().enumerate() {
+        let xl = p[0];
+        let yl = p[1] * s + p[2] * s;
+        let ul = ex * xl + 0.5 * gam * yl;
+        let vl = 0.5 * gam * xl + ey * yl;
+        u[6 * i] = ul;
+        u[6 * i + 1] = vl * s;
+        u[6 * i + 2] = vl * s;
+    }
+    let exp = expected_membrane(ex, ey, gam);
+    let vm_exp =
+        (exp[0] * exp[0] - exp[0] * exp[1] + exp[1] * exp[1] + 3.0 * exp[2] * exp[2]).sqrt();
+    let s_scale = vm_exp;
+    let res = &m.shell_stresses(&u).unwrap()[0];
+    for p in res.points.iter().chain(std::iter::once(&res.centroid)) {
+        let mem = p.membrane.unwrap();
+        for i in 0..3 {
+            assert_close_scaled(mem[i], exp[i], 1e-10, s_scale, "斜壳局部膜应力");
+        }
+        assert_close_scaled(
+            p.von_mises_top,
+            vm_exp,
+            1e-10,
+            s_scale,
+            "斜壳 von_mises_top",
+        );
+        assert_close_scaled(
+            p.von_mises_bottom,
+            vm_exp,
+            1e-10,
+            s_scale,
+            "斜壳 von_mises_bottom",
+        );
+    }
 }

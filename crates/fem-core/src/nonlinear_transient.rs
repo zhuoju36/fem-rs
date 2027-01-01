@@ -626,6 +626,8 @@ struct FrameReactionTerms {
     residual: Vec<f64>,
     element_forces: Vec<ElementForces>,
     spring_forces: Vec<f64>,
+    /// 仅弹簧支座自由度非零：`k_s·u + β_R·k_s·v`。
+    spring_dynamic: Vec<f64>,
 }
 
 /// 重做一帧的单元试探并组装该帧在固定支座上的动态残差项 `T_n`。
@@ -660,6 +662,8 @@ fn recompute_frame_reaction_terms(
     let (fixed, spring) = support_masks(model);
     let (f_int, element_forces) = crate::analysis::recover_element_forces(model, u)?;
     let spring_forces = spring_force_vector(model, u);
+    let spring_dynamic =
+        crate::dynamic_reactions::spring_dynamic_force_vector(model, u, v, rayleigh_stiffness);
     // 非线性时程的 c0 排除非线性 Link；其阻尼力由 damping_force 提供。
     let damping_matrix = element_damping_matrix_reactions(model, v, &fixed, false)?;
     let nonlinear_damping = nonlinear_damping_force_reactions(model, u, v, &fixed)?;
@@ -691,6 +695,7 @@ fn recompute_frame_reaction_terms(
         residual,
         element_forces,
         spring_forces,
+        spring_dynamic,
     })
 }
 
@@ -825,6 +830,11 @@ pub fn recover_nonlinear_transient_step_from_state_hht(
             v.len()
         )));
     }
+    if !u.iter().all(|value| value.is_finite()) || !v.iter().all(|value| value.is_finite()) {
+        return Err(FemError::Invalid(
+            "非线性时程帧恢复：位移或速度含非有限值".into(),
+        ));
+    }
     if !rayleigh_stiffness.is_finite() || !rayleigh_mass.is_finite() {
         return Err(FemError::InvalidOptions(
             "非线性时程帧恢复：Rayleigh 阻尼系数必须为有限数".into(),
@@ -840,12 +850,29 @@ pub fn recover_nonlinear_transient_step_from_state_hht(
             "非线性时程帧恢复：时间 {time} 不是有限数"
         )));
     }
+    for (k, p) in patterns.iter().enumerate() {
+        p.series.validate().map_err(|e| match e {
+            FemError::InvalidOptions(m) => FemError::InvalidOptions(format!(
+                "非线性时程帧恢复：荷载模式 #{k}（节点 {} comp {}）：{m}",
+                p.node, p.comp
+            )),
+            other => other,
+        })?;
+    }
+    if let Some(gm) = ground_motion {
+        gm.series.validate()?;
+    }
     if let Some(a) = acceleration {
         if a.len() != n {
             return Err(FemError::Dimension(format!(
                 "非线性时程帧恢复：加速度长度 {} 与模型自由度数 {n} 不符",
                 a.len()
             )));
+        }
+        if !a.iter().all(|value| value.is_finite()) {
+            return Err(FemError::Invalid(
+                "非线性时程帧恢复：加速度含非有限值".into(),
+            ));
         }
     }
     if let Some(prev) = previous_frame {
@@ -855,6 +882,13 @@ pub fn recover_nonlinear_transient_step_from_state_hht(
                 prev.displacements.len(),
                 prev.velocities.len()
             )));
+        }
+        if !prev.displacements.iter().all(|value| value.is_finite())
+            || !prev.velocities.iter().all(|value| value.is_finite())
+        {
+            return Err(FemError::Invalid(
+                "非线性时程帧恢复：上一帧位移或速度含非有限值".into(),
+            ));
         }
         if !prev.time.is_finite() {
             return Err(FemError::Invalid(format!(
@@ -885,20 +919,17 @@ pub fn recover_nonlinear_transient_step_from_state_hht(
     let (fixed, spring) = support_masks(model);
     // 先算上一帧，最后算当前帧，让模型停在当前帧的试探状态（与旧入口一致）。
     let previous_terms = match previous_frame {
-        Some(prev) if !initial_frame && alpha != 0.0 => Some(
-            recompute_frame_reaction_terms(
-                model,
-                patterns,
-                ground_motion,
-                prev.time,
-                prev.previous_state,
-                prev.displacements,
-                prev.velocities,
-                rayleigh_stiffness,
-                mass_full.as_deref(),
-            )?
-            .residual,
-        ),
+        Some(prev) if !initial_frame && alpha != 0.0 => Some(recompute_frame_reaction_terms(
+            model,
+            patterns,
+            ground_motion,
+            prev.time,
+            prev.previous_state,
+            prev.displacements,
+            prev.velocities,
+            rayleigh_stiffness,
+            mass_full.as_deref(),
+        )?),
         _ => None,
     };
     let current = recompute_frame_reaction_terms(
@@ -916,9 +947,10 @@ pub fn recover_nonlinear_transient_step_from_state_hht(
         &fixed,
         &spring,
         &current.residual,
-        previous_terms.as_deref(),
+        previous_terms.as_ref().map(|p| p.residual.as_slice()),
         alpha,
-        &current.spring_forces,
+        &current.spring_dynamic,
+        previous_terms.as_ref().map(|p| p.spring_dynamic.as_slice()),
     )?;
     Ok(TransientStepForces {
         element_forces: current.element_forces,
