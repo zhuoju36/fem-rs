@@ -1221,3 +1221,79 @@ fn inclined_3d_shell_stress_and_von_mises_exact() {
         );
     }
 }
+
+/// F3-M1: 纯膜（`Membrane4Corotational` / `Membrane3Corotational`）节点转角被自动约束为 0，
+/// 施加面内 60° 及空间 1.7 rad 大刚体转动且节点转角恒为 0 时，应力与单元内力都必须精确为零。
+#[test]
+fn corotational_pure_membrane_large_rotation_with_zero_nodal_rotations_has_zero_stress_and_force() {
+    use fem_core::element::ElemCtx;
+
+    let zero_rot_disp = |coords: &[[f64; 3]], q: [[f64; 3]; 3]| -> Vec<f64> {
+        let mut u = vec![0.0; coords.len() * 6];
+        for (i, p) in coords.iter().enumerate() {
+            for a in 0..3 {
+                let mut x = 0.0;
+                for b in 0..3 {
+                    x += q[a][b] * p[b];
+                }
+                u[6 * i + a] = x - p[a];
+            }
+            // 故意保持全部节点转角 u[6*i+3..6*i+6] == 0（模拟自动约束锁死转角）
+        }
+        u
+    };
+
+    let rotations = [
+        (
+            "面内 60°",
+            rodrigues([0.0, 0.0, 1.0], std::f64::consts::FRAC_PI_3),
+        ),
+        ("空间 1.7 rad", rodrigues([1.0, 2.0, 3.0], 1.7)),
+    ];
+
+    for (label, q) in rotations {
+        let u4 = zero_rot_disp(&square_coords(), q);
+        let m4 = q4_model(Q4Kind::Membrane4C);
+        let s4 = &m4.shell_stresses(&u4).unwrap()[0];
+        assert!(
+            all_stress_max_abs(s4) <= 1e-10 * E,
+            "Membrane4C {label}（转角为 0）应力应为零，实际 {:.3e}",
+            all_stress_max_abs(s4)
+        );
+        let coords4 = m4.element_coords(m4.elements[0].as_ref()).unwrap();
+        let dofs4 = m4.element_dof_indices(m4.elements[0].as_ref()).unwrap();
+        let ctx4 = ElemCtx {
+            coords: &coords4,
+            u: &u4,
+            dof_index: &dofs4,
+        };
+        let (_, f4) = m4.elements[0].tangent(&ctx4).unwrap();
+        let f4_max = f4.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        assert!(
+            f4_max <= 1e-9 * E * T,
+            "Membrane4C {label}（转角为 0）内力应为零，实际 {f4_max:.3e}"
+        );
+
+        let u3 = zero_rot_disp(&tri_coords(), q);
+        let m3 = t3_model(T3Kind::Membrane3C);
+        let s3 = &m3.shell_stresses(&u3).unwrap()[0];
+        assert!(
+            all_stress_max_abs(s3) <= 1e-10 * E,
+            "Membrane3C {label}（转角为 0）应力应为零，实际 {:.3e}",
+            all_stress_max_abs(s3)
+        );
+        let coords3 = m3.element_coords(m3.elements[0].as_ref()).unwrap();
+        let dofs3 = m3.element_dof_indices(m3.elements[0].as_ref()).unwrap();
+        let ctx3 = ElemCtx {
+            coords: &coords3,
+            u: &u3,
+            dof_index: &dofs3,
+        };
+        let (_, f3) = m3.elements[0].tangent(&ctx3).unwrap();
+        let f3_max = f3.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        assert!(
+            f3_max <= 1e-9 * E * T,
+            "Membrane3C {label}（转角为 0）内力应为零，实际 {f3_max:.3e}"
+        );
+    }
+}

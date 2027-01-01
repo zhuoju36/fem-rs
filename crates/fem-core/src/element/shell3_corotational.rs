@@ -254,6 +254,14 @@ impl Shell3Corotational {
         for i in 0..3 {
             a[i] = f0.to_local(sub(p[i], f0.c));
         }
+        let e1_ref = [a[1][0] - a[0][0], a[1][1] - a[0][1]];
+        let e2_ref = [a[2][0] - a[0][0], a[2][1] - a[0][1]];
+        let e0_inv = invert_2x2_t3(e1_ref, e2_ref, self.id)?;
+        let mut char_len = 0.0f64;
+        for i in 0..3 {
+            let e = sub(p[(i + 1) % 3], p[i]);
+            char_len = char_len.max(norm(e));
+        }
         // 局部参考坐标：节点 1 置原点、z = 0（保留 f0 面内 (u, v) 方向，供 Shell3 使用）。
         let mut cl = [[0.0f64; 3]; 3];
         for i in 0..3 {
@@ -293,7 +301,14 @@ impl Shell3Corotational {
                 feq[off + 2] = g[2];
             }
         }
-        Ok(Reference { f0, a, k, feq })
+        Ok(Reference {
+            f0,
+            e0_inv,
+            char_len,
+            a,
+            k,
+            feq,
+        })
     }
 
     /// 当前构形下的局部状态（`R_c`、形心、节点旋转矩阵、局部变形 `d`）。
@@ -308,9 +323,13 @@ impl Shell3Corotational {
             ];
             rot[i] = from_flat(&rot_matrix([u[6 * i + 3], u[6 * i + 4], u[6 * i + 5]]));
         }
-        // 当前框架 = R₀·R_fitᵀ（R_fit = 节点旋转的四元数平均）
-        let rfit = average_rotation(&rot);
-        let rc = mat_mul(&r.f0.r, &transpose(&rfit));
+        // 纯三角膜无节点转动自由度（自动约束为 0），共旋架由变形梯度精确极分解构造（F3-M1）。
+        let rc = if self.behavior == Shell3Behavior::Membrane {
+            polar_membrane_frame_t3(&x, &r.e0_inv, self.id)?
+        } else {
+            let rfit = average_rotation(&rot);
+            mat_mul(&r.f0.r, &transpose(&rfit))
+        };
         let xc = scale(add(add(x[0], x[1]), x[2]), 1.0 / 3.0);
 
         let mut d = [0.0f64; NF];
@@ -320,15 +339,17 @@ impl Shell3Corotational {
             d[6 * i] = dt[0];
             d[6 * i + 1] = dt[1];
             d[6 * i + 2] = dt[2];
-            // 节点相对当前框架的转动：log(R_c·R_i·R₀ᵀ)
-            let m = mat_mul(&mat_mul(&rc, &rot[i]), &transpose(&r.f0.r));
-            let g = log_rot(&[
-                m[0][0], m[0][1], m[0][2], m[1][0], m[1][1], m[1][2], m[2][0], m[2][1], m[2][2],
-            ]);
-            theta[i] = g;
-            d[6 * i + 3] = g[0];
-            d[6 * i + 4] = g[1];
-            d[6 * i + 5] = g[2];
+            if self.behavior != Shell3Behavior::Membrane {
+                // 节点相对当前框架的转动：log(R_c·R_i·R₀ᵀ)
+                let m = mat_mul(&mat_mul(&rc, &rot[i]), &transpose(&r.f0.r));
+                let g = log_rot(&[
+                    m[0][0], m[0][1], m[0][2], m[1][0], m[1][1], m[1][2], m[2][0], m[2][1], m[2][2],
+                ]);
+                theta[i] = g;
+                d[6 * i + 3] = g[0];
+                d[6 * i + 4] = g[1];
+                d[6 * i + 5] = g[2];
+            }
         }
         Ok(Deformation {
             x,
@@ -364,6 +385,47 @@ impl Shell3Corotational {
                     }
                 }
             }
+        }
+
+        if self.behavior == Shell3Behavior::Membrane {
+            // 纯三角膜：R_c(x) 仅依赖 9 个平动自由度，使用极分解的精确解析导数（零内层差分）。
+            let [e1, e2, g3] = *rc;
+            let dot3 = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+            let e01 = sub(dfm.x[1], dfm.x[0]);
+            let e02 = sub(dfm.x[2], dfm.x[0]);
+            let n_len = norm(cross(e01, e02));
+            let f00 = dot3(e01, e1) * r.e0_inv[0][0] + dot3(e02, e1) * r.e0_inv[1][0];
+            let f11 = dot3(e01, e2) * r.e0_inv[0][1] + dot3(e02, e2) * r.e0_inv[1][1];
+            let tr_f = f00 + f11;
+            const DE1: [f64; 3] = [-1.0, 1.0, 0.0];
+            const DE2: [f64; 3] = [-1.0, 0.0, 1.0];
+            for k in 0..3 {
+                for comp in 0..3 {
+                    let col = 6 * k + comp;
+                    let mut ek = [0.0f64; 3];
+                    ek[comp] = 1.0;
+                    let dn = add(cross(scale(ek, DE1[k]), e02), cross(e01, scale(ek, DE2[k])));
+                    let w1 = -dot3(dn, e2) / n_len;
+                    let w2 = dot3(dn, e1) / n_len;
+                    let ek_e1 = ek[0] * e1[0] + ek[1] * e1[1] + ek[2] * e1[2];
+                    let ek_e2 = ek[0] * e2[0] + ek[1] * e2[1] + ek[2] * e2[2];
+                    let df01 =
+                        (DE1[k] * ek_e1) * r.e0_inv[0][1] + (DE2[k] * ek_e1) * r.e0_inv[1][1];
+                    let df10 =
+                        (DE1[k] * ek_e2) * r.e0_inv[0][0] + (DE2[k] * ek_e2) * r.e0_inv[1][0];
+                    let w3 = (df10 - df01) / tr_f;
+                    for i in 0..3 {
+                        let dx = sub(dfm.x[i], dfm.xc);
+                        let dx1 = dot3(e1, dx);
+                        let dx2 = dot3(e2, dx);
+                        let dx3 = dot3(g3, dx);
+                        b[(6 * i) * NF + col] += w3 * dx2 - w2 * dx3;
+                        b[(6 * i + 1) * NF + col] += -w3 * dx1 + w1 * dx3;
+                        b[(6 * i + 2) * NF + col] += w2 * dx1 - w1 * dx2;
+                    }
+                }
+            }
+            return Ok(b);
         }
 
         // ---- 2) 转动自由度：先算 ∂R_c/∂u_rot（9 列，中心差分） ----
@@ -663,39 +725,67 @@ impl Element for Shell3Corotational {
         }
         let mut k = m.clone();
 
-        // ---- 含转动的列：前向差分 ∂f_material/∂u_rot（9 列） ----
         let is_rot = |j: usize| (3..6).contains(&(j % 6));
-        for j in 0..NF {
-            if !is_rot(j) {
-                continue;
+        if self.behavior == Shell3Behavior::Membrane {
+            // 纯三角膜：R_c(x) 仅依赖 9 个平动自由度；零内力态跳过差分。
+            if floc.iter().any(|&v| v != 0.0) {
+                let h = (TANGENT_STEP_REL * r.char_len).max(1e-8);
+                for j in 0..NF {
+                    if is_rot(j) {
+                        continue;
+                    }
+                    let mut up = u.clone();
+                    let mut um = u.clone();
+                    up[j] += h;
+                    um[j] -= h;
+                    let fp = self.material_force(ctx, &r, &up)?;
+                    let fm = self.material_force(ctx, &r, &um)?;
+                    for a in 0..NF {
+                        k[a * NF + j] = (fp[a] - fm[a]) / (2.0 * h);
+                    }
+                }
             }
-            let h = TANGENT_STEP_REL;
-            let mut up = u.clone();
-            up[j] += h;
-            let fp = self.material_force(ctx, &r, &up)?;
             for a in 0..NF {
-                k[a * NF + j] = (fp[a] - f_mat[a]) / h;
+                for b in (a + 1)..NF {
+                    let v = 0.5 * (k[a * NF + b] + k[b * NF + a]);
+                    k[a * NF + b] = v;
+                    k[b * NF + a] = v;
+                }
             }
-        }
-        // ---- 平动列：平动-平动取材料项，平动-转动按对称性取自转动列 ----
-        for jt in 0..NF {
-            if is_rot(jt) {
-                continue;
+        } else {
+            // ---- 含转动的列：前向差分 ∂f_material/∂u_rot（9 列） ----
+            for j in 0..NF {
+                if !is_rot(j) {
+                    continue;
+                }
+                let h = TANGENT_STEP_REL;
+                let mut up = u.clone();
+                up[j] += h;
+                let fp = self.material_force(ctx, &r, &up)?;
+                for a in 0..NF {
+                    k[a * NF + j] = (fp[a] - f_mat[a]) / h;
+                }
             }
+            // ---- 平动列：平动-平动取材料项，平动-转动按对称性取自转动列 ----
+            for jt in 0..NF {
+                if is_rot(jt) {
+                    continue;
+                }
+                for a in 0..NF {
+                    k[a * NF + jt] = if is_rot(a) {
+                        k[jt * NF + a]
+                    } else {
+                        m[a * NF + jt]
+                    };
+                }
+            }
+            // 对称化
             for a in 0..NF {
-                k[a * NF + jt] = if is_rot(a) {
-                    k[jt * NF + a]
-                } else {
-                    m[a * NF + jt]
-                };
-            }
-        }
-        // 对称化
-        for a in 0..NF {
-            for b in (a + 1)..NF {
-                let v = 0.5 * (k[a * NF + b] + k[b * NF + a]);
-                k[a * NF + b] = v;
-                k[b * NF + a] = v;
+                for b in (a + 1)..NF {
+                    let v = 0.5 * (k[a * NF + b] + k[b * NF + a]);
+                    k[a * NF + b] = v;
+                    k[b * NF + a] = v;
+                }
             }
         }
         // ---- 纯板/纯膜：参考系下把被抑制局部分量的行/列精确置零 ----
@@ -868,12 +958,74 @@ impl Element for Shell3Corotational {
 /// 参考（未变形）构形导出的常量。
 struct Reference {
     f0: Frame,
+    /// 参考构形边向量矩阵 `[a1 - a0, a2 - a0]⁻¹`（2×2），用于纯三角膜变形梯度的精确极分解。
+    e0_inv: [[f64; 2]; 2],
+    /// 单元特征边长（用于纯三角膜平动差分步长无量纲化）。
+    char_len: f64,
     /// 参考局部坐标 `a_i = R₀·(X_i − X̄₀)`。
     a: [[f64; 3]; 3],
     /// 局部刚度（18×18，行主序）。
     k: Vec<f64>,
     /// 参考构形下的等效节点荷载（全局分量，死荷载）。
     feq: Vec<f64>,
+}
+
+fn invert_2x2_t3(c0: [f64; 2], c1: [f64; 2], id: u32) -> Result<[[f64; 2]; 2]> {
+    let det = c0[0] * c1[1] - c1[0] * c0[1];
+    if !det.is_finite() || det.abs() < 1e-300 {
+        return Err(FemError::DegenerateElement(format!(
+            "membrane3_corotational {id} 参考构形面积退化（det = {det:.3e}）"
+        )));
+    }
+    Ok([[c1[1] / det, -c1[0] / det], [-c0[1] / det, c0[0] / det]])
+}
+
+/// 纯三角膜的精确极分解共旋架（常应变三角形变形梯度 `F = R·U`，与节点编号次序无关；
+/// 任意 3D 刚体转动下严格客观，任意对称应变下零虚假框架旋转）。
+fn polar_membrane_frame_t3(
+    x: &[[f64; 3]; 3],
+    e0_inv: &[[f64; 2]; 2],
+    id: u32,
+) -> Result<[[f64; 3]; 3]> {
+    let e01 = sub(x[1], x[0]);
+    let e02 = sub(x[2], x[0]);
+    let n_vec = cross(e01, e02);
+    let n_len = norm(n_vec);
+    if !n_len.is_finite() || n_len < 1e-300 {
+        return Err(FemError::DegenerateElement(format!(
+            "membrane3_corotational {id} 变形后退化（面积为零）"
+        )));
+    }
+    let g3 = scale(n_vec, 1.0 / n_len);
+    let l01 = norm(e01);
+    if !l01.is_finite() || l01 < 1e-300 {
+        return Err(FemError::DegenerateElement(format!(
+            "membrane3_corotational {id} 变形后 1-2 边退化"
+        )));
+    }
+    let t1 = scale(e01, 1.0 / l01);
+    let t2 = cross(g3, t1);
+
+    let dot3 = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let c0 = [dot3(e01, t1), dot3(e01, t2)];
+    let c1 = [dot3(e02, t1), dot3(e02, t2)];
+    let f00 = c0[0] * e0_inv[0][0] + c1[0] * e0_inv[1][0];
+    let f01 = c0[0] * e0_inv[0][1] + c1[0] * e0_inv[1][1];
+    let f10 = c0[1] * e0_inv[0][0] + c1[1] * e0_inv[1][0];
+    let f11 = c0[1] * e0_inv[0][1] + c1[1] * e0_inv[1][1];
+    let cc = f00 + f11;
+    let ss = f10 - f01;
+    let r = cc.hypot(ss);
+    if !r.is_finite() || r < 1e-300 {
+        return Err(FemError::DegenerateElement(format!(
+            "membrane3_corotational {id} 变形梯度退化"
+        )));
+    }
+    let cos_p = cc / r;
+    let sin_p = ss / r;
+    let e1 = add(scale(t1, cos_p), scale(t2, sin_p));
+    let e2 = add(scale(t1, -sin_p), scale(t2, cos_p));
+    Ok([e1, e2, g3])
 }
 
 /// 当前构形的局部状态。

@@ -179,7 +179,7 @@ pub fn rot_matrix(v: [f64; 3]) -> [f64; 9] {
     r
 }
 
-/// 旋转矩阵 → 旋转向量（log 映射）。
+/// 旋转矩阵 → 旋转向量（log 映射，近 `π` 时走对称半正定轴提取避免 `0/0` 奇异）。
 pub fn log_rot(r: &[f64; 9]) -> [f64; 3] {
     let tr = r[0] + r[4] + r[8];
     let c = ((tr - 1.0) / 2.0).clamp(-1.0, 1.0);
@@ -192,9 +192,103 @@ pub fn log_rot(r: &[f64; 9]) -> [f64; 3] {
             0.5 * (r[3] - r[1]),
         ];
     }
+    if th > std::f64::consts::PI - 1e-5 {
+        // 近 180°：`sin(θ) → 0`，从对称阵 `B = ½(R + I)` 最大对角列提取单位转轴 `k`
+        let b = [
+            [0.5 * (r[0] + 1.0), 0.5 * (r[1] + r[3]), 0.5 * (r[2] + r[6])],
+            [0.5 * (r[3] + r[1]), 0.5 * (r[4] + 1.0), 0.5 * (r[5] + r[7])],
+            [0.5 * (r[6] + r[2]), 0.5 * (r[7] + r[5]), 0.5 * (r[8] + 1.0)],
+        ];
+        let mut idx = 0usize;
+        if b[1][1] > b[idx][idx] {
+            idx = 1;
+        }
+        if b[2][2] > b[idx][idx] {
+            idx = 2;
+        }
+        let col = [b[0][idx], b[1][idx], b[2][idx]];
+        let n = norm3(col);
+        let mut k = if n > 1e-15 {
+            [col[0] / n, col[1] / n, col[2] / n]
+        } else {
+            [1.0, 0.0, 0.0]
+        };
+        let skew = [r[7] - r[5], r[2] - r[6], r[3] - r[1]];
+        if dot3(k, skew) < 0.0 {
+            k = [-k[0], -k[1], -k[2]];
+        }
+        return [th * k[0], th * k[1], th * k[2]];
+    }
     let s = th.sin();
     let f = th / (2.0 * s);
     [f * (r[7] - r[5]), f * (r[2] - r[6]), f * (r[3] - r[1])]
+}
+
+fn mat_vec3(m: &[f64; 9], v: [f64; 3]) -> [f64; 3] {
+    [
+        m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
+        m[3] * v[0] + m[4] * v[1] + m[5] * v[2],
+        m[6] * v[0] + m[7] * v[1] + m[8] * v[2],
+    ]
+}
+
+/// Crisfield 共旋梁三轴：用两端节点转动变换后的局部辅助向量 `p = ½(R_i·e2₀ + R_j·e2₀)`
+/// 与当前弦 `e1` 正交化构造目标构形局部三轴 `E = [e1; e2; e3]` 及其刚性旋转 `R_r = Eᵀ·T₀`。
+///
+/// 相比仅靠 `shortest_rotation(e10, e1)`，能准确追踪绕杆轴自转（roll）与 180° 翻转，
+/// 在平面弯曲（无自转）下与原最短旋转结果一致。
+fn corotational_triad(
+    t0: &[[f64; 3]; 3],
+    e10: [f64; 3],
+    e1: [f64; 3],
+    ri: &[f64; 9],
+    rj: &[f64; 9],
+) -> ([[f64; 3]; 3], [f64; 9]) {
+    let pi = mat_vec3(ri, t0[1]);
+    let pj = mat_vec3(rj, t0[1]);
+    let p = [
+        0.5 * (pi[0] + pj[0]),
+        0.5 * (pi[1] + pj[1]),
+        0.5 * (pi[2] + pj[2]),
+    ];
+    let c3 = cross(e1, p);
+    let n3 = norm3(c3);
+    let cur = if n3 > 1e-10 {
+        let e3 = [c3[0] / n3, c3[1] / n3, c3[2] / n3];
+        let e2 = cross(e3, e1);
+        [e1, e2, e3]
+    } else {
+        // 退化兜底（例如两端相对扭转恰好 180° 使 p ≈ 0 或 p ∥ e1）：改用 e3₀ 平均向量
+        let qi = mat_vec3(ri, t0[2]);
+        let qj = mat_vec3(rj, t0[2]);
+        let q = [
+            0.5 * (qi[0] + qj[0]),
+            0.5 * (qi[1] + qj[1]),
+            0.5 * (qi[2] + qj[2]),
+        ];
+        let c2 = cross(q, e1);
+        let n2 = norm3(c2);
+        if n2 > 1e-10 {
+            let e2 = [c2[0] / n2, c2[1] / n2, c2[2] / n2];
+            let e3 = cross(e1, e2);
+            [e1, e2, e3]
+        } else {
+            let rr = shortest_rotation(e10, e1);
+            let mut fallback = [[0.0f64; 3]; 3];
+            for i in 0..3 {
+                fallback[i] = mat_vec3(&rr, t0[i]);
+            }
+            fallback
+        }
+    };
+    // R_r = Eᵀ · T₀，满足 R_r · t0[k] = cur[k]
+    let mut rr = [0.0f64; 9];
+    for a in 0..3 {
+        for b in 0..3 {
+            rr[a * 3 + b] = cur[0][a] * t0[0][b] + cur[1][a] * t0[1][b] + cur[2][a] * t0[2][b];
+        }
+    }
+    (cur, rr)
 }
 
 impl Frame3DCorotational {
@@ -298,13 +392,9 @@ impl Frame3DCorotational {
             )));
         }
         let e1 = [dv[0] / l, dv[1] / l, dv[2] / l];
-        let rr = shortest_rotation(e10, e1);
-        let mut cur = [[0.0f64; 3]; 3];
-        for (i, row) in cur.iter_mut().enumerate() {
-            for (k, out) in row.iter_mut().enumerate() {
-                *out = rr[k * 3] * t0[i][0] + rr[k * 3 + 1] * t0[i][1] + rr[k * 3 + 2] * t0[i][2];
-            }
-        }
+        let ri = rot_matrix([u[3], u[4], u[5]]);
+        let rj = rot_matrix([u[9], u[10], u[11]]);
+        let (cur, _rr) = corotational_triad(&t0, e10, e1, &ri, &rj);
         Ok(cur)
     }
 
@@ -331,12 +421,10 @@ impl Frame3DCorotational {
         let ubar = l - l0;
         let mut energy = 0.5 * self.e * self.a / l0 * ubar * ubar;
 
-        // 刚性三轴：把 e1₀ 转到 e1 的最短旋转
-        let rr = shortest_rotation(e10, e1);
-
-        // 端部相对转动（局部坐标）
+        // 端部转动矩阵与 Crisfield 共旋刚性三轴（含绕轴自转 roll）
         let ri = rot_matrix([u[3], u[4], u[5]]);
         let rj = rot_matrix([u[9], u[10], u[11]]);
+        let (_cur, rr) = corotational_triad(&t0, e10, e1, &ri, &rj);
         // R_rel = R_rᵀ·R_i
         let rel_i = mat_t_mul(&rr, &ri);
         let rel_j = mat_t_mul(&rr, &rj);

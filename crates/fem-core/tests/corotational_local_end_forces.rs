@@ -283,8 +283,8 @@ fn deformed_triad_follows_rigid_rotation_and_forces_transform_exactly() {
         "刚体转动下局部端力应为零：{fmax:.3e}（EA={scale:.3e}）"
     );
 
-    // 纯绕杆轴刚体扭转：当前弦不变 ⇒ 目标局部轴仍是初始轴 T0（不含相对扭转），
-    // 两端相对扭转相同 ⇒ 局部端力仍为零。
+    // 纯绕杆轴刚体自转（roll）：Crisfield 共旋三轴随刚体绕杆轴旋转 φ
+    // （`cur_twist = twist · T0`），且两端相对转动为零 ⇒ 局部端力仍为零。
     let phi = 0.3f64;
     let twist = rot_matrix([e10[0] * phi, e10[1] * phi, e10[2] * phi]);
     let mut u_twist = vec![0.0f64; 12];
@@ -302,12 +302,13 @@ fn deformed_triad_follows_rigid_rotation_and_forces_transform_exactly() {
     };
     let cur_twist = el.deformed_triad(&ctx_twist).unwrap();
     for i in 0..3 {
+        let expected_axis = apply3(&twist, t0[i]);
         for k in 0..3 {
             assert!(
-                (cur_twist[i][k] - t0[i][k]).abs() < 1e-12,
-                "纯扭转不改变目标局部轴：{} vs {}",
+                (cur_twist[i][k] - expected_axis[k]).abs() < 1e-12,
+                "纯绕杆轴刚体自转的目标局部轴应随刚体旋转：{} vs {}",
                 cur_twist[i][k],
-                t0[i][k]
+                expected_axis[k]
             );
         }
     }
@@ -317,6 +318,99 @@ fn deformed_triad_follows_rigid_rotation_and_forces_transform_exactly() {
     assert!(
         fmax_twist / scale < 1e-6,
         "刚体扭转下局部端力应为零：{fmax_twist:.3e}"
+    );
+}
+
+/// F3-M2: 不对称截面 3D 共旋梁绕杆轴整体自转 90°（roll）后，局部主轴与抗弯刚度必须
+/// 随之旋转；且 180° 翻转附近 `log_rot` 与 `tangent` 均不得出现 NaN/Inf 奇异。
+#[test]
+fn frame3d_corotational_tracks_axial_roll_for_asymmetric_section_and_handles_180_deg() {
+    use fem_core::element::frame3d_corotational::{log_rot, rot_matrix};
+
+    // 1. 强弱轴 10 倍差异的不对称截面，沿 +X 放置（初始：e1=+X, e2=+Z 对应 Iz, e3=-Y 对应 Iy）
+    let iy_weak = 1.0e-4;
+    let iz_strong = 1.0e-3;
+    let length = 4.0;
+    let el = Frame3DCorotational::new(1, [1, 2], E, NU, A, iy_weak, iz_strong, J);
+    let coords = [[0.0, 0.0, 0.0], [length, 0.0, 0.0]];
+    let dof_index: Vec<usize> = (0..12).collect();
+
+    // 绕 X 轴整体自转 90° 后，原本沿 +Z 的局部轴 e2 旋至 -Y，原局部轴 e3 旋至 +Z；
+    // 施加相同的全局 +Z 端部位移 delta（平动自由度不含转动向量 Jacobian 因子），
+    // 未自转时按 Iz 抗弯，自转 90° 后按 Iy 抗弯，端剪力比必须精确等于 Iz / Iy = 10。
+    let delta = 1e-4;
+    let mut u_unrolled = vec![0.0; 12];
+    u_unrolled[8] = delta; // 节点 2 沿全局 +Z 移 delta
+    let ctx_unrolled = ElemCtx {
+        coords: &coords,
+        u: &u_unrolled,
+        dof_index: &dof_index,
+    };
+    let (_, f_unrolled) = el.tangent(&ctx_unrolled).unwrap();
+    let fz_unrolled = f_unrolled[8].abs();
+
+    let roll = std::f64::consts::FRAC_PI_2;
+    let mut u_rolled = vec![0.0; 12];
+    u_rolled[3] = roll;
+    u_rolled[8] = delta;
+    u_rolled[9] = roll;
+    let ctx_rolled = ElemCtx {
+        coords: &coords,
+        u: &u_rolled,
+        dof_index: &dof_index,
+    };
+    let (_, f_rolled) = el.tangent(&ctx_rolled).unwrap();
+    let fz_rolled = f_rolled[8].abs();
+
+    let ratio = (fz_unrolled / fz_rolled).max(fz_rolled / fz_unrolled);
+    assert!(
+        (ratio - 10.0).abs() < 1e-3,
+        "绕杆轴自转 90° 后强弱轴抗弯剪力比应为 10，实际 {ratio:.6}（unrolled={fz_unrolled:.3e}, rolled={fz_rolled:.3e}）"
+    );
+
+    // 2. 近 180° 与精确 180° 的 log_rot 必须有限且模长等于角度
+    for angle in [std::f64::consts::PI - 1e-7, std::f64::consts::PI] {
+        let v = log_rot(&rot_matrix([0.0, 0.0, angle]));
+        assert!(
+            v.iter().all(|x| x.is_finite()),
+            "180° log_rot 含非有限值: {v:?}"
+        );
+        let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        assert!(
+            (n - angle).abs() < 1e-6,
+            "180° log_rot 模长应为 {angle}，实际 {n}"
+        );
+    }
+
+    // 3. 构件整体 180° 翻转（刚体运动）：切线与内力有限且刚体内力为零
+    let pi = std::f64::consts::PI;
+    let r_180 = rot_matrix([0.0, pi, 0.0]);
+    let mut u_180 = vec![0.0; 12];
+    for (node, p) in coords.iter().enumerate() {
+        let rp = apply3(&r_180, *p);
+        for k in 0..3 {
+            u_180[node * 6 + k] = rp[k] - p[k];
+        }
+        u_180[node * 6 + 4] = pi;
+    }
+    let ctx_180 = ElemCtx {
+        coords: &coords,
+        u: &u_180,
+        dof_index: &dof_index,
+    };
+    let (k_180, f_180) = el.tangent(&ctx_180).unwrap();
+    assert!(
+        k_180.iter().all(|v| v.is_finite()),
+        "180° 翻转切线含非有限值"
+    );
+    assert!(
+        f_180.iter().all(|v| v.is_finite()),
+        "180° 翻转内力含非有限值"
+    );
+    let f180_max = f_180.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    assert!(
+        f180_max / (E * A) < 1e-6,
+        "180° 刚体翻转内力应为零，实际 {f180_max:.3e}"
     );
 }
 
