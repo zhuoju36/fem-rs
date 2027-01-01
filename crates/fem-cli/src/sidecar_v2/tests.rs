@@ -4338,6 +4338,105 @@ fn transient_step_recovery_returns_reactions_through_sidecar() {
 }
 
 #[test]
+fn transient_step_recovery_handles_catenary_preload_through_sidecar() {
+    let e: f64 = 2.0e11;
+    let a: f64 = 1.0e-3;
+    let q: f64 = 400.0;
+    let ops = vec![
+        json!({"op":"addNode","args":{"id":1,"x":0.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":2,"x":10.0,"y":0.0,"z":0.0}}),
+        json!({"op":"addNode","args":{"id":3,"x":20.0,"y":0.0,"z":0.0}}),
+        json!({"op":"fixNode","args":{"node":1,"comps":[0,1]}}),
+        json!({"op":"fixNode","args":{"node":3,"comps":[0,1]}}),
+        json!({"op":"addCatenaryCable","args":{"id":1,"n1":1,"n2":2,"e":e,"a":a,"unstressedLength":10.1,"density":7850.0,"wx":0.0,"wy":-q,"wz":0.0}}),
+        json!({"op":"addCatenaryCable","args":{"id":2,"n1":2,"n2":3,"e":e,"a":a,"unstressedLength":10.1,"density":7850.0,"wx":0.0,"wy":-q,"wz":0.0}}),
+        json!({"op":"addPattern","args":{"node":2,"comp":1,"kind":"const","a":-1000.0}}),
+    ];
+    let (mut session, model_id, _) = build_model(2, Some(2), "model", ops);
+
+    // 零增量线性静力结果就是预加载参考构形（含绝对端力/反力）。
+    let reference = solve(&mut session, &model_id, "linear", None);
+    assert_eq!(reference["type"], "result.open", "{reference}");
+    let ref_forces = read_f64(&mut session, &reference, "elementForces");
+    let ref_reactions = read_f64(&mut session, &reference, "reactions");
+
+    let open = solve(
+        &mut session,
+        &model_id,
+        "transient",
+        Some(json!({"dt": 0.002, "steps": 4, "rayleighMass": 0.0, "rayleighStiffness": 0.0})),
+    );
+    assert_eq!(open["type"], "result.open", "{open}");
+    let time = read_f64(&mut session, &open, "time");
+    let disp = read_f64(&mut session, &open, "displacements");
+    let vel = read_f64(&mut session, &open, "velocities");
+    let ndof = 6usize;
+
+    let t0_disp = disp[0..ndof].to_vec();
+    let t0_vel = vel[0..ndof].to_vec();
+    let t0 = solve(
+        &mut session,
+        &model_id,
+        "step-recovery",
+        Some(json!({
+            "kind":"transient",
+            "displacements": t0_disp,
+            "velocities": t0_vel,
+            "time": time[0],
+            "rayleighMass": 0.0,
+            "rayleighStiffness": 0.0,
+        })),
+    );
+    assert_eq!(t0["type"], "result.open", "{t0}");
+    let t0_forces = read_f64(&mut session, &t0, "elementForces");
+    assert_eq!(t0_forces.len(), ref_forces.len());
+    for (actual, expected) in t0_forces.iter().zip(ref_forces.iter()) {
+        assert!(
+            close(*actual, *expected, 1e-9),
+            "t=0 悬链线端力应等于预加载参考端力: {actual} vs {expected}"
+        );
+    }
+    let t0_reactions = read_f64(&mut session, &t0, "reactions");
+    for (actual, expected) in t0_reactions.iter().zip(ref_reactions.iter()) {
+        assert!(
+            close(*actual, *expected, 1e-9),
+            "t=0 悬链线反力应等于预加载参考反力: {actual} vs {expected}"
+        );
+    }
+
+    // 后续帧同样必须可以恢复（不再返回 unsupported_feature/not_implemented）。
+    let last = time.len() - 1;
+    let last_disp = disp[last * ndof..(last + 1) * ndof].to_vec();
+    let last_vel = vel[last * ndof..(last + 1) * ndof].to_vec();
+    let last_recovery = solve(
+        &mut session,
+        &model_id,
+        "step-recovery",
+        Some(json!({
+            "kind":"transient",
+            "displacements": last_disp,
+            "velocities": last_vel,
+            "time": time[last],
+            "rayleighMass": 0.0,
+            "rayleighStiffness": 0.0,
+        })),
+    );
+    assert_eq!(last_recovery["type"], "result.open", "{last_recovery}");
+    let last_forces = read_f64(&mut session, &last_recovery, "elementForces");
+    assert_eq!(last_forces.len(), ref_forces.len());
+    assert!(last_forces.iter().all(|value| value.is_finite()));
+    assert!(
+        last_forces
+            .iter()
+            .zip(ref_forces.iter())
+            .any(|(actual, reference)| !close(*actual, *reference, 1e-6)),
+        "后续帧端力应随动力增量变化，不能恒等于预加载参考"
+    );
+    let last_reactions = read_f64(&mut session, &last_recovery, "reactions");
+    assert!(last_reactions.iter().all(|value| value.is_finite()));
+}
+
+#[test]
 fn add_link_ex_pdelta_maps_not_implemented_to_unsupported_feature_and_aliases_work() {
     // 1) addLinkEx 非零 pDelta 必须映射为 unsupported_feature（而非 invalid_model）
     let mut session = Session::new();

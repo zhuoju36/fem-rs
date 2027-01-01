@@ -145,6 +145,20 @@ pub(crate) fn elastic_velocity_reactions(
     v: &[f64],
     target: &[bool],
 ) -> Result<Vec<f64>> {
+    elastic_velocity_reactions_with_reference(model, None, v, target)
+}
+
+/// 与 [`elastic_velocity_reactions`] 相同，但允许给出**悬链线预加载参考位移**。
+///
+/// 线性时程的切线刚度在 `u_ref` 处装配；恢复该路径的 Rayleigh 刚度阻尼反力
+/// 时，弹性/有效刚度也必须取同一参考构形（含悬链线时与非零 `u_ref` 有关）。
+/// 非线性时程的 `K_elastic` 在零位移处装配，传 `None` 即可保持原口径。
+pub(crate) fn elastic_velocity_reactions_with_reference(
+    model: &Model,
+    reference_u: Option<&[f64]>,
+    v: &[f64],
+    target: &[bool],
+) -> Result<Vec<f64>> {
     let n = model.n_dofs();
     if v.len() != n {
         return Err(FemError::Dimension(format!(
@@ -152,14 +166,29 @@ pub(crate) fn elastic_velocity_reactions(
             v.len()
         )));
     }
-    let zero_u = vec![0.0; n];
+    let zero_u;
+    let u_ctx: &[f64] = match reference_u {
+        Some(reference) => {
+            if reference.len() != n {
+                return Err(FemError::Dimension(format!(
+                    "反力恢复：参考位移长度 {} 与模型自由度数 {n} 不符",
+                    reference.len()
+                )));
+            }
+            reference
+        }
+        None => {
+            zero_u = vec![0.0; n];
+            &zero_u
+        }
+    };
     let mut out = vec![0.0; n];
     for el in &model.elements {
         let coords = model.element_coords(el.as_ref())?;
         let dof_index = model.element_dof_indices(el.as_ref())?;
         let ctx = ElemCtx {
             coords: &coords,
-            u: &zero_u,
+            u: u_ctx,
             dof_index: &dof_index,
         };
         let k = el.elastic_stiffness(&ctx)?;
