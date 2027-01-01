@@ -1972,9 +1972,6 @@ impl crate::model::Model {
                 "悬链线结果恢复：载荷因子 load_factor 必须有限，实际 {load_factor}"
             )));
         }
-        if (load_factor - 1.0).abs() == 0.0 {
-            return f();
-        }
         struct RestoreGuard<'a>(&'a crate::model::Model);
         impl Drop for RestoreGuard<'_> {
             fn drop(&mut self) {

@@ -154,6 +154,12 @@ pub trait Material1D: std::fmt::Debug {
     fn import_state(&mut self, _state: &[f64]) -> Result<()> {
         Err(FemError::NotImplemented("该一维材料不支持内变量状态导入"))
     }
+    /// 初始弹性模量（不随塑性内变量退化），用于线性化切线与 Rayleigh 刚度阻尼。
+    ///
+    /// 内置一维材料均显式返回其初始弹性模量；未覆盖的第三方实现返回 `None`。
+    fn initial_elastic_modulus(&self) -> Option<f64> {
+        None
+    }
 }
 
 /// 一维线弹性。
@@ -174,6 +180,9 @@ impl Material1D for Elastic1D {
     }
     fn commit(&mut self) {}
     fn revert(&mut self) {}
+    fn initial_elastic_modulus(&self) -> Option<f64> {
+        Some(self.e)
+    }
 }
 
 /// 一维双模量线弹性材料（拉压模量独立，适用于纤维、索、混凝土受拉/压异性简化本构）。
@@ -218,6 +227,9 @@ impl Material1D for BimodularElastic1D {
     }
     fn commit(&mut self) {}
     fn revert(&mut self) {}
+    fn initial_elastic_modulus(&self) -> Option<f64> {
+        Some(self.e_tension)
+    }
 }
 
 /// 一维弹塑性（**各向同性硬化**，关联流动，隐式返回映射）。
@@ -314,6 +326,10 @@ impl Material1D for Plastic1D {
         self.trial_p = eps_p;
         self.trial_sigma = 0.0;
         Ok(())
+    }
+
+    fn initial_elastic_modulus(&self) -> Option<f64> {
+        Some(self.e)
     }
 }
 

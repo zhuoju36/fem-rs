@@ -554,7 +554,8 @@ pub fn solve_staged_nonlinear(
         for el in &model.elements {
             el.set_load_factor(1.0);
         }
-        let (f_int_all, element_forces) = recover_staged(model, &u_prev, &act, &birth_gravity)?;
+        let (f_int_all, element_forces) =
+            recover_staged(model, &u_prev, &act, &birth_gravity, &new_id_set, 1.0)?;
         let reactions = staged_reactions(model, &f_int_all, &u_prev, &f_applied_cum, mpc.as_ref());
         let spring_forces = staged_spring_forces(model, &u_prev);
 
@@ -1434,7 +1435,7 @@ fn solve_stage(
             if let Some(rec) = record {
                 // 该步的端力/反力：此时模型处于本步已提交状态、载荷因子为 target。
                 let (f_int_all, element_forces) =
-                    recover_staged(model, &u, act, rec.birth_gravity)?;
+                    recover_staged(model, &u, act, rec.birth_gravity, new_ids, target)?;
                 let mut f_applied_step = vec![0.0f64; n];
                 for d in 0..n {
                     f_applied_step[d] = rec.f_applied_before[d] + target * rec.df_applied[d];
@@ -1756,6 +1757,8 @@ fn recover_staged(
     u: &[f64],
     act: &HashMap<u32, Vec<f64>>,
     birth_gravity: &HashMap<u32, f64>,
+    new_ids: &HashSet<u32>,
+    load_factor: f64,
 ) -> Result<(Vec<f64>, Vec<ElementForces>)> {
     let n = model.n_dofs();
     if u.len() != n {
@@ -1764,6 +1767,8 @@ fn recover_staged(
             u.len()
         )));
     }
+    let scale_equiv = 1.0 - load_factor;
+    let partial_step = scale_equiv.abs() != 0.0;
     let mut f_int = vec![0.0f64; n];
     let mut out = Vec::with_capacity(model.elements.len());
     let mut u_work = u.to_vec();
@@ -1777,7 +1782,13 @@ fn recover_staged(
                 u_work[d] -= a[j];
             }
         }
-        let g = birth_gravity.get(&id).copied().unwrap_or(0.0);
+        let is_new = new_ids.contains(&id);
+        let g_birth = birth_gravity.get(&id).copied().unwrap_or(0.0);
+        let g_eff = if is_new {
+            load_factor * g_birth
+        } else {
+            g_birth
+        };
         let mut f_global = Vec::new();
         let mut local = Vec::new();
         let mut failure: Option<FemError> = None;
@@ -1788,10 +1799,27 @@ fn recover_staged(
                 dof_index: &dof_index,
             };
             let r = (|| -> Result<(Vec<f64>, Vec<f64>)> {
-                if g != 0.0 {
-                    let _ = el.self_weight(&ctx, g)?;
+                // 必须在 `self_weight` 之前取 `nonlinear_equivalent_nodal_loads`：
+                // `Frame2D/3D::equivalent_nodal_loads` 会顺带清掉 `self_weight_applied`。
+                let f_equiv = if is_new && partial_step {
+                    Some(el.nonlinear_equivalent_nodal_loads(&ctx)?)
+                } else {
+                    None
+                };
+                if g_eff != 0.0 {
+                    let _ = el.self_weight(&ctx, g_eff)?;
+                } else if g_birth != 0.0 {
+                    // 出生自重存在但当前子步 λ=0 时，显式清掉可能残留的 `self_weight_applied`。
+                    let _ = el.self_weight(&ctx, 0.0)?;
                 }
-                let (_k, f) = el.tangent(&ctx)?;
+                let (_k, mut f) = el.tangent(&ctx)?;
+                if let Some(feq) = f_equiv {
+                    for a in 0..dof_index.len() {
+                        if feq[a] != 0.0 {
+                            f[a] += scale_equiv * feq[a];
+                        }
+                    }
+                }
                 let local = el.local_end_forces(&ctx, &f)?;
                 Ok((f, local))
             })();
@@ -1982,6 +2010,7 @@ pub fn recover_staged_step_from_state(
             context.applied_increment.len()
         )));
     }
+    let _state_guard = crate::state::ModelStateGuard::new(stage_model);
     restore_element_states(stage_model, previous_state)?;
     let mut act: HashMap<u32, Vec<f64>> = HashMap::new();
     for (id, values) in &context.u_act {
@@ -2028,8 +2057,14 @@ pub fn recover_staged_step_from_state(
         }
     }
     let birth_gravity: HashMap<u32, f64> = context.birth_gravity.iter().copied().collect();
-    let (f_int_all, element_forces) =
-        recover_staged(stage_model, displacements, &act, &birth_gravity)?;
+    let (f_int_all, element_forces) = recover_staged(
+        stage_model,
+        displacements,
+        &act,
+        &birth_gravity,
+        &new_id_set,
+        load_factor,
+    )?;
     let mpc = build_reduction(stage_model)?;
     let mut f_applied = vec![0.0f64; n];
     for d in 0..n {

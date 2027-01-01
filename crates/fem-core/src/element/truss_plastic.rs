@@ -233,6 +233,30 @@ impl Element for TrussPlastic {
         Ok((k, f))
     }
 
+    fn elastic_stiffness(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        self.validate()?;
+        let (l, c) = self.geometry(ctx)?;
+        let e0 = match self.material.borrow().initial_elastic_modulus() {
+            Some(e) => e,
+            None => self.material.borrow_mut().trial(0.0).1,
+        };
+        let nc = self.ndim;
+        let n = 2 * nc;
+        let mut b = vec![0.0f64; n];
+        for i in 0..nc {
+            b[i] = -c[i] / l;
+            b[nc + i] = c[i] / l;
+        }
+        let mut k = vec![0.0; n * n];
+        let ea = e0 * self.area * l;
+        for a in 0..n {
+            for bb in 0..n {
+                k[a * n + bb] = ea * b[a] * b[bb];
+            }
+        }
+        Ok(k)
+    }
+
     fn commit(&self) {
         self.material.borrow_mut().commit();
     }

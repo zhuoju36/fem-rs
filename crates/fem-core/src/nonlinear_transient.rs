@@ -173,6 +173,11 @@ pub fn solve_nonlinear_transient(
         })?;
     }
     let t0 = Instant::now();
+    // 每次非线性瞬态从干净的未屈服状态开始；必须在参考弹性刚度装配前重置，
+    // 防止复用已屈服模型时残留的内变量污染 `k_elastic`。
+    for el in &model.elements {
+        el.reset();
+    }
     let asm = assemble_for_modal_with_reference(model, None)?;
     let n_full = model.n_dofs();
     let nf = asm.n_free;
@@ -296,10 +301,7 @@ pub fn solve_nonlinear_transient(
         }
     };
 
-    // ---- 初始状态（每次非线性瞬态从干净的未屈服状态开始）
-    for el in &model.elements {
-        el.reset();
-    }
+    // ---- 初始状态（已在参考弹性刚度装配前 reset，这里初始化运动学向量）
     let mut u = vec![0.0f64; n_full];
     let mut v = vec![0.0f64; n_full];
     if let Some(iv) = &opts.initial_velocity {
@@ -871,9 +873,11 @@ pub fn recover_nonlinear_transient_step_from_state_hht(
             "非线性时程帧恢复：alpha ≠ 0 的非首帧 HHT 反力需要上一帧历史".into(),
         ));
     }
+    let _state_guard = crate::state::ModelStateGuard::new(model);
     // 地面运动的固定支座惯性项需要全自由度质量。质量与路径状态无关，但装配
-    // 入口要求模型可线性化；这里在恢复当前试探前调用，等价于求解时的参考装配。
+    // 入口要求模型可线性化；先 reset_state 再装配，与求解时的参考装配一致。
     let mass_full = if ground_motion.is_some() {
+        model.reset_state();
         Some(assemble_for_modal_with_reference(model, None)?.mass_full)
     } else {
         None

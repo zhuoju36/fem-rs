@@ -2039,6 +2039,11 @@ impl Element for Frame3D {
         Ok(self.equivalent_load_to_node(&f_member))
     }
 
+    fn reset(&self) {
+        self.self_weight_applied.borrow_mut().clear();
+        self.self_weight_local_raw.borrow_mut().clear();
+    }
+
     fn local_end_forces(&self, ctx: &ElemCtx, f_global: &[f64]) -> Result<Vec<f64>> {
         // 端力与位移用同一个 T 变换：f_local = T · f_global（T 正交）。
         // 被释放自由度的行/列在内力向量中已经为 0，变换后仍为 0。

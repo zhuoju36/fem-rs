@@ -481,9 +481,10 @@ fn assemble(
         // `f_equiv`，使 `fint == K·u`；见
         // `docs/audit-nonlinear-load-double-counting.md`。
         //
-        // ⚠️ 只补给**残差**：`fint_all` 与逐单元端力保持 `K·u − f_equiv`，
-        // 反力/端力才与线性路径（analysis.rs）同口径。
-        let f_equiv_global = el.equivalent_nodal_loads(&ctx)?;
+        // ⚠️ 只补给**残差**：`fint_all` 与逐单元端力按当前载荷因子 λ 恢复为
+        // `K·u − λ·f_equiv = fl_global + (1 − λ)·f_equiv_global`（全局基），
+        // 保证 `λ = 0` 时零荷载端力/反力精确为零、`λ = 1` 时与线性路径逐位一致。
+        let f_equiv_global = el.nonlinear_equivalent_nodal_loads(&ctx)?;
         let f_equiv_rot = if rotation.has_any {
             crate::analysis::rotate_element_vector(
                 model,
@@ -518,6 +519,22 @@ fn assemble(
             }
         }
         noise_scale = noise_scale.max(k_e * (l_e + u_e));
+        let f_phys_global_owned: Option<Vec<f64>> = if want_forces
+            && (lam - 1.0).abs() != 0.0
+            && f_equiv_global.iter().any(|&v| v != 0.0)
+        {
+            let scale = 1.0 - lam;
+            let mut v = fl_global.clone();
+            for a in 0..m {
+                if f_equiv_global[a] != 0.0 {
+                    v[a] += scale * f_equiv_global[a];
+                }
+            }
+            Some(v)
+        } else {
+            None
+        };
+        let f_phys_global: &[f64] = f_phys_global_owned.as_deref().unwrap_or(&fl_global);
         for a in 0..m {
             let fa = free_of[dof_index[a]];
             if fa != usize::MAX {
@@ -529,8 +546,8 @@ fn assemble(
                 }
             }
             if let Some(all) = fint_all.as_mut() {
-                // 反力口径：保持 `K·u − f_equiv`（**不**加回 f_equiv）。
-                all[dof_index[a]] += fl[a];
+                // 反力口径（全局基）：`K·u − λ·f_equiv`（与 `nonlinear_reactions` 全局基一致）。
+                all[dof_index[a]] += f_phys_global[a];
             }
             if fa != usize::MAX {
                 dfint_dlam[fa] += df_lam[a];
@@ -545,7 +562,7 @@ fn assemble(
         if let Some(list) = forces.as_mut() {
             list.push(ElementForces {
                 element_id: el.id(),
-                local: el.local_end_forces(&ctx, &fl_global)?,
+                local: el.local_end_forces(&ctx, f_phys_global)?,
             });
         }
     }
@@ -1524,6 +1541,7 @@ pub fn recover_arc_length_point_from_state(
             "弧长点恢复：载荷因子必须是有限数，实际 {load_factor}"
         )));
     }
+    let _state_guard = crate::state::ModelStateGuard::new(model);
     // 自动局部坐标基与自动约束是在“分析初始状态”上判定的，不是当前步状态。
     restore_element_states(model, initial_state)?;
     let rotation = crate::analysis::nonlinear_rotation(model)?;
@@ -1548,15 +1566,6 @@ pub fn recover_arc_length_point_from_state(
         el.set_velocity(&vec![0.0; el.n_local()]);
         el.set_load_factor(load_factor);
     }
-    struct LoadFactorGuard<'a>(&'a Model);
-    impl Drop for LoadFactorGuard<'_> {
-        fn drop(&mut self) {
-            for el in &self.0.elements {
-                el.set_load_factor(1.0);
-            }
-        }
-    }
-    let _load_factor_guard = LoadFactorGuard(model);
 
     let u_global = displacements;
     // 与求解收敛时的最后一次 set_trial 同口径：从该点开始前的已提交状态，
@@ -1573,7 +1582,8 @@ pub fn recover_arc_length_point_from_state(
         el.set_trial(&ctx)?;
     }
 
-    let (f_int_all, element_forces) = crate::analysis::recover_element_forces(model, u_global)?;
+    let (f_int_all, element_forces) =
+        crate::analysis::recover_element_forces_at_load_factor(model, u_global, load_factor)?;
     // `spring_forces_rotated` 接收方程基（自动局部基）位移；路径点存的是全局
     // 位移，先旋回局部方程基，避免有自动基的结点把弹簧力算错。
     let u_local: Vec<f64> = if rotation.has_any {

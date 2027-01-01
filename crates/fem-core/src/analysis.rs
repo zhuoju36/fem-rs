@@ -180,6 +180,64 @@ pub fn recover_element_forces(model: &Model, u: &[f64]) -> Result<(Vec<f64>, Vec
     Ok((f_internal, element_forces))
 }
 
+/// 按给定载荷因子 `load_factor` 恢复所有单元的局部端力与全局内力向量。
+///
+/// * `load_factor == 1.0` 时直接委托给 [`recover_element_forces`]，保证与既有末步逐位一致；
+/// * `load_factor != 1.0` 时：对非悬链线单元，`Element::tangent` 返回的 `K·u − f_equiv`
+///   扣除了满额等效荷载 `1.0 · f_equiv`，而该中间步实际施加的是 `λ · f_equiv`，
+///   因此必须补回 `(1 − λ) · f_equiv`（采用 `nonlinear_equivalent_nodal_loads`，
+///   不把 `CatenaryCable` / `Cable` 等已按 λ 或主动集处理的单元重复补偿）。
+pub(crate) fn recover_element_forces_at_load_factor(
+    model: &Model,
+    u: &[f64],
+    load_factor: f64,
+) -> Result<(Vec<f64>, Vec<ElementForces>)> {
+    if (load_factor - 1.0).abs() == 0.0 {
+        return recover_element_forces(model, u);
+    }
+    let n = model.n_dofs();
+    if u.len() != n {
+        return Err(FemError::Dimension(format!(
+            "位移向量长度 {} 与模型自由度数 {n} 不符",
+            u.len()
+        )));
+    }
+    let scale = 1.0 - load_factor;
+    let mut f_internal = vec![0.0f64; n];
+    let mut element_forces = Vec::with_capacity(model.elements.len());
+    for element in &model.elements {
+        let coords = model.element_coords(element.as_ref())?;
+        let dof_index = model.element_dof_indices(element.as_ref())?;
+        let ctx = ElemCtx {
+            coords: &coords,
+            u,
+            dof_index: &dof_index,
+        };
+        let f_equiv = element.nonlinear_equivalent_nodal_loads(&ctx)?;
+        let (_k, mut f_global) = element.tangent(&ctx)?;
+        for a in 0..dof_index.len() {
+            if f_equiv[a] != 0.0 {
+                f_global[a] += scale * f_equiv[a];
+            }
+            f_internal[dof_index[a]] += f_global[a];
+        }
+        let local = element.local_end_forces(&ctx, &f_global)?;
+        if local.len() != dof_index.len() {
+            return Err(FemError::Dimension(format!(
+                "element {} returned {} local end forces, expected {}",
+                element.id(),
+                local.len(),
+                dof_index.len()
+            )));
+        }
+        element_forces.push(ElementForces {
+            element_id: element.id(),
+            local,
+        });
+    }
+    Ok((f_internal, element_forces))
+}
+
 /// 单元**端部位移**（局部坐标；2D/3D 框架为构件端面位移/转角，含释放端的
 /// 内部回代值 `u_b`）。
 ///

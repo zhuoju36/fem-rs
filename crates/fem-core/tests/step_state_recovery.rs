@@ -1269,3 +1269,446 @@ fn nonlinear_static_step_recovery_catenary_custom_shape_points() {
         assert_eq!(shape.points.len(), 5);
     }
 }
+
+/// F3-C1: 非线性静力与弧长法在 λ ≠ 1 中间步恢复带分布荷载（UDL）的悬臂梁，
+/// 自由端剪力/弯矩必须为零，固定端反力/端力严格按 λ 缩放。
+#[test]
+fn intermediate_step_udl_forces_and_reactions_scale_with_lambda() {
+    use fem_core::arclength::{recover_arc_length_point, solve_arc_length, ArcLengthOptions};
+    use fem_core::element::frame3d::Frame3D;
+
+    let length = 4.0;
+    let q = -10_000.0; // 局部 -y (= 全局 -Z，对沿 +X 的水平梁) 方向均布荷载 (N/m)
+    let build = || {
+        let mut m = Model::new(6);
+        m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+        m.add_node(2, [length, 0.0, 0.0]).unwrap();
+        m.add_element(Box::new(
+            Frame3D::new(1, [1, 2], E, NU, A, IY, IZ, JJ).with_udl(q, 0.0),
+        ))
+        .unwrap();
+        m.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+        m
+    };
+
+    // 1. 非线性静力 4 步，恢复第 2 步 (λ = 0.5)
+    let model = build();
+    let nl = solve_static_nonlinear(&model, &Loads::new(), &opts(4)).unwrap();
+    let step_idx = 1;
+    let lam = nl.step_history[step_idx].load_factor;
+    assert!((lam - 0.5).abs() < 1e-12);
+    let rec = recover_nonlinear_step(&model, &Loads::new(), &nl, step_idx).unwrap();
+    let f = &rec.element_forces[0].local;
+    let scale = (q * length).abs();
+    // 自由端剪力 Fy2 / 弯矩 Mz2 必须为零（不能残留 -(1-λ)*f_equiv）
+    assert!(f[7].abs() < 1e-9 * scale, "自由端剪力应为 0，实际 {}", f[7]);
+    assert!(
+        f[11].abs() < 1e-9 * scale * length,
+        "自由端弯矩应为 0，实际 {}",
+        f[11]
+    );
+    // 固定端反力 Fz = -λ·q·L（沿全局 +Z）
+    let expected_rz = -lam * q * length;
+    assert_rel(
+        rec.reactions[2],
+        expected_rz,
+        1e-9,
+        "非线性中间步固定端 Fz 反力",
+    );
+    assert_rel(f[1], expected_rz, 1e-9, "非线性中间步固定端 Fy 端力");
+
+    // 2. 弧长法：path[0] (λ = 0) 必须零反力/零端力；中间点与恢复严格一致
+    let arc_model = build();
+    let arc = solve_arc_length(
+        &arc_model,
+        &Loads::new(),
+        &ArcLengthOptions {
+            max_steps: 4,
+            psi: 0.25,
+            ..ArcLengthOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(arc.path.len() >= 3);
+    assert_eq!(arc.path[0].load_factor, 0.0);
+    for &r in &arc.path[0].reactions {
+        assert!(r.abs() < 1e-9 * scale, "弧长起点反力应为 0，实际 {r}");
+    }
+    for &v in &arc.path[0].element_forces[0].local {
+        assert!(
+            v.abs() < 1e-9 * scale * length,
+            "弧长起点端力应为 0，实际 {v}"
+        );
+    }
+    let pt_idx = 1;
+    let pt = &arc.path[pt_idx];
+    let pt_rec = recover_arc_length_point(&arc_model, &Loads::new(), &arc, pt_idx).unwrap();
+    assert_rel(
+        pt.reactions[2],
+        -pt.load_factor * q * length,
+        1e-9,
+        "弧长中间点固定端 Fz 反力",
+    );
+    assert_rel(
+        pt_rec.reactions[2],
+        pt.reactions[2],
+        1e-10,
+        "弧长中间点恢复 Fz 反力",
+    );
+    assert!(
+        pt.element_forces[0].local[7].abs() < 1e-9 * scale,
+        "弧长中间点自由端剪力应为 0，实际 {}",
+        pt.element_forces[0].local[7]
+    );
+    assert!(
+        pt_rec.element_forces[0].local[7].abs() < 1e-9 * scale,
+        "弧长中间点恢复自由端剪力应为 0，实际 {}",
+        pt_rec.element_forces[0].local[7]
+    );
+}
+
+/// F3-C1 (staged): 施工阶段非线性子步 λ < 1 时，新激活单元的出生自重必须按 λ 缩放。
+#[test]
+fn staged_intermediate_substep_birth_gravity_scales_with_lambda() {
+    use fem_core::element::frame3d::Frame3D;
+    use fem_core::staged::{
+        recover_staged_step, solve_staged_nonlinear, StagedNonlinearOptions, StagedNonlinearStage,
+    };
+
+    let length = 4.0;
+    let rho = 7850.0;
+    let g = 9.81;
+    let mut m = Model::new(6);
+    m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    m.add_node(2, [length, 0.0, 0.0]).unwrap();
+    m.add_node(3, [length, 0.0, 1.0]).unwrap();
+    // 梁承担自重（Frame3D），另挂一根低刚度 Frame3DPlastic 触发非线性阶段子步记录
+    m.add_element(Box::new(
+        Frame3D::new(1, [1, 2], E, NU, A, IY, IZ, JJ).with_density(rho),
+    ))
+    .unwrap();
+    m.add_element(Box::new(
+        Frame3DPlastic::new(2, [2, 3], E, NU, A, IY, IZ, JJ).with_hinges(1e12, 1e12, 1e12, 1e12),
+    ))
+    .unwrap();
+    m.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+
+    let loads = Loads::new();
+    let stages = [StagedNonlinearStage {
+        model: &m,
+        loads: &loads,
+        gravity: g,
+    }];
+    let res = solve_staged_nonlinear(
+        &stages,
+        &StagedNonlinearOptions {
+            substeps: 4,
+            ..StagedNonlinearOptions::default()
+        },
+    )
+    .unwrap();
+    let stage = &res.stages[0];
+    assert_eq!(stage.steps.len(), 4);
+    let step = 1; // λ = 0.5
+    let lam = stage.steps[step].load_factor;
+    assert!((lam - 0.5).abs() < 1e-12);
+    let total_weight = rho * A * length * g;
+    let rec = recover_staged_step(&m, stage, step).unwrap();
+
+    // 悬臂梁自由端剪力应为 0（节点 3 无荷载，梁自由端剪力=0），固定端 Fz 反力 = λ * total_weight
+    assert_rel(
+        stage.steps[step].reactions[2],
+        lam * total_weight,
+        1e-9,
+        "施工阶段子步求解 Fz 反力",
+    );
+    assert_rel(
+        rec.reactions[2],
+        lam * total_weight,
+        1e-9,
+        "施工阶段子步恢复 Fz 反力",
+    );
+    assert!(
+        stage.steps[step].element_forces[0].local[8].abs() < 1e-9 * total_weight,
+        "施工阶段子步梁自由端剪力应为 0，实际 {}",
+        stage.steps[step].element_forces[0].local[8]
+    );
+    assert!(
+        rec.element_forces[0].local[8].abs() < 1e-9 * total_weight,
+        "施工阶段子步恢复梁自由端剪力应为 0，实际 {}",
+        rec.element_forces[0].local[8]
+    );
+}
+
+/// F3-C2 & F3-H4: 按步恢复不得污染复用 `&Model` 上已提交的塑性状态，且 `Hex8J2::reset`
+/// 必须清空切线/应变缓存。
+#[test]
+fn step_recovery_preserves_model_state_and_hex8_j2_reset_clears_tangent() {
+    let model = j2_uniaxial_model();
+    let loads = Loads::new();
+    let result = solve_static_nonlinear(&model, &loads, &opts(10)).unwrap();
+    let stresses_before = model.solid_stresses(&result.displacements).unwrap();
+    assert!(!stresses_before.is_empty());
+    let eps_p_before = stresses_before[0].points[0]
+        .equivalent_plastic_strain
+        .unwrap();
+    assert!(eps_p_before > 1e-4, "模型应已进入塑性，实际 {eps_p_before}");
+
+    // 恢复第 0 步（弹性/低塑性）后再查末步应力，不得被 step 0 污染
+    let _step0 = recover_nonlinear_step(&model, &loads, &result, 0).unwrap();
+    let stresses_after = model.solid_stresses(&result.displacements).unwrap();
+    let eps_p_after = stresses_after[0].points[0]
+        .equivalent_plastic_strain
+        .unwrap();
+    assert_eq!(
+        eps_p_before.to_bits(),
+        eps_p_after.to_bits(),
+        "按步恢复不应改写模型已提交塑性状态"
+    );
+
+    // 故意制造维度错误早返回，同样不应污染模型状态
+    let bad_u = vec![0.0; model.n_dofs() - 1];
+    assert!(fem_core::nonlinear::recover_nonlinear_step_from_state(
+        &model,
+        &loads,
+        &result.step_states[0],
+        &result.step_states[0],
+        &bad_u,
+        0.1,
+    )
+    .is_err());
+    let stresses_after_err = model.solid_stresses(&result.displacements).unwrap();
+    assert_eq!(
+        eps_p_before.to_bits(),
+        stresses_after_err[0].points[0]
+            .equivalent_plastic_strain
+            .unwrap()
+            .to_bits()
+    );
+
+    // Hex8J2::reset 后 tangent 必须回到初始弹性刚度（而非屈服后切线）
+    let fresh = j2_uniaxial_model();
+    let zero_u = vec![0.0; fresh.n_dofs()];
+    let coords = fresh.element_coords(fresh.elements[0].as_ref()).unwrap();
+    let dofs = fresh
+        .element_dof_indices(fresh.elements[0].as_ref())
+        .unwrap();
+    let ctx = ElemCtx {
+        coords: &coords,
+        u: &zero_u,
+        dof_index: &dofs,
+    };
+    let (k_elastic, _) = fresh.elements[0].tangent(&ctx).unwrap();
+    model.reset_state();
+    let (k_after_reset, _) = model.elements[0].tangent(&ctx).unwrap();
+    for (a, b) in k_elastic.iter().zip(k_after_reset.iter()) {
+        assert_close(*a, *b, 1e-12, "Hex8J2::reset 后切线应回到弹性刚度");
+    }
+}
+
+/// F3-C3: `TrussPlastic` 与 `Frame3DPlastic` 在非线性时程（含 Rayleigh 刚度阻尼 βK）
+/// 进入塑性屈服后，固定支座反力必须使用初始弹性刚度 K_el 而非退化塑性切线。
+#[test]
+fn nonlinear_transient_rayleigh_stiffness_uses_elastic_stiffness_for_plastic_elements() {
+    // 1. TrussPlastic 屈服 + Rayleigh 刚度阻尼
+    let mut tm = Model::new(1);
+    tm.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    tm.add_node(2, [2.0, 0.0, 0.0]).unwrap();
+    tm.add_element(Box::new(TrussPlastic::new(
+        1,
+        [1, 2],
+        0.01,
+        Box::new(Plastic1D::new(200e9, 100e6, 2e9)),
+        1,
+    )))
+    .unwrap();
+    tm.fix(1, &[0]).unwrap();
+    tm.add_nodal_mass(2, 0, 1000.0).unwrap();
+
+    let beta_r = 0.01;
+    let alpha = -0.1;
+    let patterns = vec![LoadPattern {
+        node: 2,
+        comp: 0,
+        series: TimeSeries::Constant(3.0e6), // 超过 fy*A = 1e6，必然屈服
+    }];
+    let t_opts = NonlinearTransientOptions {
+        dt: 0.002,
+        steps: 20,
+        rayleigh_mass: 0.0,
+        rayleigh_stiffness: beta_r,
+        alpha,
+        ..NonlinearTransientOptions::default()
+    };
+    let res = solve_nonlinear_transient(&tm, &patterns, &t_opts).unwrap();
+    // 确认杆已屈服（末步塑性状态非零）
+    assert!(
+        !res.step_states.last().unwrap().is_empty(),
+        "桁架应已进入塑性屈服"
+    );
+    // 在**复用已屈服模型**上恢复 vs 新建干净模型上恢复，结果必须一致；
+    // 且固定端反力必须严格满足单自由度整体 HHT 平衡：M·a_{n+1} + R_fix + F_ext_free = 0 -> R_fix = M·a_{n+1} - F_ext(t)
+    let frame = res.time.len() - 1;
+    let rec_reused =
+        recover_nonlinear_transient_step(&tm, &patterns, None, &res, frame, 0.0, beta_r).unwrap();
+    let expected_r = 1000.0 * res.accelerations[frame][1] - 3.0e6;
+    assert_rel(
+        rec_reused.reactions[0],
+        expected_r,
+        1e-7,
+        "TrussPlastic HHT-α Rayleigh 刚度阻尼支座反力平衡",
+    );
+
+    // 2. Frame3DPlastic 屈服 + Rayleigh 刚度阻尼
+    let mut fm = plastic_cantilever();
+    fm.add_nodal_mass(2, 0, 5000.0).unwrap();
+    let f_patterns = vec![LoadPattern {
+        node: 2,
+        comp: 0,
+        series: TimeSeries::Constant(2.0e5), // 超过塑性铰承载力
+    }];
+    let f_opts = NonlinearTransientOptions {
+        dt: 0.005,
+        steps: 20,
+        rayleigh_mass: 0.0,
+        rayleigh_stiffness: beta_r,
+        alpha,
+        ..NonlinearTransientOptions::default()
+    };
+    let f_res = solve_nonlinear_transient(&fm, &f_patterns, &f_opts).unwrap();
+    let f_frame = f_res.time.len() - 1;
+    let f_rec =
+        recover_nonlinear_transient_step(&fm, &f_patterns, None, &f_res, f_frame, 0.0, beta_r)
+            .unwrap();
+    // 水平方向整体平衡：M·a_x(node 2) + R_x(node 1) = F_x(node 2) => R_x = M·a_x - F_x
+    let expected_fx = 5000.0 * f_res.accelerations[f_frame][6] - 2.0e5;
+    assert_rel(
+        f_rec.reactions[0],
+        expected_fx,
+        1e-7,
+        "Frame3DPlastic HHT-α Rayleigh 刚度阻尼支座反力平衡",
+    );
+}
+
+/// F3-C4: `density > 0` 的共旋/塑性铰单元在 `gravity = 0` 的施工阶段中调用
+/// `recover_staged_step` 不应误报 `NotImplemented`。
+#[test]
+fn staged_step_recovery_zero_gravity_with_density_succeeds() {
+    use fem_core::element::frame3d_corotational::Frame3DCorotational;
+    use fem_core::element::truss_corotational::TrussCorotational;
+    use fem_core::staged::{
+        recover_staged_step, solve_staged_nonlinear, StagedNonlinearOptions, StagedNonlinearStage,
+    };
+
+    let mut m = Model::new(6);
+    m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    m.add_node(2, [3.0, 0.0, 0.0]).unwrap();
+    m.add_node(3, [6.0, 0.0, 0.0]).unwrap();
+    m.add_node(4, [6.0, 3.0, 0.0]).unwrap();
+    m.add_element(Box::new(
+        Frame3DPlastic::new(1, [1, 2], E, NU, A, IY, IZ, JJ)
+            .with_hinges(1e12, 1e12, 1e12, 1e12)
+            .with_density(7850.0),
+    ))
+    .unwrap();
+    m.add_element(Box::new(
+        Frame3DCorotational::new(2, [2, 3], E, NU, A, IY, IZ, JJ).with_density(7850.0),
+    ))
+    .unwrap();
+    m.add_element(Box::new(
+        TrussCorotational::new(3, [3, 4], E, A, 3).with_density(7850.0),
+    ))
+    .unwrap();
+    m.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+    m.fix(4, &[0, 1, 2]).unwrap();
+
+    let mut loads = Loads::new();
+    loads.insert((3, 2), -1000.0);
+    let stages = [StagedNonlinearStage {
+        model: &m,
+        loads: &loads,
+        gravity: 0.0,
+    }];
+    let res = solve_staged_nonlinear(&stages, &StagedNonlinearOptions::default()).unwrap();
+    let last_step = res.stages[0].steps.len() - 1;
+    let rec = recover_staged_step(&m, &res.stages[0], last_step).unwrap();
+    let scale = 1000.0;
+    for (i, (a, b)) in rec
+        .reactions
+        .iter()
+        .zip(res.stages[0].reactions.iter())
+        .enumerate()
+    {
+        assert!(
+            (*a - *b).abs() <= 1e-9 * scale,
+            "无重力有密度施工阶段恢复反力[{i}]: 实际 {a:.15e}，期望 {b:.15e}"
+        );
+    }
+}
+
+/// F3-H5: 倾斜共旋板/膜在弧长法中 `path[k].reactions` 必须使用全局基 `fint_all`，
+/// 与 `recover_arc_length_point` 及全局外力平衡一致。
+#[test]
+fn arclength_inclined_corotational_plate_reactions_use_global_basis() {
+    use fem_core::arclength::{recover_arc_length_point, solve_arc_length, ArcLengthOptions};
+    use fem_core::element::plate_membrane_corotational::Plate4Corotational;
+
+    // 45° 倾斜方板（绕 X 轴旋转 45°），在节点 3/4 上施加法向/全局 Z 荷载
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let mut m = Model::new(6);
+    m.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+    m.add_node(2, [1.0, 0.0, 0.0]).unwrap();
+    m.add_node(3, [1.0, s, s]).unwrap();
+    m.add_node(4, [0.0, s, s]).unwrap();
+    m.add_element(Box::new(Plate4Corotational::new(
+        1,
+        [1, 2, 3, 4],
+        200e9,
+        0.3,
+        0.02,
+    )))
+    .unwrap();
+    m.fix(1, &[0, 1, 2, 3, 4, 5]).unwrap();
+    m.fix(2, &[0, 1, 2, 3, 4, 5]).unwrap();
+
+    // 沿板面法向 (-s, +s) 方向施加荷载：全局 fy = -P*s, fz = +P*s
+    let p = 500.0;
+    let mut loads = Loads::new();
+    loads.insert((3, 1), -p * s);
+    loads.insert((3, 2), p * s);
+    loads.insert((4, 1), -p * s);
+    loads.insert((4, 2), p * s);
+
+    let arc = solve_arc_length(
+        &m,
+        &loads,
+        &ArcLengthOptions {
+            max_steps: 3,
+            psi: 0.25,
+            ..ArcLengthOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(arc.path.len() >= 2);
+    let idx = arc.path.len() - 1;
+    let pt = &arc.path[idx];
+    let rec = recover_arc_length_point(&m, &loads, &arc, idx).unwrap();
+    // 全局力平衡：Σ R_y + λ Σ F_y = 0，Σ R_z + λ Σ F_z = 0
+    let sum_ry: f64 = (0..4).map(|node| pt.reactions[node * 6 + 1]).sum();
+    let sum_rz: f64 = (0..4).map(|node| pt.reactions[node * 6 + 2]).sum();
+    assert_rel(
+        sum_ry,
+        pt.load_factor * 2.0 * p * s,
+        1e-7,
+        "倾斜共旋板全局 ΣRy",
+    );
+    assert_rel(
+        sum_rz,
+        -pt.load_factor * 2.0 * p * s,
+        1e-7,
+        "倾斜共旋板全局 ΣRz",
+    );
+    for (i, (a, b)) in pt.reactions.iter().zip(rec.reactions.iter()).enumerate() {
+        assert_close(*a, *b, 1e-8, &format!("倾斜共旋板反力[{i}]"));
+    }
+}

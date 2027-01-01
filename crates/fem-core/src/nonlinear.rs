@@ -1444,6 +1444,7 @@ pub fn recover_nonlinear_step_from_state_with_options(
             model.n_dofs()
         )));
     }
+    let _state_guard = crate::state::ModelStateGuard::new(model);
     // 自动局部坐标基与自动约束是在“分析初始状态”上判定的，不是当前步状态。
     // 先用分析初始状态重建它，再切换到目标步开始前的快照。
     restore_element_states(model, initial_state)?;
@@ -1483,7 +1484,8 @@ pub fn recover_nonlinear_step_from_state_with_options(
         el.set_trial(&ctx)?;
     }
 
-    let (f_int_all, element_forces) = crate::analysis::recover_element_forces(model, u_global)?;
+    let (f_int_all, element_forces) =
+        crate::analysis::recover_element_forces_at_load_factor(model, u_global, load_factor)?;
     // 将目标步的试探状态提交：`hex8_j2` 的应力恢复读“已提交”塑性状态
     // （`Model::solid_stresses` 与求解结束时同口径），未提交会拿到上一步状态。
     for el in &model.elements {

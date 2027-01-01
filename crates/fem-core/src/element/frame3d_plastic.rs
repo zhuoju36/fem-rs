@@ -1096,6 +1096,10 @@ impl Element for Frame3DPlastic {
         Ok((k_global, f_global))
     }
 
+    fn elastic_stiffness(&self, ctx: &ElemCtx) -> Result<Vec<f64>> {
+        self.elastic.elastic_stiffness(ctx)
+    }
+
     fn set_trial(&self, ctx: &ElemCtx) -> Result<()> {
         let ev = self.evaluate(ctx)?;
         self.state.borrow_mut().trial = ev.trial;
@@ -1143,8 +1147,8 @@ impl Element for Frame3DPlastic {
     /// 集中塑性铰单元**没有自重一致荷载项**，`density > 0` 时显式拒绝：施工
     /// 阶段 `beginStage(g)` 会按密度调用本方法，静默返回零会悄悄丢掉整阶段
     /// 自重。`density = 0` 时保持历史行为（零向量）。
-    fn self_weight(&self, ctx: &ElemCtx, _g: f64) -> Result<Vec<f64>> {
-        if self.density > 0.0 {
+    fn self_weight(&self, ctx: &ElemCtx, g: f64) -> Result<Vec<f64>> {
+        if g != 0.0 && self.density > 0.0 {
             return Err(FemError::NotImplemented(
                 "集中塑性铰单元不支持自重（density > 0）：塑性铰单元不承担分布荷载/\
                  自重，请另建线性 addFrame3D 承担重力，或把自重折算成节点力用 addLoad \

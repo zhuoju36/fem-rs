@@ -552,8 +552,8 @@ impl Element for Frame3DCorotational {
     /// 共旋单元**没有自重一致荷载项**（应变能不含重力势），`density > 0` 时
     /// 显式拒绝：施工阶段 `beginStage(g)` 会按密度调用本方法，静默返回零会
     /// **悄悄丢掉整阶段自重**。`density = 0` 时保持历史行为（零向量）。
-    fn self_weight(&self, ctx: &ElemCtx, _g: f64) -> Result<Vec<f64>> {
-        if self.density > 0.0 {
+    fn self_weight(&self, ctx: &ElemCtx, g: f64) -> Result<Vec<f64>> {
+        if g != 0.0 && self.density > 0.0 {
             return Err(FemError::NotImplemented(
                 "共旋 3D 梁柱单元不支持自重（density > 0）：共旋应变能里没有自重一致\
                  荷载项，无法给出正确的等效节点力。施工阶段里请改用线性 addFrame3D \

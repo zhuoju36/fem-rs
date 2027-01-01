@@ -311,9 +311,9 @@ impl Element for TrussCorotational {
     /// 共旋桁架**没有自重一致荷载项**，`density > 0` 时显式拒绝：施工阶段
     /// `beginStage(g)` 会按密度调用本方法，静默返回零会悄悄丢掉整阶段自重。
     /// `density = 0` 时保持历史行为（零向量）。
-    fn self_weight(&self, ctx: &ElemCtx, _g: f64) -> Result<Vec<f64>> {
+    fn self_weight(&self, ctx: &ElemCtx, g: f64) -> Result<Vec<f64>> {
         self.validate()?;
-        if self.density > 0.0 {
+        if g != 0.0 && self.density > 0.0 {
             return Err(FemError::NotImplemented(
                 "共旋桁架单元不支持自重（density > 0）：共旋桁架的应变能只有轴向项，\
                  没有自重一致荷载。施工阶段里请改用线性 addTruss 承担重力，\

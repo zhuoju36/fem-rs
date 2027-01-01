@@ -85,3 +85,29 @@ pub fn restore_element_states(model: &Model, states: &[ElementState]) -> Result<
     }
     Ok(())
 }
+
+/// RAII 守卫：在按步恢复等只读语义的入口退出（含早返回 `?`）时，将模型内变量、
+/// 载荷因子与速度输入还原为调用前的快照，防止按步恢复污染同一 `&Model` 后续查询。
+pub(crate) struct ModelStateGuard<'a> {
+    model: &'a Model,
+    saved_states: Vec<ElementState>,
+}
+
+impl<'a> ModelStateGuard<'a> {
+    pub(crate) fn new(model: &'a Model) -> Self {
+        Self {
+            model,
+            saved_states: capture_element_states(model),
+        }
+    }
+}
+
+impl Drop for ModelStateGuard<'_> {
+    fn drop(&mut self) {
+        let _ = restore_element_states(self.model, &self.saved_states);
+        for el in &self.model.elements {
+            el.set_load_factor(1.0);
+            el.set_velocity(&vec![0.0; el.n_local()]);
+        }
+    }
+}

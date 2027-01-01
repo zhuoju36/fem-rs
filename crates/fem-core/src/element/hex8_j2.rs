@@ -410,12 +410,18 @@ impl Element for Hex8J2 {
     fn revert(&self) {
         *self.trial.borrow_mut() = self.committed.borrow().clone();
         *self.stress.borrow_mut() = vec![[0.0; 6]; 8];
+        *self.strain_cache.borrow_mut() = vec![[0.0; 6]; 8];
+        let elastic = d_solid(self.material.e, self.material.nu);
+        *self.tangent_cache.borrow_mut() = vec![elastic; 8];
     }
 
     fn reset(&self) {
         *self.committed.borrow_mut() = vec![J2State::default(); 8];
         *self.trial.borrow_mut() = vec![J2State::default(); 8];
         *self.stress.borrow_mut() = vec![[0.0; 6]; 8];
+        *self.strain_cache.borrow_mut() = vec![[0.0; 6]; 8];
+        let elastic = d_solid(self.material.e, self.material.nu);
+        *self.tangent_cache.borrow_mut() = vec![elastic; 8];
     }
 
     /// 8 个 Gauss 点的 `(εp, εp_tensor[6])`，共 56 个 f64。
