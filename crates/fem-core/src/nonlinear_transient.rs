@@ -774,6 +774,7 @@ pub fn recover_nonlinear_transient_step(
         rayleigh_stiffness,
         frame == 0,
         previous.as_ref(),
+        None,
     )?;
     Ok(NonlinearTransientStepRecovery {
         displacements: u.clone(),
@@ -796,6 +797,8 @@ pub fn recover_nonlinear_transient_step(
 /// * `alpha = 0`：当前帧平衡，上一帧历史可省略；
 /// * 其余情况（`alpha ≠ 0` 的非首帧）：`previous_frame` 必须为 `Some`，否则
 ///   返回明确错误。本函数不猜测历史，也不使用瞬时平衡近似。
+/// * `acceleration`：调用方给出的该帧加速度，将原样放入返回值的
+///   [`TransientStepForces::accelerations`]；`None` 表示不输出该列，不补零。
 #[allow(clippy::too_many_arguments)]
 pub fn recover_nonlinear_transient_step_from_state_hht(
     model: &Model,
@@ -810,6 +813,7 @@ pub fn recover_nonlinear_transient_step_from_state_hht(
     rayleigh_stiffness: f64,
     initial_frame: bool,
     previous_frame: Option<&NonlinearTransientPreviousFrame<'_>>,
+    acceleration: Option<&[f64]>,
 ) -> Result<TransientStepForces> {
     let n = model.n_dofs();
     if u.len() != n || v.len() != n {
@@ -833,6 +837,14 @@ pub fn recover_nonlinear_transient_step_from_state_hht(
         return Err(FemError::Invalid(format!(
             "非线性时程帧恢复：时间 {time} 不是有限数"
         )));
+    }
+    if let Some(a) = acceleration {
+        if a.len() != n {
+            return Err(FemError::Dimension(format!(
+                "非线性时程帧恢复：加速度长度 {} 与模型自由度数 {n} 不符",
+                a.len()
+            )));
+        }
     }
     if let Some(prev) = previous_frame {
         if prev.displacements.len() != n || prev.velocities.len() != n {
@@ -908,6 +920,7 @@ pub fn recover_nonlinear_transient_step_from_state_hht(
         element_forces: current.element_forces,
         spring_forces: current.spring_forces,
         reactions,
+        accelerations: acceleration.map(<[f64]>::to_vec),
     })
 }
 

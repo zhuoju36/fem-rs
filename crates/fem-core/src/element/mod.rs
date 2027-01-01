@@ -271,6 +271,16 @@ pub trait Element: std::fmt::Debug {
         Ok(None)
     }
 
+    /// 实体单元**应力恢复未接通**时的显式类型标签（默认 `None`）。
+    ///
+    /// 由 [`crate::Model::solid_stresses_with_skips`] 收集进
+    /// `solidStressesSkipped`：没有应力结果 ≠ 应力为零。只有 `hex8_tl` 返回
+    /// `Some("hex8-tl")`；`hex8` / `tet4` / `hex8_j2` 都实现了
+    /// [`Element::recover_solid_stress`]，不会走到这里。
+    fn solid_stress_skip_kind(&self) -> Option<&'static str> {
+        None
+    }
+
     /// 该单元对**模型**的语义要求（默认：无要求）。
     ///
     /// 由 [`crate::model::Model::add_element`] 在添加单元时调用，实现**建模期早失败**。

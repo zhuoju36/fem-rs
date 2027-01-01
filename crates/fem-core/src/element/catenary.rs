@@ -156,6 +156,15 @@ pub struct CatenaryElementResult {
     pub response: CatenaryResponse,
 }
 
+/// 悬链线索的真实变形索形采样（全局坐标，含两端点）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatenaryShape {
+    /// 单元编号。
+    pub element: u32,
+    /// 沿无应力弧长等距采样的全局坐标点（长度 = 请求的采样点数）。
+    pub points: Vec<[f64; 3]>,
+}
+
 /// 悬链线索线荷载 / 集中荷载使用的坐标系。
 ///
 /// `Local` 的局部基按**参考（未变形）弦线**定义，见
@@ -1999,6 +2008,54 @@ impl crate::model::Model {
         load_factor: f64,
     ) -> Result<Vec<[f64; 3]>> {
         self.with_catenary_load_factor(load_factor, || self.sample_catenary_points(id, u, n_points))
+    }
+
+    /// 恢复模型中**所有** `CatenaryCable` 在给定位移下的索形采样（顺序 =
+    /// `Model::elements` 中的顺序，只含悬链线索）。
+    ///
+    /// 与 [`Model::sample_catenary_points_at`] 同口径（同一载荷因子、同一采样
+    /// 函数）；模型没有悬链线索时返回空列表。
+    pub fn catenary_shapes_at(
+        &self,
+        u: &[f64],
+        n_points: usize,
+        load_factor: f64,
+    ) -> Result<Vec<CatenaryShape>> {
+        if n_points < 2 {
+            return Err(FemError::Invalid(format!(
+                "悬链线索形采样至少需要 2 个点，实际 {n_points}"
+            )));
+        }
+        self.with_catenary_load_factor(load_factor, || {
+            let n = self.n_dofs();
+            if u.len() != n {
+                return Err(FemError::Dimension(format!(
+                    "悬链线索形采样：位移向量长度 {} 与模型自由度数 {n} 不符",
+                    u.len()
+                )));
+            }
+            let mut out = Vec::new();
+            for element in &self.elements {
+                if !element.is_catenary_cable() {
+                    continue;
+                }
+                let coords = self.element_coords(element.as_ref())?;
+                let dof_index = self.element_dof_indices(element.as_ref())?;
+                let ctx = ElemCtx {
+                    coords: &coords,
+                    u,
+                    dof_index: &dof_index,
+                };
+                let Some(points) = element.catenary_sample_points(&ctx, n_points)? else {
+                    continue;
+                };
+                out.push(CatenaryShape {
+                    element: element.id(),
+                    points,
+                });
+            }
+            Ok(out)
+        })
     }
 }
 

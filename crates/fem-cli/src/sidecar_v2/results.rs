@@ -555,6 +555,12 @@ struct StepRecoveryOptionsDto {
     /// 非线性时程上一帧历史；`alpha ≠ 0` 的非首帧必须提供。
     #[serde(default)]
     previous_frame: Option<PreviousFrameDto>,
+    /// 时程该帧加速度（原样带出；缺省 = 不输出 `accelerations` 列，不补零）。
+    #[serde(default)]
+    accelerations: Option<Vec<f64>>,
+    /// 悬链线索形采样点数（含两端；缺省 21，须 ≥ 2）。
+    #[serde(default)]
+    catenary_points_per_element: Option<usize>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -782,13 +788,25 @@ fn recover_step_entry(
             }
             let initial = parse_element_state(opts.initial_state, "initialState")?;
             let previous = parse_element_state(opts.previous_state, "previousState")?;
-            let recovered = fem_core::nonlinear::recover_nonlinear_step_from_state(
+            let shape_points = opts
+                .catenary_points_per_element
+                .unwrap_or(fem_core::nonlinear::DEFAULT_CATENARY_SHAPE_POINTS);
+            if shape_points < 2 {
+                return Err(SolveError::options(
+                    "step-recovery: catenaryPointsPerElement 必须 >= 2",
+                ));
+            }
+            let recovery_options = fem_core::nonlinear::NonlinearStepRecoveryOptions {
+                catenary_shape_points: shape_points,
+            };
+            let recovered = fem_core::nonlinear::recover_nonlinear_step_from_state_with_options(
                 &state.model,
                 &state.loads,
                 &initial,
                 &previous,
                 &opts.displacements,
                 load_factor,
+                &recovery_options,
             )
             .map_err(kernel_error)?;
             out.f64("displacements", recovered.displacements)
@@ -796,6 +814,34 @@ fn recover_step_entry(
                 .f64("springForces", recovered.spring_forces);
             element_force_columns(&mut out, &recovered.element_forces, &state.records);
             out.meta("loadFactor", json!(load_factor));
+            // 附加结果：只在模型本来会产出该字段时输出（无相关单元时省略，不补 0）。
+            if let Some(stresses) = recovered.solid_stresses {
+                append_prefixed(&mut out, "solidStresses", solid_stress_result(&stresses));
+            }
+            if let Some(skips) = recovered.solid_stresses_skipped {
+                append_prefixed(
+                    &mut out,
+                    "solidStressesSkipped",
+                    solid_stress_skipped_result(&skips),
+                );
+            }
+            if let Some(membranes) = recovered.tension_membrane_forces {
+                append_prefixed(
+                    &mut out,
+                    "tensionMembraneForces",
+                    tension_membrane_result(&membranes),
+                );
+            }
+            if let Some(cables) = recovered.catenary_forces {
+                append_prefixed(&mut out, "catenaryForces", catenary_result(&cables));
+            }
+            if let Some(shapes) = recovered.catenary_shapes {
+                append_prefixed(
+                    &mut out,
+                    "catenaryShapes",
+                    catenary_shapes_result(&shapes, shape_points),
+                );
+            }
             Ok(out)
         }
         "arc-length" => {
@@ -839,7 +885,7 @@ fn recover_step_entry(
                     "step-recovery: Rayleigh 阻尼系数必须是有限数",
                 ));
             }
-            let forces = fem_core::transient::recover_transient_step_from_state(
+            let forces = fem_core::transient::recover_transient_step_from_state_with_acceleration(
                 &state.model,
                 &state.patterns,
                 state.ground_motion.as_ref(),
@@ -848,6 +894,7 @@ fn recover_step_entry(
                 &velocities,
                 rayleigh_mass,
                 rayleigh_stiffness,
+                opts.accelerations.as_deref(),
             )
             .map_err(kernel_error)?;
             out.f64("displacements", opts.displacements)
@@ -855,6 +902,11 @@ fn recover_step_entry(
                 .f64("reactions", forces.reactions)
                 .f64("springForces", forces.spring_forces);
             element_force_columns(&mut out, &forces.element_forces, &state.records);
+            if let Some(acc) = forces.accelerations {
+                let acc_len = acc.len();
+                out.f64("accelerations", acc)
+                    .meta("accelerationLength", json!(acc_len));
+            }
             out.meta("time", json!(time))
                 .meta("rayleighMass", json!(rayleigh_mass))
                 .meta("rayleighStiffness", json!(rayleigh_stiffness));
@@ -912,6 +964,7 @@ fn recover_step_entry(
                     rayleigh_stiffness,
                     initial_frame,
                     previous_frame.as_ref(),
+                    opts.accelerations.as_deref(),
                 )
                 .map_err(kernel_error)?;
             out.f64("displacements", opts.displacements)
@@ -919,6 +972,11 @@ fn recover_step_entry(
                 .f64("reactions", forces.reactions)
                 .f64("springForces", forces.spring_forces);
             element_force_columns(&mut out, &forces.element_forces, &state.records);
+            if let Some(acc) = forces.accelerations {
+                let acc_len = acc.len();
+                out.f64("accelerations", acc)
+                    .meta("accelerationLength", json!(acc_len));
+            }
             out.meta("time", json!(time))
                 .meta("rayleighMass", json!(rayleigh_mass))
                 .meta("rayleighStiffness", json!(rayleigh_stiffness))
@@ -1883,6 +1941,64 @@ fn catenary_shape_query(
         points,
         args.points_per_element,
     ))
+}
+
+/// 把一份结果（列 / 形状 / 标量 meta）以 `prefix.*` 的形式并入另一个结果。
+///
+/// 逐步恢复把完整结果的附加字段（`solidStresses` 等）与端力 / 反力放在同一
+/// `result.open` 里；列名用点分前缀避免与 `elementIds` 等既有列冲突。
+fn append_prefixed(out: &mut BuiltResult, prefix: &str, src: BuiltResult) {
+    let BuiltResult {
+        columns,
+        shapes,
+        meta,
+        analysis: _,
+    } = src;
+    for (name, column) in columns {
+        out.columns.push((format!("{prefix}.{name}"), column));
+    }
+    for (name, dims) in shapes {
+        out.shapes.push((format!("{prefix}.{name}"), dims));
+    }
+    if let (Value::Object(dst), Value::Object(src_meta)) = (&mut out.meta, meta) {
+        for (key, value) in src_meta {
+            dst.insert(format!("{prefix}.{key}"), value);
+        }
+    }
+}
+
+/// 不能恢复应力的实体单元清单（`solidStressesSkipped`）：显式列出而不是省略。
+fn solid_stress_skipped_result(skips: &[fem_core::solid_stress::SolidStressSkip]) -> BuiltResult {
+    const HEX8_TL_REASON: &str = "hex8-tl 的应力恢复内核未接：总 Lagrangian 单元需要把第二 PK 应力 \
+push-forward 到当前构形（σ = F·S·Fᵀ/J）并按单元输出，内核 solidStresses 暂只覆盖\
+线性 hex8 / tet4 / hex8_j2。本单元没有应力结果，不是应力为零；需要大变形应力时请细化网格后用外部后处理。";
+    let mut out = BuiltResult::new("step-recovery");
+    let ids: Vec<u32> = skips.iter().map(|s| s.element).collect();
+    let kinds: Vec<&str> = skips.iter().map(|s| s.kind).collect();
+    let reasons: Vec<&str> = skips.iter().map(|_| HEX8_TL_REASON).collect();
+    out.u32("elementIds", ids);
+    out.meta("kinds", json!(kinds))
+        .meta("reasons", json!(reasons));
+    out
+}
+
+/// 悬链线索形恢复结果：`[element][point]` 展平（每点 3 个全局坐标）。
+fn catenary_shapes_result(
+    shapes: &[fem_core::element::catenary::CatenaryShape],
+    points_per_element: usize,
+) -> BuiltResult {
+    let mut ids = Vec::with_capacity(shapes.len());
+    let mut offsets = Vec::with_capacity(shapes.len() + 1);
+    let mut points = Vec::new();
+    offsets.push(0u32);
+    for shape in shapes {
+        ids.push(shape.element);
+        for point in &shape.points {
+            points.extend_from_slice(point);
+        }
+        offsets.push((points.len() / 3) as u32);
+    }
+    catenary_shape_result(ids, offsets, points, points_per_element)
 }
 
 fn catenary_shape_result(

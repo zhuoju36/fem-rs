@@ -125,6 +125,19 @@ pub struct SolidElementStress {
     pub centroid: SolidStressPoint,
 }
 
+/// 一个**不能恢复应力**的实体单元（显式列出，不当作应力为零）。
+///
+/// 目前只有总 Lagrangian 的 `hex8_tl`：它的应力是第二 PK / 柯西应力，
+/// 需要 push-forward 到当前构形，`solidStresses` 尚未接通；调用方必须把
+/// 它列进 `solidStressesSkipped`，不能静默省略或补零。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SolidStressSkip {
+    /// 单元编号。
+    pub element: u32,
+    /// 单元类型标签（与侧车/协议一致：`"hex8-tl"`）。
+    pub kind: &'static str,
+}
+
 /// von Mises 等效应力（Pa）。
 pub fn von_mises(sigma: &[f64; 6]) -> f64 {
     let (sx, sy, sz) = (sigma[0], sigma[1], sigma[2]);
@@ -281,6 +294,19 @@ impl Model {
     /// 分量顺序与单位见模块文档；拉为正。`Hex8J2` 用**已提交塑性状态**做返回
     /// 映射（不是弹性预测），并带出 `equivalent_plastic_strain`。
     pub fn solid_stresses(&self, u: &[f64]) -> Result<Vec<SolidElementStress>> {
+        Ok(self.solid_stresses_with_skips(u)?.0)
+    }
+
+    /// 与 [`Model::solid_stresses`] 同一口径，同时给出**不能恢复应力**的实体单元
+    /// 清单（目前是 `hex8_tl`）。
+    ///
+    /// 只返回实体单元：能恢复的进 `stresses`，明确未接通应力恢复的进
+    /// `skipped`；其它单元（壳/杆/索/膜/……）两边都不出现。没有相关实体时
+    /// 两个列表都为空。
+    pub fn solid_stresses_with_skips(
+        &self,
+        u: &[f64],
+    ) -> Result<(Vec<SolidElementStress>, Vec<SolidStressSkip>)> {
         let n = self.n_dofs();
         if u.len() != n {
             return Err(FemError::Dimension(format!(
@@ -288,7 +314,8 @@ impl Model {
                 u.len()
             )));
         }
-        let mut out = Vec::new();
+        let mut stresses = Vec::new();
+        let mut skipped = Vec::new();
         for element in &self.elements {
             let coords = self.element_coords(element.as_ref())?;
             let dof_index = self.element_dof_indices(element.as_ref())?;
@@ -298,9 +325,14 @@ impl Model {
                 dof_index: &dof_index,
             };
             if let Some(s) = element.recover_solid_stress(&ctx)? {
-                out.push(s);
+                stresses.push(s);
+            } else if let Some(kind) = element.solid_stress_skip_kind() {
+                skipped.push(SolidStressSkip {
+                    element: element.id(),
+                    kind,
+                });
             }
         }
-        Ok(out)
+        Ok((stresses, skipped))
     }
 }

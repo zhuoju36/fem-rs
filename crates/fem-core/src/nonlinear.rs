@@ -1301,9 +1301,32 @@ fn solve_static_nonlinear_impl(
     })
 }
 
+/// 逐步恢复的附加结果选项。
+#[derive(Debug, Clone, Copy)]
+pub struct NonlinearStepRecoveryOptions {
+    /// 悬链线索形采样点数（含两端；缺省 21，与完整结果 / Bio 默认一致）。
+    pub catenary_shape_points: usize,
+}
+
+impl Default for NonlinearStepRecoveryOptions {
+    fn default() -> Self {
+        Self {
+            catenary_shape_points: DEFAULT_CATENARY_SHAPE_POINTS,
+        }
+    }
+}
+
+/// 悬链线索形恢复的默认采样点数（含两端）。
+pub const DEFAULT_CATENARY_SHAPE_POINTS: usize = 21;
+
 /// 按荷载步恢复的非线性静力结果。
 ///
-/// 只包含恢复这一结果所需的输出；端力与最终结果同口径（[`ElementForces`]）。
+/// 端力与最终结果同口径（[`ElementForces`]）；附加字段只在该路径本来会产出的
+/// 情况下给出（模型没有相关单元时为 `None`，不是空数组 / 0）：
+///
+/// * 实体应力：`hex8_j2` 等可恢复实体在目标步已提交状态下的应力；
+/// * `solid_stresses_skipped`：`hex8_tl` 等明确未接通应力恢复的实体（不冒充 0）；
+/// * 张拉膜结果、悬链线索力与索形：目标步位移与荷载因子下的结果。
 #[derive(Debug, Clone)]
 pub struct NonlinearStepRecovery {
     /// 该步的总自由度位移（全局分量，与 `step_history[k].displacements` 相同）。
@@ -1314,6 +1337,17 @@ pub struct NonlinearStepRecovery {
     pub spring_forces: Vec<f64>,
     /// 该步的逐单元局部端力（顺序 = `Model::elements`）。
     pub element_forces: Vec<ElementForces>,
+    /// 该步的实体应力（模型有可恢复实体时给出；口径同 [`Model::solid_stresses`]）。
+    pub solid_stresses: Option<Vec<crate::solid_stress::SolidElementStress>>,
+    /// 不能恢复应力的实体单元（目前是 `hex8_tl`；模型有这类单元时给出）。
+    pub solid_stresses_skipped: Option<Vec<crate::solid_stress::SolidStressSkip>>,
+    /// 该步的张拉膜结果（模型有 `tension_membrane4` 时给出）。
+    pub tension_membrane_forces:
+        Option<Vec<crate::element::tension_membrane::TensionMembraneResult>>,
+    /// 该步的悬链线索端力 / 张力 / 松弛（模型有 `CatenaryCable` 时给出）。
+    pub catenary_forces: Option<Vec<crate::element::catenary::CatenaryElementResult>>,
+    /// 该步的悬链线索形采样（模型有 `CatenaryCable` 时给出）。
+    pub catenary_shapes: Option<Vec<crate::element::catenary::CatenaryShape>>,
 }
 
 /// 从保存的最小单元内变量恢复**某个非线性静力荷载步**的端力与反力。
@@ -1381,6 +1415,27 @@ pub fn recover_nonlinear_step_from_state(
     displacements: &[f64],
     load_factor: f64,
 ) -> Result<NonlinearStepRecovery> {
+    recover_nonlinear_step_from_state_with_options(
+        model,
+        loads,
+        initial_state,
+        previous_state,
+        displacements,
+        load_factor,
+        &NonlinearStepRecoveryOptions::default(),
+    )
+}
+
+/// [`recover_nonlinear_step_from_state`] 的可选参数形式（当前只有索形采样点数）。
+pub fn recover_nonlinear_step_from_state_with_options(
+    model: &Model,
+    loads: &crate::analysis::Loads,
+    initial_state: &[ElementState],
+    previous_state: &[ElementState],
+    displacements: &[f64],
+    load_factor: f64,
+    options: &NonlinearStepRecoveryOptions,
+) -> Result<NonlinearStepRecovery> {
     if displacements.len() != model.n_dofs() {
         return Err(FemError::Dimension(format!(
             "非线性步恢复：位移长度 {} 与模型自由度数 {} 不符",
@@ -1428,6 +1483,24 @@ pub fn recover_nonlinear_step_from_state(
     }
 
     let (f_int_all, element_forces) = crate::analysis::recover_element_forces(model, u_global)?;
+    // 将目标步的试探状态提交：`hex8_j2` 的应力恢复读“已提交”塑性状态
+    // （`Model::solid_stresses` 与求解结束时同口径），未提交会拿到上一步状态。
+    for el in &model.elements {
+        el.commit();
+    }
+    let (solid_stresses_all, solid_stresses_skipped_all) =
+        model.solid_stresses_with_skips(u_global)?;
+    let tension_all = model.tension_membrane_results(u_global)?;
+    let catenary_forces_all = if model.has_catenary_cable() {
+        model.catenary_results_at(u_global, load_factor)?
+    } else {
+        Vec::new()
+    };
+    let catenary_shapes_all = if catenary_forces_all.is_empty() {
+        Vec::new()
+    } else {
+        model.catenary_shapes_at(u_global, options.catenary_shape_points, load_factor)?
+    };
     // spring_forces_rotated 接收的是方程基（自动局部基）位移；step_history 存的是
     // 全局位移，这里先旋回局部方程基，避免有自动基的结点把弹簧力算错。
     let u_local: Vec<f64> = if rotation.has_any {
@@ -1453,5 +1526,11 @@ pub fn recover_nonlinear_step_from_state(
         reactions,
         spring_forces,
         element_forces,
+        solid_stresses: (!solid_stresses_all.is_empty()).then_some(solid_stresses_all),
+        solid_stresses_skipped: (!solid_stresses_skipped_all.is_empty())
+            .then_some(solid_stresses_skipped_all),
+        tension_membrane_forces: (!tension_all.is_empty()).then_some(tension_all),
+        catenary_forces: (!catenary_forces_all.is_empty()).then_some(catenary_forces_all),
+        catenary_shapes: (!catenary_shapes_all.is_empty()).then_some(catenary_shapes_all),
     })
 }

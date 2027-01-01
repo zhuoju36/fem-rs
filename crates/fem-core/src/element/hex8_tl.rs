@@ -361,6 +361,12 @@ impl Element for Hex8TL {
         true
     }
 
+    /// 总 Lagrangian 实体的应力恢复未接通（第二 PK / 柯西应力需要 push-forward）；
+    /// 结果中显式列为 `solidStressesSkipped`，不冒充应力零。
+    fn solid_stress_skip_kind(&self) -> Option<&'static str> {
+        Some("hex8-tl")
+    }
+
     /// 与线性实体相同的 `ndf` 约束：只接受 3（纯实体）或 6（与框架/壳混合）。
     fn validate_model(&self, model: &crate::model::Model) -> Result<()> {
         if self.ortho.is_some() || self.mat_axes.is_some() {
